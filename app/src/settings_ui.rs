@@ -1,13 +1,17 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, ComboBox, DragValue, RichText};
+use ferrous_core::capability::Capability;
 use ferrous_core::{
-    AudioCodec, EncoderSettings, RateControl, RecordingFormat, RendererMode, Settings,
-    STREAM_SERVICES,
+    AudioCodec, EncoderSettings, HardwareFacts, RateControl, RecordingFormat, RendererMode,
+    Settings, STREAM_SERVICES,
 };
 use ferrous_encode::{catalog, ProbeResult};
 use parking_lot::Mutex;
 
+use crate::presets;
+use crate::settings_diff;
 use crate::theme;
 
 #[derive(Clone)]
@@ -18,6 +22,14 @@ pub enum ProbeState {
 }
 
 pub type SharedProbe = Arc<Mutex<ProbeState>>;
+
+/// How long a row click keeps its destination ringed.
+const HIGHLIGHT_FOR: Duration = Duration::from_millis(1500);
+
+/// The panel shows six rows before "Show all"; past that it scrolls instead of growing.
+const DIFF_VISIBLE_ROWS: usize = 6;
+/// The scrolling list's cap, about 40 % of the dialog's default height.
+const DIFF_SCROLL_HEIGHT: f32 = 200.0;
 
 /// Runs the encoder probe on a background thread.
 pub fn start_probe(ffmpeg_setting: &str, ctx: egui::Context) -> SharedProbe {
@@ -250,7 +262,9 @@ fn tab_name(t: Tab) -> &'static str {
     }
 }
 
-/// Entries matching every word of `query`.
+/// Entries matching every word of `query`. The palette exports [`INDEX`]; this helper is kept for
+/// its name-and-words test (the Settings box uses [`settings_diff::search`]).
+#[allow(dead_code)]
 fn search_hits(query: &str) -> Vec<(&'static str, Tab)> {
     let words: Vec<String> = query.split_whitespace().map(|w| w.to_lowercase()).collect();
     if words.is_empty() {
@@ -263,6 +277,163 @@ fn search_hits(query: &str) -> Vec<(&'static str, Tab)> {
             words.iter().all(|w| hay.contains(w.as_str()))
         })
         .map(|(n, t, _)| (*n, *t))
+        .collect()
+}
+
+// ---------------------------------------------------------------- the recommendation (capability)
+
+/// The fields whose right value depends on the machine: exactly what `Settings::recommended` sets
+/// beyond the default and what `Settings::restore_recommended` will move. Everything else is the
+/// user's.
+pub const RECOMMENDED_FIELDS: [&str; 4] = [
+    "stream.encoder.encoder",
+    "stream.encoder.preset",
+    "record.encoder.encoder",
+    "record.encoder.preset",
+];
+
+/// The evidence page the capability warning links to.
+pub const CAPABILITY_DOC_URL: &str =
+    "https://github.com/KelboLive/FerrousStudio/blob/main/docs/HARDWARE-CAPABILITY.md";
+
+/// One recommended field's value, by path (`RECOMMENDED_FIELDS`).
+fn recommended_value<'a>(settings: &'a Settings, path: &str) -> &'a str {
+    match path {
+        "stream.encoder.encoder" => &settings.stream.encoder.encoder,
+        "stream.encoder.preset" => &settings.stream.encoder.preset,
+        "record.encoder.encoder" => &settings.record.encoder.encoder,
+        "record.encoder.preset" => &settings.record.encoder.preset,
+        _ => "",
+    }
+}
+
+/// The recommended fields where `draft` differs from what this machine is recommended:
+/// `(path, draft value, recommended value)`. Empty when the draft is on the recommendation.
+pub fn recommended_diff_rows(
+    draft: &Settings,
+    facts: &HardwareFacts,
+) -> Vec<(String, String, String)> {
+    let recommended = Settings::recommended(facts);
+    RECOMMENDED_FIELDS
+        .iter()
+        .filter_map(|path| {
+            let current = recommended_value(draft, path);
+            let wanted = recommended_value(&recommended, path);
+            (current != wanted)
+                .then(|| ((*path).to_string(), current.to_string(), wanted.to_string()))
+        })
+        .collect()
+}
+
+/// The header line's text, so the wording (and its singular) is testable.
+pub fn recommended_summary(differing: usize) -> String {
+    if differing == 1 {
+        "Custom setup \u{b7} 1 setting differs from the recommendation".to_string()
+    } else {
+        format!("Custom setup \u{b7} {differing} settings differ from the recommendation")
+    }
+}
+
+/// What `Settings::restore_recommended` would change on `draft` (it decides; this only asks).
+pub fn reset_changes(draft: &Settings, facts: &HardwareFacts) -> Vec<&'static str> {
+    let mut probe = draft.clone();
+    Settings::restore_recommended(&mut probe, facts)
+}
+
+/// The reset itself: `Settings::restore_recommended` on the draft and nothing else.
+pub fn reset_to_recommended(draft: &mut Settings, facts: &HardwareFacts) -> Vec<&'static str> {
+    Settings::restore_recommended(draft, facts)
+}
+
+/// Whether the reset button is enabled: the machine has to be known (with unknown facts the
+/// "recommendation" would be the portable default, a downgrade for an NVIDIA user) and there has to
+/// be something still at the default for it to move.
+pub fn reset_enabled(draft: &Settings, facts: &HardwareFacts) -> bool {
+    !facts.adapter.is_empty() && !reset_changes(draft, facts).is_empty()
+}
+
+/// The reset button's hover: the reason it is disabled, or what it would set.
+pub fn reset_hover(known: bool, pending: &[&'static str]) -> &'static str {
+    if !known {
+        "The hardware probe has not reported this PC's graphics adapter yet, so there is no \
+         recommendation to restore. This appears once the engine is running."
+    } else if pending.is_empty() {
+        "Nothing to reset: every recommended field is either already at this machine's \
+         recommendation or a value you chose."
+    } else {
+        "Sets the encoder settings that are still at the portable default. A value you chose is \
+         never touched."
+    }
+}
+
+/// The encoders the draft would actually encode with: the record encoder is the stream's when
+/// `same_as_stream` is set.
+fn effective_encoders(draft: &Settings) -> Vec<&str> {
+    let mut out = vec![draft.stream.encoder.encoder.as_str()];
+    if !draft.record.same_as_stream && draft.record.encoder.encoder != draft.stream.encoder.encoder
+    {
+        out.push(draft.record.encoder.encoder.as_str());
+    }
+    out
+}
+
+fn worse(a: Capability, b: Capability) -> Capability {
+    let rank = |c: &Capability| match c {
+        Capability::Ok => 0,
+        Capability::Marginal(_) => 1,
+        Capability::No(_) => 2,
+    };
+    if rank(&b) > rank(&a) {
+        b
+    } else {
+        a
+    }
+}
+
+/// The capability verdict for the draft's canvas and output, as `(what, verdict)`, using every
+/// encoder the draft would encode with (the worse of them). Empty while the adapter is unknown: the
+/// model would only say "not measured", which is noise before the engine has reported.
+pub fn canvas_verdicts(draft: &Settings, facts: &HardwareFacts) -> Vec<(&'static str, Capability)> {
+    if facts.adapter.is_empty() {
+        return Vec::new();
+    }
+    let v = &draft.video;
+    let encoders = effective_encoders(draft);
+    let mut out = Vec::new();
+    for (what, (w, h)) in [
+        ("Canvas", (v.base_width, v.base_height)),
+        ("Output", (v.output_width, v.output_height)),
+    ] {
+        let mut worst: Option<Capability> = None;
+        for encoder in &encoders {
+            let verdict = facts.capability(w, h, v.fps, encoder);
+            worst = Some(match worst {
+                Some(current) => worse(current, verdict),
+                None => verdict,
+            });
+        }
+        if let Some(verdict) = worst {
+            out.push((what, verdict));
+        }
+    }
+    out
+}
+
+/// The warning rows the Video tab shows: one line per canvas/output the model is not `Ok` about,
+/// carrying the model's own sentence (which names the number and the file).
+pub fn capability_rows(draft: &Settings, facts: &HardwareFacts) -> Vec<String> {
+    let v = &draft.video;
+    canvas_verdicts(draft, facts)
+        .into_iter()
+        .filter_map(|(what, verdict)| {
+            let reason = verdict.reason()?;
+            let (w, h) = if what == "Canvas" {
+                (v.base_width, v.base_height)
+            } else {
+                (v.output_width, v.output_height)
+            };
+            Some(format!("{what} {w}x{h} at {} fps: {reason}", v.fps))
+        })
         .collect()
 }
 
@@ -284,6 +455,34 @@ pub struct SettingsWindow {
     /// set each frame by the app. `None` hides the GoXLR setup control entirely.
     pub goxlr: Option<ferrous_audio::goxlr::GoxlrDevice>,
     presets: crate::presets_ui::PresetsUi,
+    /// Settings as they were when the dialog opened. The pending-changes bar diffs the draft
+    /// against this; a tab switch does not touch it, and closing/opening captures a fresh one.
+    baseline: Option<settings_diff::Baseline>,
+    /// The expanded pending list (the compact summary is always shown while there is one).
+    show_diff: bool,
+    /// "Show all N" past the first six rows.
+    show_all_rows: bool,
+    /// The destination a row click landed on, ringed for [`HIGHLIGHT_FOR`]: the tab key.
+    jump_highlight: Option<(String, Instant)>,
+    /// The field a search result landed on, ringed and scrolled into view for [`HIGHLIGHT_FOR`].
+    pending_field: Option<(String, Instant)>,
+    /// The highlighted row in the search results (0 = the first hit).
+    search_selected: usize,
+    /// The preset chosen in the Stream tab's Presets row (previewed into the draft).
+    preset_id: Option<&'static str>,
+    /// The hotkey row waiting for a chord, if any.
+    hotkey_capture: Option<usize>,
+    /// Why the last captured chord was refused (shown under the capturing row).
+    hotkey_capture_error: Option<String>,
+    /// Which hotkey actions the app registered with Windows, set by app.rs. Empty = not reported
+    /// (the tab says "unknown" rather than implying the chord works). See
+    /// docs/SETTINGS-HOTKEYS.md §5 for the one-line hook.
+    pub hotkey_status: Vec<(ferrous_core::HotkeyAction, bool)>,
+    /// What the engine detected about this PC (adapter and whether NVIDIA's encoder is there), for
+    /// the "reset to recommended" action and the canvas capability warning. `HardwareFacts::unknown`
+    /// until the app sets it (`docs/SETTINGS-DEFAULTS.md` §4): with nothing known the dialog says
+    /// nothing about hardware and the reset stays disabled, rather than guessing.
+    pub facts: HardwareFacts,
 }
 
 pub enum SettingsAction {
@@ -308,6 +507,17 @@ impl SettingsWindow {
             link_ports: Vec::new(),
             goxlr: None,
             presets: Default::default(),
+            baseline: None,
+            show_diff: false,
+            show_all_rows: false,
+            jump_highlight: None,
+            pending_field: None,
+            search_selected: 0,
+            preset_id: None,
+            hotkey_capture: None,
+            hotkey_capture_error: None,
+            hotkey_status: Vec::new(),
+            facts: HardwareFacts::unknown(),
         }
     }
 
@@ -323,10 +533,56 @@ impl SettingsWindow {
             })
             .collect();
         self.draft = current.clone();
+        // The pending-changes bar is "since you opened this"; a fresh open is a fresh baseline.
+        self.baseline = Some(settings_diff::Baseline::capture(current));
+        self.show_diff = false;
+        self.show_all_rows = false;
+        self.jump_highlight = None;
+        self.pending_field = None;
+        self.search_selected = 0;
+        self.preset_id = None;
+        self.hotkey_capture = None;
+        self.hotkey_capture_error = None;
         self.outputs = ferrous_audio::list_output_devices();
         self.inputs = ferrous_audio::list_input_devices();
         self.open = true;
         self.focus_search = true;
+    }
+
+    /// Re-captures the baseline from the current draft. `app.rs` calls this after the engine has
+    /// accepted an Apply (the one hook this lane needs); opening the dialog does the same thing.
+    #[allow(dead_code)] // the app.rs lane's Apply handler calls this (docs/SETTINGS-DIFF.md §6)
+    pub fn rebase_baseline(&mut self) {
+        self.baseline = Some(settings_diff::Baseline::capture(&self.draft));
+        self.show_diff = false;
+        self.show_all_rows = false;
+        self.jump_highlight = None;
+        self.pending_field = None;
+        self.search_selected = 0;
+        self.hotkey_capture = None;
+        self.hotkey_capture_error = None;
+    }
+
+    /// The path a search result landed on, while its 1.5 s ring is alive.
+    fn pending_field_path(&self) -> Option<String> {
+        self.pending_field
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < HIGHLIGHT_FOR)
+            .map(|(path, _)| path.clone())
+    }
+
+    fn highlight_active(&self) -> bool {
+        self.jump_highlight
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() < HIGHLIGHT_FOR)
+    }
+
+    fn is_tab_highlighted(&self, tab_key: &str) -> bool {
+        self.highlight_active()
+            && self
+                .jump_highlight
+                .as_ref()
+                .is_some_and(|(tab, _)| tab == tab_key)
     }
 
     /// [`open_with`](Self::open_with) on a given tab ("stream", "audio"…).
@@ -341,129 +597,252 @@ impl SettingsWindow {
         self.search.clear();
     }
 
+    /// [`open_at`](Self::open_at) with the search box primed with a setting's name, so Eric's
+    /// "Fix it" lands on the exact control (the index's first hit) instead of only its tab.
+    #[allow(dead_code)] // the app.rs lane's Eric hook calls this (docs/APP-ERIC.md §6.5)
+    pub fn open_at_setting(
+        &mut self,
+        current: &Settings,
+        scenes: &ferrous_core::SceneCollection,
+        tab: &str,
+        field: Option<&str>,
+    ) {
+        self.open_at(current, scenes, tab);
+        if let Some(field) = field {
+            self.search = field.to_string();
+        }
+    }
+
     pub fn show(&mut self, ctx: &egui::Context, probe: &ProbeState) -> SettingsAction {
         let mut action = SettingsAction::None;
         if !self.open {
             return action;
         }
+        // The draft against the snapshot taken when the dialog opened. Cheap (one serialize of a
+        // few-kilobyte document) and only while the window is visible.
+        let changes = match self.baseline.as_ref() {
+            Some(baseline) => settings_diff::diff(baseline, &self.draft),
+            None => Vec::new(),
+        };
         let mut open = self.open;
+        let mut chosen: Option<settings_diff::Field> = None;
         egui::Window::new("Settings")
             .open(&mut open)
             .default_size([720.0, 560.0])
             .collapsible(false)
             .show(ctx, |ui| {
-                let search_focused = ui
-                    .horizontal(|ui| {
-                        let search = ui.add(
-                            egui::TextEdit::singleline(&mut self.search)
-                                .hint_text("🔍 Search settings…")
-                                .desired_width(220.0),
-                        );
-                        if self.focus_search {
-                            search.request_focus();
-                            self.focus_search = false;
-                        }
-                        if !self.search.is_empty() && ui.small_button("✖").clicked() {
-                            self.search.clear();
-                        }
-                        search.has_focus()
-                    })
-                    .inner;
-                let hits = search_hits(&self.search);
-                // Enter in the search box goes to the first match.
-                if search_focused
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                    && !hits.is_empty()
-                {
-                    self.tab = hits[0].1;
-                    self.search.clear();
+                // A hotkey row in capture mode takes the next key anywhere in the dialog, so Esc
+                // cancels rather than closing and Backspace clears rather than editing a field.
+                self.process_hotkey_capture(ui);
+                // Ctrl+F focuses the search box, wherever focus is.
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+                    self.focus_search = true;
                 }
-                if !self.search.trim().is_empty() {
-                    if hits.is_empty() {
-                        ui.label(
-                            RichText::new(
-                                "Nothing matches. Try a shorter word, like \"key\" or \"fps\".",
-                            )
-                            .small()
+                let mut search_focused = false;
+                ui.horizontal(|ui| {
+                    let label = ui.label(
+                        RichText::new("Search")
+                            .font(theme::font_ui(10.0))
                             .color(theme::muted()),
-                        );
+                    );
+                    let search = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.search)
+                                .hint_text(
+                                    "🔍 Search every setting — label, tab, key path or value",
+                                )
+                                .desired_width(330.0),
+                        )
+                        .labelled_by(label.id);
+                    search_focused = search.has_focus();
+                    if self.focus_search {
+                        search.request_focus();
+                        self.focus_search = false;
                     }
-                    for (name, tab) in hits.iter().take(8) {
-                        if ui
-                            .add(
-                                egui::Button::new(format!("{name}   ›   {}", tab_name(*tab)))
-                                    .frame(false),
-                            )
-                            .clicked()
-                        {
-                            self.tab = *tab;
-                            self.search.clear();
-                        }
+                    if search.changed() {
+                        self.search_selected = 0;
+                    }
+                    if !self.search.is_empty() && ui.small_button("✖").clicked() {
+                        self.search.clear();
+                        self.search_selected = 0;
+                    }
+                    ui.label(
+                        RichText::new("Ctrl+F")
+                            .font(theme::font_ui(9.0))
+                            .color(theme::faint()),
+                    );
+                });
+                let searching = !self.search.trim().is_empty();
+                let results = if searching {
+                    let draft_json =
+                        serde_json::to_value(&self.draft).unwrap_or(serde_json::Value::Null);
+                    settings_diff::search(settings_diff::index(), &self.search, &draft_json)
+                } else {
+                    settings_diff::SearchResults {
+                        hits: Vec::new(),
+                        suggestion: None,
+                    }
+                };
+                if searching && !results.hits.is_empty() {
+                    if self.search_selected >= results.hits.len() {
+                        self.search_selected = results.hits.len() - 1;
+                    }
+                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
+                    {
+                        self.search_selected = (self.search_selected + 1) % results.hits.len();
+                    }
+                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+                        self.search_selected =
+                            (self.search_selected + results.hits.len() - 1) % results.hits.len();
+                    }
+                    if search_focused && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        chosen = results
+                            .hits
+                            .get(self.search_selected)
+                            .map(|hit| hit.field.clone());
                     }
                 }
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    for tab in [
-                        Tab::General,
-                        Tab::Stream,
-                        Tab::Recording,
-                        Tab::Video,
-                        Tab::Audio,
-                    ] {
-                        ui.selectable_value(&mut self.tab, tab, tab_name(tab));
-                    }
-                    let more_active = matches!(self.tab, Tab::Hotkeys | Tab::Link | Tab::Advanced);
-                    let more_label = if more_active {
-                        format!("{}  ▾", tab_name(self.tab))
-                    } else {
-                        "More  ▾".to_string()
-                    };
-                    ui.menu_button(more_label, |ui| {
-                        for tab in [Tab::Hotkeys, Tab::Link, Tab::Advanced] {
-                            if ui
-                                .selectable_label(self.tab == tab, tab_name(tab))
-                                .clicked()
-                            {
-                                self.tab = tab;
-                                ui.close();
+                if searching {
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .max_height(440.0)
+                        .show(ui, |ui| {
+                            search_results_ui(
+                                ui,
+                                &results,
+                                &self.search,
+                                self.search_selected,
+                                &mut chosen,
+                            );
+                        });
+                } else {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for tab in [
+                            Tab::General,
+                            Tab::Stream,
+                            Tab::Recording,
+                            Tab::Video,
+                            Tab::Audio,
+                        ] {
+                            let response = ui.selectable_value(&mut self.tab, tab, tab_name(tab));
+                            let selected = self.tab == tab;
+                            response.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::Role::Tab,
+                                    true,
+                                    selected,
+                                    tab_name(tab),
+                                )
+                            });
+                            if self.is_tab_highlighted(tab.key()) {
+                                ui.painter().rect_stroke(
+                                    response.rect.expand(2.0),
+                                    egui::CornerRadius::same(4),
+                                    crate::widgets::focus_stroke(),
+                                    egui::StrokeKind::Inside,
+                                );
                             }
                         }
-                    });
-                });
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .max_height(440.0)
-                    .show(ui, |ui| match self.tab {
-                        Tab::General => self.appearance(ui),
-                        Tab::Stream => self.stream_tab(ui, probe),
-                        Tab::Recording => self.record_tab(ui, probe),
-                        Tab::Video => self.video_tab(ui),
-                        Tab::Audio => self.audio_tab(ui),
-                        Tab::Hotkeys => self.hotkeys_tab(ui),
-                        Tab::Link => self.link_tab(ui, probe),
-                        Tab::Advanced => {
-                            if self.advanced_tab(ui, probe) {
-                                action = SettingsAction::Reprobe;
+                        let more_active =
+                            matches!(self.tab, Tab::Hotkeys | Tab::Link | Tab::Advanced);
+                        let more_label = if more_active {
+                            format!("{}  ▾", tab_name(self.tab))
+                        } else {
+                            "More  ▾".to_string()
+                        };
+                        let more = ui.menu_button(more_label, |ui| {
+                            for tab in [Tab::Hotkeys, Tab::Link, Tab::Advanced] {
+                                if ui
+                                    .selectable_label(self.tab == tab, tab_name(tab))
+                                    .clicked()
+                                {
+                                    self.tab = tab;
+                                    ui.close();
+                                }
                             }
+                        });
+                        let more_response = more.response.accessible_name("More settings tabs");
+                        if self.is_tab_highlighted("hotkeys")
+                            || self.is_tab_highlighted("link")
+                            || self.is_tab_highlighted("advanced")
+                        {
+                            ui.painter().rect_stroke(
+                                more_response.rect.expand(2.0),
+                                egui::CornerRadius::same(4),
+                                crate::widgets::focus_stroke(),
+                                egui::StrokeKind::Inside,
+                            );
                         }
                     });
+                    // What Apply will change, in words. Present only while the draft differs
+                    // from the document the dialog opened on.
+                    self.pending_bar(ui, &changes);
+                    self.recommended_bar(ui);
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .max_height(440.0)
+                        .show(ui, |ui| match self.tab {
+                            Tab::General => self.appearance(ui),
+                            Tab::Stream => self.stream_tab(ui, probe),
+                            Tab::Recording => self.record_tab(ui, probe),
+                            Tab::Video => self.video_tab(ui),
+                            Tab::Audio => self.audio_tab(ui),
+                            Tab::Hotkeys => self.hotkeys_tab(ui),
+                            Tab::Link => self.link_tab(ui, probe),
+                            Tab::Advanced => {
+                                if self.advanced_tab(ui, probe) {
+                                    action = SettingsAction::Reprobe;
+                                }
+                            }
+                        });
+                }
                 ui.separator();
-                // Esc closes without applying, as Cancel does. If a drop-down or menu is open, its
-                // own Esc handling runs first.
+                // Esc clears an active search first; a second Esc closes without applying, as
+                // Cancel does. If a drop-down or menu is open, its own Esc handling runs first.
                 if !egui::Popup::is_any_open(ctx) && ui.input(|i| i.key_pressed(egui::Key::Escape))
                 {
-                    self.open = false;
+                    if self.search.is_empty() {
+                        self.open = false;
+                    } else {
+                        self.search.clear();
+                        self.search_selected = 0;
+                    }
                 }
+                let hotkeys_ok = hotkey_issues(&self.draft.hotkeys)
+                    .iter()
+                    .all(|issues| issues.is_empty());
                 ui.horizontal(|ui| {
-                    if ui.button("Apply").clicked() {
+                    let apply = ui.add_enabled(hotkeys_ok, egui::Button::new("Apply"));
+                    let apply_clicked = apply.clicked();
+                    if !hotkeys_ok {
+                        apply.on_hover_text(
+                            "Resolve the warnings on the Hotkeys tab first: a duplicate, reserved \
+                             or invalid chord cannot be applied.",
+                        );
+                    }
+                    if apply_clicked {
                         action = SettingsAction::Apply(Box::new(self.draft.clone()));
                     }
-                    if ui.button(RichText::new("OK").strong()).clicked() {
+                    let ok =
+                        ui.add_enabled(hotkeys_ok, egui::Button::new(RichText::new("OK").strong()));
+                    let ok_clicked = ok.clicked();
+                    if !hotkeys_ok {
+                        ok.on_hover_text("Resolve the Hotkeys tab warnings first.");
+                    }
+                    if ok_clicked {
                         action = SettingsAction::Apply(Box::new(self.draft.clone()));
                         self.open = false;
                     }
                     if ui.button("Cancel").clicked() {
                         self.open = false;
+                    }
+                    if !hotkeys_ok {
+                        ui.label(
+                            RichText::new("Resolve the hotkey warnings first")
+                                .small()
+                                .color(theme::warn()),
+                        );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
@@ -477,21 +856,275 @@ impl SettingsWindow {
         if !open {
             self.open = false;
         }
+        // A search result or a pending-row click moves the dialog to its field.
+        if let Some(field) = chosen.take() {
+            self.jump_to_field(&field);
+            ctx.request_repaint();
+        }
         if self.open {
             self.presets.show(ctx, &mut self.draft, probe);
         } else {
             self.presets.open = false;
         }
+        if !self.open {
+            // Closed (X, Esc, Cancel, OK): the next open captures a fresh baseline, so reopening
+            // after a real change shows nothing.
+            self.baseline = None;
+            self.show_diff = false;
+            self.show_all_rows = false;
+            self.jump_highlight = None;
+            self.pending_field = None;
+            self.search_selected = 0;
+            self.hotkey_capture = None;
+            self.hotkey_capture_error = None;
+        } else if self.highlight_active() || self.pending_field_path().is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         action
     }
 
+    /// Switches to a search result's tab and marks its field for the 1.5 s ring/scroll.
+    fn jump_to_field(&mut self, field: &settings_diff::Field) {
+        self.tab = Tab::from_key(field.section.tab_key());
+        self.search.clear();
+        self.search_selected = 0;
+        self.pending_field = Some((field.key_path.clone(), Instant::now()));
+        self.jump_highlight = Some((field.section.tab_key().to_string(), Instant::now()));
+    }
+
+    /// The Stream tab's preset chooser. Choosing a preset writes only its declared fields into the
+    /// draft, so the pending-changes panel shows exactly what it would change; Preview changes
+    /// applies it again after a revert. Nothing is saved or applied here.
+    fn preset_row(&mut self, ui: &mut egui::Ui, probe: &ProbeState) {
+        let hardware = match probe {
+            ProbeState::Done(p) => Some(p.working.iter().any(|info| info.vendor.is_hardware())),
+            _ => None,
+        };
+        theme::card().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Presets")
+                        .font(theme::font_ui(11.0))
+                        .strong()
+                        .color(theme::text()),
+                );
+                let current = self
+                    .preset_id
+                    .and_then(presets::find)
+                    .map(|preset| preset.name)
+                    .unwrap_or("Choose a preset");
+                let mut chosen: Option<&'static str> = None;
+                egui::ComboBox::from_id_salt("settings_preset")
+                    .selected_text(current)
+                    .width(250.0)
+                    .show_ui(ui, |ui| {
+                        for preset in presets::all() {
+                            if ui
+                                .selectable_label(self.preset_id == Some(preset.id), preset.name)
+                                .on_hover_text(preset.source)
+                                .clicked()
+                            {
+                                chosen = Some(preset.id);
+                            }
+                        }
+                    })
+                    .response
+                    .accessible_name("Preset");
+                let preview = ui
+                    .add_enabled(
+                        self.preset_id.is_some(),
+                        egui::Button::new(
+                            RichText::new("Preview changes").font(theme::font_ui(10.5)),
+                        )
+                        .small(),
+                    )
+                    .on_hover_text(
+                        "Writes the preset's fields into the draft. Nothing is applied or saved \
+                         until you press Apply.",
+                    )
+                    .clicked();
+                if preview {
+                    chosen = self.preset_id;
+                }
+                if let Some(id) = chosen {
+                    self.preset_id = Some(id);
+                    if let Some(preset) = presets::find(id) {
+                        self.draft = preset.applied(&self.draft);
+                        ui.ctx().request_repaint();
+                    }
+                }
+            });
+            if let Some(preset) = self.preset_id.and_then(presets::find) {
+                ui.label(
+                    RichText::new(preset.summary)
+                        .font(theme::font_ui(10.0))
+                        .color(theme::muted()),
+                )
+                .on_hover_text(format!(
+                    "{} · {} fields · {}",
+                    preset.platform.label(),
+                    preset.fields.len(),
+                    preset.source
+                ));
+                if let Some(warning) = preset.warning(&self.draft, hardware) {
+                    ui.colored_label(theme::warn(), warning);
+                }
+            }
+        });
+        ui.add_space(4.0);
+    }
+
+    /// The pending-changes card: one line while collapsed, the grouped rows when expanded.
+    ///
+    /// Nothing is written here; the draft is only edited by the buttons, and only Apply reaches the
+    /// engine and the profile (as before this panel).
+    fn pending_bar(&mut self, ui: &mut egui::Ui, changes: &[settings_diff::Change]) {
+        if changes.is_empty() {
+            return;
+        }
+        let summary = settings_diff::summary(changes);
+        let costly = settings_diff::expensive(changes).len();
+        let mut revert: Option<usize> = None;
+        let mut revert_all = false;
+        let mut jump: Option<String> = None;
+
+        theme::card().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("●")
+                        .font(theme::font_ui(9.0))
+                        .color(theme::warn()),
+                );
+                ui.label(
+                    RichText::new(summary.to_string())
+                        .font(theme::font_ui(12.0))
+                        .strong()
+                        .color(theme::text()),
+                );
+                if costly > 0 {
+                    ui.label(
+                        RichText::new(format!("· {costly} with side effects"))
+                            .font(theme::font_ui(9.5))
+                            .color(theme::warn()),
+                    )
+                    .on_hover_text(
+                        "Expand the list: those rows restart or rebuild something when you apply.",
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Revert all").font(theme::font_ui(10.5)),
+                            )
+                            .small(),
+                        )
+                        .on_hover_text(
+                            "Restore every value in this list to what it was when Settings was opened.",
+                        )
+                        .clicked()
+                    {
+                        revert_all = true;
+                    }
+                    let toggle = if self.show_diff {
+                        "Hide list"
+                    } else {
+                        "Show list"
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(toggle).font(theme::font_ui(10.5)))
+                                .small(),
+                        )
+                        .clicked()
+                    {
+                        self.show_diff = !self.show_diff;
+                    }
+                });
+            });
+            ui.label(
+                RichText::new(
+                    "Applies when you press Apply — nothing is written or restarted until then.",
+                )
+                .font(theme::font_ui(9.5))
+                .color(theme::muted()),
+            );
+
+            if !self.show_diff {
+                return;
+            }
+            if self.show_all_rows {
+                egui::ScrollArea::vertical()
+                    .max_height(DIFF_SCROLL_HEIGHT)
+                    .show(ui, |ui| {
+                        pending_rows(ui, changes, usize::MAX, &mut revert, &mut jump);
+                    });
+            } else {
+                pending_rows(ui, changes, DIFF_VISIBLE_ROWS, &mut revert, &mut jump);
+                if changes.len() > DIFF_VISIBLE_ROWS
+                    && ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(format!(
+                                    "Show all {} changes",
+                                    changes.len()
+                                ))
+                                .font(theme::font_ui(10.5)),
+                            )
+                            .small(),
+                        )
+                        .clicked()
+                {
+                    self.show_all_rows = true;
+                }
+            }
+        });
+
+        if revert_all {
+            if let Some(baseline) = self.baseline.as_ref() {
+                settings_diff::revert_all(&mut self.draft, baseline);
+            }
+            self.show_all_rows = false;
+        }
+        if let Some(index) = revert {
+            if let Some(baseline) = self.baseline.as_ref() {
+                if let Some(change) = changes.get(index) {
+                    settings_diff::revert_change(&mut self.draft, baseline, change);
+                }
+            }
+        }
+        if let Some(path) = jump {
+            let field = settings_diff::index()
+                .iter()
+                .find(|field| field.key_path == path || field.paths.iter().any(|p| p == &path));
+            let tab = field
+                .map(|field| field.section.tab_key().to_string())
+                .or_else(|| {
+                    changes
+                        .iter()
+                        .find(|change| change.key_path == path)
+                        .map(|change| change.section.tab_key().to_string())
+                })
+                .unwrap_or_else(|| "general".to_string());
+            self.tab = Tab::from_key(&tab);
+            self.search.clear();
+            if let Some(field) = field {
+                self.pending_field = Some((field.key_path.clone(), Instant::now()));
+            }
+            self.jump_highlight = Some((tab, Instant::now()));
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
     fn stream_tab(&mut self, ui: &mut egui::Ui, probe: &ProbeState) {
+        let focus = self.pending_field_path();
+        self.preset_row(ui, probe);
         let s = &mut self.draft.stream;
         egui::Grid::new("stream")
             .num_columns(2)
             .spacing([16.0, 8.0])
             .show(ui, |ui| {
-                crate::widgets::row_label(ui, "Service");
+                focus_row_label(ui, "stream.service", "Service", focus.as_deref());
                 ComboBox::from_id_salt("service")
                     .selected_text(&s.service)
                     .show_ui(ui, |ui| {
@@ -503,36 +1136,49 @@ impl SettingsWindow {
                                 }
                             }
                         }
-                    });
+                    })
+                    .response
+                    .accessible_name("Stream service");
                 ui.end_row();
-                crate::widgets::row_label(ui, "Server");
-                ui.add(egui::TextEdit::singleline(&mut s.server).desired_width(420.0));
+                focus_row_label(ui, "stream.server", "Server", focus.as_deref());
+                ui.add(egui::TextEdit::singleline(&mut s.server).desired_width(420.0))
+                    .accessible_name("Stream server");
                 ui.end_row();
-                crate::widgets::row_label(ui, "Stream key");
+                focus_row_label(ui, "stream.key", "Stream key", focus.as_deref());
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut s.key)
                             .password(!self.show_key)
                             .desired_width(330.0),
-                    );
-                    ui.toggle_value(&mut self.show_key, "Show");
+                    )
+                    .accessible_name("Stream key");
+                    ui.toggle_value(&mut self.show_key, "Show")
+                        .accessible_name("Show stream key");
                 });
                 ui.end_row();
-                crate::widgets::row_label(ui, "Audio bitrate");
+                focus_row_label(
+                    ui,
+                    "stream.audio_bitrate_kbps",
+                    "Audio bitrate",
+                    focus.as_deref(),
+                );
                 ui.add(
                     DragValue::new(&mut s.audio_bitrate_kbps)
                         .range(64..=320)
                         .suffix(" kbps"),
-                );
+                )
+                .accessible_name("Stream audio bitrate");
                 ui.end_row();
-                crate::widgets::row_label(ui, "Audio track");
+                focus_row_label(ui, "stream.audio_track", "Audio track", focus.as_deref());
                 ComboBox::from_id_salt("strack")
                     .selected_text(format!("Track {}", s.audio_track + 1))
                     .show_ui(ui, |ui| {
                         for t in 0..6 {
                             ui.selectable_value(&mut s.audio_track, t, format!("Track {}", t + 1));
                         }
-                    });
+                    })
+                    .response
+                    .accessible_name("Stream audio track");
                 ui.end_row();
             });
         ui.label(
@@ -542,7 +1188,14 @@ impl SettingsWindow {
         );
         ui.add_space(10.0);
         crate::widgets::section_title(ui, "Video encoder");
-        encoder_editor(ui, "stream_enc", &mut s.encoder, probe);
+        encoder_editor(
+            ui,
+            "stream_enc",
+            "stream.encoder",
+            &mut s.encoder,
+            probe,
+            focus.as_deref(),
+        );
 
         ui.add_space(14.0);
         crate::widgets::section_title(ui, "Additional destinations (multistream)");
@@ -553,35 +1206,54 @@ impl SettingsWindow {
             ui.push_id(("dest", i), |ui| {
                 theme::card().show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut d.enabled, "");
-                        ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(160.0));
+                        ui.checkbox(&mut d.enabled, "")
+                            .accessible_name(format!("Destination {} enabled", i + 1));
+                        ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(160.0))
+                            .accessible_name(format!("Destination {} name", i + 1));
                         ComboBox::from_id_salt("canvas").selected_text(match d.canvas { ferrous_core::Canvas::Main => "Main canvas", ferrous_core::Canvas::Vertical => "Vertical canvas" }).show_ui(ui, |ui| {
                             ui.selectable_value(&mut d.canvas, ferrous_core::Canvas::Main, "Main canvas");
                             ui.selectable_value(&mut d.canvas, ferrous_core::Canvas::Vertical, "Vertical canvas");
-                        });
-                        if ui.small_button("✖").clicked() {
+                        }).response.accessible_name(format!("Destination {} canvas", i + 1));
+                        if ui
+                            .small_button("✖")
+                            .accessible_name(format!("Remove destination {}", i + 1))
+                            .clicked()
+                        {
                             remove = Some(i);
                         }
                     });
                     if d.canvas == ferrous_core::Canvas::Vertical && !has_vertical {
                         ui.colored_label(theme::warn(), "Turn on the vertical canvas in Settings > Video.");
                     }
-                    ui.checkbox(&mut d.ask_each_time, "Ask for server and key each time I go live (TikTok issues new ones per session)");
+                    ui.checkbox(&mut d.ask_each_time, "Ask for server and key each time I go live (TikTok issues new ones per session)")
+                        .accessible_name(format!("Destination {} ask for server and key each time", i + 1));
                     if !d.ask_each_time {
-                        ui.add(egui::TextEdit::singleline(&mut d.server).hint_text("Server URL").desired_width(f32::INFINITY));
-                        ui.add(egui::TextEdit::singleline(&mut d.key).hint_text("Stream key").password(true).desired_width(f32::INFINITY));
+                        ui.add(egui::TextEdit::singleline(&mut d.server).hint_text("Server URL").desired_width(f32::INFINITY))
+                            .accessible_name(format!("Destination {} server", i + 1));
+                        ui.add(egui::TextEdit::singleline(&mut d.key).hint_text("Stream key").password(true).desired_width(f32::INFINITY))
+                            .accessible_name(format!("Destination {} stream key", i + 1));
                     }
                     ui.horizontal(|ui| {
                         crate::widgets::row_label(ui, "Output");
-                        ui.add(DragValue::new(&mut d.output_width).range(0..=7680));
+                        ui.add(DragValue::new(&mut d.output_width).range(0..=7680))
+                            .accessible_name(format!("Destination {} output width", i + 1));
                         ui.label("×");
-                        ui.add(DragValue::new(&mut d.output_height).range(0..=7680));
+                        ui.add(DragValue::new(&mut d.output_height).range(0..=7680))
+                            .accessible_name(format!("Destination {} output height", i + 1));
                         ui.label(RichText::new("0 = canvas size").small().color(theme::muted()));
                         crate::widgets::row_label(ui, "Audio");
-                        ui.add(DragValue::new(&mut d.audio_bitrate_kbps).range(64..=320).suffix(" kbps"));
+                        ui.add(DragValue::new(&mut d.audio_bitrate_kbps).range(64..=320).suffix(" kbps"))
+                            .accessible_name(format!("Destination {} audio bitrate", i + 1));
                     });
                     egui::CollapsingHeader::new("Encoder").id_salt("enc").show(ui, |ui| {
-                        encoder_editor(ui, &format!("dest_enc{i}"), &mut d.encoder, probe);
+                        encoder_editor(
+                            ui,
+                            &format!("dest_enc{i}"),
+                            &format!("destinations.{i}.encoder"),
+                            &mut d.encoder,
+                            probe,
+                            focus.as_deref(),
+                        );
                     });
                 });
             });
@@ -619,16 +1291,18 @@ impl SettingsWindow {
     }
 
     fn record_tab(&mut self, ui: &mut egui::Ui, probe: &ProbeState) {
+        let focus = self.pending_field_path();
         let r = &mut self.draft.record;
         egui::Grid::new("rec")
             .num_columns(2)
             .spacing([16.0, 8.0])
             .show(ui, |ui| {
-                crate::widgets::row_label(ui, "Folder");
+                focus_row_label(ui, "record.folder", "Folder", focus.as_deref());
                 ui.horizontal(|ui| {
                     let mut folder = r.folder.display().to_string();
                     if ui
                         .add(egui::TextEdit::singleline(&mut folder).desired_width(330.0))
+                        .accessible_name("Recording folder")
                         .changed()
                     {
                         r.folder = folder.into();
@@ -643,20 +1317,23 @@ impl SettingsWindow {
                     }
                 });
                 ui.end_row();
-                crate::widgets::row_label(ui, "File name");
+                focus_row_label(ui, "record.filename_format", "File name", focus.as_deref());
                 ui.add(egui::TextEdit::singleline(&mut r.filename_format).desired_width(220.0))
-                    .on_hover_text("strftime format, e.g. %Y-%m-%d %H-%M-%S");
+                    .on_hover_text("strftime format, e.g. %Y-%m-%d %H-%M-%S")
+                    .accessible_name("File name format");
                 ui.end_row();
-                crate::widgets::row_label(ui, "Format");
+                focus_row_label(ui, "record.format", "Format", focus.as_deref());
                 ComboBox::from_id_salt("fmt")
                     .selected_text(r.format.label())
                     .show_ui(ui, |ui| {
                         for f in RecordingFormat::ALL {
                             ui.selectable_value(&mut r.format, f, f.label());
                         }
-                    });
+                    })
+                    .response
+                    .accessible_name("Recording format");
                 ui.end_row();
-                ui.label("Audio codec");
+                focus_text(ui, "record.audio_codec", "Audio codec", focus.as_deref());
                 let opus_ok = matches!(probe, ProbeState::Done(p) if p.audio.opus);
                 ComboBox::from_id_salt("acodec")
                     .selected_text(r.audio_codec.label())
@@ -669,15 +1346,23 @@ impl SettingsWindow {
                                 ui.selectable_value(&mut r.audio_codec, c, c.label());
                             });
                         }
-                    });
+                    })
+                    .response
+                    .accessible_name("Recording audio codec");
                 ui.end_row();
                 if matches!(r.audio_codec, AudioCodec::Aac | AudioCodec::Opus) {
-                    crate::widgets::row_label(ui, "Audio bitrate");
+                    focus_row_label(
+                        ui,
+                        "record.audio_bitrate_kbps",
+                        "Audio bitrate",
+                        focus.as_deref(),
+                    );
                     ui.add(
                         DragValue::new(&mut r.audio_bitrate_kbps)
                             .range(64..=512)
                             .suffix(" kbps"),
-                    );
+                    )
+                    .accessible_name("Recording audio bitrate");
                     ui.end_row();
                 }
             });
@@ -692,7 +1377,10 @@ impl SettingsWindow {
             crate::widgets::row_label(ui, "Audio tracks");
             for t in 0..6 {
                 let mut on = r.audio_tracks & (1 << t) != 0;
-                if ui.checkbox(&mut on, format!("{}", t + 1)).changed() {
+                let response = ui
+                    .checkbox(&mut on, format!("{}", t + 1))
+                    .accessible_name(format!("Audio track {}", t + 1));
+                if response.changed() {
                     r.audio_tracks ^= 1 << t;
                     if r.audio_tracks == 0 {
                         r.audio_tracks = 1;
@@ -707,15 +1395,17 @@ impl SettingsWindow {
             .show(ui, |ui| {
                 let rp = &mut self.draft.replay;
                 if has_vertical {
-                    ui.checkbox(
+                    let response = ui.checkbox(
                         &mut rp.vertical_too,
                         "Also save a vertical (9:16) clip, ready to post",
                     );
+                    focus_mark(ui, response, "replay.vertical_too", focus.as_deref());
                 }
                 ui.horizontal(|ui| {
-                    crate::widgets::row_label(ui, "Keep the last");
-                    ui.add(DragValue::new(&mut rp.seconds).range(5..=600).suffix(" s"));
-                    ComboBox::from_id_salt("rpfmt")
+                    focus_row_label(ui, "replay.seconds", "Keep the last", focus.as_deref());
+                    ui.add(DragValue::new(&mut rp.seconds).range(5..=600).suffix(" s"))
+                        .accessible_name("Replay buffer length");
+                    let combo = ComboBox::from_id_salt("rpfmt")
                         .selected_text(rp.format.label())
                         .show_ui(ui, |ui| {
                             for f in [
@@ -726,19 +1416,30 @@ impl SettingsWindow {
                                 ui.selectable_value(&mut rp.format, f, f.label());
                             }
                         });
+                    let combo_response = combo.response.accessible_name("Replay clip format");
+                    focus_mark(ui, combo_response, "replay.format", focus.as_deref());
                 });
             });
         ui.add_space(10.0);
         crate::widgets::section_title(ui, "Video encoder");
         crate::presets_ui::quick_row(ui, &mut self.presets, &mut self.draft, probe);
         let r = &mut self.draft.record;
-        ui.checkbox(&mut r.same_as_stream, "Use the streaming encoder settings");
+        let same = ui.checkbox(&mut r.same_as_stream, "Use the streaming encoder settings");
+        focus_mark(ui, same, "record.same_as_stream", focus.as_deref());
         if !r.same_as_stream {
-            encoder_editor(ui, "rec_enc", &mut r.encoder, probe);
+            encoder_editor(
+                ui,
+                "rec_enc",
+                "record.encoder",
+                &mut r.encoder,
+                probe,
+                focus.as_deref(),
+            );
         }
     }
 
     fn video_tab(&mut self, ui: &mut egui::Ui) {
+        let focus = self.pending_field_path();
         let v = &mut self.draft.video;
         const PRESETS: &[(u32, u32)] = &[
             (3840, 2160),
@@ -752,28 +1453,48 @@ impl SettingsWindow {
             .num_columns(2)
             .spacing([16.0, 8.0])
             .show(ui, |ui| {
-                crate::widgets::row_label(ui, "Base (canvas) resolution");
-                res_picker(ui, "base", &mut v.base_width, &mut v.base_height, PRESETS);
+                focus_row_label(
+                    ui,
+                    "video.base_width",
+                    "Base (canvas) resolution",
+                    focus.as_deref(),
+                );
+                res_picker(
+                    ui,
+                    "base",
+                    "Canvas resolution",
+                    &mut v.base_width,
+                    &mut v.base_height,
+                    PRESETS,
+                );
                 ui.end_row();
-                crate::widgets::row_label(ui, "Output (scaled) resolution");
+                focus_row_label(
+                    ui,
+                    "video.output_width",
+                    "Output (scaled) resolution",
+                    focus.as_deref(),
+                );
                 res_picker(
                     ui,
                     "out",
+                    "Output resolution",
                     &mut v.output_width,
                     &mut v.output_height,
                     PRESETS,
                 );
                 ui.end_row();
-                crate::widgets::row_label(ui, "Frame rate");
+                focus_row_label(ui, "video.fps", "Frame rate", focus.as_deref());
                 ComboBox::from_id_salt("fps")
                     .selected_text(format!("{} fps", v.fps))
                     .show_ui(ui, |ui| {
                         for f in [24, 25, 30, 48, 50, 60, 120, 144] {
                             ui.selectable_value(&mut v.fps, f, format!("{f} fps"));
                         }
-                    });
+                    })
+                    .response
+                    .accessible_name("Frame rate");
                 ui.end_row();
-                crate::widgets::row_label(ui, "Vertical canvas");
+                focus_row_label(ui, "video.vertical", "Vertical canvas", focus.as_deref());
                 ui.horizontal(|ui| {
                     let mut on = v.vertical.is_some();
                     if ui
@@ -783,9 +1504,11 @@ impl SettingsWindow {
                         v.vertical = on.then_some((1080, 1920));
                     }
                     if let Some((w, h)) = &mut v.vertical {
-                        ui.add(DragValue::new(w).range(240..=2160));
+                        ui.add(DragValue::new(w).range(240..=2160))
+                            .accessible_name("Vertical canvas width");
                         ui.label("×");
-                        ui.add(DragValue::new(h).range(426..=3840));
+                        ui.add(DragValue::new(h).range(426..=3840))
+                            .accessible_name("Vertical canvas height");
                         for (pw, ph) in [(1080, 1920), (720, 1280)] {
                             if ui.small_button(format!("{pw}×{ph}")).clicked() {
                                 *w = pw;
@@ -795,7 +1518,7 @@ impl SettingsWindow {
                     }
                 });
                 ui.end_row();
-                crate::widgets::row_label(ui, "Compositor");
+                focus_row_label(ui, "video.renderer", "Compositor", focus.as_deref());
                 ComboBox::from_id_salt("renderer")
                     .selected_text(match v.renderer {
                         RendererMode::Auto => "GPU (fall back to CPU)",
@@ -808,7 +1531,9 @@ impl SettingsWindow {
                             "GPU (fall back to CPU)",
                         );
                         ui.selectable_value(&mut v.renderer, RendererMode::Cpu, "CPU only");
-                    });
+                    })
+                    .response
+                    .accessible_name("Compositor");
                 ui.end_row();
             });
         // Encoders want even dimensions for 4:2:0 chroma.
@@ -821,24 +1546,34 @@ impl SettingsWindow {
             .default_open(!v.gpu_priority || !v.zero_copy_encoding || !v.gpu_link_frames || v.gpu_preview)
             .show(ui, |ui| {
                 egui::Grid::new("video_adv").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
-                    crate::widgets::row_label(ui, "CPU placement (X3D)");
+                    focus_row_label(
+                        ui,
+                        "cpu_mode",
+                        "CPU placement (X3D)",
+                        focus.as_deref(),
+                    );
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
                             ui.selectable_value(
                                 &mut self.draft.cpu_mode,
                                 ferrous_core::cpu::CpuMode::Auto,
                                 "Auto (while a game is focused)",
+                            )
+                            .accessible_name(
+                                "CPU placement: Auto (while a game is focused)",
                             );
                             ui.selectable_value(
                                 &mut self.draft.cpu_mode,
                                 ferrous_core::cpu::CpuMode::Always,
                                 "Always",
-                            );
+                            )
+                            .accessible_name("CPU placement: Always");
                             ui.selectable_value(
                                 &mut self.draft.cpu_mode,
                                 ferrous_core::cpu::CpuMode::Off,
                                 "Off",
-                            );
+                            )
+                            .accessible_name("CPU placement: Off");
                         });
                         ui.label(
                             RichText::new(
@@ -871,45 +1606,202 @@ impl SettingsWindow {
                     });
                     ui.end_row();
                     crate::widgets::row_label(ui, "GPU priority");
-                    ui.checkbox(&mut v.gpu_priority, "Schedule Ferrous Studio's GPU work ahead of other programs")
+                    let gpu_priority = ui.checkbox(&mut v.gpu_priority, "Schedule Ferrous Studio's GPU work ahead of other programs")
                         .on_hover_text("Helps when a game uses the whole GPU and Ferrous Studio reports rendering lag (frames missed in the Stats dock). Works best when Ferrous Studio runs as administrator, and with Windows Game Mode on. Turn it off if you would rather the game get the GPU and Ferrous tolerate a dropped frame. Takes effect on restart.");
+                    focus_mark(ui, gpu_priority, "video.gpu_priority", focus.as_deref());
                     ui.end_row();
                     crate::widgets::row_label(ui, "Zero-copy encoding");
-                    ui.checkbox(&mut v.zero_copy_encoding, "Encode on the GPU without copying frames (NVIDIA)")
+                    let zero_copy = ui.checkbox(&mut v.zero_copy_encoding, "Encode on the GPU without copying frames (NVIDIA)")
                         .on_hover_text("Recording, streaming and the replay buffer encode with NVENC inside Ferrous Studio, straight from the picture on the graphics card, the way OBS does; FFmpeg only writes the file or sends the stream. Much less CPU and memory traffic. Used with NVIDIA encoders on the GPU renderer; anything else, or any problem starting it, uses the FFmpeg path automatically. Turn off if a recording misbehaves. Applies to the next recording or stream.");
+                    focus_mark(
+                        ui,
+                        zero_copy,
+                        "video.zero_copy_encoding",
+                        focus.as_deref(),
+                    );
                     ui.end_row();
                     crate::widgets::row_label(ui, "Link pictures");
-                    ui.checkbox(&mut v.gpu_link_frames, "Keep Ferrous Link pictures on the GPU (experimental)")
+                    let link_frames = ui.checkbox(&mut v.gpu_link_frames, "Keep Ferrous Link pictures on the GPU (experimental)")
                         .on_hover_text("A Link picture decoded by the graphics card is converted to colour and drawn without being copied to system memory and back, which saves memory traffic and a little GPU work. Only for hardware (H.264/HEVC) Links with the GPU renderer, on the same graphics card. Anything that goes wrong uses the normal path by itself. Takes effect when the Link reconnects or on restart.");
+                    focus_mark(ui, link_frames, "video.gpu_link_frames", focus.as_deref());
                     ui.end_row();
                     crate::widgets::row_label(ui, "GPU preview");
-                    ui.checkbox(&mut v.gpu_preview, "Show the preview straight from the GPU (experimental)")
+                    let gpu_preview = ui.checkbox(&mut v.gpu_preview, "Show the preview straight from the GPU (experimental)")
                         .on_hover_text("The window and the renderer share one graphics device, so the preview is drawn where the window shows it and never copied to system memory, as in OBS. Turn off if the preview looks wrong or the window misbehaves. Takes effect on restart.");
+                    focus_mark(ui, gpu_preview, "video.gpu_preview", focus.as_deref());
                     ui.end_row();
                 });
             });
+        // Is this canvas something the machine can actually keep up with? The capability model's
+        // own sentence, next to the numbers it is about, recomputed from the draft every frame (so
+        // typing a size shows the verdict immediately). It never blocks Apply: a warned choice is
+        // still the user's.
+        self.capability_warning(ui);
+        ui.add_space(6.0);
+        // The recommended encoder pair for this machine. `Settings::restore_recommended` decides
+        // what moves (only values still at the portable default); this only asks it.
+        theme::card().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Recommended for this machine").strong());
+                self.reset_button(ui);
+            });
+            let pending = if self.facts.adapter.is_empty() {
+                "The hardware probe has not reported this PC yet.".to_string()
+            } else {
+                let changes = reset_changes(&self.draft, &self.facts);
+                if changes.is_empty() {
+                    "Nothing to reset: every recommended field is already at this machine's \
+                     recommendation or a value you chose."
+                        .to_string()
+                } else {
+                    format!(
+                        "Would set {} \u{2014} a value you chose is never touched, and the pending \
+                         changes above show exactly what will change.",
+                        changes.join(", ")
+                    )
+                }
+            };
+            ui.label(RichText::new(pending).small().color(theme::muted()));
+        });
+    }
+
+    /// The header's answer to "am I on the right path?": how many of the machine-dependent settings
+    /// the draft has moved away from the recommendation, with the list on hover and the reset
+    /// button beside it. Absent when the draft is on the recommendation (or the PC is not known).
+    fn recommended_bar(&mut self, ui: &mut egui::Ui) {
+        if self.facts.adapter.is_empty() {
+            return;
+        }
+        let rows = recommended_diff_rows(&self.draft, &self.facts);
+        if rows.is_empty() {
+            return;
+        }
+        ui.horizontal(|ui| {
+            let label = ui.label(
+                RichText::new(recommended_summary(rows.len()))
+                    .small()
+                    .color(theme::accent2()),
+            );
+            let mut hover = String::from("Different from what this machine is recommended:\n");
+            for (path, current, wanted) in &rows {
+                hover.push_str(&format!(
+                    "\u{2022} {path}: {current} (recommended {wanted})\n"
+                ));
+            }
+            hover.push_str(
+                "\nReset to recommended fills in the settings still at their default; a value you \
+                 chose stays.",
+            );
+            label.on_hover_text(hover);
+            self.reset_button(ui);
+        });
+    }
+
+    /// The capability warning rows for the draft's canvas and output. Nothing is shown while the
+    /// adapter is unknown, and nothing blocks Apply.
+    fn capability_warning(&mut self, ui: &mut egui::Ui) {
+        let rows = capability_rows(&self.draft, &self.facts);
+        if rows.is_empty() {
+            return;
+        }
+        for row in rows {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("\u{26a0}").color(theme::warn()));
+                ui.label(RichText::new(row).small().color(theme::warn()));
+                // The model's reason names the evidence file; this opens the page that holds the
+                // whole matrix and every source.
+                ui.hyperlink_to(
+                    RichText::new("evidence").small().color(theme::muted()),
+                    CAPABILITY_DOC_URL,
+                );
+            });
+        }
+    }
+
+    /// The one recommended action: `Settings::restore_recommended` on the draft. Disabled, with the
+    /// reason in its hover, when the machine is unknown or there is nothing left at the default.
+    fn reset_button(&mut self, ui: &mut egui::Ui) -> bool {
+        let known = !self.facts.adapter.is_empty();
+        let pending = if known {
+            reset_changes(&self.draft, &self.facts)
+        } else {
+            Vec::new()
+        };
+        let response = ui.add_enabled(
+            reset_enabled(&self.draft, &self.facts),
+            egui::Button::new("Reset to recommended"),
+        );
+        let response = response.on_hover_text(reset_hover(known, &pending));
+        if response.clicked() {
+            let changed = reset_to_recommended(&mut self.draft, &self.facts);
+            log::info!(
+                "settings: restored the recommended encoder settings ({})",
+                if changed.is_empty() {
+                    "nothing to change".to_string()
+                } else {
+                    changed.join(", ")
+                }
+            );
+            return true;
+        }
+        false
     }
 
     fn audio_tab(&mut self, ui: &mut egui::Ui) {
+        let focus = self.pending_field_path();
         let a = &mut self.draft.audio;
         egui::Grid::new("audio")
             .num_columns(2)
             .spacing([16.0, 8.0])
             .show(ui, |ui| {
-                crate::widgets::row_label(ui, "Desktop audio");
+                focus_row_label(
+                    ui,
+                    "audio.desktop_device",
+                    "Desktop audio",
+                    focus.as_deref(),
+                );
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut a.desktop_enabled, "");
-                    device_picker(ui, "desk", &mut a.desktop_device, &self.outputs);
+                    let enabled = ui
+                        .checkbox(&mut a.desktop_enabled, "")
+                        .accessible_name("Desktop audio enabled");
+                    focus_mark(ui, enabled, "audio.desktop_enabled", focus.as_deref());
+                    device_picker(
+                        ui,
+                        "desk",
+                        "Desktop audio device",
+                        &mut a.desktop_device,
+                        &self.outputs,
+                    );
                 });
                 ui.end_row();
-                crate::widgets::row_label(ui, "Microphone");
+                focus_row_label(ui, "audio.mic_device", "Microphone", focus.as_deref());
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut a.mic_enabled, "");
-                    device_picker(ui, "mic", &mut a.mic_device, &self.inputs);
+                    let enabled = ui
+                        .checkbox(&mut a.mic_enabled, "")
+                        .accessible_name("Microphone enabled");
+                    focus_mark(ui, enabled, "audio.mic_enabled", focus.as_deref());
+                    device_picker(
+                        ui,
+                        "mic",
+                        "Microphone device",
+                        &mut a.mic_device,
+                        &self.inputs,
+                    );
                 });
                 ui.end_row();
-                crate::widgets::row_label(ui, "Monitoring device");
-                device_picker(ui, "mondev", &mut a.monitor_device, &self.outputs);
+                focus_row_label(
+                    ui,
+                    "audio.monitor_device",
+                    "Monitoring device",
+                    focus.as_deref(),
+                );
+                device_picker(
+                    ui,
+                    "mondev",
+                    "Monitoring device",
+                    &mut a.monitor_device,
+                    &self.outputs,
+                );
                 ui.end_row();
             });
         ui.label(
@@ -998,9 +1890,15 @@ impl SettingsWindow {
             ui.push_id(("link", i), |ui| {
                 crate::theme::card().show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut l.enabled, "");
-                        ui.add(egui::TextEdit::singleline(&mut l.name).desired_width(180.0));
-                        if ui.small_button("✖").clicked() {
+                        ui.checkbox(&mut l.enabled, "")
+                            .accessible_name(format!("Ferrous Link {} enabled", i + 1));
+                        ui.add(egui::TextEdit::singleline(&mut l.name).desired_width(180.0))
+                            .accessible_name(format!("Ferrous Link {} name", i + 1));
+                        if ui
+                            .small_button("✖")
+                            .accessible_name(format!("Remove Ferrous Link output {}", i + 1))
+                            .clicked()
+                        {
                             remove = Some(i);
                         }
                     });
@@ -1019,7 +1917,7 @@ impl SettingsWindow {
                                     ui.selectable_value(&mut l.target, LinkSourceTarget::Source { name: it.clone() }, format!("    Source: {it}"));
                                 }
                             }
-                        });
+                        }).response.accessible_name(format!("Ferrous Link {} source", i + 1));
                         ui.end_row();
                         crate::widgets::row_label(ui, "Codec");
                         ui.horizontal(|ui| {
@@ -1039,8 +1937,17 @@ impl SettingsWindow {
                             LinkCodec::Jpeg { quality, full_chroma } => {
                                 crate::widgets::row_label(ui, "Quality");
                                 ui.horizontal(|ui| {
-                                    ui.add(egui::Slider::new(quality, 30..=100));
-                                    ui.checkbox(full_chroma, "Full colour detail").on_hover_text(
+                                    ui.add(egui::Slider::new(quality, 30..=100))
+                                        .accessible_name(format!(
+                                            "Ferrous Link {} JPEG quality",
+                                            i + 1
+                                        ));
+                                    ui.checkbox(full_chroma, "Full colour detail")
+                                        .accessible_name(format!(
+                                            "Ferrous Link {} full colour detail",
+                                            i + 1
+                                        ))
+                                        .on_hover_text(
                                         "Keeps colour at full resolution (4:4:4): sharper coloured text, HUD and thin lines, but about twice the CPU work and more bandwidth. Off sends colour at quarter resolution, like obs-teleport.",
                                     );
                                 });
@@ -1060,8 +1967,9 @@ impl SettingsWindow {
                                         for e in &hw {
                                             ui.selectable_value(encoder, e.clone(), e);
                                         }
-                                    });
-                                    ui.add(DragValue::new(bitrate_kbps).range(1000..=200_000).speed(100).suffix(" kbps"));
+                                    }).response.accessible_name(format!("Ferrous Link {} hardware encoder", i + 1));
+                                    ui.add(DragValue::new(bitrate_kbps).range(1000..=200_000).speed(100).suffix(" kbps"))
+                                        .accessible_name(format!("Ferrous Link {} hardware bitrate", i + 1));
                                 });
                                 ui.end_row();
                                 crate::widgets::row_label(ui, "Preset");
@@ -1073,7 +1981,7 @@ impl SettingsWindow {
                                             for (i, n) in NAMES.iter().enumerate() {
                                                 ui.selectable_value(preset, i as u8 + 1, *n);
                                             }
-                                        });
+                                        }).response.accessible_name(format!("Ferrous Link {} preset", i + 1));
                                     })
                                     .response
                                     .on_hover_text("NVENC quality preset. Higher = cleaner detail at the same bitrate, but more GPU work per frame. P5 is the usual gaming sweet spot; P7 is for recordings.");
@@ -1103,9 +2011,12 @@ impl SettingsWindow {
                         }
                         crate::widgets::row_label(ui, "Size / FPS");
                         ui.horizontal(|ui| {
-                            ui.add(DragValue::new(&mut l.width).range(0..=7680).prefix("w "));
-                            ui.add(DragValue::new(&mut l.height).range(0..=4320).prefix("h "));
-                            ui.add(DragValue::new(&mut l.fps).range(0..=240).prefix("fps "));
+                            ui.add(DragValue::new(&mut l.width).range(0..=7680).prefix("w "))
+                                .accessible_name(format!("Ferrous Link {} width", i + 1));
+                            ui.add(DragValue::new(&mut l.height).range(0..=4320).prefix("h "))
+                                .accessible_name(format!("Ferrous Link {} height", i + 1));
+                            ui.add(DragValue::new(&mut l.fps).range(0..=240).prefix("fps "))
+                                .accessible_name(format!("Ferrous Link {} frame rate", i + 1));
                             ui.label(RichText::new("0 = same as canvas").small().color(theme::muted()));
                         });
                         ui.end_row();
@@ -1116,17 +2027,19 @@ impl SettingsWindow {
                                 for t in 0..6 {
                                     ui.selectable_value(&mut l.audio_track, t, format!("Track {}", t + 1));
                                 }
-                            });
+                            }).response.accessible_name(format!("Ferrous Link {} audio track", i + 1));
                         });
                         ui.end_row();
                         crate::widgets::row_label(ui, "Pairing PIN");
                         ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut l.pin).desired_width(90.0).hint_text("none"));
+                            ui.add(egui::TextEdit::singleline(&mut l.pin).desired_width(90.0).hint_text("none"))
+                                .accessible_name(format!("Ferrous Link {} pairing PIN", i + 1));
                             ui.label(RichText::new(if l.pin.is_empty() { "Open link (anyone on the network can watch)" } else { "Encrypted; receivers need this PIN" }).small().color(theme::muted()));
                         });
                         ui.end_row();
                         crate::widgets::row_label(ui, "Port");
-                        ui.add(DragValue::new(&mut l.port).range(0..=65535)).on_hover_text("0 = automatic (47778 or next free)");
+                        ui.add(DragValue::new(&mut l.port).range(0..=65535)).on_hover_text("0 = automatic (47778 or next free)")
+                            .accessible_name(format!("Ferrous Link {} port", i + 1));
                         ui.end_row();
                         crate::widgets::row_label(ui, "Receivers use");
                         ui.vertical(|ui| {
@@ -1174,29 +2087,110 @@ impl SettingsWindow {
         }
     }
 
+    /// Consumes the next key press while a hotkey row is in capture mode. The event is removed from
+    /// egui's input so it cannot type into the dialog or trigger the Esc-to-close path.
+    fn process_hotkey_capture(&mut self, ui: &mut egui::Ui) {
+        let Some(row) = self.hotkey_capture else {
+            return;
+        };
+        let mut pressed = None;
+        ui.input_mut(|input| {
+            let mut index = 0;
+            while index < input.events.len() {
+                let is_key = matches!(
+                    &input.events[index],
+                    egui::Event::Key {
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                );
+                if is_key {
+                    if let egui::Event::Key { key, modifiers, .. } = input.events.remove(index) {
+                        pressed = Some((key, modifiers));
+                    }
+                    break;
+                }
+                index += 1;
+            }
+        });
+        let Some((key, modifiers)) = pressed else {
+            return;
+        };
+        match capture_into(&mut self.draft.hotkeys, row, key, modifiers) {
+            CaptureResult::Set(_) | CaptureResult::Cleared | CaptureResult::Cancelled => {
+                self.hotkey_capture = None;
+                self.hotkey_capture_error = None;
+            }
+            CaptureResult::PendingModifier => {
+                self.hotkey_capture_error =
+                    Some("Ctrl, Shift and Alt are modifiers; press a key as well.".into());
+            }
+            CaptureResult::Refused(reason) => {
+                self.hotkey_capture_error = Some(reason);
+            }
+        }
+    }
+
     fn hotkeys_tab(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Global hotkeys work even while a game has focus. Examples: Ctrl+Shift+R, F9, Alt+1.").small().color(theme::muted()));
+        let issues = hotkey_issues(&self.draft.hotkeys);
+        let status = self.hotkey_status.clone();
+        let capture = self.hotkey_capture;
+        let capture_error = self.hotkey_capture_error.clone();
         let scenes = self.scenes.clone();
-        let mut remove = None;
+        let mut rebind: Option<usize> = None;
+        let mut remove: Option<usize> = None;
+        let mut cancel = false;
+
+        ui.label(
+            RichText::new(
+                "Global hotkeys work even while a game has focus. Click Rebind and press the chord; \
+                 Esc cancels, Backspace clears.",
+            )
+            .small()
+            .color(theme::muted()),
+        );
         for (i, hk) in self.draft.hotkeys.iter_mut().enumerate() {
+            let capturing = capture == Some(i);
+            let row_error = if capturing {
+                capture_error.as_deref()
+            } else {
+                None
+            };
             ui.push_id(i, |ui| {
                 ui.horizontal(|ui| {
-                    let valid = crate::hotkeys::parse(&hk.keys).is_ok();
-                    ui.add(
-                        egui::TextEdit::singleline(&mut hk.keys)
-                            .desired_width(130.0)
-                            .hint_text("Ctrl+Shift+R"),
-                    )
-                    .on_hover_text(if valid {
-                        "OK"
+                    if capturing {
+                        egui::Frame::new()
+                            .fill(theme::accent().linear_multiply(0.10))
+                            .stroke(egui::Stroke::new(1.0, theme::accent()))
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("Press a chord…")
+                                        .strong()
+                                        .color(theme::accent()),
+                                );
+                                ui.label(
+                                    RichText::new("Esc cancels · Backspace clears")
+                                        .small()
+                                        .color(theme::muted()),
+                                );
+                            });
+                        if ui.small_button("Cancel").clicked() {
+                            cancel = true;
+                        }
                     } else {
-                        "Not a valid key combination"
-                    });
-                    ui.label(if valid {
-                        RichText::new("✔").color(theme::ok())
-                    } else {
-                        RichText::new("✖").color(theme::live())
-                    });
+                        value_pill(ui, &settings_diff::hotkey_value(&hk.keys), false);
+                        if ui
+                            .small_button("Rebind")
+                            .on_hover_text("Click, then press the new chord.")
+                            .accessible_name(format!("Rebind {}", hk.action.label()))
+                            .clicked()
+                        {
+                            rebind = Some(i);
+                        }
+                    }
                     ComboBox::from_id_salt("act")
                         .selected_text(hk.action.label())
                         .width(190.0)
@@ -1208,7 +2202,9 @@ impl SettingsWindow {
                                     hk.action = a;
                                 }
                             }
-                        });
+                        })
+                        .response
+                        .accessible_name(format!("Hotkey {} action", i + 1));
                     match &mut hk.action {
                         ferrous_core::HotkeyAction::SwitchScene { scene } => {
                             ComboBox::from_id_salt("sc")
@@ -1217,7 +2213,9 @@ impl SettingsWindow {
                                     for (n, _) in &scenes {
                                         ui.selectable_value(scene, n.clone(), n);
                                     }
-                                });
+                                })
+                                .response
+                                .accessible_name("Hotkey scene");
                         }
                         ferrous_core::HotkeyAction::ToggleSourceVisibility { scene, source } => {
                             ComboBox::from_id_salt("sc")
@@ -1226,7 +2224,9 @@ impl SettingsWindow {
                                     for (n, _) in &scenes {
                                         ui.selectable_value(scene, n.clone(), n);
                                     }
-                                });
+                                })
+                                .response
+                                .accessible_name("Hotkey scene");
                             let items = scenes
                                 .iter()
                                 .find(|(n, _)| n == scene)
@@ -1238,21 +2238,68 @@ impl SettingsWindow {
                                     for n in &items {
                                         ui.selectable_value(source, n.clone(), n);
                                     }
-                                });
+                                })
+                                .response
+                                .accessible_name("Hotkey source");
                         }
                         ferrous_core::HotkeyAction::ToggleMute { channel } => {
-                            ui.add(egui::TextEdit::singleline(channel).desired_width(110.0));
+                            ui.add(egui::TextEdit::singleline(channel).desired_width(110.0))
+                                .accessible_name("Hotkey mixer channel");
                         }
                         _ => {}
                     }
-                    if ui.small_button("✖").clicked() {
+                    match hotkey_registered(&status, &hk.action) {
+                        Some(true) => crate::widgets::pill(ui, "Registered", theme::ok()),
+                        Some(false) => crate::widgets::pill(ui, "Not registered", theme::warn()),
+                        None => {
+                            egui::Frame::new()
+                                .fill(theme::surface())
+                                .stroke(egui::Stroke::new(1.0, theme::line_soft()))
+                                .corner_radius(egui::CornerRadius::same(4))
+                                .inner_margin(egui::Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("state unknown")
+                                            .font(theme::font_ui(9.0))
+                                            .color(theme::faint()),
+                                    );
+                                })
+                                .response
+                                .on_hover_text(
+                                    "The dialog cannot see Windows' global registration; app.rs \
+                                     reports it here (docs/SETTINGS-HOTKEYS.md §5).",
+                                );
+                        }
+                    }
+                    if ui
+                        .small_button("✖")
+                        .accessible_name(format!("Remove hotkey {}", i + 1))
+                        .clicked()
+                    {
                         remove = Some(i);
                     }
                 });
+                for issue in &issues[i] {
+                    ui.colored_label(theme::warn(), issue);
+                }
+                if let Some(error) = row_error {
+                    ui.colored_label(theme::warn(), error);
+                }
             });
+        }
+        if cancel {
+            self.hotkey_capture = None;
+            self.hotkey_capture_error = None;
+        }
+        if let Some(i) = rebind {
+            self.hotkey_capture = Some(i);
+            self.hotkey_capture_error = None;
         }
         if let Some(i) = remove {
             self.draft.hotkeys.remove(i);
+            if self.hotkey_capture == Some(i) {
+                self.hotkey_capture = None;
+            }
         }
         if ui.button("+ Add hotkey").clicked() {
             self.draft.hotkeys.push(ferrous_core::Hotkey {
@@ -1260,6 +2307,16 @@ impl SettingsWindow {
                 action: ferrous_core::HotkeyAction::ToggleRecording,
             });
         }
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(
+                "Registered means Windows accepted the chord. While the window is hidden (close to \
+                 tray) the app does not drain key presses, so a hotkey may not fire; see \
+                 docs/APP-TRAY.md.",
+            )
+            .font(theme::font_ui(9.0))
+            .color(theme::faint()),
+        );
     }
 
     /// The theme being picked while the window is open (previewed live).
@@ -1272,6 +2329,7 @@ impl SettingsWindow {
     }
 
     fn appearance(&mut self, ui: &mut egui::Ui) {
+        let focus = self.pending_field_path();
         crate::widgets::section_title(ui, "Appearance");
         ui.label(
             RichText::new("Pick a style; it previews as you click and is kept when you press OK.")
@@ -1289,7 +2347,12 @@ impl SettingsWindow {
                     let (rect, resp) = ui.allocate_exact_size(cell, egui::Sense::click());
                     let chosen = self.draft.ui.theme == t.id;
                     resp.widget_info(|| {
-                        egui::WidgetInfo::selected(egui::Role::Button, true, chosen, t.name)
+                        egui::WidgetInfo::selected(
+                            egui::Role::Button,
+                            true,
+                            chosen,
+                            format!("Interface style: {}", t.name),
+                        )
                     });
                     let p = ui.painter();
                     // A miniature of the shell: page, a panel with its hairline,
@@ -1344,17 +2407,24 @@ impl SettingsWindow {
                             egui::StrokeKind::Inside,
                         );
                     }
-                    if resp.clicked() {
+                    let activated = resp.has_focus()
+                        && ui.input(|i| {
+                            i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)
+                        });
+                    if resp.clicked() || activated {
                         self.draft.ui.theme = t.id.to_string();
                     }
-                    resp.on_hover_text(t.tagline);
+                    let resp = resp.on_hover_text(t.tagline);
+                    if chosen {
+                        focus_mark(ui, resp, "ui.theme", focus.as_deref());
+                    }
                 }
             });
             ui.add_space(6.0);
         }
         if self.draft.ui.theme == "glass" {
             ui.horizontal(|ui| {
-                crate::widgets::row_label(ui, "Panel style");
+                focus_row_label(ui, "ui.glass", "Panel style", focus.as_deref());
                 let name = ["Solid", "Frosted", "Full"][usize::from(self.draft.ui.glass.min(2))];
                 egui::ComboBox::from_id_salt("glass")
                     .selected_text(name)
@@ -1362,7 +2432,9 @@ impl SettingsWindow {
                         for (i, n) in ["Solid", "Frosted", "Full"].iter().enumerate() {
                             ui.selectable_value(&mut self.draft.ui.glass, i as u8, *n);
                         }
-                    });
+                    })
+                    .response
+                    .accessible_name("Panel style");
                 ui.label(
                     RichText::new(
                         "Solid is opaque; Frosted and Full let the backdrop glow through. Full adds the light sheen.",
@@ -1373,19 +2445,24 @@ impl SettingsWindow {
             });
         }
         ui.horizontal(|ui| {
-            crate::widgets::row_label(ui, "Window frame rate");
+            focus_row_label(
+                ui,
+                "ui.max_fps",
+                "Window frame rate",
+                focus.as_deref(),
+            );
             let label = |v: u32| if v == 0 { "Unlimited".to_string() } else { format!("{v} fps") };
             egui::ComboBox::from_id_salt("ui_max_fps").selected_text(label(self.draft.ui.max_fps)).show_ui(ui, |ui| {
                 for v in [30, 60, 120, 144, 240, 0] {
                     ui.selectable_value(&mut self.draft.ui.max_fps, v, label(v));
                 }
-            });
+            }).response.accessible_name("Window frame rate");
             ui.label(RichText::new("The most times a second Ferrous Studio redraws its own window. It doesn't change your video's frame rate. Lower uses less GPU.").small().color(theme::muted()));
         });
         ui.add_space(10.0);
         crate::widgets::section_title(ui, "Accessibility");
         ui.horizontal(|ui| {
-            crate::widgets::row_label(ui, "Interface size");
+            focus_row_label(ui, "ui.ui_scale", "Interface size", focus.as_deref());
             for (label, v) in [
                 ("Small", 0.85),
                 ("Normal", 1.0),
@@ -1395,6 +2472,7 @@ impl SettingsWindow {
             ] {
                 if ui
                     .selectable_label((self.draft.ui.ui_scale - v).abs() < 0.04, label)
+                    .accessible_name(format!("Interface size: {label}"))
                     .clicked()
                 {
                     self.draft.ui.ui_scale = v;
@@ -1402,28 +2480,52 @@ impl SettingsWindow {
             }
         });
         ui.label(RichText::new("Makes text, buttons and everything else bigger or smaller. Ctrl + / Ctrl − / Ctrl 0 work anywhere.").small().color(theme::muted()));
-        ui.checkbox(&mut self.draft.ui.high_contrast, "High-contrast colours").on_hover_text("Black background, white text and strong outlines. Easier on tired or low-vision eyes.");
-        ui.checkbox(&mut self.draft.ui.meter_patterns, "Colour-blind-friendly level meters").on_hover_text("Meters get a hatched pattern in the loud zones and a palette that doesn't rely on red versus green.");
+        let high_contrast = ui.checkbox(&mut self.draft.ui.high_contrast, "High-contrast colours").on_hover_text("Black background, white text and strong outlines. Easier on tired or low-vision eyes.");
+        focus_mark(ui, high_contrast, "ui.high_contrast", focus.as_deref());
+        let meter_patterns = ui.checkbox(&mut self.draft.ui.meter_patterns, "Colour-blind-friendly level meters").on_hover_text("Meters get a hatched pattern in the loud zones and a palette that doesn't rely on red versus green.");
+        focus_mark(ui, meter_patterns, "ui.meter_patterns", focus.as_deref());
         ui.add_space(6.0);
         crate::widgets::section_title(ui, "Helpers");
-        ui.checkbox(&mut self.draft.ui.preflight, "Check for problems before recording or streaming").on_hover_text("Looks for a missing stream key, a muted microphone, a full drive and similar, and offers a one-click fix.");
-        ui.checkbox(&mut self.draft.ui.check_updates, "Check for updates at startup").on_hover_text("Asks GitHub for the latest release shortly after launch and shows a small notice. Nothing about you or this PC is sent. Help → Check for updates always runs it on demand.");
+        let preflight = ui.checkbox(&mut self.draft.ui.preflight, "Check for problems before recording or streaming").on_hover_text("Looks for a missing stream key, a muted microphone, a full drive and similar, and offers a one-click fix.");
+        focus_mark(ui, preflight, "ui.preflight", focus.as_deref());
+        ui.add_space(4.0);
+        let mut eric_on = !self.draft.ui.eric_dismissed;
+        let eric = ui
+            .checkbox(&mut eric_on, "Show Eric's warnings and tips before I go live")
+            .on_hover_text("Eric checks the stream settings and points at the one to fix. Blockers always show; the 'Don't show this again' button hides warnings and tips for good.");
+        let eric_changed = eric.changed();
+        focus_mark(ui, eric, "ui.eric_dismissed", focus.as_deref());
+        if eric_changed {
+            self.draft.ui.eric_dismissed = !eric_on;
+        }
+        ui.add_enabled_ui(eric_on, |ui| {
+            let animated = ui.checkbox(&mut self.draft.ui.eric_animated, "Animate Eric")
+                .on_hover_text("Sway, blinking and the occasional twitch. Off freezes him completely; reduce-motion profiles leave him still but blinking.");
+            focus_mark(ui, animated, "ui.eric_animated", focus.as_deref());
+            let quips = ui.checkbox(&mut self.draft.ui.eric_quips, "Eric's quips")
+                .on_hover_text("A short joke before each plain explanation. Off leaves the plain text only.");
+            focus_mark(ui, quips, "ui.eric_quips", focus.as_deref());
+        });
+        let updates = ui.checkbox(&mut self.draft.ui.check_updates, "Check for updates at startup").on_hover_text("Asks GitHub for the latest release shortly after launch and shows a small notice. Nothing about you or this PC is sent. Help → Check for updates always runs it on demand.");
+        focus_mark(ui, updates, "ui.check_updates", focus.as_deref());
         ui.add_space(10.0);
     }
 
     fn advanced_tab(&mut self, ui: &mut egui::Ui, probe: &ProbeState) -> bool {
+        let focus = self.pending_field_path();
         let mut reprobe = false;
         egui::Grid::new("adv")
             .num_columns(2)
             .spacing([16.0, 8.0])
             .show(ui, |ui| {
-                crate::widgets::row_label(ui, "FFmpeg path");
+                focus_row_label(ui, "ffmpeg_path", "FFmpeg path", focus.as_deref());
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.draft.ffmpeg_path)
                             .hint_text("auto: next to Ferrous Studio.exe, then PATH")
                             .desired_width(330.0),
-                    );
+                    )
+                    .accessible_name("FFmpeg path");
                     if ui.button("Browse…").clicked() {
                         if let Some(f) = rfd::FileDialog::new()
                             .add_filter("ffmpeg", &["exe"])
@@ -1438,25 +2540,32 @@ impl SettingsWindow {
         ui.add_space(8.0);
         crate::widgets::section_title(ui, "Remote control (obs-websocket compatible)");
         let r = &mut self.draft.remote;
-        crate::widgets::tip(
-            ui.checkbox(&mut r.enabled, "Enable remote control server"),
+        let remote_enabled = crate::widgets::tip(
+            ui.checkbox(&mut r.enabled, "Enable remote control server")
+                .accessible_name("Enable remote control server"),
             "Enable remote control server",
         );
+        focus_mark(ui, remote_enabled, "remote.enabled", focus.as_deref());
         ui.horizontal(|ui| {
-            crate::widgets::row_label(ui, "Port");
-            ui.add(DragValue::new(&mut r.port).range(1024..=65535));
-            crate::widgets::row_label(ui, "Password");
+            focus_row_label(ui, "remote.port", "Port", focus.as_deref());
+            ui.add(DragValue::new(&mut r.port).range(1024..=65535))
+                .accessible_name("Remote port");
+            focus_row_label(ui, "remote.password", "Password", focus.as_deref());
             ui.add(
                 egui::TextEdit::singleline(&mut r.password)
                     .password(!self.show_key)
                     .desired_width(160.0),
-            );
-            ui.toggle_value(&mut self.show_key, "Show");
+            )
+            .accessible_name("Remote password");
+            ui.toggle_value(&mut self.show_key, "Show")
+                .accessible_name("Show remote password");
         });
-        crate::widgets::tip(
-            ui.checkbox(&mut r.allow_network, "Let other PCs on my network connect"),
+        let allow_network = crate::widgets::tip(
+            ui.checkbox(&mut r.allow_network, "Let other PCs on my network connect")
+                .accessible_name("Allow remote control from the network"),
             "Let other PCs on my network connect",
         );
+        focus_mark(ui, allow_network, "remote.allow_network", focus.as_deref());
         if r.enabled && r.allow_network && r.password.is_empty() {
             ui.colored_label(
                 theme::warn(),
@@ -1542,11 +2651,664 @@ impl SettingsWindow {
     }
 }
 
-fn res_picker(ui: &mut egui::Ui, id: &str, w: &mut u32, h: &mut u32, presets: &[(u32, u32)]) {
+// ---------------------------------------------------------------------------------------------
+// Hotkey rebinding and validation
+
+/// What a key press in the Hotkeys tab's capture mode produced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CaptureResult {
+    Set(String),
+    Cleared,
+    Cancelled,
+    /// A modifier alone; keep capturing (Ctrl/Shift/Alt).
+    PendingModifier,
+    Refused(String),
+}
+
+/// Chords Windows (or this app's own window) takes before Ferrous ever sees them. Deliberately
+/// small: inventing a long list would refuse working combinations. Alt+F4 is also this app's quit
+/// (the window close), which is why it is here even without a separate Quit action.
+const RESERVED_HOTKEYS: &[(&str, &str)] = &[
+    (
+        "Alt+F4",
+        "it closes the window, which is how Windows quits Ferrous Studio",
+    ),
+    ("Alt+Tab", "Windows uses it to switch windows"),
+    (
+        "Ctrl+Alt+Del",
+        "Windows reserves it for the secure screen and never passes it to apps",
+    ),
+    ("Win+L", "Windows uses it to lock the PC"),
+];
+
+fn is_modifier_token(token: &str) -> bool {
+    matches!(
+        token.trim().to_ascii_lowercase().as_str(),
+        "ctrl"
+            | "control"
+            | "shift"
+            | "alt"
+            | "option"
+            | "win"
+            | "super"
+            | "meta"
+            | "cmd"
+            | "command"
+    )
+}
+
+fn normalize_chord(keys: &str) -> String {
+    let mut modifiers: Vec<&'static str> = Vec::new();
+    let mut key = String::new();
+    for token in keys.split('+').map(str::trim).filter(|t| !t.is_empty()) {
+        let lower = token.to_ascii_lowercase();
+        let modifier = match lower.as_str() {
+            "ctrl" | "control" => Some("ctrl"),
+            "shift" => Some("shift"),
+            "alt" | "option" => Some("alt"),
+            "win" | "super" | "meta" | "cmd" | "command" => Some("win"),
+            _ => None,
+        };
+        if let Some(modifier) = modifier {
+            if !modifiers.contains(&modifier) {
+                modifiers.push(modifier);
+            }
+        } else {
+            key = canonical_key(&lower);
+        }
+    }
+    let rank = |modifier: &str| match modifier {
+        "ctrl" => 0,
+        "alt" => 1,
+        "shift" => 2,
+        _ => 3,
+    };
+    modifiers.sort_by_key(|modifier| rank(modifier));
+    match (modifiers.is_empty(), key.is_empty()) {
+        (true, _) => key,
+        (false, true) => modifiers.join("+"),
+        (false, false) => format!("{}+{key}", modifiers.join("+")),
+    }
+}
+
+fn canonical_key(lower: &str) -> String {
+    match lower {
+        "del" | "delete" => "delete".into(),
+        "esc" | "escape" => "escape".into(),
+        "return" => "enter".into(),
+        "arrowup" => "up".into(),
+        "arrowdown" => "down".into(),
+        "arrowleft" => "left".into(),
+        "arrowright" => "right".into(),
+        "pgup" => "pageup".into(),
+        "pgdn" => "pagedown".into(),
+        other => other.to_string(),
+    }
+}
+
+/// A chord that can be stored and registered, or the reason it cannot. Empty is "unbound" and
+/// valid. Only modifiers, the reserved list, and anything `hotkeys::parse` rejects are refused.
+fn validate_chord(keys: &str) -> Result<(), String> {
+    let trimmed = keys.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let tokens: Vec<&str> = trimmed.split('+').map(str::trim).collect();
+    if tokens.iter().any(|token| token.is_empty()) {
+        return Err("That combination is incomplete; use e.g. Ctrl+Shift+R or F9.".into());
+    }
+    if tokens.iter().all(|token| is_modifier_token(token)) {
+        return Err(
+            "A hotkey needs a key: Ctrl, Shift, Alt and Win are modifiers on their own.".into(),
+        );
+    }
+    let normalized = normalize_chord(trimmed);
+    for (reserved, reason) in RESERVED_HOTKEYS {
+        if normalize_chord(reserved) == normalized {
+            return Err(format!("{reserved} is reserved: {reason}."));
+        }
+    }
+    crate::hotkeys::parse(trimmed)
+        .map(|_| ())
+        .map_err(|error| format!("That combination isn't recognised: {error}"))
+}
+
+/// The chord captured from an egui key press. Modifiers are taken from the event, so the operator
+/// holds Ctrl/Shift/Alt and presses the key exactly as with any Windows shortcut.
+fn capture_into(
+    bindings: &mut [ferrous_core::Hotkey],
+    row: usize,
+    key: egui::Key,
+    modifiers: egui::Modifiers,
+) -> CaptureResult {
+    let Some(binding) = bindings.get_mut(row) else {
+        return CaptureResult::Cancelled;
+    };
+    if key == egui::Key::Escape {
+        return CaptureResult::Cancelled;
+    }
+    if matches!(key, egui::Key::Backspace | egui::Key::Delete) {
+        binding.keys.clear();
+        return CaptureResult::Cleared;
+    }
+    if matches!(
+        key,
+        egui::Key::ShiftLeft
+            | egui::Key::ShiftRight
+            | egui::Key::ControlLeft
+            | egui::Key::ControlRight
+            | egui::Key::AltLeft
+            | egui::Key::AltRight
+    ) {
+        return CaptureResult::PendingModifier;
+    }
+    if matches!(key, egui::Key::SuperLeft | egui::Key::SuperRight) {
+        return CaptureResult::Refused(
+            "The Windows key isn't captured as a hotkey modifier here; Windows reserves most Win \
+             chords."
+                .into(),
+        );
+    }
+    let Some(token) = key_token(key) else {
+        return CaptureResult::Refused(
+            "That key can't be used as a hotkey; press a letter, number, function or navigation \
+             key."
+                .into(),
+        );
+    };
+    let mut parts = Vec::new();
+    if modifiers.ctrl {
+        parts.push("Ctrl");
+    }
+    if modifiers.shift {
+        parts.push("Shift");
+    }
+    if modifiers.alt {
+        parts.push("Alt");
+    }
+    if modifiers.mac_cmd {
+        parts.push("Super");
+    }
+    parts.push(token);
+    let chord = parts.join("+");
+    match validate_chord(&chord) {
+        Ok(()) => {
+            binding.keys = chord.clone();
+            CaptureResult::Set(chord)
+        }
+        Err(reason) => CaptureResult::Refused(reason),
+    }
+}
+
+/// egui key names to the tokens `crate::hotkeys::parse` and the formatter understand. Letters,
+/// digits and F-keys already match; the punctuation that has a different name is mapped here.
+fn key_token(key: egui::Key) -> Option<&'static str> {
+    let name = key.name();
+    Some(match name {
+        "Equals" | "Plus" => "Equal",
+        "OpenBracket" | "OpenCurlyBracket" => "BracketLeft",
+        "CloseBracket" | "CloseCurlyBracket" => "BracketRight",
+        "Backtick" => "Backquote",
+        "Colon" => "Semicolon",
+        "Questionmark" => "Slash",
+        "Exclamationmark" => "1",
+        "Pipe" => "Backslash",
+        "Escape" | "Copy" | "Cut" | "Paste" => return None,
+        other => other,
+    })
+}
+
+/// Per-row problems, parallel to `bindings`: reserved/invalid bindings and duplicate chords. An
+/// empty `String` (unbound) is fine; a duplicate names the other row's action on both rows.
+fn hotkey_issues(bindings: &[ferrous_core::Hotkey]) -> Vec<Vec<String>> {
+    let mut issues = vec![Vec::new(); bindings.len()];
+    for (index, binding) in bindings.iter().enumerate() {
+        if let Err(reason) = validate_chord(&binding.keys) {
+            issues[index].push(reason);
+        }
+    }
+    for index in 0..bindings.len() {
+        if bindings[index].keys.trim().is_empty() {
+            continue;
+        }
+        let normalized = normalize_chord(&bindings[index].keys);
+        let mut others: Vec<&'static str> = Vec::new();
+        for (other_index, other) in bindings.iter().enumerate() {
+            if other_index == index || other.keys.trim().is_empty() {
+                continue;
+            }
+            if normalize_chord(&other.keys) == normalized {
+                let label = other.action.label();
+                if !others.contains(&label) {
+                    others.push(label);
+                }
+            }
+        }
+        for label in others {
+            issues[index].push(format!("Also used by {label}"));
+        }
+    }
+    issues
+}
+
+/// `Some(true|false)` once the app reports registration, `None` while it has not (the tab says so).
+fn hotkey_registered(
+    status: &[(ferrous_core::HotkeyAction, bool)],
+    action: &ferrous_core::HotkeyAction,
+) -> Option<bool> {
+    status
+        .iter()
+        .find(|(candidate, _)| candidate == action)
+        .map(|(_, registered)| *registered)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Search results
+
+/// Cross-tab results: `Section · Label` plus the value formatted by the diff panel's formatter.
+fn search_results_ui(
+    ui: &mut egui::Ui,
+    results: &settings_diff::SearchResults<'_>,
+    query: &str,
+    selected: usize,
+    chosen: &mut Option<settings_diff::Field>,
+) {
+    if results.hits.is_empty() {
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new(format!("Nothing matching '{query}'"))
+                .font(theme::font_ui(12.0))
+                .color(theme::muted()),
+        );
+        if let Some(suggestion) = results.suggestion {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("Did you mean {}?", suggestion.label))
+                    .font(theme::font_ui(10.0))
+                    .color(theme::text()),
+            );
+        }
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Try a label, a tab, a key path, or a value like 1440p, mkv or nvenc.")
+                .font(theme::font_ui(9.5))
+                .color(theme::faint()),
+        );
+        return;
+    }
+
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(format!(
+            "{} matching setting{}",
+            results.hits.len(),
+            if results.hits.len() == 1 { "" } else { "s" }
+        ))
+        .font(theme::font_ui(9.0))
+        .color(theme::faint()),
+    );
+    for (index, hit) in results.hits.iter().enumerate() {
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                true,
+                format!(
+                    "{} · {}, {}",
+                    hit.field.section.label(),
+                    hit.field.short_label(),
+                    hit.value
+                ),
+            )
+        });
+        let is_selected = index == selected;
+        if is_selected {
+            ui.painter().rect_filled(
+                rect,
+                egui::CornerRadius::same(4),
+                theme::accent().linear_multiply(0.12),
+            );
+            ui.painter().rect_filled(
+                egui::Rect::from_min_max(rect.min, egui::pos2(rect.left() + 2.0, rect.bottom())),
+                egui::CornerRadius::same(1),
+                theme::accent(),
+            );
+        } else if response.hovered() {
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::same(4), theme::surface());
+        }
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                egui::CornerRadius::same(4),
+                crate::widgets::focus_stroke(),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if is_selected {
+            // Keep the keyboard's selection visible when the list is longer than the pane.
+            response.scroll_to_me(Some(egui::Align::Center));
+        }
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(rect.shrink2(egui::vec2(10.0, 0.0)))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.add_sized(
+                    egui::vec2(280.0, 18.0),
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "{} · {}",
+                            hit.field.section.label(),
+                            hit.field.short_label()
+                        ))
+                        .font(theme::font_ui(11.5))
+                        .strong()
+                        .color(theme::text()),
+                    )
+                    .truncate(),
+                );
+                ui.label(
+                    RichText::new(&hit.value)
+                        .font(theme::font_mono(10.5))
+                        .color(theme::muted()),
+                );
+            },
+        );
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let response = response.on_hover_text(&hit.field.key_path);
+        let activated = response.has_focus()
+            && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
+        if response.clicked() || activated {
+            *chosen = Some(hit.field.clone());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Field jump markers
+
+/// Rings a row for 1.5 s and scrolls it into view when a search result landed on it.
+fn focus_mark(
+    ui: &mut egui::Ui,
+    response: egui::Response,
+    path: &str,
+    focus: Option<&str>,
+) -> egui::Response {
+    if focus == Some(path) {
+        response.scroll_to_me(Some(egui::Align::Center));
+        ui.painter().rect_stroke(
+            response.rect.expand(4.0),
+            egui::CornerRadius::same(4),
+            crate::widgets::focus_stroke(),
+            egui::StrokeKind::Inside,
+        );
+    }
+    response
+}
+
+fn focus_row_label(
+    ui: &mut egui::Ui,
+    path: &str,
+    text: &str,
+    focus: Option<&str>,
+) -> egui::Response {
+    let response = crate::widgets::row_label(ui, text);
+    focus_mark(ui, response, path, focus)
+}
+
+fn focus_text(ui: &mut egui::Ui, path: &str, text: &str, focus: Option<&str>) -> egui::Response {
+    let response = ui.label(text);
+    focus_mark(ui, response, path, focus)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pending-changes card drawing
+
+/// One section header at a time, then up to `limit` rows across the whole list.
+fn pending_rows(
+    ui: &mut egui::Ui,
+    changes: &[settings_diff::Change],
+    limit: usize,
+    revert: &mut Option<usize>,
+    jump: &mut Option<String>,
+) {
+    let mut shown = 0usize;
+    for (section, rows) in settings_diff::grouped(changes) {
+        if shown >= limit {
+            break;
+        }
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(section.label().to_uppercase())
+                .font(theme::font_ui(8.5))
+                .strong()
+                .color(theme::faint()),
+        );
+        for (index, change) in rows {
+            if shown >= limit {
+                break;
+            }
+            let (clicked, reverted) = pending_row(ui, change);
+            if reverted {
+                *revert = Some(index);
+            }
+            if clicked {
+                *jump = Some(change.key_path.clone());
+            }
+            shown += 1;
+        }
+    }
+}
+
+/// The accessible name of a pending row: the sentence a screen reader reads.
+fn pending_sentence(change: &settings_diff::Change) -> String {
+    format!(
+        "{}, {} to {}, applies on OK",
+        change.label,
+        match (change.before.unit.as_deref(), change.after.unit.as_deref()) {
+            (Some(before), Some(after)) if before == after => change
+                .before
+                .text
+                .strip_suffix(before)
+                .map(str::trim_end)
+                .unwrap_or(&change.before.text),
+            _ => &change.before.text,
+        },
+        change.after.text
+    )
+}
+
+/// One row is a button (jump to the field) with a revert arrow on hover.
+fn pending_row(ui: &mut egui::Ui, change: &settings_diff::Change) -> (bool, bool) {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+    // A preset row says why it moved: it follows the encoder family the user picked.
+    let response = match preset_row_hover(&change.key_path) {
+        Some(why) => response.on_hover_text(why),
+        None => response,
+    };
+    let sentence = pending_sentence(change);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, sentence.clone()));
+    let focused = response.has_focus();
+    let activated =
+        focused && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(4), theme::surface());
+    }
+    if focused {
+        ui.painter().rect_stroke(
+            rect,
+            egui::CornerRadius::same(4),
+            crate::widgets::focus_stroke(),
+            egui::StrokeKind::Inside,
+        );
+    }
+    // Leave the right edge for the revert arrow so the row never reflows on hover.
+    let content =
+        egui::Rect::from_min_max(rect.min, egui::pos2(rect.right() - 26.0, rect.bottom()));
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(content.shrink2(egui::vec2(8.0, 0.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.add_sized(
+                egui::vec2(150.0, 16.0),
+                egui::Label::new(
+                    RichText::new(change.label.as_str())
+                        .font(theme::font_ui(9.5))
+                        .strong()
+                        .color(theme::muted()),
+                )
+                .truncate(),
+            );
+            value_pill(ui, &change.before, false);
+            ui.label(
+                RichText::new("→")
+                    .font(theme::font_ui(10.0))
+                    .color(theme::faint()),
+            );
+            value_pill(ui, &change.after, true);
+            if let Some(hint) = &change.after.hint {
+                ui.label(
+                    RichText::new(hint)
+                        .font(theme::font_ui(9.0))
+                        .color(theme::faint()),
+                );
+            }
+            if let Some(cost) = change.cost {
+                cost_chip(ui, cost);
+            }
+        },
+    );
+
+    let mut revert = false;
+    if response.hovered() || response.has_focus() {
+        let revert_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - 13.0, rect.center().y),
+            egui::vec2(20.0, 20.0),
+        );
+        let revert_response = ui
+            .put(
+                revert_rect,
+                egui::Button::new(
+                    RichText::new("↺")
+                        .font(theme::font_ui(12.0))
+                        .color(theme::muted()),
+                )
+                .frame(false),
+            )
+            .on_hover_text(format!("Restore {}", change.before.text))
+            .accessible_name(format!("Restore {}", change.label));
+        if revert_response.clicked() {
+            revert = true;
+        }
+    }
+    let response = match &change.note {
+        Some(note) => response.on_hover_text(note),
+        None => response,
+    };
+    (((response.clicked() || activated) && !revert), revert)
+}
+
+/// `old` as a bordered muted pill; `new` as a filled accent pill. The unit is a weight smaller.
+fn value_pill(ui: &mut egui::Ui, value: &settings_diff::FieldValue, filled: bool) {
+    let color = if filled {
+        theme::accent()
+    } else {
+        theme::muted()
+    };
+    let fill = if filled {
+        theme::pill_new_fill()
+    } else {
+        theme::surface()
+    };
+    let stroke = if filled {
+        theme::accent().linear_multiply(0.55)
+    } else {
+        theme::line_soft()
+    };
+    let frame = egui::Frame::new()
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, stroke))
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(6, 2));
+    let inner = frame.show(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        if let Some(keys) = &value.keys {
+            for key in keys {
+                egui::Frame::new()
+                    .fill(fill)
+                    .stroke(egui::Stroke::new(1.0, stroke))
+                    .corner_radius(egui::CornerRadius::same(3))
+                    .inner_margin(egui::Margin::symmetric(4, 1))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(key).font(theme::font_mono(9.5)).color(color));
+                    });
+            }
+        } else {
+            let (main, unit) = split_unit(&value.text, value.unit.as_deref());
+            ui.label(
+                RichText::new(main)
+                    .font(theme::font_mono(10.5))
+                    .color(color),
+            );
+            if let Some(unit) = unit {
+                ui.label(RichText::new(unit).font(theme::font_ui(9.0)).color(color));
+            }
+        }
+    });
+    let detail = value.detail.clone().unwrap_or_else(|| value.text.clone());
+    inner.response.on_hover_text(detail);
+}
+
+fn split_unit<'a>(text: &'a str, unit: Option<&str>) -> (&'a str, Option<&'a str>) {
+    if let Some(unit) = unit {
+        if let Some(main) = text.strip_suffix(unit) {
+            let main = main.trim_end();
+            return (main, Some(text[main.len()..].trim_start()));
+        }
+    }
+    (text, None)
+}
+
+fn cost_chip(ui: &mut egui::Ui, cost: settings_diff::Cost) {
+    egui::Frame::new()
+        .fill(theme::warn().linear_multiply(0.10))
+        .stroke(egui::Stroke::new(1.0, theme::warn().linear_multiply(0.40)))
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(cost.label())
+                    .font(theme::font_ui(9.0))
+                    .color(theme::warn()),
+            );
+        })
+        .response
+        .on_hover_text(cost.detail());
+}
+
+fn res_picker(
+    ui: &mut egui::Ui,
+    id: &str,
+    name: &str,
+    w: &mut u32,
+    h: &mut u32,
+    presets: &[(u32, u32)],
+) {
     ui.horizontal(|ui| {
-        ui.add(DragValue::new(w).range(16..=7680));
+        ui.add(DragValue::new(w).range(16..=7680))
+            .accessible_name(format!("{name} width"));
         ui.label("×");
-        ui.add(DragValue::new(h).range(16..=4320));
+        ui.add(DragValue::new(h).range(16..=4320))
+            .accessible_name(format!("{name} height"));
         ComboBox::from_id_salt(id)
             .selected_text("Presets")
             .show_ui(ui, |ui| {
@@ -1559,11 +3321,19 @@ fn res_picker(ui: &mut egui::Ui, id: &str, w: &mut u32, h: &mut u32, presets: &[
                         *h = ph;
                     }
                 }
-            });
+            })
+            .response
+            .accessible_name(format!("{name} preset"));
     });
 }
 
-fn device_picker(ui: &mut egui::Ui, id: &str, value: &mut Option<String>, devices: &[String]) {
+fn device_picker(
+    ui: &mut egui::Ui,
+    id: &str,
+    name: &str,
+    value: &mut Option<String>,
+    devices: &[String],
+) {
     let text = value.clone().unwrap_or_else(|| "Default".into());
     ComboBox::from_id_salt(id)
         .selected_text(text)
@@ -1573,11 +3343,51 @@ fn device_picker(ui: &mut egui::Ui, id: &str, value: &mut Option<String>, device
             for d in devices {
                 ui.selectable_value(value, Some(d.clone()), d);
             }
-        });
+        })
+        .response
+        .accessible_name(name);
 }
 
-/// Encoder picker plus the knobs that apply to the chosen encoder.
-pub fn encoder_editor(ui: &mut egui::Ui, id: &str, e: &mut EncoderSettings, probe: &ProbeState) {
+/// Encoder picker plus the knobs that apply to the chosen encoder. `path_prefix` is the settings
+/// path of the encoder object (`stream.encoder`, `record.encoder`, `destinations.N.encoder`) so a
+/// search result can ring the exact row.
+/// The preset to use after the encoder changed, given the preset the profile had: kept when the new
+/// encoder lists it (or it is empty, which means "the encoder's default"), otherwise the encoder's
+/// catalog default. A preset is a name one encoder family knows — `p5` is not one x264 knows, and
+/// `veryfast` is not one NVENC does — so leaving it behind is what made FFmpeg reject
+/// `-c:v h264_nvenc -preset veryfast` at start.
+pub fn preset_after_switch(encoder: &str, current: &str) -> String {
+    match catalog::find(encoder) {
+        Some(info) if current.trim().is_empty() || info.presets.contains(&current) => {
+            current.to_string()
+        }
+        Some(info) => info.default_preset.to_string(),
+        // An encoder this build does not know: no opinion, leave the preset alone.
+        None => current.to_string(),
+    }
+}
+
+/// The hover a pending-changes row gets when it is a preset: why changing the encoder changes it.
+pub fn preset_row_hover(key_path: &str) -> Option<&'static str> {
+    key_path.ends_with(".encoder.preset").then_some(
+        "Presets belong to an encoder family: x264's `veryfast` is not a name NVENC \
+                    knows, and `p5` is not one x264 does. The preset follows the encoder you pick.",
+    )
+}
+
+pub fn encoder_editor(
+    ui: &mut egui::Ui,
+    id: &str,
+    path_prefix: &str,
+    e: &mut EncoderSettings,
+    probe: &ProbeState,
+    focus: Option<&str>,
+) {
+    // The preset follows the encoder: a preset is a name its own encoder family knows (`p5` is not
+    // one x264 knows, `veryfast` is not one NVENC does). Capture both here and rewrite after the
+    // grid, so any way of changing the encoder gets the rule.
+    let encoder_before = e.encoder.clone();
+    let preset_before = e.preset.clone();
     let available: Vec<&'static catalog::EncoderInfo> = match probe {
         ProbeState::Done(p) => p.working.clone(),
         _ => catalog::ENCODERS.iter().collect(),
@@ -1585,9 +3395,21 @@ pub fn encoder_editor(ui: &mut egui::Ui, id: &str, e: &mut EncoderSettings, prob
     let current_label = catalog::find(&e.encoder)
         .map(|i| i.display_name())
         .unwrap_or_else(|| e.encoder.clone());
+    let scope = if path_prefix.starts_with("stream") {
+        "Stream"
+    } else if path_prefix.starts_with("record") {
+        "Recording"
+    } else {
+        "Destination"
+    };
 
     egui::Grid::new(id).num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
-        crate::widgets::row_label(ui, "Encoder");
+        focus_row_label(
+            ui,
+            &format!("{path_prefix}.encoder"),
+            "Encoder",
+            focus,
+        );
         ComboBox::from_id_salt((id, "enc")).selected_text(current_label).width(340.0).show_ui(ui, |ui| {
             let mut last_vendor = None;
             for info in &available {
@@ -1598,10 +3420,9 @@ pub fn encoder_editor(ui: &mut egui::Ui, id: &str, e: &mut EncoderSettings, prob
                 let label = format!("  {} ({})", info.codec.label(), info.name);
                 if ui.selectable_label(e.encoder == info.name, label).clicked() && e.encoder != info.name {
                     e.encoder = info.name.to_string();
-                    e.preset = info.default_preset.to_string();
                 }
             }
-        });
+        }).response.accessible_name(format!("{scope} encoder"));
         ui.end_row();
 
         if let ProbeState::Done(_) = probe {
@@ -1613,7 +3434,12 @@ pub fn encoder_editor(ui: &mut egui::Ui, id: &str, e: &mut EncoderSettings, prob
         }
 
         if let Some(info) = catalog::find(&e.encoder) {
-            crate::widgets::row_label(ui, "Quality profile");
+            focus_row_label(
+                ui,
+                &format!("{path_prefix}.preset"),
+                "Quality profile",
+                focus,
+            );
             ui.horizontal(|ui| {
                 let quality_mode = matches!(e.rate_control, RateControl::Quality | RateControl::Cqp);
                 for level in ferrous_encode::presets::Level::ALL {
@@ -1622,7 +3448,12 @@ pub fn encoder_editor(ui: &mut egui::Ui, id: &str, e: &mut EncoderSettings, prob
                     }
                     let want = ferrous_encode::presets::encoder_settings(info, level);
                     let on = e.preset == want.preset && e.b_frames == want.b_frames && (!quality_mode || e.quality == want.quality);
-                    if ui.selectable_label(on, level.label()).on_hover_text(level.blurb()).clicked() {
+                    if ui
+                        .selectable_label(on, level.label())
+                        .accessible_name(format!("Quality profile: {}", level.label()))
+                        .on_hover_text(level.blurb())
+                        .clicked()
+                    {
                         e.preset = want.preset;
                         e.b_frames = want.b_frames;
                         if quality_mode {
@@ -1634,23 +3465,40 @@ pub fn encoder_editor(ui: &mut egui::Ui, id: &str, e: &mut EncoderSettings, prob
             ui.end_row();
         }
 
-        crate::widgets::row_label(ui, "Rate control");
+        focus_row_label(
+            ui,
+            &format!("{path_prefix}.rate_control"),
+            "Rate control",
+            focus,
+        );
         ComboBox::from_id_salt((id, "rc")).selected_text(e.rate_control.label()).show_ui(ui, |ui| {
             for rc in RateControl::ALL {
                 ui.selectable_value(&mut e.rate_control, rc, rc.label());
             }
-        });
+        }).response.accessible_name(format!("{scope} rate control"));
         ui.end_row();
 
         match e.rate_control {
             RateControl::Cbr | RateControl::Vbr => {
-                crate::widgets::row_label(ui, "Bitrate");
-                ui.add(DragValue::new(&mut e.bitrate_kbps).range(500..=150_000).speed(50).suffix(" kbps"));
+                focus_row_label(
+                    ui,
+                    &format!("{path_prefix}.bitrate_kbps"),
+                    "Bitrate",
+                    focus,
+                );
+                ui.add(DragValue::new(&mut e.bitrate_kbps).range(500..=150_000).speed(50).suffix(" kbps"))
+                    .accessible_name(format!("{scope} bitrate"));
             }
             RateControl::Quality | RateControl::Cqp => {
-                ui.label(if e.rate_control == RateControl::Quality { "Quality (CRF/CQ)" } else { "QP" });
+                focus_text(
+                    ui,
+                    &format!("{path_prefix}.quality"),
+                    if e.rate_control == RateControl::Quality { "Quality (CRF/CQ)" } else { "QP" },
+                    focus,
+                );
                 ui.add(DragValue::new(&mut e.quality).range(0..=63))
-                    .on_hover_text("Lower is better quality and bigger files. ~18–23 is typical for H.264.");
+                    .on_hover_text("Lower is better quality and bigger files. ~18–23 is typical for H.264.")
+                    .accessible_name(format!("{scope} quality"));
             }
         }
         ui.end_row();
@@ -1667,6 +3515,13 @@ pub fn encoder_editor(ui: &mut egui::Ui, id: &str, e: &mut EncoderSettings, prob
         ui.end_row();
 
     });
+    // A preset belongs to the encoder family the user just chose: keep it when the new encoder
+    // lists the name (or it is empty, "the encoder's default"), otherwise take the catalog default
+    // (`ferrous_encode::catalog` is the one source of that). The pending-changes panel then shows
+    // the encoder row and the preset row it changed.
+    if e.encoder != encoder_before {
+        e.preset = preset_after_switch(&e.encoder, &preset_before);
+    }
     egui::CollapsingHeader::new(
         RichText::new("Advanced options")
             .small()
@@ -1681,7 +3536,7 @@ pub fn encoder_editor(ui: &mut egui::Ui, id: &str, e: &mut EncoderSettings, prob
             .show(ui, |ui| {
                 if let Some(info) = catalog::find(&e.encoder) {
                     if !info.presets.is_empty() {
-                        crate::widgets::row_label(ui, "Preset");
+                        focus_row_label(ui, &format!("{path_prefix}.preset"), "Preset", focus);
                         let shown = if e.preset.is_empty() {
                             info.default_preset
                         } else {
@@ -1693,27 +3548,42 @@ pub fn encoder_editor(ui: &mut egui::Ui, id: &str, e: &mut EncoderSettings, prob
                                 for p in info.presets {
                                     ui.selectable_value(&mut e.preset, p.to_string(), *p);
                                 }
-                            });
+                            })
+                            .response
+                            .accessible_name(format!("{scope} preset"));
                         ui.end_row();
                     }
                 }
 
-                crate::widgets::row_label(ui, "Keyframe interval");
+                focus_row_label(
+                    ui,
+                    &format!("{path_prefix}.keyframe_interval_secs"),
+                    "Keyframe interval",
+                    focus,
+                );
                 ui.add(
                     DragValue::new(&mut e.keyframe_interval_secs)
                         .range(1..=10)
                         .suffix(" s"),
+                )
+                .accessible_name(format!("{scope} keyframe interval"));
+                ui.end_row();
+                focus_row_label(ui, &format!("{path_prefix}.b_frames"), "B-frames", focus);
+                ui.add(DragValue::new(&mut e.b_frames).range(0..=4))
+                    .accessible_name(format!("{scope} B-frames"));
+                ui.end_row();
+                focus_row_label(
+                    ui,
+                    &format!("{path_prefix}.custom_args"),
+                    "Custom FFmpeg options",
+                    focus,
                 );
-                ui.end_row();
-                crate::widgets::row_label(ui, "B-frames");
-                ui.add(DragValue::new(&mut e.b_frames).range(0..=4));
-                ui.end_row();
-                crate::widgets::row_label(ui, "Custom FFmpeg options");
                 ui.add(
                     egui::TextEdit::singleline(&mut e.custom_args)
                         .hint_text("-tune zerolatency")
                         .desired_width(340.0),
-                );
+                )
+                .accessible_name(format!("{scope} custom FFmpeg options"));
                 ui.end_row();
             });
     });
@@ -1744,6 +3614,1096 @@ mod search_tests {
     fn every_index_entry_points_at_a_real_tab() {
         for (name, tab, _) in INDEX {
             assert!(!tab_name(*tab).is_empty(), "{name}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod hotkey_tests {
+    use super::*;
+    use crate::settings_diff::{diff, Baseline};
+    use ferrous_core::{Hotkey, HotkeyAction, Settings};
+
+    fn bound(keys: &str, action: HotkeyAction) -> Hotkey {
+        Hotkey {
+            keys: keys.into(),
+            action,
+        }
+    }
+
+    #[test]
+    fn capture_sets_the_chord_keeps_the_action_and_formats_keycaps() {
+        let mut bindings = vec![bound("F10", HotkeyAction::ToggleRecording)];
+        let result = capture_into(
+            &mut bindings,
+            0,
+            egui::Key::F9,
+            egui::Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(result, CaptureResult::Set("Ctrl+F9".into()));
+        assert_eq!(bindings[0].keys, "Ctrl+F9");
+        assert_eq!(bindings[0].action, HotkeyAction::ToggleRecording);
+        assert!(crate::hotkeys::parse(&bindings[0].keys).is_ok());
+
+        let value = crate::settings_diff::hotkey_value(&bindings[0].keys);
+        assert_eq!(value.text, "Ctrl + F9");
+        assert_eq!(value.keys, Some(vec!["Ctrl".to_string(), "F9".to_string()]));
+    }
+
+    #[test]
+    fn duplicate_chords_name_the_other_action_on_both_rows() {
+        let bindings = vec![
+            bound("Ctrl+Shift+F9", HotkeyAction::ToggleRecording),
+            // Case- and modifier-order-insensitive.
+            bound("shift+ctrl+f9", HotkeyAction::ToggleStreaming),
+        ];
+        let issues = hotkey_issues(&bindings);
+        assert_eq!(issues.len(), 2);
+        assert!(issues[0]
+            .iter()
+            .any(|issue| issue == "Also used by Start/Stop Streaming"));
+        assert!(issues[1]
+            .iter()
+            .any(|issue| issue == "Also used by Start/Stop Recording"));
+
+        let unique = vec![
+            bound("F9", HotkeyAction::ToggleRecording),
+            bound("F10", HotkeyAction::ToggleStreaming),
+        ];
+        assert!(hotkey_issues(&unique)
+            .iter()
+            .all(|issues| issues.is_empty()));
+    }
+
+    #[test]
+    fn the_reserved_list_is_refused_with_its_reason() {
+        let cases = [
+            ("Alt+F4", "quit"),
+            ("Alt+Tab", "switch windows"),
+            ("Ctrl+Alt+Del", "secure screen"),
+            ("Win+L", "lock the PC"),
+            ("Super+L", "lock the PC"),
+        ];
+        for (chord, reason) in cases {
+            let error = validate_chord(chord).unwrap_err();
+            assert!(error.contains(reason), "{chord}: {error}");
+        }
+        // F4 alone is not reserved by this list.
+        assert!(validate_chord("F4").is_ok());
+    }
+
+    #[test]
+    fn a_modifier_only_binding_is_refused() {
+        for chord in ["Ctrl", "Ctrl+Shift", "Alt", "Win", "Super"] {
+            let error = validate_chord(chord).unwrap_err();
+            assert!(error.contains("modifier"), "{chord}: {error}");
+        }
+        let mut bindings = vec![bound("F9", HotkeyAction::ToggleRecording)];
+        let result = capture_into(
+            &mut bindings,
+            0,
+            egui::Key::ControlLeft,
+            egui::Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(result, CaptureResult::PendingModifier);
+        assert_eq!(bindings[0].keys, "F9");
+    }
+
+    #[test]
+    fn backspace_clears_and_escape_cancels() {
+        let mut bindings = vec![bound("Ctrl+F9", HotkeyAction::ToggleRecording)];
+        assert_eq!(
+            capture_into(
+                &mut bindings,
+                0,
+                egui::Key::Backspace,
+                egui::Modifiers::default()
+            ),
+            CaptureResult::Cleared
+        );
+        assert!(bindings[0].keys.is_empty());
+
+        let mut bindings = vec![bound("Ctrl+F9", HotkeyAction::ToggleRecording)];
+        let before = bindings[0].clone();
+        assert_eq!(
+            capture_into(
+                &mut bindings,
+                0,
+                egui::Key::Escape,
+                egui::Modifiers::default()
+            ),
+            CaptureResult::Cancelled
+        );
+        assert_eq!(bindings[0], before);
+    }
+
+    #[test]
+    fn a_valid_rebind_is_one_pending_row_labelled_by_action() {
+        let base = Settings {
+            hotkeys: vec![bound("Ctrl+F9", HotkeyAction::ToggleRecording)],
+            ..Settings::default()
+        };
+        let snapshot = Baseline::capture(&base);
+        let mut draft = base.clone();
+
+        assert_eq!(
+            capture_into(
+                &mut draft.hotkeys,
+                0,
+                egui::Key::F9,
+                egui::Modifiers::default()
+            ),
+            CaptureResult::Set("F9".into())
+        );
+
+        let changes = diff(&snapshot, &draft);
+        assert_eq!(changes.len(), 1, "only the binding may change");
+        let change = &changes[0];
+        assert_eq!(change.key_path, "hotkeys.0.keys");
+        assert_eq!(change.section, crate::settings_diff::Section::Hotkeys);
+        assert_eq!(change.label, "Start/Stop Recording");
+        assert_eq!(change.before.text, "Ctrl + F9");
+        assert_eq!(change.after.text, "F9");
+        assert_eq!(
+            format!(
+                "{} · {} · {} → {}",
+                change.section.label(),
+                change.label,
+                change.before,
+                change.after
+            ),
+            "Hotkeys · Start/Stop Recording · Ctrl + F9 → F9"
+        );
+        assert_eq!(draft.hotkeys[0].action, HotkeyAction::ToggleRecording);
+        assert_eq!(crate::settings_diff::summary(&changes).total, 1);
+    }
+
+    #[test]
+    fn registration_state_is_only_claimed_when_reported() {
+        let status = vec![(HotkeyAction::ToggleRecording, true)];
+        assert_eq!(
+            hotkey_registered(&status, &HotkeyAction::ToggleRecording),
+            Some(true)
+        );
+        assert_eq!(
+            hotkey_registered(&status, &HotkeyAction::ToggleStreaming),
+            None
+        );
+        assert_eq!(hotkey_registered(&[], &HotkeyAction::ToggleRecording), None);
+    }
+}
+
+#[cfg(test)]
+mod a11y_tests {
+    use super::*;
+
+    fn srgb_linear(byte: u8) -> f64 {
+        let channel = byte as f64 / 255.0;
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn luminance(color: egui::Color32) -> f64 {
+        let [r, g, b, _] = color.to_srgba_unmultiplied();
+        0.2126 * srgb_linear(r) + 0.7152 * srgb_linear(g) + 0.0722 * srgb_linear(b)
+    }
+
+    fn ratio(a: egui::Color32, b: egui::Color32) -> f64 {
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    /// The composited luminance of `foreground` (with alpha) over an opaque `background`.
+    fn over(foreground: egui::Color32, background: egui::Color32) -> f64 {
+        let alpha = foreground.a() as f64 / 255.0;
+        let [fr, fg, fb, _] = foreground.to_srgba_unmultiplied();
+        let [br, bg, bb, _] = background.to_srgba_unmultiplied();
+        let r = srgb_linear(fr) * alpha + srgb_linear(br) * (1.0 - alpha);
+        let g = srgb_linear(fg) * alpha + srgb_linear(bg) * (1.0 - alpha);
+        let b = srgb_linear(fb) * alpha + srgb_linear(bb) * (1.0 - alpha);
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    fn ratio_over(
+        foreground: egui::Color32,
+        tint: egui::Color32,
+        background: egui::Color32,
+    ) -> f64 {
+        let (la, lb) = (luminance(foreground), over(tint, background));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn dialog_text_and_controls_meet_wcag_aa_in_every_style() {
+        for palette in theme::PALETTES {
+            let backgrounds = [palette.panel, palette.surface];
+            for background in backgrounds {
+                for (token, color) in [
+                    ("text", palette.text),
+                    ("muted", palette.muted),
+                    ("faint", palette.faint),
+                ] {
+                    let measured = ratio(color, background);
+                    assert!(
+                        measured >= 4.5,
+                        "{} {} on #{:02x}{:02x}{:02x}: {measured:.2}:1 (AA 4.5)",
+                        palette.name,
+                        token,
+                        background.r(),
+                        background.g(),
+                        background.b()
+                    );
+                }
+                // The old-value pill is muted text on the surface fill.
+                assert!(
+                    ratio(palette.muted, palette.surface) >= 4.5,
+                    "{} old pill: {:.2}:1",
+                    palette.name,
+                    ratio(palette.muted, palette.surface)
+                );
+                // The new-value pill is accent text on the flat surface token.
+                assert!(
+                    ratio(palette.accent, palette.surface) >= 4.5,
+                    "{} new pill: {:.2}:1",
+                    palette.name,
+                    ratio(palette.accent, palette.surface)
+                );
+                // The keyboard focus ring and the tab ring need non-text 3:1.
+                assert!(
+                    ratio(palette.accent, background) >= 3.0,
+                    "{} focus ring on #{:02x}{:02x}{:02x}: {:.2}:1",
+                    palette.name,
+                    background.r(),
+                    background.g(),
+                    background.b(),
+                    ratio(palette.accent, background)
+                );
+                // Warning text is ink on the panel/card, and on its 10 % warn chip.
+                assert!(
+                    ratio(theme::warn(), background) >= 4.5,
+                    "{} warn on #{:02x}{:02x}{:02x}: {:.2}:1",
+                    palette.name,
+                    background.r(),
+                    background.g(),
+                    background.b(),
+                    ratio(theme::warn(), background)
+                );
+                let chip = ratio_over(
+                    theme::warn(),
+                    theme::warn().linear_multiply(0.10),
+                    background,
+                );
+                assert!(
+                    chip >= 4.5,
+                    "{} warn chip on #{:02x}{:02x}{:02x}: {chip:.2}:1",
+                    palette.name,
+                    background.r(),
+                    background.g(),
+                    background.b()
+                );
+                assert!(
+                    ratio(theme::ok(), background) >= 4.5,
+                    "{} ok on #{:02x}{:02x}{:02x}: {:.2}:1",
+                    palette.name,
+                    background.r(),
+                    background.g(),
+                    background.b(),
+                    ratio(theme::ok(), background)
+                );
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Role {
+        Search,
+        Tab,
+        Text,
+        Combo,
+        Spin,
+        Check,
+        Button,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct Stop {
+        tab: &'static str,
+        id: &'static str,
+        name: &'static str,
+        role: Role,
+    }
+
+    const fn stop(tab: &'static str, id: &'static str, name: &'static str, role: Role) -> Stop {
+        Stop {
+            tab,
+            id,
+            name,
+            role,
+        }
+    }
+
+    /// The static Tab chain. Dynamic lists (hotkey rows, destination cards, Link cards, search
+    /// results and pending rows) are one stop each here; at runtime each visible row is its own
+    /// focus stop. This table is the pure-testable core and the audit list: a new control must be
+    /// added here (and to the per-tab counts below) or it is not in the documented chain.
+    const FOCUS_CHAIN: &[Stop] = &[
+        // Shared dialog chrome.
+        stop("", "dialog.search", "Search", Role::Search),
+        stop("", "tab.general", "General", Role::Tab),
+        stop("", "tab.stream", "Stream", Role::Tab),
+        stop("", "tab.recording", "Recording", Role::Tab),
+        stop("", "tab.video", "Video", Role::Tab),
+        stop("", "tab.audio", "Audio", Role::Tab),
+        stop("", "tab.more", "More settings tabs", Role::Tab),
+        stop("", "pending.rows", "Pending change rows", Role::Button),
+        stop("", "pending.show", "Show pending changes", Role::Button),
+        stop(
+            "",
+            "pending.revert_all",
+            "Revert all pending changes",
+            Role::Button,
+        ),
+        stop("", "search.results", "Search results", Role::Button),
+        // General.
+        stop("general", "ui.theme", "Interface style", Role::Button),
+        stop("general", "ui.glass", "Panel style", Role::Combo),
+        stop("general", "ui.max_fps", "Window frame rate", Role::Combo),
+        stop("general", "ui.ui_scale", "Interface size", Role::Button),
+        stop(
+            "general",
+            "ui.high_contrast",
+            "High-contrast colours",
+            Role::Check,
+        ),
+        stop(
+            "general",
+            "ui.meter_patterns",
+            "Colour-blind-friendly level meters",
+            Role::Check,
+        ),
+        stop("general", "ui.preflight", "Pre-flight checks", Role::Check),
+        stop(
+            "general",
+            "ui.eric_dismissed",
+            "Eric's warnings and tips",
+            Role::Check,
+        ),
+        stop("general", "ui.eric_animated", "Animate Eric", Role::Check),
+        stop("general", "ui.eric_quips", "Eric's quips", Role::Check),
+        stop(
+            "general",
+            "ui.check_updates",
+            "Check for updates",
+            Role::Check,
+        ),
+        // Stream (output) tab.
+        stop("stream", "preset.select", "Preset", Role::Combo),
+        stop("stream", "preset.preview", "Preview changes", Role::Button),
+        stop("stream", "stream.service", "Stream service", Role::Combo),
+        stop("stream", "stream.server", "Stream server", Role::Text),
+        stop("stream", "stream.key", "Stream key", Role::Text),
+        stop("stream", "stream.key.show", "Show stream key", Role::Button),
+        stop(
+            "stream",
+            "stream.audio_bitrate_kbps",
+            "Stream audio bitrate",
+            Role::Spin,
+        ),
+        stop(
+            "stream",
+            "stream.audio_track",
+            "Stream audio track",
+            Role::Combo,
+        ),
+        stop(
+            "stream",
+            "stream.encoder.encoder",
+            "Stream encoder",
+            Role::Combo,
+        ),
+        stop(
+            "stream",
+            "stream.encoder.profile",
+            "Quality profile",
+            Role::Button,
+        ),
+        stop(
+            "stream",
+            "stream.encoder.rate_control",
+            "Stream rate control",
+            Role::Combo,
+        ),
+        stop(
+            "stream",
+            "stream.encoder.rate_value",
+            "Stream bitrate or quality",
+            Role::Spin,
+        ),
+        stop(
+            "stream",
+            "stream.encoder.preset",
+            "Stream preset",
+            Role::Combo,
+        ),
+        stop(
+            "stream",
+            "stream.encoder.keyframe",
+            "Stream keyframe interval",
+            Role::Spin,
+        ),
+        stop(
+            "stream",
+            "stream.encoder.b_frames",
+            "Stream B-frames",
+            Role::Spin,
+        ),
+        stop(
+            "stream",
+            "stream.encoder.custom_args",
+            "Stream custom FFmpeg options",
+            Role::Text,
+        ),
+        stop(
+            "stream",
+            "destinations",
+            "Stream destinations",
+            Role::Button,
+        ),
+        // Recording.
+        stop("recording", "record.folder", "Recording folder", Role::Text),
+        stop(
+            "recording",
+            "record.folder.browse",
+            "Browse for recording folder",
+            Role::Button,
+        ),
+        stop(
+            "recording",
+            "record.filename_format",
+            "File name format",
+            Role::Text,
+        ),
+        stop(
+            "recording",
+            "record.format",
+            "Recording format",
+            Role::Combo,
+        ),
+        stop(
+            "recording",
+            "record.audio_codec",
+            "Recording audio codec",
+            Role::Combo,
+        ),
+        stop(
+            "recording",
+            "record.audio_bitrate",
+            "Recording audio bitrate",
+            Role::Spin,
+        ),
+        stop(
+            "recording",
+            "record.audio_tracks",
+            "Recording audio tracks",
+            Role::Check,
+        ),
+        stop("recording", "replay", "Replay buffer", Role::Button),
+        stop(
+            "recording",
+            "replay.seconds",
+            "Replay buffer length",
+            Role::Spin,
+        ),
+        stop(
+            "recording",
+            "replay.format",
+            "Replay clip format",
+            Role::Combo,
+        ),
+        stop(
+            "recording",
+            "record.same_as_stream",
+            "Use the streaming encoder settings",
+            Role::Check,
+        ),
+        stop(
+            "recording",
+            "record.presets",
+            "Recording presets and benchmark",
+            Role::Button,
+        ),
+        stop(
+            "recording",
+            "record.encoder.encoder",
+            "Recording encoder",
+            Role::Combo,
+        ),
+        stop(
+            "recording",
+            "record.encoder.profile",
+            "Quality profile",
+            Role::Button,
+        ),
+        stop(
+            "recording",
+            "record.encoder.rate_control",
+            "Recording rate control",
+            Role::Combo,
+        ),
+        stop(
+            "recording",
+            "record.encoder.rate_value",
+            "Recording bitrate or quality",
+            Role::Spin,
+        ),
+        stop(
+            "recording",
+            "record.encoder.preset",
+            "Recording preset",
+            Role::Combo,
+        ),
+        stop(
+            "recording",
+            "record.encoder.keyframe",
+            "Recording keyframe interval",
+            Role::Spin,
+        ),
+        stop(
+            "recording",
+            "record.encoder.b_frames",
+            "Recording B-frames",
+            Role::Spin,
+        ),
+        stop(
+            "recording",
+            "record.encoder.custom_args",
+            "Recording custom FFmpeg options",
+            Role::Text,
+        ),
+        // Video.
+        stop(
+            "video",
+            "video.base_width",
+            "Canvas resolution width",
+            Role::Spin,
+        ),
+        stop(
+            "video",
+            "video.base_height",
+            "Canvas resolution height",
+            Role::Spin,
+        ),
+        stop(
+            "video",
+            "video.base_preset",
+            "Canvas resolution preset",
+            Role::Combo,
+        ),
+        stop(
+            "video",
+            "video.output_width",
+            "Output resolution width",
+            Role::Spin,
+        ),
+        stop(
+            "video",
+            "video.output_height",
+            "Output resolution height",
+            Role::Spin,
+        ),
+        stop(
+            "video",
+            "video.output_preset",
+            "Output resolution preset",
+            Role::Combo,
+        ),
+        stop("video", "video.fps", "Frame rate", Role::Combo),
+        stop("video", "video.vertical", "Vertical canvas", Role::Check),
+        stop("video", "video.renderer", "Compositor", Role::Combo),
+        stop(
+            "video",
+            "video.advanced",
+            "Advanced rendering",
+            Role::Button,
+        ),
+        stop("video", "cpu_mode", "CPU placement", Role::Button),
+        stop("video", "video.gpu_priority", "GPU priority", Role::Check),
+        stop(
+            "video",
+            "video.zero_copy_encoding",
+            "Zero-copy encoding",
+            Role::Check,
+        ),
+        stop(
+            "video",
+            "video.gpu_link_frames",
+            "Link pictures on the GPU",
+            Role::Check,
+        ),
+        stop("video", "video.gpu_preview", "GPU preview", Role::Check),
+        // Audio.
+        stop(
+            "audio",
+            "audio.desktop_enabled",
+            "Desktop audio enabled",
+            Role::Check,
+        ),
+        stop(
+            "audio",
+            "audio.desktop_device",
+            "Desktop audio device",
+            Role::Combo,
+        ),
+        stop(
+            "audio",
+            "audio.mic_enabled",
+            "Microphone enabled",
+            Role::Check,
+        ),
+        stop(
+            "audio",
+            "audio.mic_device",
+            "Microphone device",
+            Role::Combo,
+        ),
+        stop(
+            "audio",
+            "audio.monitor_device",
+            "Monitoring device",
+            Role::Combo,
+        ),
+        stop("audio", "audio.goxlr", "GoXLR channels", Role::Button),
+        // Hotkeys.
+        stop("hotkeys", "hotkeys.add", "Add hotkey", Role::Button),
+        stop("hotkeys", "hotkeys.rebind", "Rebind hotkey", Role::Button),
+        stop("hotkeys", "hotkeys.action", "Hotkey action", Role::Combo),
+        stop("hotkeys", "hotkeys.remove", "Remove hotkey", Role::Button),
+        stop("hotkeys", "hotkeys.rows", "Hotkey rows", Role::Button),
+        // Ferrous Link.
+        stop("link", "links.rows", "Ferrous Link outputs", Role::Button),
+        stop("link", "links.add", "Add Ferrous Link output", Role::Button),
+        // Advanced.
+        stop("advanced", "ffmpeg_path", "FFmpeg path", Role::Text),
+        stop(
+            "advanced",
+            "ffmpeg.browse",
+            "Browse for FFmpeg",
+            Role::Button,
+        ),
+        stop(
+            "advanced",
+            "remote.enabled",
+            "Enable remote control server",
+            Role::Check,
+        ),
+        stop("advanced", "remote.port", "Remote port", Role::Spin),
+        stop("advanced", "remote.password", "Remote password", Role::Text),
+        stop(
+            "advanced",
+            "remote.show",
+            "Show remote password",
+            Role::Button,
+        ),
+        stop(
+            "advanced",
+            "remote.allow_network",
+            "Allow remote control from the network",
+            Role::Check,
+        ),
+        stop("advanced", "probe.rescan", "Re-scan encoders", Role::Button),
+        // Footer last in the Tab chain (it is created after the tab body).
+        stop("", "footer.apply", "Apply settings", Role::Button),
+        stop("", "footer.ok", "OK", Role::Button),
+        stop("", "footer.cancel", "Cancel", Role::Button),
+    ];
+
+    fn chain(tab: &str) -> Vec<&'static Stop> {
+        FOCUS_CHAIN
+            .iter()
+            .filter(|stop| stop.tab.is_empty() || stop.tab == tab)
+            .collect()
+    }
+
+    #[test]
+    fn the_focus_chain_is_unique_named_and_counts_are_stable() {
+        let mut ids = std::collections::HashSet::new();
+        for stop in FOCUS_CHAIN {
+            assert!(!stop.name.trim().is_empty(), "{} has no name", stop.id);
+            assert!(
+                !stop.name.contains('_'),
+                "{} leaks an id: {}",
+                stop.id,
+                stop.name
+            );
+            for internal in ["drag_value", "text_edit", "combo", "widget", "unknown"] {
+                assert!(
+                    !stop.name.to_lowercase().contains(internal),
+                    "{} announces {internal}: {}",
+                    stop.id,
+                    stop.name
+                );
+            }
+            assert_ne!(stop.name, stop.id, "{} announces its id", stop.id);
+            assert!(ids.insert(stop.id), "{} appears twice", stop.id);
+        }
+        // Deterministic per-tab lengths: changing the table must update these on purpose.
+        assert_eq!(chain("general").len(), 25);
+        assert_eq!(chain("stream").len(), 31);
+        assert_eq!(chain("recording").len(), 34);
+        assert_eq!(chain("video").len(), 29);
+        assert_eq!(chain("audio").len(), 20);
+        assert_eq!(chain("hotkeys").len(), 19);
+        assert_eq!(chain("link").len(), 16);
+        assert_eq!(chain("advanced").len(), 22);
+    }
+
+    #[test]
+    fn pending_rows_read_as_one_sentence() {
+        let base = ferrous_core::Settings {
+            stream: ferrous_core::StreamSettings {
+                encoder: ferrous_core::EncoderSettings {
+                    bitrate_kbps: 4500,
+                    ..ferrous_core::EncoderSettings::streaming_default()
+                },
+                ..ferrous_core::StreamSettings::default()
+            },
+            ..ferrous_core::Settings::default()
+        };
+        let snapshot = crate::settings_diff::Baseline::capture(&base);
+        let mut draft = base.clone();
+        draft.stream.encoder.bitrate_kbps = 6000;
+        let changes = crate::settings_diff::diff(&snapshot, &draft);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(
+            pending_sentence(&changes[0]),
+            "Stream bitrate, 4,500 to 6,000 kbps, applies on OK"
+        );
+
+        // A keycap value has no shared unit, so both sides keep their full text.
+        let base = ferrous_core::Settings {
+            hotkeys: vec![ferrous_core::Hotkey {
+                keys: "Ctrl+F9".into(),
+                action: ferrous_core::HotkeyAction::ToggleRecording,
+            }],
+            ..ferrous_core::Settings::default()
+        };
+        let snapshot = crate::settings_diff::Baseline::capture(&base);
+        let mut draft = base.clone();
+        draft.hotkeys[0].keys = "F9".into();
+        let changes = crate::settings_diff::diff(&snapshot, &draft);
+        assert_eq!(
+            pending_sentence(&changes[0]),
+            "Start/Stop Recording, Ctrl + F9 to F9, applies on OK"
+        );
+    }
+
+    #[test]
+    fn sample_accessible_names_are_the_field_names() {
+        let by_id = |id: &str| {
+            FOCUS_CHAIN
+                .iter()
+                .find(|stop| stop.id == id)
+                .map(|stop| stop.name)
+                .unwrap_or("")
+        };
+        assert_eq!(by_id("dialog.search"), "Search");
+        assert_eq!(by_id("stream.service"), "Stream service");
+        assert_eq!(
+            by_id("stream.encoder.rate_value"),
+            "Stream bitrate or quality"
+        );
+        assert_eq!(by_id("record.format"), "Recording format");
+        assert_eq!(by_id("video.base_width"), "Canvas resolution width");
+        assert_eq!(by_id("video.renderer"), "Compositor");
+        assert_eq!(by_id("audio.mic_device"), "Microphone device");
+        assert_eq!(by_id("remote.password"), "Remote password");
+
+        let role_of = |id: &str| {
+            FOCUS_CHAIN
+                .iter()
+                .find(|stop| stop.id == id)
+                .map(|stop| stop.role)
+        };
+        assert_eq!(role_of("dialog.search"), Some(Role::Search));
+        assert_eq!(role_of("tab.stream"), Some(Role::Tab));
+        assert_eq!(role_of("stream.service"), Some(Role::Combo));
+        assert_eq!(role_of("stream.server"), Some(Role::Text));
+        assert_eq!(role_of("stream.audio_bitrate_kbps"), Some(Role::Spin));
+        assert_eq!(role_of("video.gpu_priority"), Some(Role::Check));
+        assert_eq!(role_of("footer.apply"), Some(Role::Button));
+    }
+}
+
+#[cfg(test)]
+mod recommendation_tests {
+    use super::*;
+    use crate::settings_diff::{diff, Baseline};
+    use ferrous_core::{GpuVendor, Settings};
+
+    /// The measured gaming PC (`docs/HARDWARE.md`): NVIDIA's encoder present, so the recommendation
+    /// is `h264_nvenc` p5 rather than the portable x264 pair.
+    fn nvenc() -> HardwareFacts {
+        HardwareFacts {
+            nvenc: true,
+            adapter: "GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12)".into(),
+            vendor: GpuVendor::Nvidia,
+        }
+    }
+
+    fn diff_paths(before: &Settings, after: &Settings) -> Vec<String> {
+        let base = Baseline::capture(before);
+        let mut paths: Vec<String> = diff(&base, after)
+            .iter()
+            .flat_map(|change| change.paths.clone())
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// A default (portable) draft reset for this machine becomes the recommended profile, and the
+    /// pending-changes panel shows exactly the four leaves that moved.
+    #[test]
+    fn the_reset_produces_the_recommended_values_and_rows() {
+        let facts = nvenc();
+        let mut draft = Settings::default();
+        let before = draft.clone();
+        let changed = reset_to_recommended(&mut draft, &facts);
+        assert_eq!(changed, vec!["stream.encoder", "record.encoder"]);
+        assert_eq!(draft, Settings::recommended(&facts));
+        assert_eq!(
+            diff_paths(&before, &draft),
+            vec![
+                "record.encoder.encoder",
+                "record.encoder.preset",
+                "stream.encoder.encoder",
+                "stream.encoder.preset",
+            ],
+            "the pending panel must show exactly the reset's rows and nothing else"
+        );
+    }
+
+    /// The core function already refuses to touch a chosen value; the dialog must not work around
+    /// it. A user who picked HEVC for the stream keeps it, and only the recording pair moves.
+    #[test]
+    fn a_chosen_encoder_survives_the_reset() {
+        let facts = nvenc();
+        let mut draft = Settings::default();
+        draft.stream.encoder.encoder = "hevc_nvenc".into();
+        draft.stream.encoder.preset = "p7".into();
+        let before = draft.clone();
+        let changed = reset_to_recommended(&mut draft, &facts);
+        assert_eq!(changed, vec!["record.encoder"]);
+        assert_eq!(
+            (
+                draft.stream.encoder.encoder.as_str(),
+                draft.stream.encoder.preset.as_str()
+            ),
+            ("hevc_nvenc", "p7"),
+            "a value the user chose is never touched"
+        );
+        assert_eq!(draft.record.encoder.encoder, "h264_nvenc");
+        let rows = diff_paths(&before, &draft);
+        assert!(
+            rows.iter().all(|p| p.starts_with("record.encoder.")),
+            "{rows:?}"
+        );
+        assert!(!rows.is_empty());
+    }
+
+    /// The warning is the model's sentence (which names the evidence) for the canvas and for the
+    /// output, appears at Marginal and No, and disappears at Ok.
+    #[test]
+    fn the_warning_is_the_models_sentence_for_canvas_and_output() {
+        let facts = nvenc();
+        let mut draft = Settings::recommended(&facts);
+        assert!(
+            capability_rows(&draft, &facts).is_empty(),
+            "1080p60 NVENC is Ok"
+        );
+
+        // Canvas 1440p60 on x264: Marginal, with the software-encoding reason.
+        draft.stream.encoder.encoder = "libx264".into();
+        draft.stream.encoder.preset = "veryfast".into();
+        draft.video.base_width = 2560;
+        draft.video.base_height = 1440;
+        let rows = capability_rows(&draft, &facts);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(
+            rows[0].starts_with("Canvas 2560x1440 at 60 fps: "),
+            "{}",
+            rows[0]
+        );
+        assert!(
+            rows[0].contains("APP-ERIC.md"),
+            "the model cites its rule: {}",
+            rows[0]
+        );
+        assert!(rows[0].contains("x264"), "{}", rows[0]);
+
+        // Output 4K60 on x264: No, with the 4K-software sentence.
+        draft.video.output_width = 3840;
+        draft.video.output_height = 2160;
+        let rows = capability_rows(&draft, &facts);
+        let output = rows
+            .iter()
+            .find(|row| row.starts_with("Output 3840x2160 at 60 fps: "))
+            .unwrap_or_else(|| panic!("no output row: {rows:?}"));
+        assert!(output.contains("4K60"), "{output}");
+
+        // Back to the recommendation: nothing to say.
+        let draft = Settings::recommended(&facts);
+        assert!(capability_rows(&draft, &facts).is_empty());
+
+        // An unknown machine says nothing: the model would only say "unmeasured", which is noise
+        // before the engine has reported.
+        assert!(capability_rows(&Settings::default(), &HardwareFacts::unknown()).is_empty());
+    }
+
+    /// The header's count, singular included, and the list behind it.
+    #[test]
+    fn the_summary_counts_and_lists_the_differences() {
+        let facts = nvenc();
+        let mut draft = Settings::recommended(&facts);
+        assert!(recommended_diff_rows(&draft, &facts).is_empty());
+        assert_eq!(
+            recommended_summary(1),
+            "Custom setup \u{b7} 1 setting differs from the recommendation"
+        );
+        assert_eq!(
+            recommended_summary(3),
+            "Custom setup \u{b7} 3 settings differ from the recommendation"
+        );
+
+        draft.stream.encoder.preset = "p7".into();
+        let rows = recommended_diff_rows(&draft, &facts);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0],
+            (
+                "stream.encoder.preset".to_string(),
+                "p7".to_string(),
+                "p5".to_string()
+            )
+        );
+
+        // Both outputs moved: four rows, and the count says so.
+        draft.record.encoder.encoder = "hevc_nvenc".into();
+        draft.record.encoder.preset = "p7".into();
+        draft.stream.encoder.encoder = "libx264".into();
+        assert_eq!(recommended_diff_rows(&draft, &facts).len(), 4);
+    }
+
+    /// The button is disabled when there is nothing left at the default, and while the machine is
+    /// unknown (the "recommendation" would be the portable default, a downgrade for an NVIDIA user).
+    #[test]
+    fn the_reset_button_is_disabled_when_there_is_nothing_to_reset() {
+        let facts = nvenc();
+        assert!(!reset_enabled(&Settings::recommended(&facts), &facts));
+        assert!(reset_enabled(&Settings::default(), &facts));
+        assert!(!reset_enabled(
+            &Settings::default(),
+            &HardwareFacts::unknown()
+        ));
+        assert!(
+            !reset_hover(false, &[]).contains("Already"),
+            "an unknown machine explains the probe, not 'nothing to reset'"
+        );
+        assert!(reset_hover(false, &[]).contains("has not reported"));
+        assert!(reset_hover(true, &[]).contains("Nothing to reset"));
+        assert!(reset_hover(true, &["stream.encoder"]).contains("never touched"));
+    }
+
+    /// Switching the encoder takes the preset with it: the two families do not share preset names.
+    #[test]
+    fn switching_the_encoder_rewrites_the_preset() {
+        // NVENC -> x264 (the bug: `p5` is not a name x264 knows, so FFmpeg refused the recording).
+        assert_eq!(preset_after_switch("libx264", "p5"), "veryfast");
+        // x264 -> NVENC (`veryfast` is not a name NVENC knows).
+        assert_eq!(preset_after_switch("h264_nvenc", "veryfast"), "p5");
+        // A name the new encoder lists is kept, even when it is not that encoder's default.
+        assert_eq!(preset_after_switch("libx265", "veryfast"), "veryfast");
+        assert_eq!(preset_after_switch("h264_qsv", "medium"), "medium");
+        assert_eq!(preset_after_switch("hevc_nvenc", "p7"), "p7");
+        // Empty means "the encoder's default": nothing to rewrite.
+        assert_eq!(preset_after_switch("h264_nvenc", ""), "");
+        // An encoder with no presets at all drops the stale name to its (empty) default.
+        assert_eq!(preset_after_switch("h264_d3d12va", "p5"), "");
+        // An encoder this build does not know: no opinion.
+        assert_eq!(preset_after_switch("some_new_encoder", "p5"), "p5");
+    }
+
+    /// The panel shows the switch as two rows, through the same diff the rest of the dialog uses.
+    #[test]
+    fn the_switch_is_two_pending_rows() {
+        let facts = nvenc();
+        let before = Settings::recommended(&facts); // h264_nvenc / p5
+        let mut after = before.clone();
+        after.stream.encoder.encoder = "libx264".into();
+        after.stream.encoder.preset = preset_after_switch("libx264", &before.stream.encoder.preset);
+        assert_eq!(after.stream.encoder.preset, "veryfast");
+        assert_eq!(
+            diff_paths(&before, &after),
+            vec!["stream.encoder.encoder", "stream.encoder.preset"]
+        );
+        // The preset row explains itself; the encoder row does not need to.
+        assert!(preset_row_hover("stream.encoder.preset").is_some());
+        assert!(preset_row_hover("stream.encoder.encoder").is_none());
+        assert!(preset_row_hover("record.encoder.preset").is_some());
+        // The same for the recording encoder.
+        let mut after = before.clone();
+        after.record.encoder.encoder = "libx264".into();
+        after.record.encoder.preset = preset_after_switch("libx264", &before.record.encoder.preset);
+        assert_eq!(
+            diff_paths(&before, &after),
+            vec!["record.encoder.encoder", "record.encoder.preset"]
+        );
+    }
+
+    /// The core's preset table mirrors the catalog (core cannot depend on `ferrous-encode`), so it is
+    /// checked against the real one here, where both are in scope.
+    #[test]
+    fn the_core_preset_table_matches_the_encoder_catalog() {
+        for info in ferrous_encode::catalog::ENCODERS {
+            let family = ferrous_core::preset_family(info.name)
+                .unwrap_or_else(|| panic!("{} is not in core's preset table", info.name));
+            assert_eq!(family.presets, info.presets, "{} presets", info.name);
+            assert_eq!(family.default, info.default_preset, "{} default", info.name);
+        }
+        for family in ferrous_core::PRESET_FAMILIES {
+            for encoder in family.encoders {
+                assert!(
+                    ferrous_encode::catalog::find(encoder).is_some(),
+                    "{encoder} is in core's table but not the catalog"
+                );
+            }
+        }
+    }
+
+    /// Every quality profile the picker offers writes a preset its encoder lists (or empty for an
+    /// encoder with no presets), so the picker cannot create a mismatched pair either.
+    #[test]
+    fn every_quality_profile_preset_is_listed_by_its_encoder() {
+        for info in ferrous_encode::catalog::ENCODERS {
+            for level in ferrous_encode::presets::Level::ALL {
+                let want = ferrous_encode::presets::encoder_settings(info, level);
+                assert_eq!(want.encoder, info.name);
+                assert!(
+                    want.preset.is_empty() || info.presets.contains(&want.preset.as_str()),
+                    "{} {} -> {}",
+                    info.name,
+                    level.label(),
+                    want.preset
+                );
+            }
         }
     }
 }

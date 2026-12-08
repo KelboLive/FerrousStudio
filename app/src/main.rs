@@ -6,13 +6,17 @@
 mod add_source;
 mod app;
 mod brand;
+mod canvas_drag;
+mod canvas_handles;
 mod clipboard_image;
 mod crash;
 mod diagnostics;
 mod docks;
+mod eric;
 mod filters_ui;
 mod fonts;
 mod help;
+mod helper;
 mod history;
 mod hotkeys;
 mod icons;
@@ -20,17 +24,22 @@ mod layout;
 mod mixer;
 mod obs_import;
 mod obs_ui;
+mod onboarding;
 mod palette;
 mod preflight;
+mod presets;
 mod presets_ui;
 mod remote;
 mod report;
+mod settings_diff;
 mod settings_ui;
 mod setup;
 mod starter_sounds;
 mod startup;
 mod theme;
 mod tiktok;
+#[cfg(windows)]
+mod tray;
 mod update;
 mod vst3_ui;
 mod webdock;
@@ -89,7 +98,12 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             crate::startup::window_shown();
             theme::apply(&cc.egui_ctx);
-            Ok(Box::new(app::FerrousApp::new(cc)))
+            let app = app::FerrousApp::new(cc);
+            // The tray owns the notification icon and drains its callback in `App::logic`, which
+            // eframe also runs while the window is hidden (see `tray.rs`).
+            #[cfg(windows)]
+            let app = tray::ShellApp::new(cc, app);
+            Ok(Box::new(app))
         }),
     )
 }

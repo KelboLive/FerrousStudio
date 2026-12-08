@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -33,16 +33,122 @@ const GOXLR_MISSES_BEFORE_BACKOFF: u32 = 20;
 struct FramePace {
     /// Nanoseconds from `base` to the last frame that started (0 until the first).
     last: AtomicU64,
-    /// `ui.max_fps`; 0 = uncapped.
+    /// Nanoseconds between the last two frames, for the UI-rate log line.
+    frame_gap: AtomicU64,
+    /// `ui.max_fps`; 0 = the display rate (60).
     max_fps: AtomicU32,
+    /// The preview publication serial the last drawn frame made available to egui.
+    drawn_preview: AtomicU64,
+    /// Whether the picture the preview shows can change on its own (a capture, media, browser,
+    /// test pattern…). A still scene publishes new (identical) rings at the preview rate, so its
+    /// serial alone is not a change signal; it is compared only while this is true.
+    preview_live: AtomicBool,
+    /// Nanoseconds of the last pointer poll scheduled.
+    pointer_last: AtomicU64,
+    /// The last pass's pointer state, read by the pointer-move hook.
+    pointer_down: AtomicBool,
+    pointer_tracking: AtomicBool,
+    /// Whether the hovered widget set changed in the last pass (diagnostics and the pure decision).
+    pointer_hover: AtomicBool,
     base: Instant,
+}
+
+/// The shortest wait `FramePace` will ask for.
+///
+/// It used to be 1 ms, which turned an overrun into a spin: a frame that took longer than its
+/// interval scheduled the next one "already due" and went straight back round. 4 ms keeps the clock
+/// from asking faster than 250 Hz while leaving room for a genuinely fast frame.
+const MIN_WAKE: Duration = Duration::from_millis(4);
+
+/// The rate `frame_interval` describes when `max_fps` is 0 (uncapped): the display rate.
+const UNCAPPED_FPS: u32 = 60;
+
+/// The slowest a still window samples the pointer while it keeps moving, in milliseconds.
+///
+/// Pointer motion cannot be hit-tested against the last pass's widgets from the window thread
+/// (the new position only reaches egui with the next frame), so a moving pointer is sampled: one
+/// frame per 50 ms (20 Hz) keeps hover entry under a frame on a 240 Hz display while costing far
+/// less than the frame-cap repaint. Hover *animations* and tooltip deadlines request their own
+/// frames from egui.
+const POINTER_POLL_MS: u64 = 50;
+
+/// If the window already draws faster than this, a pointer move adds no frame: the frames that
+/// are coming sample the pointer anyway (a live preview at 30 fps, a hover animation, a drag, a
+/// visible Eric at 60 fps). It sits just below the poll (40 ms = 25 Hz) so the poll's own 50 ms
+/// frames do not suppress the next poll; at the old 10 Hz poll it was 75 ms, and keeping that
+/// value at 20 Hz would let one frame stop every later poll.
+const POINTER_SUPPRESS_MS: u64 = POINTER_POLL_MS - 10;
+
+/// Eric's card tracks the cursor with its pupils; while it is visible and nothing else draws,
+/// sample at 20 Hz. Decorative motion, capped on purpose (the same rate as the poll).
+const POINTER_TRACK_MS: u64 = 50;
+
+/// What one pointer move asks the frame clock for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PointerNeed {
+    /// The pointer is sampled by a frame that is already coming (or by one due sooner than the
+    /// poll): this move cannot change that frame, so it asks for nothing.
+    None,
+    /// Draw no sooner than this many milliseconds (the poll / the cursor tracker).
+    After(u64),
+    /// Draw at the window's cap: a drag, or the poll deadline already being due.
+    Now,
+}
+
+/// Whether a pointer move needs a frame.
+///
+/// The inputs are the last pass's state, not the new position: egui only sees the new position in
+/// the next frame, so a per-move hit test is not available here. A hover-set change therefore
+/// rides the next sampled frame (it does not escalate the rate — chasing every widget crossing
+/// would recreate the 30-60 Hz repaint this exists to stop); `hover_changed` is passed for the
+/// decision's diagnostics and the tests. A drag is immediate; a visible cursor tracker gets 20 Hz;
+/// otherwise the window polls at 20 Hz unless its measured frame gap is already shorter than 40 ms
+/// (a live preview, a hover animation, Eric) — those frames sample the pointer anyway.
+///
+/// A tooltip's deadline needs no input here: egui schedules it itself
+/// (`containers/tooltip.rs`, `request_repaint_after_secs(time_til_tooltip)`), so the tooltip frame
+/// is already requested at the moment it is due and our `After` cannot move it later (egui keeps
+/// the earliest request).
+fn pointer_need(
+    hover_changed: bool,
+    dragging: bool,
+    tracking: bool,
+    frame_gap: Duration,
+    poll_wait: Duration,
+) -> PointerNeed {
+    if dragging {
+        return PointerNeed::Now;
+    }
+    if tracking && frame_gap >= Duration::from_millis(POINTER_TRACK_MS) {
+        return PointerNeed::After(POINTER_TRACK_MS);
+    }
+    // A frame is already coming sooner than the poll: it samples the pointer. This is what makes
+    // a moving pointer free on a live preview (30 fps), during hover animations and with Eric on
+    // screen (60 fps). A still window has a large measured gap and falls through to the poll.
+    if frame_gap < Duration::from_millis(POINTER_SUPPRESS_MS) {
+        return PointerNeed::None;
+    }
+    // A hover change is drawn by the poll frame that samples it; it never asks for an extra one.
+    let _ = hover_changed;
+    if poll_wait.is_zero() {
+        PointerNeed::Now
+    } else {
+        PointerNeed::After(poll_wait.as_millis().min(u64::MAX as u128) as u64)
+    }
 }
 
 impl FramePace {
     fn new() -> Self {
         Self {
             last: AtomicU64::new(0),
+            frame_gap: AtomicU64::new(0),
             max_fps: AtomicU32::new(0),
+            drawn_preview: AtomicU64::new(0),
+            preview_live: AtomicBool::new(false),
+            pointer_last: AtomicU64::new(0),
+            pointer_down: AtomicBool::new(false),
+            pointer_tracking: AtomicBool::new(false),
+            pointer_hover: AtomicBool::new(false),
             base: Instant::now(),
         }
     }
@@ -51,19 +157,44 @@ impl FramePace {
         self.max_fps.store(max_fps, Ordering::Relaxed);
     }
 
-    /// One frame at the current cap (1 ms when uncapped).
+    /// One frame at the current cap. Uncapped means the display rate, not "as fast as possible":
+    /// a 0 here used to be a 1 ms interval, which made the preview notifier an unthrottled loop.
     fn frame_interval(&self) -> Duration {
         let max_fps = self.max_fps.load(Ordering::Relaxed);
-        if max_fps == 0 {
-            Duration::from_millis(1)
-        } else {
-            Duration::from_secs_f64(1.0 / f64::from(max_fps))
-        }
+        let fps = if max_fps == 0 { UNCAPPED_FPS } else { max_fps };
+        Duration::from_secs_f64(1.0 / f64::from(fps))
     }
 
     /// Records the frame that is starting.
     fn present(&self) {
-        self.last.store(self.now_nanos(), Ordering::Relaxed);
+        let now = self.now_nanos();
+        let prev = self.last.swap(now, Ordering::Relaxed);
+        if prev != 0 {
+            self.frame_gap
+                .store(now.saturating_sub(prev), Ordering::Relaxed);
+        }
+    }
+
+    /// The measured gap between the last two frames, for the UI-rate log line.
+    fn frame_gap(&self) -> Duration {
+        Duration::from_nanos(self.frame_gap.load(Ordering::Relaxed))
+    }
+
+    /// The preview publication serial the last drawn frame made available to egui.
+    fn drawn_preview(&self) -> u64 {
+        self.drawn_preview.load(Ordering::Relaxed)
+    }
+
+    fn mark_preview_drawn(&self, serial: u64) {
+        self.drawn_preview.store(serial, Ordering::Relaxed);
+    }
+
+    fn preview_live(&self) -> bool {
+        self.preview_live.load(Ordering::Relaxed)
+    }
+
+    fn set_preview_live(&self, live: bool) {
+        self.preview_live.store(live, Ordering::Relaxed);
     }
 
     /// Nanoseconds since this pace was created.
@@ -71,21 +202,15 @@ impl FramePace {
         self.base.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
     }
 
-    /// Asks for the next frame no sooner than `interval` after this frame started.
+    /// Asks for the next frame no sooner than `interval` from **now**.
     ///
-    /// Every source (preview frames, meters, pointer motion) asks through here, so their deadlines
-    /// land on the same grid. Two 30 Hz sources half a frame apart would otherwise repaint at
-    /// 60 Hz, which is what made a focused window cost double its cap.
+    /// Anchoring the deadline to the start of the frame that is already over (`due = last +
+    /// interval`) turned every slow frame into a 1 ms spin: the deadline had passed, so the next
+    /// frame was requested immediately and the rate became "as fast as this machine presents".
+    /// A rate asked from now cannot be pulled forward by a frame that overran. Callers in the same
+    /// pass still coalesce, because egui keeps the *minimum* of every request.
     fn wake_in(&self, ctx: &egui::Context, interval: Duration) {
-        let last = self.last.load(Ordering::Relaxed);
-        let wait = if last == 0 {
-            Duration::from_millis(1)
-        } else {
-            let nanos = interval.as_nanos().min(u128::from(u64::MAX)) as u64;
-            let due = last.saturating_add(nanos);
-            Duration::from_nanos(due.saturating_sub(self.now_nanos())).max(Duration::from_millis(1))
-        };
-        ctx.request_repaint_after(wait);
+        ctx.request_repaint_after(interval.max(MIN_WAKE));
     }
 
     /// Wakes the UI as soon as the cap allows (preview frames arrive through this).
@@ -93,9 +218,42 @@ impl FramePace {
         self.wake_in(ctx, self.frame_interval());
     }
 
-    /// Wakes for pointer motion: at most the cap, and at most 60 Hz when uncapped.
-    fn pointer_wake(&self, ctx: &egui::Context) {
-        self.wake_in(ctx, self.frame_interval().max(Duration::from_millis(16)));
+    /// One pointer move: schedule a frame only when the next frame would not otherwise sample the
+    /// pointer. See [`pointer_need`].
+    fn pointer_move(&self, ctx: &egui::Context) {
+        let now = self.now_nanos();
+        let since_poll =
+            Duration::from_nanos(now.saturating_sub(self.pointer_last.load(Ordering::Relaxed)));
+        let poll_wait = Duration::from_millis(POINTER_POLL_MS).saturating_sub(since_poll);
+        let need = pointer_need(
+            self.pointer_hover.load(Ordering::Relaxed),
+            self.pointer_down.load(Ordering::Relaxed),
+            self.pointer_tracking.load(Ordering::Relaxed),
+            self.frame_gap(),
+            poll_wait,
+        );
+        match need {
+            PointerNeed::None => {}
+            PointerNeed::Now => {
+                self.pointer_last.store(now, Ordering::Relaxed);
+                self.wake(ctx);
+            }
+            PointerNeed::After(ms) => {
+                self.pointer_last.store(now, Ordering::Relaxed);
+                self.wake_in(ctx, Duration::from_millis(ms));
+            }
+        }
+    }
+
+    /// Records the last pass's pointer state for [`Self::pointer_move`].
+    fn set_pointer_state(&self, down: bool, tracking: bool) {
+        self.pointer_down.store(down, Ordering::Relaxed);
+        self.pointer_tracking.store(tracking, Ordering::Relaxed);
+    }
+
+    /// Records whether the hovered widget set changed in the last pass.
+    fn set_pointer_hover(&self, changed: bool) {
+        self.pointer_hover.store(changed, Ordering::Relaxed);
     }
 }
 
@@ -170,49 +328,137 @@ impl Template {
     }
 }
 
-#[derive(Clone, Copy)]
-enum DragMode {
-    Move,
-    /// One of the eight handles, by its place in the box's frame.
-    Handle((f32, f32)),
-    Rotate,
-}
-
-/// The eight resize/crop handles, in the box's frame (corners, then edges).
-const HANDLES: [(f32, f32); 8] = [
-    (0.0, 0.0),
-    (1.0, 0.0),
-    (1.0, 1.0),
-    (0.0, 1.0),
-    (0.5, 0.0),
-    (1.0, 0.5),
-    (0.5, 1.0),
-    (0.0, 0.5),
-];
-
-/// Pointer for a handle: diagonal for corners, straight for edges (by its
-/// unrotated direction), or a crosshair while Alt (crop) is held.
-fn handle_cursor(h: (f32, f32), crop: bool) -> egui::CursorIcon {
-    use egui::CursorIcon::*;
-    if crop {
-        return Crosshair;
-    }
-    match h {
-        (0.5, _) => ResizeVertical,
-        (_, 0.5) => ResizeHorizontal,
-        (x, y) if (x == 0.0) == (y == 0.0) => ResizeNwSe,
-        _ => ResizeNeSw,
-    }
-}
-
+/// One canvas gesture: which item it edits and the module state doing the work.
+///
+/// A gesture is exactly one of a move or a handle drag, so the two can never
+/// both be live.
 struct Drag {
     id: u64,
-    mode: DragMode,
-    start_pointer: Pos2,
-    start: Transform,
     src_size: (u32, u32),
     /// Which canvas the drag started on.
     vert: bool,
+    kind: DragKind,
+}
+
+enum DragKind {
+    Move(crate::canvas_drag::DragState),
+    Handles(crate::canvas_handles::HandleDrag),
+}
+
+impl Drag {
+    /// The draft transform drawn during the gesture; the scene is not written
+    /// until release.
+    fn current_transform(&self) -> Transform {
+        match &self.kind {
+            DragKind::Move(state) => state.current_transform(),
+            DragKind::Handles(state) => state.current_transform(),
+        }
+    }
+
+    fn handle_mode(&self) -> Option<crate::canvas_handles::HandleMode> {
+        match &self.kind {
+            DragKind::Handles(state) => Some(state.mode()),
+            DragKind::Move(_) => None,
+        }
+    }
+
+    fn handle(&self) -> Option<crate::canvas_handles::HandleKind> {
+        match &self.kind {
+            DragKind::Handles(state) => Some(state.handle()),
+            DragKind::Move(_) => None,
+        }
+    }
+}
+
+/// What a canvas press starts. A grip of the selected item always beats the
+/// body under it, so one press can never start both gestures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PressStart {
+    Handle(crate::canvas_handles::HandleKind),
+    Move(u64),
+    Nothing,
+}
+
+fn press_start(handle: Option<crate::canvas_handles::HandleKind>, body: Option<u64>) -> PressStart {
+    match (handle, body) {
+        (Some(handle), _) => PressStart::Handle(handle),
+        (None, Some(id)) => PressStart::Move(id),
+        (None, None) => PressStart::Nothing,
+    }
+}
+
+/// The single scene write a release makes. `None` — a sub-pixel or cancelled
+/// gesture — writes nothing, so the project is not marked dirty.
+fn write_commit(commit: Option<Transform>, write: impl FnOnce(Transform)) -> bool {
+    match commit {
+        Some(t) => {
+            write(t);
+            true
+        }
+        None => false,
+    }
+}
+
+fn canvas_kind(vert: bool) -> crate::canvas_drag::CanvasKind {
+    if vert {
+        crate::canvas_drag::CanvasKind::Vertical
+    } else {
+        crate::canvas_drag::CanvasKind::Program
+    }
+}
+
+/// What one drained global-hotkey event asks the shell to do.
+#[derive(Clone, Debug, PartialEq)]
+enum HotkeyEvent {
+    Perform(HotkeyAction),
+    /// A Soundboard "Hold" pad's key came up.
+    Release(String),
+}
+
+/// The action for one queued hotkey edge: press performs, a pad's release
+/// releases it, every other release is ignored.
+fn hotkey_event(action: &HotkeyAction, pressed: bool) -> Option<HotkeyEvent> {
+    match (action, pressed) {
+        (HotkeyAction::PlaySound { pad }, false) => Some(HotkeyEvent::Release(pad.clone())),
+        (_, true) => Some(HotkeyEvent::Perform(action.clone())),
+        (_, false) => None,
+    }
+}
+
+/// Whether the window must paint for the preview: a new publication, a UI change that asks for a
+/// frame, or the pane appearing/resizing. Every other cause (focus, a device rebuild, a missed
+/// notify) is covered by the 1 Hz floor in `schedule_idle_tick`, so this can only ever miss one
+/// second, never freeze.
+fn needs_preview_repaint(
+    last_serial: u64,
+    current_serial: u64,
+    dirty_ui: bool,
+    resized: bool,
+) -> bool {
+    dirty_ui || resized || current_serial != last_serial
+}
+
+/// Whether a scene's picture can change without an edit: any source that is not a still image,
+/// colour, text, audio-only source or a group (a group draws nothing itself; its members are
+/// separate items and are checked too). Nested scenes recurse. Anything unknown (plugins, OBS
+/// plugins, clones, captures, media, browsers, test patterns, Link) counts as live, so a missing
+/// classification repaints rather than freezes.
+fn scene_can_animate(scene: &ferrous_core::Scene, all: &[ferrous_core::Scene], depth: u8) -> bool {
+    if depth > 8 {
+        return true;
+    }
+    scene.items.iter().any(|item| match &item.source {
+        SourceConfig::Image { .. }
+        | SourceConfig::Color { .. }
+        | SourceConfig::Text { .. }
+        | SourceConfig::ApplicationAudio { .. }
+        | SourceConfig::Group => false,
+        SourceConfig::Scene { name } => all
+            .iter()
+            .find(|s| s.name == *name)
+            .is_some_and(|s| scene_can_animate(s, all, depth + 1)),
+        _ => true,
+    })
 }
 
 enum Rename {
@@ -253,6 +499,10 @@ pub struct FerrousApp {
     window_preview: Option<(u64, egui::TextureId)>,
     /// The same for the vertical canvas.
     window_vertical: Option<(u64, egui::TextureId)>,
+    /// The same for the Multiview tile sheet (BGRA8; the dock samples it with a uv per cell).
+    window_multiview: Option<(u64, egui::TextureId)>,
+    /// The live Multiview dock: its tile config and the request it has applied.
+    multiview_dock: crate::docks::multiview::MultiviewDock,
     /// Program-preview pictures uploaded to egui since launch (updates, bytes) and the sample point
     /// for the rate line. Both stay flat while the preview comes from the compositor's texture.
     preview_uploads: (u64, u64),
@@ -303,6 +553,13 @@ pub struct FerrousApp {
     perf_state: crate::docks::PerfState,
     /// Animated meter/fader state per mixer channel.
     strips: HashMap<String, crate::mixer::Strip>,
+    /// The mixer meters' edge wake: a settled meter asks for no frame at all, and this wakes one
+    /// when audio starts again (see `mixer::MeterWake`).
+    meter_wake: Arc<crate::mixer::MeterWake>,
+    /// The frame on which `mixer_dock` last drew, and whether its meters moved then. Both feed the
+    /// `MeterMode` above; a frame the dock did not draw leaves it `Off`.
+    meter_drawn: Option<u64>,
+    meter_moving: bool,
     /// The shortest slow-tick wake a widget asked for this frame; `None` when nothing dynamic is
     /// on screen. The mixer meters keep their own paced wake (see `mixer_dock`).
     tick_wait: Option<Duration>,
@@ -314,6 +571,8 @@ pub struct FerrousApp {
     /// frame (0 = not drawn), and the preview config last sent.
     preview_px: (u32, u32),
     preview_sent: Option<ferrous_engine::PreviewConfig>,
+    /// Hovered widget ids from the last pass, for the pointer-frame decision.
+    hover_ids: Vec<u64>,
     /// Custom browser docks drawn this frame, and their live pages.
     web_frames: Vec<crate::webdock::WebFrame>,
     webdocks: crate::webdock::WebDocks,
@@ -334,6 +593,9 @@ pub struct FerrousApp {
     /// Extra windows: a program projector and the scenes multiview.
     projector_open: bool,
     multiview_open: bool,
+    /// The multiview window was on screen when it last drew. Its carousel composes and reads back a
+    /// picture every 100 ms, so it is only asked for while someone can see it.
+    multiview_visible: bool,
     multiview_tex: Vec<Option<(u64, TextureHandle)>>,
     logo: TextureHandle,
     studio_serial: u64,
@@ -354,6 +616,20 @@ pub struct FerrousApp {
     palette: crate::palette::Palette,
     /// The pre-flight window: what was about to start, and what was found.
     preflight: Option<(crate::preflight::Kind, Vec<crate::preflight::Check>)>,
+    /// Eric's current card; None = hidden.
+    eric_advice: Option<Vec<crate::helper::Advice>>,
+    /// The card came from "Check my setup": it may stay up during a stream.
+    eric_on_demand: bool,
+    /// The card is a Go Live gate, so it offers "Go live anyway".
+    eric_gate: bool,
+    /// This card is the ten-minute idle nudge, so Eric is Sleepy for it.
+    eric_sleepy: bool,
+    /// The ten-minute idle nudge has been shown this session.
+    eric_nudged: bool,
+    /// egui time of the last input event, for the idle nudge.
+    eric_last_input: f64,
+    /// The on-demand probe job, if one is running.
+    eric_probe: Option<crate::preflight::Job>,
     /// Page of the first-run tour being shown.
     tour_step: usize,
     troubleshooting: bool,
@@ -448,28 +724,50 @@ impl FerrousApp {
         pace.set_max_fps(settings.ui.max_fps);
         let engine = Engine::start(settings.clone(), scenes.clone());
         {
-            // Preview frames wake the UI through the cap instead of immediately (see `FramePace`).
+            // Preview frames wake the UI through the cap instead of immediately (see `FramePace`),
+            // and only when the picture this window samples is new. A still scene publishes no new
+            // serial, so the preview stops driving 30 full-window repaints a second.
             let ctx = cc.egui_ctx.clone();
             let pace = pace.clone();
-            engine.set_frame_notify(Arc::new(move || pace.wake(&ctx)));
+            let preview_serial = engine.preview_serial_handle();
+            engine.set_frame_notify(Arc::new(move || {
+                let current = preview_serial.get();
+                // A still scene republishes an identical ring at the preview rate; compare the
+                // serial only while the picture can actually change. A live scene keeps its rate.
+                let current = if pace.preview_live() {
+                    current
+                } else {
+                    pace.drawn_preview()
+                };
+                if needs_preview_repaint(pace.drawn_preview(), current, false, false) {
+                    pace.wake(&ctx);
+                }
+            }));
         }
         {
             // Pointer motion asks the same clock for its next frame. The gate used to run its own
             // timer, which drifted against the cap and made the window repaint twice per frame.
             let ctx = cc.egui_ctx.clone();
             let pace = pace.clone();
-            egui_winit::set_pointer_wake(Some(Arc::new(move || pace.pointer_wake(&ctx))));
+            egui_winit::set_pointer_wake(Some(Arc::new(move || pace.pointer_move(&ctx))));
         }
+        // The mixer meters are demand-driven now: this thread is what notices audio starting while
+        // the window is asleep (see `mixer::MeterWake` for why it is not a UI probe).
+        let meter_wake = crate::mixer::MeterWake::spawn(cc.egui_ctx.clone(), engine.mixer());
         let layout = crate::layout::Layout::load_migrated(&mut settings.ui);
         let mut app = Self {
             layout,
             layout_name: String::new(),
             preview_px: (0, 0),
+            hover_ids: Vec::new(),
             preview_sent: None,
             web_frames: Vec::new(),
             webdocks: Default::default(),
             dock_editor: None,
             strips: HashMap::new(),
+            meter_wake,
+            meter_drawn: None,
+            meter_moving: false,
             engine,
             saved_scenes: scenes.clone(),
             history: crate::history::History::new(&scenes),
@@ -486,6 +784,8 @@ impl FerrousApp {
             render_state: cc.wgpu_render_state.clone(),
             window_preview: None,
             window_vertical: None,
+            window_multiview: None,
+            multiview_dock: crate::docks::multiview::MultiviewDock::new(Vec::new()),
             preview_uploads: (0, 0),
             preview_rate: None,
             settings_win: SettingsWindow::new(),
@@ -532,6 +832,7 @@ impl FerrousApp {
             studio_tex: None,
             projector_open: false,
             multiview_open: false,
+            multiview_visible: true,
             multiview_tex: Vec::new(),
             logo: crate::brand::logo_texture(&cc.egui_ctx),
             studio_serial: 0,
@@ -544,6 +845,13 @@ impl FerrousApp {
             controls_compact: false,
             palette: Default::default(),
             preflight: None,
+            eric_advice: None,
+            eric_on_demand: false,
+            eric_gate: false,
+            eric_sleepy: false,
+            eric_nudged: false,
+            eric_last_input: 0.0,
+            eric_probe: None,
             tour_step: 0,
             troubleshooting: false,
             troubleshooting_filter: String::new(),
@@ -830,6 +1138,39 @@ impl FerrousApp {
         }
     }
 
+    /// Drains the global-hotkey queue and performs the actions. Runs from `ui`, and from
+    /// `ShellApp::logic` (the tray wrapper), because eframe skips `ui` for a hidden or minimised
+    /// window: a registered chord must still act while the app is in the tray.
+    pub fn poll_hotkeys(&mut self, ctx: &egui::Context) {
+        let mut acted = false;
+        for (action, pressed) in self.hotkeys.poll_with_release() {
+            let Some(event) = hotkey_event(&action, pressed) else {
+                continue;
+            };
+            acted = true;
+            match event {
+                // Release only matters for Hold-mode pads; `release` is a no-op for anything else
+                // currently playing under that id, so this is safe to send unconditionally.
+                HotkeyEvent::Release(pad) => self.engine.soundboard().release(&pad),
+                HotkeyEvent::Perform(action) => self.perform(action),
+            }
+        }
+        if acted {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Whether the preview surface is showing something that can change on its own. A still scene
+    /// is redrawn by the engine at the preview rate anyway (the ring rotates with an identical
+    /// picture), so its serial is not a change signal; this is what tells the notify callback when
+    /// the serial is worth comparing.
+    fn preview_is_live(&self) -> bool {
+        if self.multiview_open || self.source_projector.is_some() {
+            return true; // an explicit live view is on screen
+        }
+        scene_can_animate(self.edit_scene(), &self.scenes.scenes, 0)
+    }
+
     fn tick(&mut self, ctx: &egui::Context) {
         // Enumeration of monitors and a GoXLR is deferred past the first painted frame: the shell
         // draws from settings and the scene, not from either list. The second update already runs
@@ -942,15 +1283,6 @@ impl FerrousApp {
         for problem in problems {
             self.toast(problem, true);
         }
-        for (action, pressed) in self.hotkeys.poll_with_release() {
-            match (&action, pressed) {
-                // Release only matters for Hold-mode pads; `release` is a no-op for anything else
-                // currently playing under that id, so this is safe to send unconditionally.
-                (HotkeyAction::PlaySound { pad }, false) => self.engine.soundboard().release(pad),
-                (_, true) => self.perform(action),
-                (_, false) => {}
-            }
-        }
         self.tick_remote(ctx);
         // Resolve OBS-imported layouts once each source's size is known.
         let pending: Vec<u64> = self
@@ -972,11 +1304,18 @@ impl FerrousApp {
             }
         }
         self.engine.set_scenes(&self.scenes);
+        self.pace.set_preview_live(self.preview_is_live());
         self.save_scenes_if_changed(false);
         // Filters A/B: the pump enables the preview ring while a comparison is live, sends the
         // staged chain and reads the status back. It draws the frame the window already samples,
-        // so it costs no extra texture path.
-        crate::filters_ui::preview_frame(&self.engine, self.selected, self.program_texture());
+        // so it costs no extra texture path - and with the live preview switched off there is no
+        // frame to compare, so it withdraws the ring instead of composing one every 100 ms.
+        crate::filters_ui::preview_frame(
+            &self.engine,
+            self.selected,
+            self.settings.ui.preview_enabled,
+            self.program_texture(),
+        );
 
         // Previews are always opaque, where premultiplied == straight alpha,
         // so the cheaper constructor (no per-pixel conversion) is exact.
@@ -987,6 +1326,11 @@ impl FerrousApp {
                 rs,
                 self.engine.window_vertical_preview(),
                 &mut self.window_vertical,
+            );
+            register_window_preview(
+                rs,
+                self.engine.window_multiview_sheet(),
+                &mut self.window_multiview,
             );
         }
         if let Some(p) = self.engine.preview() {
@@ -1031,11 +1375,20 @@ impl FerrousApp {
                 }
             }
         }
+        // What this frame made available to egui (window textures + CPU uploads) is the drawn
+        // preview; the notify callback compares the engine's current serial against it before
+        // waking the window, so a still picture stops driving repaints.
+        self.pace.mark_preview_drawn(self.engine.preview_serial());
         self.engine
             .set_studio_scene(self.studio_mode.then(|| self.edit_index()));
-        self.engine.set_multiview(self.multiview_open);
+        // The carousel composes one scene and reads it back (RGBA, CPU) every 100 ms and wakes the
+        // window each time. Only ask for it while the multiview window is open **and** on screen:
+        // minimised or occluded, nobody can see a thumbnail. A still scene costs no compose because
+        // the renderer memoises it per picture; nothing here forces a notify.
+        let multiview = self.multiview_open && self.multiview_visible;
+        self.engine.set_multiview(multiview);
         self.tick_source_view(ctx);
-        let thumbs = if self.multiview_open {
+        let thumbs = if multiview {
             self.engine.multiview_thumbs()
         } else {
             Vec::new()
@@ -1156,8 +1509,9 @@ impl FerrousApp {
                 String::new()
             };
             log::info!(
-                "UI redraws: {:.1}/s; window {:.0}x{:.0} points at {:.2}x; fonts atlas {:?}{causes}",
+                "UI redraws: {:.1}/s; frame {:.1} ms; window {:.0}x{:.0} points at {:.2}x; fonts atlas {:?}{causes}",
                 (passes - p0) as f32 / dt,
+                self.pace.frame_gap().as_secs_f32() * 1000.0,
                 size.x,
                 size.y,
                 ctx.pixels_per_point(),
@@ -1212,6 +1566,13 @@ impl FerrousApp {
             ctx.request_repaint();
             return;
         }
+        // Minimised or occluded: no timers at all. The window cannot be seen, so a probe here would
+        // only buy a present nobody looks at. Eframe still paints an invisible window on its own
+        // 100 ms floor (it is not vendored), and winit's un-minimise/un-occlude events wake us
+        // again, so nothing has to be re-armed from here.
+        if Self::window_hidden(ctx) {
+            return;
+        }
         // Notice a GoXLR being plugged in or removed without polling every frame. Never wake in
         // less than 50 ms even if the deadline has passed: the next pass re-arms it.
         let due = self
@@ -1219,6 +1580,12 @@ impl FerrousApp {
             .saturating_sub(self.goxlr_checked.elapsed())
             .max(Duration::from_millis(50));
         let wait = self.tick_wait.map_or(due, |w| w.min(due));
+        // A visible preview is demand-driven through its publication serial; this 1 Hz floor is the
+        // bounded fallback for anything that cannot signal (a device rebuild that publishes nothing,
+        // a missed pane appearance), so the picture can only ever be a second stale, never frozen.
+        let preview_floor =
+            (self.preview_px.0 > 0 || self.preview_px.1 > 0).then(|| Duration::from_secs(1));
+        let wait = preview_floor.map_or(wait, |floor| wait.min(floor));
         ctx.request_repaint_after(wait);
     }
 
@@ -2683,6 +3050,30 @@ impl FerrousApp {
         }
     }
 
+    /// The Multiview dock's one engine write per frame: request (or withdraw) the tile sheet from
+    /// the shell's answers, and say whether this window draws it. Runs every pass, so closing the
+    /// window withdraws the request even though [`Self::multiview_window`] returns early.
+    fn sync_multiview(&mut self, ctx: &egui::Context) {
+        let dock_open = self.multiview_open && self.multiview_visible && !Self::window_hidden(ctx);
+        let canvas = (
+            self.settings.video.base_width,
+            self.settings.video.base_height,
+        );
+        let present_sheet =
+            self.render_state.is_some() && self.engine.window_multiview_sheet_supported();
+        let tiles = self
+            .scenes
+            .scenes
+            .iter()
+            .map(|s| crate::docks::multiview::MultiviewTile::Scene(s.name.clone()))
+            .collect();
+        self.multiview_dock.set_tiles(tiles);
+        self.multiview_dock
+            .sync(&self.engine, dock_open, present_sheet, canvas);
+        self.engine
+            .set_multiview_sheet_displayed(dock_open && present_sheet);
+    }
+
     /// Every scene as a small live picture; click one to switch to it. The
     /// program is outlined in red and, in studio mode, the preview in green.
     fn multiview_window(&mut self, ctx: &egui::Context) {
@@ -2701,6 +3092,9 @@ impl FerrousApp {
                 if root.ctx().input(|i| i.viewport().close_requested()) {
                     close = true;
                 }
+                // Its own viewport's state, for the carousel gate in `tick`: a window that is
+                // minimised or covered draws no visible picture, so the engine is not asked for one.
+                self.multiview_visible = !Self::window_hidden(root.ctx());
                 egui::CentralPanel::default()
                     .frame(
                         egui::Frame::NONE
@@ -2709,86 +3103,125 @@ impl FerrousApp {
                     )
                     .show_inside(root, |ui| {
                         let (cw, ch) = self.canvas_size();
-                        let aspect = cw / ch;
-                        let n = self.scenes.scenes.len();
-                        let cols = if n <= 4 {
-                            2
-                        } else if n <= 9 {
-                            3
+                        let canvas = (cw as u32, ch as u32);
+                        let present_sheet = self.render_state.is_some()
+                            && self.engine.window_multiview_sheet_supported();
+                        let dock_open = self.multiview_open
+                            && self.multiview_visible
+                            && !Self::window_hidden(ui.ctx());
+                        let status = self.engine.multiview_status();
+                        let sheet_live = self.window_multiview.is_some() && status.sheet.is_some();
+                        if sheet_live {
+                            // The live tile sheet replaces the carousel once the engine has
+                            // published one; until then the carousel below is the honest picture.
+                            let view = crate::docks::multiview::MultiviewView {
+                                open: dock_open,
+                                present_sheet,
+                                programme: self.program_texture(),
+                                sheet: self.window_multiview.map(|(_, texture)| {
+                                    crate::docks::multiview::MultiviewSheetTexture {
+                                        texture,
+                                        size: status.sheet.unwrap_or((0, 0)),
+                                    }
+                                }),
+                            };
+                            crate::docks::multiview::multiview_dock(
+                                ui,
+                                &self.multiview_dock,
+                                &self.engine,
+                                canvas,
+                                view,
+                            );
                         } else {
-                            4
-                        };
-                        let gap = 8.0;
-                        let cell_w = ((ui.available_width() - gap * (cols as f32 - 1.0))
-                            / cols as f32)
-                            .max(60.0);
-                        let cell = Vec2::new(cell_w, cell_w / aspect);
-                        let live = self.scenes.current;
-                        let preview = self.studio_mode.then_some(self.studio_scene);
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            ui.spacing_mut().item_spacing = Vec2::splat(gap);
-                            egui::Grid::new("multiview_grid")
-                                .spacing(Vec2::splat(gap))
-                                .show(ui, |ui| {
-                                    for i in 0..n {
-                                        let (rect, resp) =
-                                            ui.allocate_exact_size(cell, Sense::click());
-                                        let p = ui.painter();
-                                        p.rect_filled(rect, 2.0, Color32::BLACK);
-                                        if let Some(Some((_, tex))) = self.multiview_tex.get(i) {
-                                            p.image(
-                                                tex.id(),
-                                                rect,
-                                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            let aspect = cw / ch;
+                            let n = self.scenes.scenes.len();
+                            let cols = if n <= 4 {
+                                2
+                            } else if n <= 9 {
+                                3
+                            } else {
+                                4
+                            };
+                            let gap = 8.0;
+                            let cell_w = ((ui.available_width() - gap * (cols as f32 - 1.0))
+                                / cols as f32)
+                                .max(60.0);
+                            let cell = Vec2::new(cell_w, cell_w / aspect);
+                            let live = self.scenes.current;
+                            let preview = self.studio_mode.then_some(self.studio_scene);
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                ui.spacing_mut().item_spacing = Vec2::splat(gap);
+                                egui::Grid::new("multiview_grid")
+                                    .spacing(Vec2::splat(gap))
+                                    .show(ui, |ui| {
+                                        for i in 0..n {
+                                            let (rect, resp) =
+                                                ui.allocate_exact_size(cell, Sense::click());
+                                            let p = ui.painter();
+                                            p.rect_filled(rect, 2.0, Color32::BLACK);
+                                            if let Some(Some((_, tex))) = self.multiview_tex.get(i)
+                                            {
+                                                p.image(
+                                                    tex.id(),
+                                                    rect,
+                                                    Rect::from_min_max(
+                                                        Pos2::ZERO,
+                                                        Pos2::new(1.0, 1.0),
+                                                    ),
+                                                    Color32::WHITE,
+                                                );
+                                            }
+                                            let colour = if i == live {
+                                                Some(theme::live())
+                                            } else if preview == Some(i) {
+                                                Some(theme::ok())
+                                            } else {
+                                                None
+                                            };
+                                            if let Some(c) = colour {
+                                                p.rect_stroke(
+                                                    rect,
+                                                    2.0,
+                                                    Stroke::new(3.0, c),
+                                                    StrokeKind::Inside,
+                                                );
+                                            } else if resp.hovered() {
+                                                p.rect_stroke(
+                                                    rect,
+                                                    2.0,
+                                                    Stroke::new(2.0, theme::accent()),
+                                                    StrokeKind::Inside,
+                                                );
+                                            }
+                                            let label = p.layout_no_wrap(
+                                                format!(
+                                                    "{}  {}",
+                                                    i + 1,
+                                                    self.scenes.scenes[i].name
+                                                ),
+                                                egui::FontId::proportional(13.0),
                                                 Color32::WHITE,
                                             );
-                                        }
-                                        let colour = if i == live {
-                                            Some(theme::live())
-                                        } else if preview == Some(i) {
-                                            Some(theme::ok())
-                                        } else {
-                                            None
-                                        };
-                                        if let Some(c) = colour {
-                                            p.rect_stroke(
-                                                rect,
-                                                2.0,
-                                                Stroke::new(3.0, c),
-                                                StrokeKind::Inside,
+                                            let tag = Rect::from_min_size(
+                                                rect.min,
+                                                label.size() + Vec2::new(12.0, 6.0),
                                             );
-                                        } else if resp.hovered() {
-                                            p.rect_stroke(
-                                                rect,
-                                                2.0,
-                                                Stroke::new(2.0, theme::accent()),
-                                                StrokeKind::Inside,
+                                            p.rect_filled(tag, 2.0, Color32::from_black_alpha(170));
+                                            p.galley(
+                                                tag.min + Vec2::new(6.0, 3.0),
+                                                label,
+                                                Color32::WHITE,
                                             );
+                                            if resp.clicked() {
+                                                go = Some(i);
+                                            }
+                                            if (i + 1) % cols == 0 {
+                                                ui.end_row();
+                                            }
                                         }
-                                        let label = p.layout_no_wrap(
-                                            format!("{}  {}", i + 1, self.scenes.scenes[i].name),
-                                            egui::FontId::proportional(13.0),
-                                            Color32::WHITE,
-                                        );
-                                        let tag = Rect::from_min_size(
-                                            rect.min,
-                                            label.size() + Vec2::new(12.0, 6.0),
-                                        );
-                                        p.rect_filled(tag, 2.0, Color32::from_black_alpha(170));
-                                        p.galley(
-                                            tag.min + Vec2::new(6.0, 3.0),
-                                            label,
-                                            Color32::WHITE,
-                                        );
-                                        if resp.clicked() {
-                                            go = Some(i);
-                                        }
-                                        if (i + 1) % cols == 0 {
-                                            ui.end_row();
-                                        }
-                                    }
-                                });
-                        });
+                                    });
+                            });
+                        }
                     });
             },
         );
@@ -3593,6 +4026,8 @@ impl FerrousApp {
                     self.toast("Add your stream key in Settings > Stream first.", true);
                     self.settings_win.open_with(&self.settings, &self.scenes);
                 } else {
+                    self.eric_gate = false;
+                    self.eric_advice = None;
                     self.start_in_background(StartKind::Stream, |c| match c.start_streaming() {
                         Ok(()) => ("Stream starting…".into(), false),
                         Err(e) => (format!("Couldn't start stream: {e}"), true),
@@ -4345,39 +4780,35 @@ impl FerrousApp {
             }
         }
         // Advance every strip's ballistics once per frame.
-        let mut animating = false;
         for ch in &channels {
             let st = self.strips.entry(ch.id.clone()).or_default();
             st.tick(ch.levels.take(), ch.volume());
-            animating |= st.animating(ch.volume());
         }
+        // Demand-driven: a frame is only worth asking for while a bar the user can see would be
+        // painted differently (a strip that moved >= 0.5 dB or a pixel, a hold line falling, a clip
+        // pulse, a fader easing). A settled meter - digital silence, or a mic whose noise is still -
+        // used to arm a 33 ms wake for the life of the process because anything above -60 dBFS
+        // counted as "animating"; it now asks for nothing, and `MeterWake` wakes one frame when the
+        // audio comes back (see `mixer::MeterWake`).
         self.strips
             .retain(|id, _| channels.iter().any(|c| &c.id == id));
-        // Behind a game (or minimised) the meters are only glanced at, and every repaint redraws the
-        // whole window out of the game's GPU time: slow them right down.
-        let (minimised, inactive) = ui.ctx().input(|i| {
-            (
-                i.viewport().minimized.unwrap_or(false),
-                i.viewport().focused == Some(false),
-            )
+        let moving = channels.iter().any(|c| {
+            self.strips
+                .get(&c.id)
+                .is_some_and(|st| st.needs_frame(c.volume()))
         });
-        // A still mixer with no live audio asks for no repaints at all; a channel that can start
-        // playing on its own (desktop/mic, a media source) is polled once a second, and a moving
-        // meter keeps its cap. Soundboard pads only play on a click or hotkey, both of which wake
-        // the UI, so an idle soundboard channel needs no poll.
-        let live = channels.iter().any(|c| c.active() && c.id != "soundboard");
-        let every = if minimised {
-            Some(500)
-        } else if animating {
-            Some(if inactive { 100 } else { 33 })
-        } else if live {
-            Some(1000)
-        } else {
-            None
-        };
-        if let Some(ms) = every {
-            self.pace
-                .wake_in(ui.ctx(), std::time::Duration::from_millis(ms));
+        // Behind a game (or minimised) the meters are only glanced at, and every repaint redraws the
+        // whole window out of the game's GPU time: slow them right down. Minimised or occluded asks
+        // for nothing at all - nobody can see the bar.
+        let hidden = Self::window_hidden(ui.ctx());
+        let inactive = ui.ctx().input(|i| i.viewport().focused == Some(false));
+        self.meter_drawn = Some(self.frames_seen);
+        self.meter_moving = moving && !hidden;
+        if moving && !hidden {
+            self.pace.wake_in(
+                ui.ctx(),
+                std::time::Duration::from_millis(if inactive { 100 } else { 33 }),
+            );
         }
         let vertical = self.settings.ui.mixer_vertical;
         let mut set_volume: Vec<(String, f32)> = Vec::new();
@@ -5903,9 +6334,12 @@ impl FerrousApp {
             &mut self.preview_px.0
         };
         *slot = (*slot).max(px.max(1));
-        // It just became visible: apply that next frame rather than waiting
-        // for the slow UI tick, since no preview frames are coming to wake us.
-        if self.preview_sent.is_some_and(|c| !c.enabled) && self.settings.ui.preview_enabled {
+        // It just became visible (or its pane was re-opened): apply that next frame rather than
+        // waiting for the slow UI tick, since no preview frames are coming to wake us.
+        let missing = self
+            .preview_sent
+            .is_some_and(|c| !c.enabled || if vert { !c.vertical } else { !c.main });
+        if missing && self.settings.ui.preview_enabled {
             ui.ctx().request_repaint();
         }
     }
@@ -5926,16 +6360,25 @@ impl FerrousApp {
         }
     }
 
+    /// The window is not on screen: minimised, or fully occluded by another window.
+    ///
+    /// Frames drawn in either state are pixels nobody can see, and every timer the shell keeps
+    /// running costs a present out of the game's GPU time. `occluded` comes from `ViewportInfo`; the
+    /// vendored `egui-winit` does not fill it in yet (see `docs/POLISH-LEDGER.md` §3), so today this
+    /// is the minimised test plus the reading that will start arriving with that patch.
+    fn window_hidden(ctx: &egui::Context) -> bool {
+        ctx.input(|i| {
+            let v = i.viewport();
+            v.minimized == Some(true) || v.occluded == Some(true)
+        })
+    }
+
     /// Tells the engine what preview the UI will actually show: none while
     /// disabled, minimised or with no preview dock on screen; otherwise at
     /// the size it was drawn last frame and at the chosen rate.
     fn sync_preview_config(&mut self, ctx: &egui::Context) {
-        let (minimised, inactive) = ctx.input(|i| {
-            (
-                i.viewport().minimized.unwrap_or(false),
-                i.viewport().focused == Some(false),
-            )
-        });
+        let hidden = Self::window_hidden(ctx);
+        let inactive = ctx.input(|i| i.viewport().focused == Some(false));
         let (main_px, vert_px) = std::mem::take(&mut self.preview_px);
         let (cw, _) = self.canvas_size();
         let vw = self.vertical_size().map(|(w, _)| w).unwrap_or(1080.0);
@@ -5944,7 +6387,7 @@ impl FerrousApp {
             |px: u32, max: f32| -> u32 { (px.div_ceil(64) * 64).clamp(160, (max as u32).max(160)) };
         let cfg = ferrous_engine::PreviewConfig {
             enabled: self.settings.ui.preview_enabled
-                && (!minimised || self.projector_open)
+                && (!hidden || self.projector_open)
                 && (main_px > 0 || vert_px > 0 || self.projector_open),
             // Nothing on screen shows the main canvas (its Preview dock closed, vertical-only): don't
             // draw its preview at all.
@@ -6186,29 +6629,14 @@ impl FerrousApp {
             self.source_action(id, a, vert);
         }
 
-        let handle_size = 10.0;
-        let rot_arm = 26.0; // screen px from the top edge to the rotation knob
-                            // Screen positions of the selected item's resize and rotate handles.
-                            // Screen positions of the eight handles, the top-middle point and the
-                            // rotation knob above it.
-        let handles = |t: &Transform, src: (u32, u32)| -> ([Pos2; 8], Pos2, Pos2) {
-            let pts = HANDLES.map(|(fx, fy)| {
-                let (x, y) = t.point(src.0, src.1, fx, fy);
-                to_screen(x, y)
-            });
-            let top_mid = pts[4];
-            let (c, s) = t.rotation_cs();
-            // "Up" in the box's frame is (0,-1) rotated: (s, -c).
-            let knob = top_mid + Vec2::new(s, -c) * rot_arm;
-            (pts, top_mid, knob)
-        };
-        let handle_at = |t: &Transform, src: (u32, u32), p: Pos2| -> Option<(f32, f32)> {
-            let (pts, ..) = handles(t, src);
-            HANDLES
-                .iter()
-                .zip(pts)
-                .find(|(_, hp)| (p - *hp).length() <= handle_size)
-                .map(|(h, _)| *h)
+        let alt = ui.input(|i| i.modifiers.alt);
+        let shift = ui.input(|i| i.modifiers.shift);
+        // Alt is the crop modifier for the grips, as it always has been; on a
+        // move it means "no snapping" instead.
+        let mode = if alt {
+            crate::canvas_handles::HandleMode::Crop
+        } else {
+            crate::canvas_handles::HandleMode::Resize
         };
         let selected_item = self
             .selected
@@ -6224,137 +6652,164 @@ impl FerrousApp {
                 .or(resp.interact_pointer_pos())
             {
                 let cp = to_canvas(p);
-                let mut started = false;
-                if let Some((id, locked, src, t)) = selected_item.filter(|(id, _, src, t)| {
-                    // The handles stick out past the selected source's edge. When the press is on a
-                    // different source that lies outside the selected one, it belongs to that source,
-                    // not to a handle (otherwise close-together sources can't be told apart).
-                    t.contains(src.0, src.1, cp.x, cp.y) || hit(cp).is_none_or(|o| o.0 == *id)
-                }) {
-                    let (_, _, knob) = handles(&t, src);
-                    if !locked && (p - knob).length() <= handle_size {
-                        self.drag = Some(Drag {
-                            id,
-                            mode: DragMode::Rotate,
-                            start_pointer: cp,
-                            start: t,
-                            src_size: src,
-                            vert,
-                        });
-                        started = true;
-                    } else if let Some(h) = handle_at(&t, src, p).filter(|_| !locked) {
-                        self.drag = Some(Drag {
-                            id,
-                            mode: DragMode::Handle(h),
-                            start_pointer: cp,
-                            start: t,
-                            src_size: src,
-                            vert,
-                        });
-                        started = true;
-                    }
-                }
-                if !started {
-                    if let Some(it) = hit(cp) {
-                        self.selected = Some(it.0);
-                        if !it.1 {
+                // Grips stick out past the box. When the press is on a
+                // different source that lies outside the selected one, it
+                // belongs to that source, not to a handle.
+                let grip = selected_item
+                    .filter(|(id, _, src, t)| {
+                        t.contains(src.0, src.1, cp.x, cp.y) || hit(cp).is_none_or(|o| o.0 == *id)
+                    })
+                    .filter(|(_, locked, _, _)| !locked)
+                    .and_then(|(_, _, src, t)| {
+                        crate::canvas_handles::handle_at(
+                            crate::canvas_handles::box_rect(&t, src),
+                            t.rotation,
+                            scale,
+                            mode,
+                            cp,
+                        )
+                    });
+                let body = hit(cp);
+                match press_start(grip, body.map(|it| it.0)) {
+                    PressStart::Handle(handle) => {
+                        if let Some((id, _, src, t)) = selected_item {
                             self.drag = Some(Drag {
-                                id: it.0,
-                                mode: DragMode::Move,
-                                start_pointer: cp,
-                                start: it.3,
-                                src_size: it.2,
+                                id,
+                                src_size: src,
                                 vert,
+                                kind: DragKind::Handles(crate::canvas_handles::HandleDrag::new(
+                                    handle,
+                                    mode,
+                                    cp,
+                                    t,
+                                    src,
+                                    canvas_kind(vert),
+                                )),
                             });
                         }
                     }
+                    PressStart::Move(id) => {
+                        // A press on a body selects that item, as before; a
+                        // locked one is selected but not dragged.
+                        self.selected = Some(id);
+                        if let Some(it) = body.filter(|it| it.0 == id && !it.1) {
+                            self.drag = Some(Drag {
+                                id,
+                                src_size: it.2,
+                                vert,
+                                kind: DragKind::Move(crate::canvas_drag::DragState::new(
+                                    cp,
+                                    it.3,
+                                    it.2,
+                                    canvas_kind(vert),
+                                )),
+                            });
+                        }
+                    }
+                    PressStart::Nothing => {}
                 }
             }
         }
         if resp.clicked() {
             if let Some(p) = resp.interact_pointer_pos() {
-                let on_knob = selected_item.is_some_and(|(id, _, src, t)| {
-                    (p - handles(&t, src).2).length() <= handle_size
-                        && (t.contains(src.0, src.1, to_canvas(p).x, to_canvas(p).y)
-                            || hit(to_canvas(p)).is_none_or(|o| o.0 == id))
-                });
-                if !on_knob {
-                    self.selected = hit(to_canvas(p)).map(|i| i.0);
+                let cp = to_canvas(p);
+                let on_handle = selected_item
+                    .filter(|(id, _, src, t)| {
+                        t.contains(src.0, src.1, cp.x, cp.y) || hit(cp).is_none_or(|o| o.0 == *id)
+                    })
+                    .filter(|(_, locked, _, _)| !locked)
+                    .is_some_and(|(_, _, src, t)| {
+                        crate::canvas_handles::handle_at(
+                            crate::canvas_handles::box_rect(&t, src),
+                            t.rotation,
+                            scale,
+                            mode,
+                            cp,
+                        )
+                        .is_some()
+                    });
+                if !on_handle {
+                    self.selected = hit(cp).map(|i| i.0);
                 }
             }
         }
-        if let (Some(drag), Some(p)) = (
-            self.drag.as_ref().filter(|d| d.vert == vert),
-            resp.interact_pointer_pos(),
-        ) {
-            let cp = to_canvas(p);
-            let d = cp - drag.start_pointer;
-            let (id, mode, start, src) = (drag.id, drag.mode, drag.start, drag.src_size);
-            let (snap, shift) = ui.input(|i| (!i.modifiers.alt, i.modifiers.shift));
-            self.set_layout(vert, id, src, |tf| {
-                match mode {
-                    DragMode::Move => {
-                        // Snap the (rotated) box's bounds to the canvas edges
-                        // and centre; hold Alt to disable.
-                        let (bx0, by0, bx1, by1) = start.bounds(src.0, src.1);
-                        let (bw, bh) = (bx1 - bx0, by1 - by0);
-                        let mut nx = bx0 + d.x;
-                        let mut ny = by0 + d.y;
-                        if snap {
-                            let tol = 12.0;
-                            for target in [0.0, cw - bw, (cw - bw) / 2.0] {
-                                if (nx - target).abs() < tol {
-                                    nx = target;
-                                }
-                            }
-                            for target in [0.0, ch - bh, (ch - bh) / 2.0] {
-                                if (ny - target).abs() < tol {
-                                    ny = target;
-                                }
-                            }
-                        }
-                        tf.x = (start.x + nx - bx0).round();
-                        tf.y = (start.y + ny - by0).round();
+
+        // Snap lines for a move: the canvas plus every other visible item.
+        let snap_set = self.drag.as_ref().and_then(|d| {
+            if d.vert != vert || !matches!(&d.kind, DragKind::Move(_)) {
+                return None;
+            }
+            let mut set = crate::canvas_drag::SnapSet::new(Vec2::new(cw, ch), 0.0);
+            for (id, _, (w, h), t) in &items {
+                if *id == d.id {
+                    continue;
+                }
+                let name = self
+                    .edit_scene()
+                    .items
+                    .iter()
+                    .find(|i| i.id == *id)
+                    .map_or("", |i| i.name.as_str());
+                let (x0, y0, x1, y1) = t.bounds(*w, *h);
+                set.add_item(
+                    name,
+                    Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1)),
+                );
+            }
+            Some(set)
+        });
+
+        if let Some(p) = resp.interact_pointer_pos() {
+            if let Some(drag) = self.drag.as_mut().filter(|d| d.vert == vert) {
+                let cp = to_canvas(p);
+                match &mut drag.kind {
+                    DragKind::Move(state) => {
+                        let targets: &[crate::canvas_drag::SnapTarget] =
+                            snap_set.as_ref().map_or(&[], |set| set.targets());
+                        state.alt_disables_snap = alt;
+                        state.update(cp, targets, crate::canvas_drag::canvas_threshold(scale));
                     }
-                    DragMode::Handle(h) => {
-                        // Corners keep the shape (Shift: free), edges stretch,
-                        // Alt crops instead; the opposite side stays put.
-                        let how = if !snap {
-                            ferrous_core::HandleDrag::Crop
-                        } else {
-                            ferrous_core::HandleDrag::Scale { free: shift }
-                        };
-                        *tf = start.drag_handle(src.0, src.1, h, (d.x, d.y), how);
-                    }
-                    DragMode::Rotate => {
-                        let (cx, cy) = start.center(src.0, src.1);
-                        let a = (cp.y - cy).atan2(cp.x - cx).to_degrees() + 90.0;
-                        let mut deg = a.rem_euclid(360.0);
-                        if shift {
-                            deg = (deg / 15.0).round() * 15.0;
-                        } else if snap {
-                            // Gentle detents at the right angles.
-                            for r in [0.0, 90.0, 180.0, 270.0, 360.0] {
-                                if (deg - r).abs() < 3.0 {
-                                    deg = r;
-                                }
-                            }
-                        }
-                        tf.rotation = if deg >= 359.95 {
-                            0.0
-                        } else {
-                            (deg * 10.0).round() / 10.0
-                        };
+                    DragKind::Handles(state) => {
+                        state.shift_held = shift;
+                        state.update(cp);
                     }
                 }
-            });
+            }
         }
         if resp.drag_stopped() && self.drag.as_ref().is_some_and(|d| d.vert == vert) {
-            self.drag = None;
+            if let Some(mut drag) = self.drag.take() {
+                let (id, src, vert) = (drag.id, drag.src_size, drag.vert);
+                let committed = match &mut drag.kind {
+                    DragKind::Move(state) => {
+                        let original = state.original();
+                        state.commit().map(|delta| {
+                            let mut t = original;
+                            delta.apply(&mut t);
+                            t
+                        })
+                    }
+                    DragKind::Handles(state) => state.commit(),
+                };
+                write_commit(committed, |t| {
+                    self.set_layout(vert, id, src, |tf| *tf = t);
+                });
+            }
+        }
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            // Nothing has been written during the gesture, so dropping the
+            // draft restores the press-time transform.
+            if let Some(mut drag) = self.drag.take() {
+                match &mut drag.kind {
+                    DragKind::Move(state) => state.cancel(),
+                    DragKind::Handles(state) => state.cancel(),
+                }
+            }
         }
 
-        // Selection outline, resize handle and rotation knob.
-        if let Some((t, src, locked)) = self.selected.and_then(|id| {
+        // Selection outline, grips and the live gesture's feedback. The scene
+        // is not written until release, so the draft transform is what moves
+        // here: the picture stays and the box follows the pointer.
+        if let Some((id, locked, src, scene_t)) = self.selected.and_then(|id| {
             self.edit_scene()
                 .items
                 .iter()
@@ -6362,22 +6817,40 @@ impl FerrousApp {
                 .and_then(|i| {
                     let ((w, h), _) = self.engine.source_info(id)?;
                     let (t, _) = self.layout_of(vert, i, (w, h));
-                    Some((t, (w, h), i.locked))
+                    Some((id, i.locked, (w, h), t))
                 })
         }) {
-            let color = theme::accent();
-            // A locked source shows no outline at all (as in OBS): it's out of the way until unlocked.
             if !locked {
+                let dragging = self.drag.as_ref().filter(|d| d.vert == vert && d.id == id);
+                let t = dragging.map_or(scene_t, Drag::current_transform);
+                let paint_mode = dragging.and_then(Drag::handle_mode).unwrap_or(mode);
+                let color = if paint_mode == crate::canvas_handles::HandleMode::Crop {
+                    theme::warn()
+                } else {
+                    theme::accent()
+                };
+                let box_rect = crate::canvas_handles::box_rect(&t, src);
+                let hits = match (paint_mode, t.is_rotated()) {
+                    (crate::canvas_handles::HandleMode::Resize, false) => {
+                        crate::canvas_handles::handles(box_rect, scale)
+                    }
+                    (crate::canvas_handles::HandleMode::Resize, true) => {
+                        crate::canvas_handles::handles_rotated(box_rect, t.rotation, scale)
+                    }
+                    (crate::canvas_handles::HandleMode::Crop, _) => {
+                        crate::canvas_handles::handles_for(box_rect, t.rotation, scale, paint_mode)
+                    }
+                };
+
                 let k = t.corners(src.0, src.1).map(|(x, y)| to_screen(x, y));
                 painter.add(egui::Shape::closed_line(
                     k.to_vec(),
                     Stroke::new(1.5, color),
                 ));
-            }
-            if !locked {
-                let (pts, top_mid, knob) = handles(&t, src);
-                for hp in pts {
-                    let r = Rect::from_center_size(hp, Vec2::splat(handle_size - 2.0));
+
+                for hit in hits.iter().filter(|h| h.enabled && !h.kind.is_rotate()) {
+                    let c = to_screen(hit.center.x, hit.center.y);
+                    let r = Rect::from_center_size(c, Vec2::splat(hit.half * 2.0 * scale));
                     painter.rect_filled(r, CornerRadius::same(2), color);
                     painter.rect_stroke(
                         r,
@@ -6386,49 +6859,79 @@ impl FerrousApp {
                         StrokeKind::Outside,
                     );
                 }
-                let alt = ui.input(|i| i.modifiers.alt);
-                let active = self.drag.as_ref().and_then(|d| {
-                    if let DragMode::Handle(h) = d.mode {
-                        Some(h)
-                    } else {
-                        None
-                    }
-                });
-                if let Some(h) =
-                    active.or_else(|| resp.hover_pos().and_then(|p| handle_at(&t, src, p)))
-                {
-                    ui.ctx().set_cursor_icon(handle_cursor(h, alt));
-                }
-                painter.line_segment([top_mid, knob], Stroke::new(1.0, color));
-                let hot = resp
-                    .hover_pos()
-                    .is_some_and(|p| (p - knob).length() <= handle_size)
-                    || self
-                        .drag
-                        .as_ref()
-                        .is_some_and(|d| matches!(d.mode, DragMode::Rotate));
-                painter.circle_filled(knob, if hot { 6.5 } else { 5.0 }, color);
-                painter.circle_stroke(
-                    knob,
-                    if hot { 6.5 } else { 5.0 },
-                    Stroke::new(1.0, theme::bg()),
-                );
-                if hot {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::Alias);
-                }
-                if t.is_rotated()
-                    || self
-                        .drag
-                        .as_ref()
-                        .is_some_and(|d| matches!(d.mode, DragMode::Rotate))
-                {
-                    painter.text(
-                        knob + Vec2::new(10.0, -10.0),
-                        Align2::LEFT_BOTTOM,
-                        format!("{:.1}°", t.rotation),
-                        egui::FontId::proportional(11.0),
-                        color,
+
+                let knob = hits
+                    .iter()
+                    .find(|h| h.kind.is_rotate() && h.enabled)
+                    .map(|h| to_screen(h.center.x, h.center.y));
+                if let Some(knob) = knob {
+                    let top_hit = &hits[crate::canvas_handles::HandleKind::N.index()];
+                    let top = to_screen(top_hit.center.x, top_hit.center.y);
+                    let rotating = dragging
+                        .and_then(Drag::handle)
+                        .is_some_and(|h| h.is_rotate());
+                    let hot = rotating
+                        || resp
+                            .hover_pos()
+                            .is_some_and(|p| (p - knob).length() <= 10.0);
+                    painter.line_segment([top, knob], Stroke::new(1.0, color));
+                    painter.circle_filled(knob, if hot { 6.5 } else { 5.0 }, color);
+                    painter.circle_stroke(
+                        knob,
+                        if hot { 6.5 } else { 5.0 },
+                        Stroke::new(1.0, theme::bg()),
                     );
+                    let angle = dragging
+                        .and_then(|d| match &d.kind {
+                            DragKind::Handles(state) if state.handle().is_rotate() => state.label(),
+                            _ => None,
+                        })
+                        .map(str::to_string)
+                        .or_else(|| t.is_rotated().then(|| format!("{:.1}°", t.rotation)));
+                    if let Some(text) = angle {
+                        painter.text(
+                            knob + Vec2::new(10.0, -10.0),
+                            Align2::LEFT_BOTTOM,
+                            text,
+                            egui::FontId::proportional(11.0),
+                            color,
+                        );
+                    }
+                }
+
+                if let Some(drag) = dragging {
+                    for g in match &drag.kind {
+                        DragKind::Move(state) => state.guides(),
+                        DragKind::Handles(state) => state.guides(),
+                    } {
+                        let [a, b] = g.screen_line(rect, scale);
+                        painter.line_segment([a, b], Stroke::new(1.0, theme::accent()));
+                    }
+                    if let Some(text) = match &drag.kind {
+                        DragKind::Handles(state) if !state.handle().is_rotate() => state.label(),
+                        _ => None,
+                    } {
+                        painter.text(
+                            to_screen(t.x, t.y) + Vec2::new(0.0, -6.0),
+                            Align2::LEFT_BOTTOM,
+                            text,
+                            egui::FontId::proportional(11.0),
+                            theme::accent(),
+                        );
+                    }
+                    if let Some(handle) = drag.handle() {
+                        ui.ctx().set_cursor_icon(crate::canvas_handles::cursor(
+                            handle, paint_mode, t.rotation,
+                        ));
+                    }
+                } else if let Some(cp) = resp.hover_pos().map(to_canvas) {
+                    if let Some(handle) = crate::canvas_handles::handle_at(
+                        box_rect, t.rotation, scale, paint_mode, cp,
+                    ) {
+                        ui.ctx().set_cursor_icon(crate::canvas_handles::cursor(
+                            handle, paint_mode, t.rotation,
+                        ));
+                    }
                 }
             }
         }
@@ -6732,6 +7235,22 @@ impl FerrousApp {
         }) {
             return; // already on its way
         }
+        // Eric is the settings-level Go Live gate. Tips are never a reason to stop a start;
+        // blockers and warnings are what he is for. "Go live anyway" calls `perform` directly,
+        // so the gate cannot re-arm itself.
+        if kind == Kind::Stream && !active {
+            let advice = crate::helper::pre_stream_advice(&self.settings, &self.eric_status());
+            if advice
+                .iter()
+                .any(|a| a.severity != crate::helper::Severity::Tip)
+            {
+                self.eric_advice = Some(advice);
+                self.eric_on_demand = false;
+                self.eric_sleepy = false;
+                self.eric_gate = true;
+                return;
+            }
+        }
         if active || !self.settings.ui.preflight {
             self.perform(action);
             return;
@@ -6812,6 +7331,163 @@ impl FerrousApp {
                 }
             }
             Fix::AddSource => self.open_add_source(),
+        }
+    }
+
+    /// Eric's cheap view of the shell: the scene, the cached encoder verdict and the runtime flags.
+    fn eric_status(&self) -> crate::helper::EngineStatus {
+        use ferrous_core::SourceConfig;
+        let scene = self.edit_scene();
+        let (working, found) = match &*self.probe.lock() {
+            ProbeState::Done(p) => (
+                Some(p.working.iter().map(|e| e.name.to_string()).collect()),
+                Some(true),
+            ),
+            ProbeState::Failed(_) => (None, Some(false)),
+            ProbeState::Running => (None, None),
+        };
+        crate::helper::EngineStatus {
+            scene: scene.name.clone(),
+            sources: scene
+                .items
+                .iter()
+                .map(|i| crate::helper::SourceState {
+                    id: i.id,
+                    name: i.name.clone(),
+                    visible: i.visible,
+                    video: !matches!(&i.source, SourceConfig::ApplicationAudio { .. }),
+                    audio: matches!(
+                        &i.source,
+                        SourceConfig::ApplicationAudio { .. }
+                            | SourceConfig::Media { .. }
+                            | SourceConfig::Browser { .. }
+                    ) || matches!(
+                        &i.source,
+                        SourceConfig::VideoDevice {
+                            audio_device: Some(_),
+                            ..
+                        } | SourceConfig::GameCapture {
+                            capture_audio: true,
+                            ..
+                        }
+                    ),
+                    audio_muted: i.audio_muted,
+                    audio_tracks: i.audio_tracks,
+                    audio_volume: i.audio_volume,
+                    error: self.engine.source_info(i.id).and_then(|(_, e)| e),
+                    display: match &i.source {
+                        SourceConfig::DisplayCapture { monitor_index, .. }
+                        | SourceConfig::DxgiDisplayCapture { monitor_index, .. } => {
+                            Some(*monitor_index)
+                        }
+                        _ => None,
+                    },
+                })
+                .collect(),
+            working_encoders: working,
+            ffmpeg_found: found,
+            replay_active: self.engine.is_replay_active(),
+            streaming: self.engine.is_streaming(),
+            recording: self.engine.is_recording(),
+            monitors: self.monitors.len(),
+        }
+    }
+
+    /// "Check my setup" / the palette: snapshot the host, start the bounded probe job, and show
+    /// the in-flight rows. The job owns everything it needs, so the shell only polls it.
+    fn start_eric_probes(&mut self) {
+        // Settings-only scene verdict, reusing Eric's own rule.
+        let status = self.eric_status();
+        let scene = crate::helper::check_my_setup(&self.settings, &status)
+            .into_iter()
+            .find(|a| a.id.starts_with("scene-"));
+
+        // The cached startup encoder test is borrowed only while `start` snapshots it.
+        let (rows, job) = {
+            let cached = self.probe.lock();
+            let encoder_probe = match &*cached {
+                ProbeState::Done(p) => Some(&**p),
+                _ => None,
+            };
+            let host = crate::preflight::LiveHost {
+                engine: &self.engine,
+                probe: encoder_probe,
+                scene,
+            };
+            let mut job =
+                crate::preflight::start(&host, &self.settings, crate::preflight::DEFAULT_BUDGET);
+            let rows = job.poll();
+            (rows, job)
+        };
+        self.eric_advice = Some(crate::preflight::probe_advice(&rows));
+        self.eric_probe = Some(job);
+        self.eric_on_demand = true;
+        self.eric_gate = false;
+        self.eric_sleepy = false;
+    }
+
+    /// Draws Eric's card and applies its reply.
+    fn eric_overlay(&mut self, ctx: &egui::Context) {
+        let Some(advice) = self.eric_advice.clone() else {
+            return;
+        };
+        if !self.eric_on_demand && (self.engine.is_streaming() || self.engine.is_recording()) {
+            return;
+        }
+        let prefs = crate::eric::Prefs::from_settings(&self.settings);
+        let dismissed = self.settings.ui.eric_dismissed;
+        let continue_label = self.eric_gate.then_some("Go live anyway");
+        let sleepy = self.eric_sleepy.then_some(crate::eric::Mood::Sleepy);
+        let mut reply = None;
+        egui::Area::new(egui::Id::new("eric"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -190.0])
+            .order(egui::Order::Middle)
+            .show(ctx, |ui| {
+                reply = crate::helper::eric_panel_with(
+                    ui,
+                    &advice,
+                    prefs,
+                    dismissed,
+                    continue_label,
+                    sleepy,
+                );
+            });
+        match reply {
+            Some(crate::helper::Reply::Fix(fix)) => {
+                self.eric_gate = false;
+                self.eric_sleepy = false;
+                self.apply_eric_fix(fix);
+            }
+            Some(crate::helper::Reply::Dismiss) => {
+                self.settings.ui.eric_dismissed = true;
+                self.eric_advice = None;
+                self.eric_gate = false;
+                self.eric_sleepy = false;
+                let _ = self
+                    .library
+                    .save_profile(&self.active.profile, &self.settings);
+            }
+            Some(crate::helper::Reply::CheckNow) => self.start_eric_probes(),
+            Some(crate::helper::Reply::Continue) => {
+                self.eric_gate = false;
+                self.eric_sleepy = false;
+                self.eric_advice = None;
+                self.perform(HotkeyAction::ToggleStreaming);
+            }
+            None => {}
+        }
+    }
+
+    fn apply_eric_fix(&mut self, fix: crate::helper::Fix) {
+        use crate::helper::Fix;
+        match fix {
+            Fix::Settings { tab, field, .. } => {
+                self.settings_win
+                    .open_at_setting(&self.settings, &self.scenes, tab.key(), field);
+            }
+            Fix::AddSource { .. } => self.open_add_source(),
+            Fix::Source { id, .. } => self.selected = Some(id),
+            Fix::None { .. } => {}
         }
     }
 
@@ -7290,6 +7966,12 @@ impl FerrousApp {
                 words,
             ));
         }
+        v.push(Item::new(
+            Cmd::EricCheck,
+            "Check my setup (Eric)",
+            "Eric",
+            "helper prestream stream check setup advisory",
+        ));
         v
     }
 
@@ -7346,6 +8028,7 @@ impl FerrousApp {
             Cmd::Presets => self
                 .settings_win
                 .open_at(&self.settings, &self.scenes, "recording"),
+            Cmd::EricCheck => self.start_eric_probes(),
         }
     }
 
@@ -7416,6 +8099,38 @@ impl FerrousApp {
                 let _ = self
                     .library
                     .save_profile(&self.active.profile, &self.settings);
+            }
+        }
+
+        // The ten-minute idle nudge: one wake at the deadline, moved by input, and only while it
+        // has not been shown or dismissed. Eric is Sleepy for it; blockers/warnings still gate.
+        let now = ctx.input(|i| i.time);
+        if self.eric_last_input <= 0.0 {
+            self.eric_last_input = now; // first frame: never start "already idle"
+        }
+        if ctx.input(|i| !i.events.is_empty()) {
+            self.eric_last_input = now;
+        }
+        let idle = (now - self.eric_last_input).max(0.0);
+        if !self.eric_nudged && !self.settings.ui.eric_dismissed {
+            if idle >= 10.0 * 60.0 {
+                let status = self.eric_status();
+                let advice = crate::helper::pre_stream_advice(&self.settings, &status);
+                if crate::helper::idle_nudge_due(
+                    &status,
+                    &advice,
+                    std::time::Duration::from_secs_f64(idle),
+                    self.eric_nudged,
+                ) {
+                    self.eric_advice = Some(advice);
+                    self.eric_on_demand = false;
+                    self.eric_sleepy = true;
+                    self.eric_nudged = true;
+                    ctx.request_repaint(); // the card is drawn after this hook
+                }
+            } else {
+                // One wake at the ten-minute mark; input moves it. No polling loop.
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(10.0 * 60.0 - idle));
             }
         }
     }
@@ -7551,6 +8266,12 @@ impl eframe::App for FerrousApp {
         theme::sync(&ctx, &tid, tglass, tmotion);
         theme::paint_backdrop(&ctx);
         self.tick(&ctx);
+        self.poll_hotkeys(&ctx);
+        self.sync_multiview(&ctx);
+        self.pace.set_pointer_state(
+            ctx.input(|i| i.pointer.any_down()),
+            self.eric_advice.is_some(),
+        );
 
         egui::Panel::top("top")
             .exact_size(46.0)
@@ -7583,7 +8304,12 @@ impl eframe::App for FerrousApp {
                 .map(|(n, p, _)| (n, p))
                 .collect();
             self.settings_win.goxlr = self.goxlr.clone();
+            self.settings_win.hotkey_status = self.hotkeys.status();
+            // What this PC can do, for "reset to recommended" and the canvas warning. Cached inside
+            // the engine (one probe per process), so this is a cheap read every frame.
+            self.settings_win.facts = self.engine.hardware_facts();
         }
+        self.eric_overlay(&ctx);
         match self.settings_win.show(&ctx, &probe) {
             SettingsAction::None => {}
             SettingsAction::Reprobe => {
@@ -7596,6 +8322,7 @@ impl eframe::App for FerrousApp {
                 match self.engine.apply_settings(new.clone()) {
                     Ok(()) => {
                         self.adopt_settings(new);
+                        self.settings_win.rebase_baseline();
                         if let Err(e) = self
                             .library
                             .save_profile(&self.active.profile, &self.settings)
@@ -7695,6 +8422,22 @@ impl eframe::App for FerrousApp {
             }
         }
         self.helpers(&ctx);
+        // The on-demand "Check my setup" job: poll once per frame and wake at 50 ms while it runs.
+        let (rows, finished) = match self.eric_probe.as_mut() {
+            Some(job) => {
+                let rows = job.poll();
+                (Some(rows), job.finished())
+            }
+            None => (None, false),
+        };
+        if let Some(rows) = rows {
+            self.eric_advice = Some(crate::preflight::probe_advice(&rows));
+        }
+        if finished {
+            self.eric_probe = None;
+        } else if self.eric_probe.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
         self.projector_window(&ctx);
         self.source_projector_window(&ctx);
         self.resize_confirm_window(&ctx);
@@ -7708,6 +8451,27 @@ impl eframe::App for FerrousApp {
         let frames = std::mem::take(&mut self.web_frames);
         let ids: Vec<u32> = self.settings.ui.custom_docks.iter().map(|c| c.id).collect();
         self.webdocks.sync(&ctx, frame, frames, &ids);
+        // The meters' edge wake follows the dock: only a mixer that drew this pass and can be seen
+        // may wake the window, and while the UI already animated it the thread stands down.
+        self.meter_wake.set_mode(
+            if self.meter_drawn != Some(self.frames_seen) || Self::window_hidden(&ctx) {
+                crate::mixer::MeterMode::Off
+            } else if self.meter_moving {
+                crate::mixer::MeterMode::Animating
+            } else {
+                crate::mixer::MeterMode::Settled
+            },
+        );
+        // Which widgets the pointer is over, for the pointer-frame decision. A change is drawn by
+        // the next sampled frame; by itself it never schedules one.
+        let hovered = ctx.interaction_snapshot(|s| {
+            let mut ids: Vec<u64> = s.hovered.iter().map(|id| id.value()).collect();
+            ids.sort_unstable();
+            ids
+        });
+        let hover_changed = hovered != self.hover_ids;
+        self.hover_ids = hovered;
+        self.pace.set_pointer_hover(hover_changed);
         self.schedule_idle_tick(&ctx);
         crate::startup::end_frame(&ctx);
     }
@@ -8791,9 +9555,273 @@ fn capture_limit_ui_dxgi(ui: &mut egui::Ui, max_fps: &mut u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{fmt_bytes, stop_summary};
+    use super::{
+        fmt_bytes, hotkey_event, needs_preview_repaint, pointer_need, press_start,
+        scene_can_animate, stop_summary, write_commit, HotkeyEvent, PointerNeed, PressStart,
+    };
+    use crate::canvas_drag;
+    use crate::canvas_handles::{self, HandleKind, HandleMode};
+    use eframe::egui::{pos2, vec2, Rect};
+    use ferrous_core::Transform;
     use ferrous_engine::{StopReport, StopStatus};
     use std::time::Duration;
+
+    /// The preview repaint decision covers every cause: a new publication, a UI change, and the
+    /// pane appearing/resizing. A reset serial (a compositor reconnect) is just a difference.
+    #[test]
+    fn a_preview_repaint_needs_a_new_serial_or_a_ui_change() {
+        assert!(!needs_preview_repaint(7, 7, false, false), "still picture");
+        assert!(
+            needs_preview_repaint(7, 8, false, false),
+            "a published picture"
+        );
+        assert!(needs_preview_repaint(7, 7, true, false), "a dirty UI");
+        assert!(
+            needs_preview_repaint(7, 7, false, true),
+            "the pane appeared or resized"
+        );
+        assert!(
+            needs_preview_repaint(9, 1, false, false),
+            "a serial reset (device rebuild)"
+        );
+    }
+
+    /// A still scene is not live; a capture is; a nested scene recurses. This is what keeps an
+    /// empty/colour/text scene on the 1 Hz floor while a capture keeps the preview's rate.
+    #[test]
+    fn a_still_scene_is_not_live_but_a_capture_is() {
+        use ferrous_core::{Scene, SceneCollection, SourceConfig};
+
+        let mut c = SceneCollection::default();
+        let still_scene = c.add_scene("Still");
+        c.add_item_to(
+            still_scene,
+            "bg",
+            SourceConfig::Color {
+                bgra: [0, 0, 0, 255],
+                width: 16,
+                height: 16,
+            },
+        );
+        let live_scene = c.add_scene("Live");
+        c.add_item_to(
+            live_scene,
+            "screen",
+            SourceConfig::DisplayCapture {
+                monitor_index: 0,
+                display_id: None,
+                capture_cursor: false,
+                max_fps: 0,
+            },
+        );
+        let parent_scene = c.add_scene("Parent");
+        c.add_item_to(
+            parent_scene,
+            "nested",
+            SourceConfig::Scene {
+                name: "Live".to_string(),
+            },
+        );
+
+        assert!(!scene_can_animate(&c.scenes[still_scene], &c.scenes, 0));
+        assert!(scene_can_animate(&c.scenes[live_scene], &c.scenes, 0));
+        assert!(scene_can_animate(&c.scenes[parent_scene], &c.scenes, 0));
+
+        let empty = Scene::new("Empty");
+        assert!(!scene_can_animate(&empty, std::slice::from_ref(&empty), 0));
+    }
+
+    /// A pointer move only asks for a frame when the window is not already drawing faster than
+    /// the poll, and a drag is immediate.
+    #[test]
+    fn a_pointer_move_only_asks_for_a_frame_when_nothing_else_draws() {
+        let fast = Duration::from_millis(16);
+        let poll = Duration::from_millis(50);
+
+        // A live preview, hover animation or Eric frame already samples the pointer.
+        assert_eq!(
+            pointer_need(false, false, false, fast, poll),
+            PointerNeed::None
+        );
+        // Nothing else is drawing: poll at 20 Hz (or wait the remainder of the poll).
+        assert_eq!(
+            pointer_need(false, false, false, Duration::from_millis(1000), poll),
+            PointerNeed::After(50)
+        );
+        assert_eq!(
+            pointer_need(
+                false,
+                false,
+                false,
+                Duration::from_millis(1000),
+                Duration::ZERO
+            ),
+            PointerNeed::Now
+        );
+
+        // A drag is never throttled, even with frames already fast.
+        assert_eq!(
+            pointer_need(false, true, false, fast, poll),
+            PointerNeed::Now
+        );
+        // Eric's card: 20 Hz when nothing else draws; nothing extra when his 60 Hz frames run.
+        assert_eq!(
+            pointer_need(false, false, true, Duration::from_millis(200), poll),
+            PointerNeed::After(50)
+        );
+        assert_eq!(
+            pointer_need(false, false, true, fast, poll),
+            PointerNeed::None
+        );
+    }
+
+    /// A hover change rides the next sampled frame; chasing every widget crossing would recreate
+    /// the 30-60 Hz repaint.
+    #[test]
+    fn a_hover_change_never_escalates_the_pointer_rate() {
+        let wait = Duration::from_millis(40);
+        assert_eq!(
+            pointer_need(true, false, false, Duration::from_millis(200), wait),
+            pointer_need(false, false, false, Duration::from_millis(200), wait)
+        );
+    }
+
+    /// The throttle bounds: 25 Hz or faster adds no frame; the poll is 20 Hz; the remainder waits.
+    #[test]
+    fn the_pointer_throttle_bounds() {
+        let wait = Duration::from_millis(45);
+        assert_eq!(
+            pointer_need(false, false, false, Duration::from_millis(39), wait),
+            PointerNeed::None
+        );
+        assert_eq!(
+            pointer_need(false, false, false, Duration::from_millis(40), wait),
+            PointerNeed::After(45)
+        );
+        assert_eq!(
+            pointer_need(
+                false,
+                false,
+                false,
+                Duration::from_millis(45),
+                Duration::from_millis(10)
+            ),
+            PointerNeed::After(10)
+        );
+    }
+
+    /// A still scene publishes no new serial, so 60 frames ask for no repaint at all.
+    #[test]
+    fn a_static_preview_serial_never_asks_for_a_repaint() {
+        for _ in 0..60 {
+            assert!(!needs_preview_repaint(42, 42, false, false));
+        }
+    }
+
+    /// The hotkey drain is UI-independent: `ShellApp::logic` calls it while the
+    /// window is hidden, so a press maps to an action without any `ui` pass.
+    #[test]
+    fn a_pressed_hotkey_is_an_action_without_a_ui_pass() {
+        use ferrous_core::HotkeyAction;
+        let record = HotkeyAction::ToggleRecording;
+        assert_eq!(
+            hotkey_event(&record, true),
+            Some(HotkeyEvent::Perform(record.clone()))
+        );
+        // Other actions act only on the press half.
+        assert_eq!(hotkey_event(&record, false), None);
+
+        let pad = HotkeyAction::PlaySound {
+            pad: "p1".to_string(),
+        };
+        assert_eq!(
+            hotkey_event(&pad, true),
+            Some(HotkeyEvent::Perform(pad.clone()))
+        );
+        assert_eq!(
+            hotkey_event(&pad, false),
+            Some(HotkeyEvent::Release("p1".to_string()))
+        );
+    }
+
+    /// A grip of the selected item wins over the body under it, so one press
+    /// can never start both gestures.
+    #[test]
+    fn a_press_on_a_handle_never_starts_a_move() {
+        let rect = Rect::from_min_size(pos2(100.0, 100.0), vec2(400.0, 200.0));
+
+        let east =
+            canvas_handles::handle_at(rect, 0.0, 1.0, HandleMode::Resize, pos2(500.0, 200.0));
+        assert_eq!(east, Some(HandleKind::E));
+        assert_eq!(
+            press_start(east, Some(42)),
+            PressStart::Handle(HandleKind::E)
+        );
+
+        let knob = canvas_handles::handle_at(rect, 0.0, 1.0, HandleMode::Resize, pos2(300.0, 78.0));
+        assert_eq!(knob, Some(HandleKind::Rotate));
+        assert_eq!(
+            press_start(knob, Some(42)),
+            PressStart::Handle(HandleKind::Rotate)
+        );
+
+        // Crop mode turns the same grip into a crop grip, still not a move.
+        let crop = canvas_handles::handle_at(rect, 0.0, 1.0, HandleMode::Crop, pos2(500.0, 200.0));
+        assert_eq!(crop, Some(HandleKind::E));
+        assert_eq!(
+            press_start(crop, Some(42)),
+            PressStart::Handle(HandleKind::E)
+        );
+
+        // Away from every grip the body decides.
+        assert_eq!(press_start(None, Some(42)), PressStart::Move(42));
+        assert_eq!(press_start(None, None), PressStart::Nothing);
+    }
+
+    /// A release only writes when the gesture actually changed something. The
+    /// autosave and history compare scene values, so no write also means no
+    /// dirty project.
+    #[test]
+    fn a_sub_pixel_release_writes_nothing() {
+        let original = Transform {
+            x: 100.0,
+            y: 100.0,
+            ..Transform::default()
+        };
+
+        let mut state = canvas_drag::DragState::new(
+            pos2(200.0, 150.0),
+            original,
+            (200, 100),
+            canvas_drag::CanvasKind::Program,
+        );
+        state.update(pos2(200.4, 150.0), &[], canvas_drag::canvas_threshold(1.0));
+        let committed = state.commit().map(|delta| {
+            let mut t = original;
+            delta.apply(&mut t);
+            t
+        });
+        let mut wrote = false;
+        assert!(!write_commit(committed, |_| wrote = true));
+        assert!(!wrote, "a sub-pixel release must not write the scene");
+
+        // A real move writes exactly once.
+        let mut state = canvas_drag::DragState::new(
+            pos2(200.0, 150.0),
+            original,
+            (200, 100),
+            canvas_drag::CanvasKind::Program,
+        );
+        state.update(pos2(210.0, 150.0), &[], canvas_drag::canvas_threshold(1.0));
+        let committed = state.commit().map(|delta| {
+            let mut t = original;
+            delta.apply(&mut t);
+            t
+        });
+        let mut writes = 0;
+        assert!(write_commit(committed, |_| writes += 1));
+        assert_eq!(writes, 1);
+    }
 
     fn report(
         status: StopStatus,
@@ -8808,6 +9836,7 @@ mod tests {
             frames_written: 120,
             elapsed: Duration::from_secs(2),
             drift_ms,
+            audio_chunks_dropped: 0,
             error: error.map(str::to_string),
         }
     }

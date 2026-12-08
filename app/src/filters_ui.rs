@@ -346,7 +346,7 @@ const NO_HOST_REASON: &str = "this window has not connected the engine preview";
 /// `self.engine.set_scenes(&self.scenes)`):
 ///
 /// ```ignore
-/// crate::filters_ui::preview_frame(&self.engine, self.selected, self.program_texture());
+/// crate::filters_ui::preview_frame(&self.engine, self.selected, self.settings.ui.preview_enabled, self.program_texture());
 /// ```
 ///
 /// `program_texture()` is the app's existing preview texture path (the compositor's own texture when
@@ -356,6 +356,11 @@ const NO_HOST_REASON: &str = "this window has not connected the engine preview";
 /// chain, serial) and read back what the engine last composed, so a closed dock costs one stale
 /// timestamp and the engine clears the request and frees the ring.
 ///
+/// `preview_enabled` is the app's live-preview switch. With it off there is no programme picture to
+/// compare against (and the pane already says the ring is not shown), so the request is withdrawn:
+/// the ring was composing and reading back the selected item at 30 fps behind a preview that was
+/// deliberately switched off.
+///
 /// Without this call the toggle still appears (it is a real control) but there is no request and no
 /// picture, and the pane says exactly that. Nothing else in the egui shell can reach the engine from
 /// a filter editor: `Engine` lives in `FerrousApp` and is not a global.
@@ -363,6 +368,7 @@ const NO_HOST_REASON: &str = "this window has not connected the engine preview";
 pub fn preview_frame(
     engine: &Engine,
     selected: Option<u64>,
+    preview_enabled: bool,
     program_preview: Option<egui::TextureId>,
 ) {
     compare(|c| {
@@ -372,8 +378,10 @@ pub fn preview_frame(
         c.program = program_preview.map(|tex| (tex, engine.preview().map(|p| (p.width, p.height))));
 
         note_item(c, selected);
-        let live =
-            c.on && selected.is_some() && c.drawn.is_some_and(|at| at.elapsed() < DOCK_STALE);
+        let live = c.on
+            && preview_enabled
+            && selected.is_some()
+            && c.drawn.is_some_and(|at| at.elapsed() < DOCK_STALE);
         let request = request_for(c, live);
 
         // Ring first: a request the target cannot serve yet would wait one more frame.

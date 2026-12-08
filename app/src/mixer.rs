@@ -1,7 +1,8 @@
 //! The Audio Mixer's animated meters and faders, modelled on OBS's:
 //!
-//! - stereo meters on a -60..0 dBFS scale with green/yellow/red zones
-//!   (OBS's -20 and -9 dB boundaries), peak bars with OBS's "fast" fall-off
+//! - stereo meters on a -60..0 dBFS scale with the Qt shell's traffic-light ramp (green
+//!   `#37e0a0` low, amber `#ffc04d` in the hot zone, red `#ff4d6d` at the top, blended rather than
+//!   switched - see [`meter_colour`]), peak bars with OBS's "fast" fall-off
 //!   (20.5 dB/s), a brighter RMS ("magnitude") section with 300 ms
 //!   integration, a peak-hold line, and a clip light that latches for 2 s;
 //! - a fader on OBS's cubic curve (unity sits about three quarters along)
@@ -19,12 +20,15 @@
 //!   the ±1 LU target band with its notch, the target chip and the peaks
 //!   warning; the raw INT/TP/LRA numbers live behind its `Details` header.
 
-use std::time::Instant;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
 };
-use ferrous_audio::{Levels, LoudnessSnapshot};
+use ferrous_audio::{Levels, LoudnessSnapshot, Mixer};
 
 use crate::theme;
 
@@ -80,6 +84,17 @@ pub struct Strip {
     pub fader: f32,
     dragging: bool,
     last: Option<Instant>,
+    /// Peak and RMS as painted by the previous draw: [`Strip::needs_frame`] compares the ballistics
+    /// against these, so a strip only asks for a frame when its pixels would actually differ.
+    prev_peak: [f32; 2],
+    prev_rms: [f32; 2],
+    /// Painted since the last [`Strip::step`] (set by the drawing code, consumed by `step`).
+    painted: bool,
+    /// It was on screen when the ballistics last advanced. A strip nobody draws (a collapsed group)
+    /// must not keep the window awake while its model settles.
+    shown: bool,
+    /// The meter bar's painted length, in points, along its axis (0 = never drawn).
+    bar_px: f32,
 }
 
 impl Default for Strip {
@@ -93,6 +108,11 @@ impl Default for Strip {
             fader: gain_to_pos(1.0),
             dragging: false,
             last: None,
+            prev_peak: [MIN_DB; 2],
+            prev_rms: [MIN_DB; 2],
+            painted: false,
+            shown: false,
+            bar_px: 0.0,
         }
     }
 }
@@ -102,6 +122,8 @@ impl Strip {
     /// the last frame (`None`: no audio arrived, the meter falls).
     pub fn step(&mut self, levels: Option<Levels>, gain: f32, dt: f32) {
         let dt = dt.clamp(0.0, 0.25);
+        // Was this strip drawn since the last step? Only then can it ask for the next frame.
+        self.shown = std::mem::take(&mut self.painted);
         for side in 0..2 {
             let (pk, rms) = match levels {
                 Some(l) => (
@@ -140,6 +162,10 @@ impl Strip {
                 self.fader = target;
             }
         }
+        // These are what the draw after this step will paint, so the next step can compare
+        // against the pixels the user actually saw.
+        self.prev_peak = self.peak;
+        self.prev_rms = self.rms;
     }
 
     /// Advance using wall-clock time.
@@ -154,15 +180,150 @@ impl Strip {
         self.clip_age < CLIP_S
     }
 
-    /// Still moving: keep repainting.
-    pub fn animating(&self, gain: f32) -> bool {
-        (self.fader - gain_to_pos(gain)).abs() > 1e-4
-            || self
-                .peak
-                .iter()
-                .chain(&self.hold)
-                .any(|v| *v > MIN_DB + 0.01)
-            || self.clipping()
+    /// Records that this strip was just drawn, with a meter bar `bar_px` points long along its
+    /// axis. Called by the two drawing paths ([`meter`] and [`strip`]) and by the tests.
+    fn note_painted(&mut self, bar_px: f32) {
+        self.painted = true;
+        self.bar_px = bar_px;
+    }
+
+    /// The smallest peak (or RMS) change that is worth a repaint: half a dB, but never less than
+    /// one painted pixel of the bar. The default horizontal meter is a few hundred points long for
+    /// the whole 60 dB scale, where 0.5 dB is already several pixels; a very short bar needs more.
+    fn move_threshold(&self) -> f32 {
+        if self.bar_px >= 2.0 {
+            (-MIN_DB / self.bar_px).max(0.5)
+        } else {
+            0.5
+        }
+    }
+
+    /// The next frame would paint something different: a bar moved at least [`move_threshold`] dB,
+    /// a hold line is falling, the clip light is pulsing or the fader is still easing.
+    ///
+    /// A settled meter answers `false`, which is what lets the window sleep with the mixer open:
+    /// while every strip says no, `mixer_dock` arms no timer at all. Audio starting again is caught
+    /// by [`MeterWake`], not by polling here.
+    pub fn needs_frame(&self, gain: f32) -> bool {
+        // Nothing drew this strip last pass: there is no pixel to keep current.
+        if !self.shown {
+            return false;
+        }
+        let moved = self.move_threshold();
+        (0..2).any(|s| {
+            (self.peak[s] - self.prev_peak[s]).abs() >= moved
+                || (self.rms[s] - self.prev_rms[s]).abs() >= moved
+                // The hold line is still above the (falling) bar.
+                || self.hold[s] > self.peak[s] + 0.01
+        }) || self.clipping()
+            || (self.fader - gain_to_pos(gain)).abs() > 1e-4
+    }
+}
+
+// ------------------------------------------------------------------ edge wake
+
+/// What the shell is doing with the meter, as the edge wake needs to know it (see [`MeterWake`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MeterMode {
+    /// No mixer meter is on screen: the dock is closed (or behind another tab) or the window is
+    /// minimised/occluded. Ask for nothing.
+    Off,
+    /// The meters are settled: wake the UI the moment one would move.
+    Settled,
+    /// The UI is animating the meters itself and has armed its own wake: stand down so the two
+    /// clocks cannot add up.
+    Animating,
+}
+
+/// How often the wake thread samples the channels. It is a wake, not a frame: while the dock is off
+/// screen this costs one atomic load per poll, and while settled one atomic per channel.
+const WAKE_POLL: Duration = Duration::from_millis(40);
+
+/// dB a channel's peak must move before it is worth waking the window (the same rule as
+/// [`Strip::needs_frame`]; the small layout's pixel floor is not needed for a wake).
+const WAKE_MOVE_DB: f32 = 0.5;
+
+/// The mixer meter's edge wake: one repaint when a bar that was still starts moving.
+///
+/// The meters no longer poll. [`Strip::needs_frame`] lets a settled mixer arm no timer at all, so
+/// something has to notice the first sound after a quiet minute, and it has to notice it in well
+/// under a frame. The clean hook would be an audio-thread callback, but `crates/ferrous-audio` has
+/// no notifier and is outside this lane; a 250 ms probe in `mixer_dock` is the documented fallback
+/// and the audit derives ~1.2 % GPU from it (four whole-window presents a second), which does not
+/// pass the 0.25 % idle gate.
+///
+/// So this thread does what the pointer already does for the cursor: it samples each channel's
+/// post-fader peak (one atomic) 25 times a second and calls `request_repaint` **only** when the dB
+/// value differs by >= 0.5 from the last one it woke for. That is exactly the transition
+/// [`Strip::needs_frame`] would paint, and it is edge-triggered: a settled mixer with no sound asks
+/// for nothing, and the first chunk of audio wakes one frame, which then hands over to the
+/// strip gate (33 ms) for as long as the bar keeps moving.
+///
+/// It follows the shell's state through [`MeterMode`]: `Off` outside the mixer dock (the dock's
+/// content is only drawn when it is actually on screen), `Animating` while the UI already has its
+/// own wake armed, `Settled` in between — the only state that requests.
+pub struct MeterWake {
+    mode: AtomicU8,
+}
+
+impl MeterWake {
+    /// Starts the wake thread. It exits on its own once the app drops the returned handle.
+    pub fn spawn(ctx: egui::Context, mixer: Arc<Mixer>) -> Arc<Self> {
+        let wake = Arc::new(Self {
+            mode: AtomicU8::new(MeterMode::Off as u8),
+        });
+        let weak = Arc::downgrade(&wake);
+        let mixer = Arc::downgrade(&mixer);
+        let _ = std::thread::Builder::new()
+            .name("ferrous-meter-wake".into())
+            .spawn(move || {
+                // The dB the last wake was asked for, per channel: the edge lives here.
+                let mut last: HashMap<String, f32> = HashMap::new();
+                loop {
+                    std::thread::sleep(WAKE_POLL);
+                    let Some(wake) = weak.upgrade() else { return };
+                    match wake.mode() {
+                        MeterMode::Off => {
+                            // Off screen: nothing to compare against, and nothing was woken.
+                            last.clear();
+                            continue;
+                        }
+                        mode => {
+                            let Some(mixer) = mixer.upgrade() else { return };
+                            let channels = mixer.channels();
+                            last.retain(|id, _| channels.iter().any(|c| &c.id == id));
+                            let mut moved = false;
+                            for ch in &channels {
+                                let db = lin_to_db(ch.peak()).max(MIN_DB);
+                                match last.get(&ch.id) {
+                                    Some(prev) if (prev - db).abs() < WAKE_MOVE_DB => {}
+                                    _ => {
+                                        last.insert(ch.id.clone(), db);
+                                        moved = true;
+                                    }
+                                }
+                            }
+                            if moved && mode == MeterMode::Settled {
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                }
+            });
+        wake
+    }
+
+    /// What the shell is doing with the meter this frame (one call per frame, after the docks drew).
+    pub fn set_mode(&self, mode: MeterMode) {
+        self.mode.store(mode as u8, Ordering::Relaxed);
+    }
+
+    fn mode(&self) -> MeterMode {
+        match self.mode.load(Ordering::Relaxed) {
+            1 => MeterMode::Settled,
+            2 => MeterMode::Animating,
+            _ => MeterMode::Off,
+        }
     }
 }
 
@@ -190,19 +351,143 @@ fn span(rect: Rect, vertical: bool, t0: f32, t1: f32) -> Rect {
     )
 }
 
-const ZONES: [(f32, f32); 3] = [(MIN_DB, -20.0), (-20.0, -9.0), (-9.0, 0.0)];
+/// The Qt meter's traffic-light ramp, bottom to top, as fractions of the bar: the owner's stop
+/// table from `ui-qt/ChannelStrip.qml:770-775`. Consecutive stops of the same colour are the flat
+/// zones; a gap between different colours **is** the blend (0.58→0.66 green→amber, 0.82→0.90
+/// amber→red). There is no border anywhere between zones.
+const RAMP: [f32; 6] = [0.00, 0.58, 0.66, 0.82, 0.90, 1.00];
 
-fn zone_color(i: usize) -> Color32 {
+/// The colour of ramp stop `i`: green below the amber point, amber in the hot zone, red at the top.
+fn ramp_stop_colour(i: usize) -> Color32 {
+    let i = i.min(RAMP.len() - 1);
     if theme::patterns() {
-        // Okabe–Ito: bluish green, yellow, vermillion. Distinct for the
-        // common kinds of colour blindness, and the zones are hatched too.
+        // Okabe–Ito: the same three positions with hues that stay apart for the common kinds of
+        // colour blindness; the hot zones are hatched as well (see `bar`).
         return [
             Color32::from_rgb(0x00, 0x9e, 0x73),
+            Color32::from_rgb(0x00, 0x9e, 0x73),
             Color32::from_rgb(0xf0, 0xe4, 0x42),
+            Color32::from_rgb(0xf0, 0xe4, 0x42),
+            Color32::from_rgb(0xd5, 0x5e, 0x00),
             Color32::from_rgb(0xd5, 0x5e, 0x00),
         ][i];
     }
-    [theme::ok(), theme::warn(), theme::live()][i]
+    match i {
+        0 | 1 => theme::meter_good(),
+        2 | 3 => theme::meter_warn(),
+        _ => theme::meter_bad(),
+    }
+}
+
+/// The meter fill's colour at `fraction` of the bar, 0 = bottom of the scale: the Qt ramp,
+/// piecewise-linearly interpolated between the six stops in sRGB (Qt's `Gradient` interpolates in
+/// sRGB, so the blend is not one of egui's linear-space vertex blends).
+pub fn meter_colour(fraction: f32) -> Color32 {
+    let t = fraction.clamp(0.0, 1.0);
+    for i in 1..RAMP.len() {
+        let (a, b) = (RAMP[i - 1], RAMP[i]);
+        if t <= b || i + 1 == RAMP.len() {
+            let k = if b > a {
+                ((t - a) / (b - a)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            return lerp_color(ramp_stop_colour(i - 1), ramp_stop_colour(i), k);
+        }
+    }
+    ramp_stop_colour(RAMP.len() - 1)
+}
+
+/// Which ramp zone a level is *in*, at the start of each solid colour: amber from ramp 0.66
+/// (**-20.4 dBFS**), red from ramp 0.90 (**-6.0 dBFS**). Only for the solid secondary cues (the
+/// hold tick, the dim scale and the hatching); the fill itself is the continuous [`meter_colour`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code)] // public zone API and its tests; the hold tick is now one dark token for all zones
+pub enum Zone {
+    Good,
+    Warn,
+    Bad,
+}
+
+#[allow(dead_code)]
+pub fn meter_zone(db: f32) -> Zone {
+    let t = db_to_meter(db);
+    if t >= RAMP[4] {
+        Zone::Bad
+    } else if t >= RAMP[2] {
+        Zone::Warn
+    } else {
+        Zone::Good
+    }
+}
+
+/// A zone's solid colour, for cues that must not blend into the ramp.
+#[allow(dead_code)]
+pub fn zone_colour(zone: Zone) -> Color32 {
+    match zone {
+        Zone::Good => ramp_stop_colour(0),
+        Zone::Warn => ramp_stop_colour(2),
+        Zone::Bad => ramp_stop_colour(4),
+    }
+}
+
+/// One side of the meter.
+#[allow(clippy::too_many_arguments)]
+fn bar(
+    p: &egui::Painter,
+    rect: Rect,
+    vertical: bool,
+    peak: f32,
+    rms: f32,
+    hold: f32,
+    mute_t: f32,
+    active: bool,
+) {
+    let r = bar_radius(rect);
+    p.rect_filled(rect, CornerRadius::from(r), theme::bg());
+    // The unlit scale is the same ramp dimmed: one band per stop segment (the wells are only a
+    // few points tall, so the blends there read as a tint rather than a gradient).
+    for w in 1..RAMP.len() {
+        let (a, b) = (RAMP[w - 1], RAMP[w]);
+        let c = grey(meter_colour((a + b) * 0.5), mute_t).linear_multiply(0.13);
+        zone_fill(p, rect, vertical, a, b, r, c);
+    }
+    if active {
+        // Peak section (softer), then the RMS section (full brightness), both the continuous ramp.
+        let tp = db_to_meter(peak).min(1.0);
+        if tp > 0.0 {
+            draw_ramp(p, rect, vertical, 0.0, tp, 0.62, mute_t, r, false);
+        }
+        let tr = db_to_meter(rms).min(1.0);
+        if tr > 0.0 {
+            draw_ramp(p, rect, vertical, 0.0, tr, 1.0, mute_t, r, false);
+        }
+    }
+    if theme::patterns() {
+        // Hot zones are marked by texture, not just colour: sparse hatching
+        // for “getting loud”, dense for “too loud”. The zones are the ramp's.
+        for (i, (a, b)) in [(RAMP[2], RAMP[4]), (RAMP[4], 1.0)].iter().enumerate() {
+            hatch(
+                p,
+                span(rect, vertical, *a, *b),
+                if i == 0 { 7.0 } else { 3.5 },
+            );
+        }
+    }
+    if active && hold > MIN_DB + 0.5 {
+        let t = db_to_meter(hold);
+        // A solid colour, never a band of the ramp: the tick is the second cue that survives the
+        // green→amber→red blend.
+        let c = theme::peak_hold_tick();
+        let a = along(rect, vertical, t, 0.0);
+        let b = along(rect, vertical, t, 1.0);
+        let w = if vertical {
+            Vec2::new(0.0, 1.0)
+        } else {
+            Vec2::new(1.0, 0.0)
+        };
+        p.line_segment([a - w, b - w], Stroke::new(2.0, c));
+    }
 }
 
 /// Diagonal hatching over `rect`, `step` points apart.
@@ -247,9 +532,25 @@ fn bar_radius(rect: Rect) -> f32 {
 /// A slice of a meter bar. Only the ends of the bar itself are rounded, so the
 /// slices stack into one continuous pill.
 fn zone_fill(p: &egui::Painter, rect: Rect, vertical: bool, ta: f32, tb: f32, r: f32, c: Color32) {
-    let r = r.round() as u8;
-    let lo = if ta <= 1e-4 { r } else { 0 };
-    let hi = if tb >= 1.0 - 1e-4 { r } else { 0 };
+    let lo = if ta <= 1e-4 { r } else { 0.0 };
+    let hi = if tb >= 1.0 - 1e-4 { r } else { 0.0 };
+    slice(p, rect, vertical, ta, tb, lo, hi, c);
+}
+
+/// One slice of a bar from `ta` to `tb` of its length, with the end radii along its axis `lo`/`hi`
+/// given explicitly (0 = square). The meter's fill is one of these per band of the ramp.
+#[allow(clippy::too_many_arguments)]
+fn slice(
+    p: &egui::Painter,
+    rect: Rect,
+    vertical: bool,
+    ta: f32,
+    tb: f32,
+    lo: f32,
+    hi: f32,
+    c: Color32,
+) {
+    let (lo, hi) = (lo.round() as u8, hi.round() as u8);
     let cr = if vertical {
         CornerRadius {
             nw: hi,
@@ -268,74 +569,81 @@ fn zone_fill(p: &egui::Painter, rect: Rect, vertical: bool, ta: f32, tb: f32, r:
     p.rect_filled(span(rect, vertical, ta, tb), cr, c);
 }
 
-/// One side of the meter.
+/// The bands [`draw_ramp`] paints for `[t0, t1]` of a bar `len_px` points long: one flat band per
+/// ramp segment, subdivided to roughly one per 4 points across a blend (never fewer than two). A
+/// flat zone stays one band, so a dim scale costs five rectangles, not a mesh.
+fn ramp_bands(t0: f32, t1: f32, len_px: f32, mut band: impl FnMut(f32, f32)) {
+    let lo = t0.min(t1).clamp(0.0, 1.0);
+    let hi = t0.max(t1).clamp(0.0, 1.0);
+    if hi - lo <= 0.0 {
+        return;
+    }
+    for w in 1..RAMP.len() {
+        let (a, b) = (RAMP[w - 1], RAMP[w]);
+        let (s, e) = (a.max(lo), b.min(hi));
+        if e <= s {
+            continue;
+        }
+        let blend = ramp_stop_colour(w - 1) != ramp_stop_colour(w);
+        let n = if blend {
+            (((e - s) * len_px / 4.0).ceil() as usize).clamp(2, 24)
+        } else {
+            1
+        };
+        for k in 0..n {
+            let u = s + (e - s) * (k as f32 / n as f32);
+            let v = s + (e - s) * ((k + 1) as f32 / n as f32);
+            band(u, v);
+        }
+    }
+}
+
+/// Paints `[t0, t1]` of a bar as the Qt traffic-light ramp, in flat bands sampled from
+/// [`meter_colour`].
+///
+/// Flat bands rather than one vertex-coloured mesh: egui interpolates vertex colours in *linear*
+/// space while Qt's `Gradient` interpolates in sRGB, so bands of a few points keep the identical
+/// blend. There are at least two bands across each blend, so a 14 point horizontal meter still
+/// shows green→amber→red instead of three flat rectangles.
 #[allow(clippy::too_many_arguments)]
-fn bar(
+fn draw_ramp(
     p: &egui::Painter,
     rect: Rect,
     vertical: bool,
-    peak: f32,
-    rms: f32,
-    hold: f32,
+    t0: f32,
+    t1: f32,
+    alpha: f32,
     mute_t: f32,
-    active: bool,
+    radius: f32,
+    round_tip: bool,
 ) {
-    let r = bar_radius(rect);
-    p.rect_filled(rect, CornerRadius::from(r), theme::bg());
-    for (i, (a, b)) in ZONES.iter().enumerate() {
-        let c = grey(zone_color(i), mute_t);
-        let (ta, tb) = (db_to_meter(*a), db_to_meter(*b));
-        zone_fill(p, rect, vertical, ta, tb, r, c.linear_multiply(0.13));
-        if !active {
-            continue;
-        }
-        // Peak section (softer), then the RMS section (full brightness).
-        let tp = db_to_meter(peak).min(tb);
-        if tp > ta {
-            zone_fill(p, rect, vertical, ta, tp, r, c.linear_multiply(0.62));
-        }
-        let tr = db_to_meter(rms).min(tb);
-        if tr > ta {
-            zone_fill(p, rect, vertical, ta, tr, r, c);
-        }
-    }
-    if theme::patterns() {
-        // Loud zones are marked by texture, not just colour: sparse hatching
-        // for “getting loud”, dense for “too loud”.
-        for (i, (a, b)) in ZONES.iter().enumerate().skip(1) {
-            hatch(
-                p,
-                span(rect, vertical, db_to_meter(*a), db_to_meter(*b)),
-                if i == 1 { 7.0 } else { 3.5 },
-            );
-        }
-    }
-    if active && hold > MIN_DB + 0.5 {
-        let t = db_to_meter(hold);
-        let c = grey(
-            zone_color(if hold >= -9.0 {
-                2
-            } else if hold >= -20.0 {
-                1
-            } else {
-                0
-            }),
-            mute_t,
-        );
-        let a = along(rect, vertical, t, 0.0);
-        let b = along(rect, vertical, t, 1.0);
-        let w = if vertical {
-            Vec2::new(0.0, 1.0)
+    let len = if vertical {
+        rect.height()
+    } else {
+        rect.width()
+    };
+    ramp_bands(t0, t1, len, |lo, hi| {
+        let round_lo = if lo <= 1e-6 { radius } else { 0.0 };
+        let round_hi = if hi >= 1.0 - 1e-6 || (round_tip && (hi - t1).abs() <= 1e-6) {
+            radius
         } else {
-            Vec2::new(1.0, 0.0)
+            0.0
         };
-        p.line_segment([a - w, b - w], Stroke::new(2.0, c));
-    }
+        let c = grey(meter_colour((lo + hi) * 0.5), mute_t).linear_multiply(alpha);
+        slice(p, rect, vertical, lo, hi, round_lo, round_hi, c);
+    });
 }
 
 /// Stereo meter with clip light, dB scale and a numeric peak readout. `rect`
 /// covers bars, scale and readout.
-pub fn meter(ui: &mut egui::Ui, rect: Rect, s: &Strip, vertical: bool, mute_t: f32, active: bool) {
+pub fn meter(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    s: &mut Strip,
+    vertical: bool,
+    mute_t: f32,
+    active: bool,
+) {
     let p = ui.painter_at(rect.expand(2.0));
     let bar_w = 6.0;
     let gap = 2.0;
@@ -404,6 +712,12 @@ pub fn meter(ui: &mut egui::Ui, rect: Rect, s: &Strip, vertical: bool, mute_t: f
     bar(
         &p, b1, vertical, s.peak[1], s.rms[1], s.hold[1], mute_t, active,
     );
+    // This is what the meter now shows: `needs_frame` measures the next change against it.
+    s.note_painted(if vertical {
+        bars.height()
+    } else {
+        bars.width()
+    });
 
     let clip_on = active && s.clipping();
     let pulse = if clip_on {
@@ -746,6 +1060,114 @@ pub fn fmt_db(gain: f32) -> String {
 // temporary: the call site is in `app.rs` (owned by the main session), so until
 // that one line lands this is a complete but unreferenced widget.
 #[allow(dead_code)]
+/// The master limiter reduction bar's full scale, in dB. The Qt shell uses 12 dB
+/// (`ui-qt/mixerbridge.h`: `kLimiterFullScaleDb`), and the audio crate's limiter reports its
+/// measured reduction in dB with no ceiling of its own.
+pub const LIMITER_FULL_SCALE_DB: f32 = 12.0;
+
+/// How far a change must move the reduction before another frame is worth drawing. Matches the
+/// meter's demand-driven gate: a settled limiter arms nothing.
+pub const LIMITER_WAKE_STEP_DB: f32 = 0.01;
+
+/// The lit fraction of the limiter bar: `0..=1`, clamped beyond full scale.
+pub fn limiter_fraction(reduction_db: f32) -> f32 {
+    (reduction_db.max(0.0) / LIMITER_FULL_SCALE_DB).clamp(0.0, 1.0)
+}
+
+/// One point of the warn → live ramp. The lit bar's own left edge is the meter's warm amber
+/// (`#ffc04d`, the Qt `mockWarn`) and its right edge the meter's red (`#ff4d6d`, `mockLive`); this
+/// is the same sRGB blend rule the meter uses, not two flat rectangles. The row paints it with
+/// `theme::gradient_rect`; this function pins the endpoints for the tests.
+#[allow(dead_code)]
+pub fn limiter_ramp_colour(t: f32) -> Color32 {
+    theme::meter_warn().lerp_to_gamma(theme::meter_bad(), t.clamp(0.0, 1.0))
+}
+
+/// The reduction as speech: `Limiter, 3.2 dB of reduction`, `Limiter, 0.0 dB of reduction`.
+pub fn limiter_sentence(reduction_db: f32) -> String {
+    format!("Limiter, {:.1} dB of reduction", reduction_db.max(0.0))
+}
+
+/// Whether a redraw is worth requesting: only while the reduction is actually moving.
+pub fn limiter_needs_frame(previous: f32, current: f32) -> bool {
+    (previous - current).abs() > LIMITER_WAKE_STEP_DB
+}
+
+/// The master limiter row: `LIMITER` and the current reduction on one line, a 4 px well with the
+/// lit warn→live part below. `master_loudness_with` calls it under the loudness verdict; the classic
+/// shell has no separate master fader row, so this is the master block's limiter row.
+fn limiter_row(ui: &mut egui::Ui, reduction_db: f32, threshold_db: f32) {
+    let reduction = reduction_db.max(0.0);
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::hover());
+    let p = ui.painter_at(rect.expand(1.0));
+    let label_colour = theme::faint();
+    p.text(
+        rect.left_top(),
+        Align2::LEFT_TOP,
+        "LIMITER",
+        theme::font_mono(8.5),
+        label_colour,
+    );
+    let value = if reduction < 0.05 {
+        "0.0 dB".to_string()
+    } else {
+        format!("-{reduction:.1} dB")
+    };
+    p.text(
+        rect.right_top(),
+        Align2::RIGHT_TOP,
+        value,
+        theme::font_mono(9.5),
+        if reduction >= 0.05 {
+            theme::warn()
+        } else {
+            theme::muted()
+        },
+    );
+    let bar = Rect::from_min_max(
+        Pos2::new(rect.left(), rect.bottom() - 4.0),
+        rect.right_bottom(),
+    );
+    let well = bar;
+    p.rect_filled(well, CornerRadius::same(2), theme::bg());
+    let fraction = limiter_fraction(reduction);
+    if fraction > 0.0 {
+        let lit = Rect::from_min_size(
+            bar.min,
+            Vec2::new((bar.width() * fraction).max(1.0), bar.height()),
+        );
+        theme::gradient_rect(&p, lit, theme::meter_warn(), theme::meter_bad(), 2.0);
+    }
+    p.rect_stroke(
+        bar,
+        CornerRadius::same(2),
+        Stroke::new(1.0, theme::line_soft()),
+        StrokeKind::Inside,
+    );
+    resp.widget_info(|| {
+        let mut info = egui::WidgetInfo::new(egui::Role::Meter);
+        info.label = Some(limiter_sentence(reduction));
+        info.value = Some(f64::from(reduction));
+        info
+    });
+    let response = resp.on_hover_text(format!(
+        "How much the master limiter is pulling the master down. Ceiling {threshold_db:.1} dBFS; \
+         the bar fills at {LIMITER_FULL_SCALE_DB:.0} dB of reduction."
+    ));
+    let _ = response;
+    let id = ui.id().with("limiter_reduction");
+    let previous: Option<f32> = ui.data_mut(|data| data.get_temp(id));
+    if previous.map_or(reduction > 0.0, |previous| {
+        limiter_needs_frame(previous, reduction)
+    }) {
+        // The same demand-driven rule as the meters: a moving limiter asks for the next frame, a
+        // settled one requests nothing.
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+    }
+    ui.data_mut(|data| data.insert_temp(id, reduction));
+}
+
 pub mod loudness {
     use super::*;
 
@@ -984,10 +1406,12 @@ pub mod loudness {
     }
 
     fn loudness_colour(state: LoudnessState) -> Color32 {
+        // The meter's palette: on target is the ramp's green, loud its amber. Quiet keeps the
+        // accent (it is not a meter fill but a "move it up" hint) and no reading stays muted.
         match state {
-            LoudnessState::OnTarget => theme::ok(),
+            LoudnessState::OnTarget => theme::meter_good(),
             LoudnessState::Quiet => theme::accent(),
-            LoudnessState::Loud => theme::warn(),
+            LoudnessState::Loud => theme::meter_warn(),
             LoudnessState::Unknown => theme::muted(),
         }
     }
@@ -1015,15 +1439,9 @@ pub mod loudness {
         );
         if let Some(integrated) = verdict.integrated {
             let t = lufs_to_t(integrated);
-            let fill = Rect::from_min_max(
-                rect.min,
-                Pos2::new(rect.left() + t * rect.width(), rect.bottom()),
-            );
-            p.rect_filled(
-                fill,
-                CornerRadius::from(r),
-                loudness_colour(verdict.state).linear_multiply(0.60),
-            );
+            // The same traffic-light ramp as the channel meters, on this bar's own scale. The
+            // verdict keeps its own tone in the text and the chip beside it; the fill is the meter.
+            draw_ramp(&p, rect, false, 0.0, t, 0.60, 0.0, r, true);
         }
         let band = Rect::from_min_max(
             Pos2::new(
@@ -1229,6 +1647,15 @@ pub mod loudness {
             }
         }
 
+        ui.add_space(3.0);
+        limiter_row(
+            ui,
+            snapshot.map_or(0.0, |snapshot| snapshot.limiter_reduction_db),
+            snapshot.map_or(ferrous_audio::MASTER_LIMITER_THRESHOLD_DB, |snapshot| {
+                snapshot.limiter_threshold_db
+            }),
+        );
+
         let id = ui.make_persistent_id("mixer_loudness_details");
         let mut state =
             egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
@@ -1358,6 +1785,9 @@ pub fn strip_toggle(
             .lerp_to_gamma(theme::text(), hover_t)
             .lerp_to_gamma(theme::on(colour), t),
     );
+    if resp.has_focus() {
+        p.rect_stroke(rect, r, crate::widgets::focus_stroke(), StrokeKind::Inside);
+    }
     resp
 }
 
@@ -1449,29 +1879,34 @@ pub struct StripResponse {
     pub monitor_clicked: bool,
 }
 
-/// Gradient fill for one meter bar. The stops follow the same loudness zones as
-/// [`meter`] (green up to -20 dB, yellow to -9 dB, red at the top) but are drawn
-/// as one mesh so the bar reads as a continuous `.meter` gradient.
-fn meter_gradient(p: &egui::Painter, rect: Rect, mute_t: f32) {
-    let stops = [
-        (0.0, theme::ok()),
-        (0.58, theme::ok().lerp_to_gamma(theme::warn(), 0.55)),
-        (0.80, theme::warn()),
-        (1.0, theme::live()),
-    ];
-    let mut mesh = egui::Mesh::default();
-    for (t, c) in stops {
-        let y = rect.bottom() - t * rect.height();
-        let c = grey(c, mute_t);
-        mesh.colored_vertex(Pos2::new(rect.left(), y), c);
-        mesh.colored_vertex(Pos2::new(rect.right(), y), c);
+/// The accessible sentence for one channel's meter: the value as text, with the clip state spelled
+/// out (colour and the clip lamp are never the only cue). `peak_db` is the hotter of the two sides.
+fn meter_sentence(name: &str, peak_db: f32, clipping: bool) -> String {
+    let level = if peak_db <= MIN_DB + 0.5 {
+        "no signal".to_string()
+    } else {
+        format!("peak {:.1} dB", peak_db)
+    };
+    let clip = if clipping { "clipping" } else { "not clipping" };
+    format!("{name}, {level}, {clip}")
+}
+
+/// A gain in dB for speech, with the same `-inf`/`0.0` wording as the strip footer.
+fn db_text(db: f32) -> String {
+    if db <= -95.0 {
+        "-inf dB".to_string()
+    } else if db.abs() < 0.05 {
+        "0.0 dB".to_string()
+    } else {
+        format!("{db:+.1} dB")
     }
-    for i in 0..stops.len() - 1 {
-        let b = (i as u32) * 2;
-        mesh.add_triangle(b, b + 1, b + 2);
-        mesh.add_triangle(b + 1, b + 3, b + 2);
-    }
-    p.add(egui::Shape::mesh(mesh));
+}
+
+/// A hand-painted toggle is focusable but does not synthesize a click on Enter/Space; the strip
+/// honours both, the way a focused egui button would.
+fn activated_by_key(ui: &egui::Ui, response: &egui::Response) -> bool {
+    response.has_focus()
+        && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space))
 }
 
 /// One 7 pt gradient meter with a hold line. The bar is filled to its peak;
@@ -1482,15 +1917,13 @@ fn gradient_meter(p: &egui::Painter, rect: Rect, peak: f32, hold: f32, mute_t: f
     let bar = rect.shrink(1.0);
     let level = if active { db_to_meter(peak) } else { 0.0 };
     if level > 0.0 && bar.height() > 1.0 {
-        let fill = Rect::from_min_max(
-            Pos2::new(bar.left(), bar.bottom() - level * bar.height()),
-            bar.max,
-        );
-        meter_gradient(&p.with_clip_rect(fill), bar, mute_t);
+        // The same Qt ramp as the horizontal meter, drawn in bands up to the level (no clip rect:
+        // the bands stop where the fill stops).
+        draw_ramp(p, bar, true, 0.0, level, 1.0, mute_t, 3.0, false);
     }
     if active && hold > MIN_DB + 0.5 && bar.height() > 1.0 {
         let y = bar.bottom() - db_to_meter(hold) * bar.height();
-        let c = Color32::from_white_alpha(if mute_t > 0.5 { 80 } else { 165 });
+        let c = theme::peak_hold_tick();
         p.line_segment(
             [Pos2::new(bar.left(), y), Pos2::new(bar.right(), y)],
             Stroke::new(1.0, c),
@@ -1561,7 +1994,10 @@ fn fader_scale(p: &egui::Painter, rect: Rect, colour: Color32) {
 /// r.response.context_menu(|ui| strip_menu(ui, ch, ...));
 /// ```
 pub fn strip(ui: &mut egui::Ui, rect: Rect, state: &mut StripState<'_>) -> StripResponse {
-    let body = ui.interact(rect, state.id, Sense::click());
+    // The card itself is a mouse target (context menu) but not a Tab stop: the fader and its
+    // toggles are the controls a keyboard user needs.
+    let body = ui.interact(rect, state.id, Sense::CLICK);
+    body.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, state.active, state.name));
     let p = ui.painter_at(rect.expand(1.0));
     strip_chrome(&p, rect);
 
@@ -1611,13 +2047,29 @@ pub fn strip(ui: &mut egui::Ui, rect: Rect, state: &mut StripState<'_>) -> Strip
     let m_rect = Rect::from_min_size(Pos2::new(inner.left(), tag_y), tag);
     let s_rect = m_rect.translate(Vec2::new(16.0 + 3.0, 0.0));
     let mute = mute_button(ui, m_rect, state.id.with("mute"), state.muted, state.mute_t);
-    solo_button(
+    mute.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::Role::CheckBox,
+            true,
+            state.muted,
+            format!("{} mute", state.name),
+        )
+    });
+    let solo = solo_button(
         ui,
         s_rect,
         state.id.with("solo"),
         state.solo,
         if state.solo { 1.0 } else { 0.0 },
     );
+    solo.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::Role::CheckBox,
+            true,
+            state.solo,
+            format!("{} solo", state.name),
+        )
+    });
     let header_bottom = (tag_y + 16.0).min(inner.bottom());
 
     // Footer: dB readout over the device/monitor icon.
@@ -1690,7 +2142,21 @@ pub fn strip(ui: &mut egui::Ui, rect: Rect, state: &mut StripState<'_>) -> Strip
         state.mute_t,
         state.active,
     );
+    // This is what the strip now shows: `needs_frame` measures the next change against it.
+    meter.note_painted(bar_h);
 
+    let meter_rect = Rect::from_min_max(bar0.min, bar1.max);
+    let meter_resp = ui.interact(meter_rect, state.id.with("meter"), Sense::hover());
+    let peak = meter.peak[0].max(meter.peak[1]);
+    meter_resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Meter,
+            state.active,
+            meter_sentence(state.name, peak, clip_on),
+        )
+    });
+
+    let db = lin_to_db(state.gain);
     let f = fader(
         ui,
         fader_rect,
@@ -1700,10 +2166,21 @@ pub fn strip(ui: &mut egui::Ui, rect: Rect, state: &mut StripState<'_>) -> Strip
         true,
         state.mute_t,
     );
+    f.response.widget_info(|| {
+        egui::WidgetInfo::slider(
+            true,
+            db.max(MIN_DB) as f64,
+            format!(
+                "{}, {}{}",
+                state.name,
+                db_text(db),
+                if state.muted { ", Muted" } else { "" }
+            ),
+        )
+    });
 
     // The dB number is mono and tabular; add the unit only when it fits the
     // narrowest strip.
-    let db = lin_to_db(state.gain);
     let number = if db <= -95.0 {
         "-inf".to_owned()
     } else if db.abs() < 0.05 {
@@ -1747,13 +2224,21 @@ pub fn strip(ui: &mut egui::Ui, rect: Rect, state: &mut StripState<'_>) -> Strip
     );
     let mon_rect = Rect::from_center_size(icon_row.center(), Vec2::splat(FOOT_ICON));
     let monitor = monitor_button(ui, mon_rect, state.id.with("monitor"), state.monitor);
+    monitor.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::Role::CheckBox,
+            true,
+            state.monitor > 0,
+            format!("{} monitoring", state.name),
+        )
+    });
 
     StripResponse {
         response: body,
         fader: f.response,
         new_gain: f.new_gain,
-        mute_clicked: mute.clicked(),
-        monitor_clicked: monitor.clicked(),
+        mute_clicked: mute.clicked() || activated_by_key(ui, &mute),
+        monitor_clicked: monitor.clicked() || activated_by_key(ui, &monitor),
     }
 }
 
@@ -1843,6 +2328,210 @@ mod tests {
         assert!(s.fader < 0.01, "arrives within a second: {}", s.fader);
     }
 
+    /// One second of a steady level, drawn every frame: the meter is settled.
+    fn settled(level: f32, bar_px: f32) -> Strip {
+        let mut s = Strip::default();
+        let l = Levels {
+            peak: [level; 2],
+            rms: [level; 2],
+        };
+        for _ in 0..60 {
+            s.step(Some(l), 1.0, 1.0 / 60.0);
+            s.note_painted(bar_px);
+        }
+        s
+    }
+
+    #[test]
+    fn a_settled_meter_asks_for_no_frame() {
+        // A steady -20 dBFS tone on a 200 point bar: nothing will be painted differently.
+        let s = settled(db_to_lin(-20.0), 200.0);
+        assert!(
+            !s.needs_frame(1.0),
+            "peak {}, rms {}, hold {}",
+            s.peak[0],
+            s.rms[0],
+            s.hold[0]
+        );
+        // Digital silence is settled too (this is the case the old `animating` never reached:
+        // it armed a 33 ms wake for anything above -59.99 dBFS).
+        let quiet = settled(0.0, 200.0);
+        assert!(!quiet.needs_frame(1.0));
+    }
+
+    #[test]
+    fn a_bar_moving_less_than_half_a_db_asks_for_no_frame() {
+        let mut s = settled(db_to_lin(-20.0), 200.0);
+        // +0.2 dB: the peak attacks instantly, and 0.2 dB is under the painted threshold.
+        let l = Levels {
+            peak: [db_to_lin(-19.8); 2],
+            rms: [db_to_lin(-19.8); 2],
+        };
+        s.step(Some(l), 1.0, 1.0 / 60.0);
+        s.note_painted(200.0);
+        assert!(!s.needs_frame(1.0));
+        // The same on a short bar (12 points: ~5 dB per point) is not even a pixel.
+        let mut short = settled(db_to_lin(-20.0), 12.0);
+        let l = Levels {
+            peak: [db_to_lin(-18.0); 2],
+            rms: [db_to_lin(-18.0); 2],
+        };
+        short.step(Some(l), 1.0, 1.0 / 60.0);
+        short.note_painted(12.0);
+        assert!(!short.needs_frame(1.0), "2 dB is a third of a pixel");
+    }
+
+    #[test]
+    fn a_falling_peak_keeps_asking_until_it_settles() {
+        let mut s = settled(db_to_lin(-20.0), 200.0);
+        s.step(None, 1.0, 1.0 / 30.0);
+        s.note_painted(200.0);
+        assert!(s.needs_frame(1.0), "a bar falling 20.5 dB/s is moving");
+        // Once it is at the floor and the hold has decayed, it stops asking.
+        for _ in 0..200 {
+            s.step(None, 1.0, 1.0 / 30.0);
+            s.note_painted(200.0);
+        }
+        assert!(!s.needs_frame(1.0));
+    }
+
+    #[test]
+    fn a_strip_nobody_drew_asks_for_no_frame() {
+        // A collapsed group's strips still advance their ballistics; they must not keep the window
+        // awake while they settle off screen.
+        let mut s = Strip::default();
+        s.step(lv(1.0, 0.5), 1.0, 1.0 / 60.0); // never painted
+        assert!(!s.needs_frame(1.0));
+    }
+
+    #[test]
+    fn a_moving_fader_and_a_clip_pulse_ask_for_a_frame() {
+        let mut s = settled(db_to_lin(-20.0), 200.0);
+        // A hotkey sets -inf while the fader is still up: it eases, so frames are needed.
+        let mut f = s.clone();
+        f.step(None, 0.0, 1.0 / 60.0);
+        f.note_painted(200.0);
+        assert!(f.needs_frame(0.0));
+        // The clip light latches for two seconds and pulses.
+        let l = Levels {
+            peak: [1.0; 2],
+            rms: [0.7; 2],
+        };
+        s.step(Some(l), 1.0, 1.0 / 60.0);
+        s.note_painted(200.0);
+        assert!(s.clipping() && s.needs_frame(1.0));
+    }
+
+    /// Rec. 601 luma, used only to pin the "amber gets hotter, then red is darker but still red"
+    /// shape of the ramp.
+    fn luma(c: Color32) -> f32 {
+        0.299 * f32::from(c.r()) + 0.587 * f32::from(c.g()) + 0.114 * f32::from(c.b())
+    }
+
+    #[test]
+    fn the_ramp_returns_the_qt_stop_colours_at_the_stops() {
+        if theme::patterns() {
+            return; // the colour-blind ramp swaps the hues on purpose
+        }
+        // ChannelStrip.qml:770-775, bottom to top.
+        let stops: [(f32, (u8, u8, u8)); 6] = [
+            (0.00, (0x37, 0xe0, 0xa0)),
+            (0.58, (0x37, 0xe0, 0xa0)),
+            (0.66, (0xff, 0xc0, 0x4d)),
+            (0.82, (0xff, 0xc0, 0x4d)),
+            (0.90, (0xff, 0x4d, 0x6d)),
+            (1.00, (0xff, 0x4d, 0x6d)),
+        ];
+        for (t, (r, g, b)) in stops {
+            assert_eq!(
+                meter_colour(t),
+                Color32::from_rgb(r, g, b),
+                "stop at {t} (default theme, no patterns)"
+            );
+        }
+    }
+
+    #[test]
+    fn the_ramp_blends_between_its_stops_in_srgb() {
+        if theme::patterns() {
+            return; // the colour-blind ramp swaps the hues on purpose
+        }
+        // The gaps are the blends: green→amber over 0.58..0.66, amber→red over 0.82..0.90.
+        for (a, b) in [(0.58, 0.66), (0.82, 0.90)] {
+            let mid = meter_colour((a + b) * 0.5);
+            let (lo, hi) = (meter_colour(a), meter_colour(b));
+            let mean = |x: u8, y: u8| ((u16::from(x) + u16::from(y)) as f32 / 2.0).round() as i32;
+            for (got, want) in [
+                (mid.r(), mean(lo.r(), hi.r())),
+                (mid.g(), mean(lo.g(), hi.g())),
+                (mid.b(), mean(lo.b(), hi.b())),
+            ] {
+                assert!(
+                    (i32::from(got) - want).abs() <= 1,
+                    "midpoint of {a}..{b}: got {mid:?}, want mean of {lo:?} and {hi:?}"
+                );
+            }
+        }
+        // And the amber→red gap darkens monotonically (red is the hot colour by hue, not by luma).
+        let mut prev = f32::INFINITY;
+        for step in 0..=16 {
+            let t = 0.82 + 0.08 * step as f32 / 16.0;
+            let l = luma(meter_colour(t));
+            assert!(
+                l <= prev + 0.51,
+                "luma rose inside the amber→red blend at {t}"
+            );
+            prev = l;
+        }
+    }
+
+    #[test]
+    fn the_ramp_is_drawn_in_bands_across_each_blend() {
+        // A 40 point bar: each blend is 3.2 points, still at least two bands, so it cannot render
+        // as three flat rectangles; the flat zones stay one band each.
+        let mut bands = Vec::new();
+        ramp_bands(0.0, 1.0, 40.0, |a, b| bands.push((a, b)));
+        let in_gap = |x: f32, a: f32, b: f32| x > a + 1e-6 && x < b - 1e-6;
+        for (a, b) in [(0.58, 0.66), (0.82, 0.90)] {
+            let inside = bands
+                .iter()
+                .filter(|(lo, hi)| in_gap(*lo, a, b) || in_gap(*hi, a, b))
+                .count();
+            assert!(inside >= 2, "blend {a}..{b} got {inside} band(s)");
+        }
+        // Contiguous and inside the bar.
+        for pair in bands.windows(2) {
+            assert!((pair[0].1 - pair[1].0).abs() < 1e-6 || pair[0].1 <= pair[1].0);
+        }
+        assert!((bands.first().unwrap().0 - 0.0).abs() < 1e-6);
+        assert!((bands.last().unwrap().1 - 1.0).abs() < 1e-6);
+        // A fill that stops early only covers its own part of the ramp.
+        let mut half = Vec::new();
+        ramp_bands(0.0, 0.7, 600.0, |a, b| half.push((a, b)));
+        assert!(half.iter().all(|(_, hi)| *hi <= 0.7 + 1e-6));
+    }
+
+    #[test]
+    fn zones_start_at_the_qt_amber_and_red_points() {
+        // Ramp 0.66 and 0.90 on the -60..0 dBFS scale: -20.4 and -6.0 dBFS.
+        let db_at = |t: f32| MIN_DB + t * -MIN_DB;
+        assert!((db_at(RAMP[2]) + 20.4).abs() < 1e-4);
+        assert!((db_at(RAMP[4]) + 6.0).abs() < 1e-4);
+        // The dB scale is the bar length: 1 dB is 1/60 of it, so the conversions round-trip.
+        assert!((db_to_meter(db_at(RAMP[2])) - RAMP[2]).abs() < 1e-5);
+        assert!((db_to_meter(db_at(RAMP[4])) - RAMP[4]).abs() < 1e-5);
+        // A tenth of a dB either side of each point lands in the right zone.
+        assert_eq!(meter_zone(-20.5), Zone::Good);
+        assert_eq!(meter_zone(-20.3), Zone::Warn);
+        assert_eq!(meter_zone(-6.1), Zone::Warn);
+        assert_eq!(meter_zone(-5.9), Zone::Bad);
+        assert_eq!(meter_zone(MIN_DB), Zone::Good);
+        assert_eq!(meter_zone(0.0), Zone::Bad);
+        assert_eq!(zone_colour(Zone::Good), theme::meter_good());
+        assert_eq!(zone_colour(Zone::Warn), theme::meter_warn());
+        assert_eq!(zone_colour(Zone::Bad), theme::meter_bad());
+    }
+
     #[test]
     fn strip_width_clamps_to_its_constants() {
         assert_eq!(strip_width(0.0), STRIP_MIN_W);
@@ -1885,6 +2574,8 @@ mod tests {
             true_peak_dbtp: peak,
             lra_lu: lra,
             updated_ms: 1_000,
+            limiter_reduction_db: 0.0,
+            limiter_threshold_db: -0.8,
         }
     }
 
@@ -2017,5 +2708,134 @@ mod tests {
         let back: LoudnessTarget = serde_json::from_str("{}").expect("empty object is valid");
         assert_eq!(back, LoudnessTarget::default());
         assert_eq!(back.label(), "Streaming -14");
+    }
+
+    fn linear(byte: u8) -> f64 {
+        let channel = byte as f64 / 255.0;
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn zone_luminance(color: Color32) -> f64 {
+        let [r, g, b, _] = color.to_srgba_unmultiplied();
+        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    }
+
+    /// The tick is black with alpha; composite it over the zone before measuring.
+    fn tick_ratio(zone: Color32) -> f64 {
+        let alpha = theme::peak_hold_tick().a() as f64 / 255.0;
+        let tick = (1.0 - alpha) * zone_luminance(zone);
+        let background = zone_luminance(zone);
+        (background.max(tick) + 0.05) / (background.min(tick) + 0.05)
+    }
+
+    #[test]
+    fn peak_hold_tick_is_visible_on_green_amber_and_red() {
+        for (name, zone) in [
+            ("green", theme::meter_good()),
+            ("amber", theme::meter_warn()),
+            ("red", theme::meter_bad()),
+        ] {
+            let measured = tick_ratio(zone);
+            assert!(
+                measured >= 3.0,
+                "peak-hold tick on {name}: {measured:.2}:1 (UI floor 3.0)"
+            );
+        }
+    }
+
+    #[test]
+    fn focus_ring_is_visible_on_the_dock_surface_and_mixer_well() {
+        for palette in theme::PALETTES {
+            let accent = zone_luminance(palette.accent);
+            for (name, background) in [("surface", palette.surface), ("bg", palette.bg)] {
+                let ratio = {
+                    let background = zone_luminance(background);
+                    (accent.max(background) + 0.05) / (accent.min(background) + 0.05)
+                };
+                assert!(
+                    ratio >= 3.0,
+                    "{} focus ring on {name}: {ratio:.2}:1",
+                    palette.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn meter_sentences_spell_out_the_value_and_clip_state() {
+        assert_eq!(
+            meter_sentence("Microphone", MIN_DB, false),
+            "Microphone, no signal, not clipping"
+        );
+        assert_eq!(
+            meter_sentence("Microphone", -6.0, false),
+            "Microphone, peak -6.0 dB, not clipping"
+        );
+        assert_eq!(
+            meter_sentence("Microphone", 0.0, true),
+            "Microphone, peak 0.0 dB, clipping"
+        );
+        // Colour is never the only signal: the clip lamp is named in the sentence.
+        assert!(!meter_sentence("Microphone", 0.0, true).contains("green"));
+    }
+
+    #[test]
+    fn strip_names_are_human_and_never_internal() {
+        let names = [
+            "Microphone mute".to_string(),
+            "Microphone solo".to_string(),
+            "Microphone monitoring".to_string(),
+            format!("Microphone, {}", db_text(-6.3)),
+        ];
+        for name in names {
+            assert!(!name.trim().is_empty());
+            assert!(!name.contains('_'));
+            assert!(!name.to_lowercase().contains("strip"));
+            assert!(!name.to_lowercase().contains("fader"));
+        }
+        assert_eq!(db_text(-6.3), "-6.3 dB");
+        assert_eq!(db_text(-100.0), "-inf dB");
+        assert_eq!(db_text(0.0), "0.0 dB");
+    }
+
+    #[test]
+    fn limiter_bar_fraction_is_clamped_at_full_scale() {
+        assert_eq!(limiter_fraction(0.0), 0.0);
+        assert_eq!(limiter_fraction(6.0), 0.5);
+        assert_eq!(limiter_fraction(12.0), 1.0);
+        assert_eq!(limiter_fraction(20.0), 1.0);
+        assert_eq!(limiter_fraction(-3.0), 0.0);
+    }
+
+    #[test]
+    fn limiter_ramp_starts_at_warn_and_ends_at_live() {
+        assert_eq!(limiter_ramp_colour(0.0), theme::meter_warn());
+        assert_eq!(limiter_ramp_colour(1.0), theme::meter_bad());
+        // The middle is a blend, not one of the two ends.
+        let middle = limiter_ramp_colour(0.5);
+        assert_ne!(middle, theme::meter_warn());
+        assert_ne!(middle, theme::meter_bad());
+    }
+
+    #[test]
+    fn limiter_reduction_is_its_accessibility_sentence() {
+        assert_eq!(limiter_sentence(0.0), "Limiter, 0.0 dB of reduction");
+        assert_eq!(limiter_sentence(3.2), "Limiter, 3.2 dB of reduction");
+        assert_eq!(limiter_sentence(14.0), "Limiter, 14.0 dB of reduction");
+        // Negative values are not a thing the engine reports; the row clamps them.
+        assert_eq!(limiter_sentence(-2.0), "Limiter, 0.0 dB of reduction");
+    }
+
+    #[test]
+    fn a_settled_limiter_asks_for_no_frame() {
+        assert!(!limiter_needs_frame(0.0, 0.0));
+        assert!(!limiter_needs_frame(3.2, 3.2));
+        assert!(!limiter_needs_frame(3.2, 3.205));
+        assert!(limiter_needs_frame(3.2, 3.3));
+        assert!(limiter_needs_frame(3.2, 0.0));
     }
 }

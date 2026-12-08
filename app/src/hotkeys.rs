@@ -86,6 +86,21 @@ impl Hotkeys {
         }
         out
     }
+
+    /// Each bound action and whether Windows accepted its chord. Empty until the bindings are
+    /// registered; the Settings dialog shows "state unknown" for an action it does not find.
+    pub fn status(&self) -> Vec<(HotkeyAction, bool)> {
+        self.bound
+            .iter()
+            .filter(|b| !b.keys.trim().is_empty())
+            .map(|b| {
+                let registered = parse(&b.keys)
+                    .ok()
+                    .is_some_and(|hk| self.actions.contains_key(&hk.id()));
+                (b.action.clone(), registered)
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]

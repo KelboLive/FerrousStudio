@@ -32,6 +32,7 @@ pub enum Cmd {
     RemoveSource,
     StudioMode,
     Presets,
+    EricCheck,
 }
 
 #[derive(Clone, Debug)]

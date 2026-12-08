@@ -68,7 +68,8 @@ pub static PALETTES: &[Palette] = &[
         border: rgb(0x242b36),
         text: rgb(0xe9edf4),
         muted: rgb(0x8b95a7),
-        faint: rgb(0x5d6879),
+        // AA (4.5:1) against surface #191e26 after the a11y audit: #5d6879 was 2.97:1.
+        faint: rgb(0x7c89a0),
         accent: rgb(0x6aa7ff),
         accent2: rgb(0xa78bfa),
         on_accent: rgb(0x07101f),
@@ -90,7 +91,8 @@ pub static PALETTES: &[Palette] = &[
         border: rgba(185, 167, 255, 43),
         text: rgb(0xf1ecff),
         muted: rgb(0xb4a7d1),
-        faint: rgb(0x8b7aa9),
+        // AA against surface #241d42: #8b7aa9 was 4.10:1.
+        faint: rgb(0x9886b6),
         accent: rgb(0xc084fc),
         accent2: rgb(0x5eead4),
         on_accent: rgb(0x170a2b),
@@ -115,7 +117,8 @@ pub static PALETTES: &[Palette] = &[
         border: rgb(0x2d2d34),
         text: rgb(0xffffff),
         muted: rgb(0x9c9ca6),
-        faint: rgb(0x6a6a74),
+        // AA against surface #1e1e22: #6a6a74 was 3.11:1.
+        faint: rgb(0x888892),
         accent: rgb(0xff3b30),
         accent2: rgb(0xff8a3d),
         on_accent: rgb(0xffffff),
@@ -211,6 +214,13 @@ pub fn surface() -> Color32 {
         return rgb(0x1c1c1c);
     }
     p().surface
+}
+
+/// The fill behind the pending panel's new-value pill. Flat surface on purpose: a 14 % accent tint
+/// dropped accent text to 3.1–3.8:1, below AA's 4.5:1 for the 10.5 pt mono value. Accent remains the
+/// text and the border, so the new value still reads as the accented one.
+pub fn pill_new_fill() -> Color32 {
+    surface()
 }
 pub fn border() -> Color32 {
     if high_contrast() {
@@ -362,6 +372,28 @@ pub fn ok() -> Color32 {
 }
 pub fn warn() -> Color32 {
     rgb(0xf2c04a)
+}
+
+// The mixer meter's traffic-light ramp. These are *fills*, never text: the Qt shell's
+// `mockGood`/`mockWarn`/`mockLive` (`ui-qt/Theme.qml:510-512`), the mockup-exact vibrance colours.
+// They deliberately sit outside the status set above (`ok`/`warn`/`live` stay put, they are ink on
+// chrome); a meter reads as one palette with the Qt app, and its zones are also distinguishable by
+// position and by the hold tick, so colour is never the only cue.
+pub fn meter_good() -> Color32 {
+    rgb(0x37e0a0)
+}
+pub fn meter_warn() -> Color32 {
+    rgb(0xffc04d)
+}
+pub fn meter_bad() -> Color32 {
+    rgb(0xff4d6d)
+}
+
+/// The peak-hold tick on a meter. A dark line, not white: white over the bright green/amber fill
+/// measured 1.4–1.5:1 and over red 2.4:1, below the 3:1 UI floor. 92 % black measures 4.2:1 on red
+/// and > 5:1 on green/amber, so one token works on all three zones.
+pub fn peak_hold_tick() -> Color32 {
+    Color32::from_black_alpha(235)
 }
 
 /// Fill for the window chrome (top bar, status bar, dock area): a 2-3% white
