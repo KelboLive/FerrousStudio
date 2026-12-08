@@ -715,7 +715,7 @@ function Invoke-ProbeStage {
         },
         @{
             Name = 'encode'; Script = (Join-Path $script:RepoRoot 'tools\encode-probe.ps1')
-            Args = @('-Exe', $script:QtFull, '-BenchExe', $script:BenchFull, '-OutDir', (Join-Path $dir 'encode'), '-Keep')
+            Args = @('-Exe', $script:ClassicFull, '-BenchExe', $script:BenchFull, '-OutDir', (Join-Path $dir 'encode'), '-Keep')
             Gate = 'encode-probe.ps1: its own gates (record/report facts, 4K row, encode speed); docs/wip/perf/AUDIT-ENCODE-OUTPUT.md'
             Codes = @{ 0 = 'PASS'; default = 'FAIL' }
         }
@@ -728,6 +728,12 @@ function Invoke-ProbeStage {
         if ($probe.Codes.ContainsKey($r.Exit)) { $verdict = $probe.Codes[$r.Exit] }
         elseif ($probe.Codes.ContainsKey('default')) { $verdict = $probe.Codes['default'] }
         else { $verdict = 'FAIL' }
+        # A probe that cannot run because the setup is not there (no DXGI source, no encoder) is
+        # SKIPPED with the reason, never FAIL - and never PASS.
+        if ($r.Result -match '\(setup\)') { $verdict = 'SKIPPED' }
+        # A probe that cannot run because the setup is not there (no DXGI source, no encoder) is
+        # SKIPPED with the reason - never PASS, and not a FAIL of the app.
+        if ($r.Result -match '\(setup\)') { $verdict = 'SKIPPED' }
         if ($probe.Name -eq 'encode' -and $r.Exit -ne 0 -and $r.Result -match 'REFUSED') { $verdict = 'SKIPPED' }
         $measured = ''
         $out = $r.Output
@@ -1436,4 +1442,5 @@ finally {
     if (-not $DryRun) { Stop-StrayApps "at the end of the evidence run" }
 }
 exit $exitCode
+
 

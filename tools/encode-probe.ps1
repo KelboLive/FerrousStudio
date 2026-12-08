@@ -82,7 +82,7 @@
 [CmdletBinding()]
 param(
     # The Qt shell. Relative paths resolve against the repo root.
-    [string]$Exe = "ui-qt\build\ferrous_qt.exe",
+    [string]$Exe = "target\release\ferrous.exe",
 
     # The built bench (cargo example). Empty or missing = `cargo run --release -p ferrous-engine
     # --example render_bench -- ...` is used instead. `-Skip4k` skips the row entirely.
@@ -1552,3 +1552,4 @@ if ($verdict -eq "PASS") {
     Write-Host ("RESULT=FAIL ({0})" -f ($failed -join "; ")) -ForegroundColor Red
 }
 exit $exit
+
