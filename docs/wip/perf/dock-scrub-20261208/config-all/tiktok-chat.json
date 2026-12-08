@@ -1,0 +1,12 @@
+{
+  "username": "",
+  "tab": "All",
+  "show_joins": false,
+  "show_likes": false,
+  "show_usd": true,
+  "usd_per_diamond": 0.005,
+  "tile_scale": 1.0,
+  "text_scale": 1.0,
+  "repost_reminder": true,
+  "repost_delay_min": 10
+}

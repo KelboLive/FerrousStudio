@@ -1,0 +1,238 @@
+{
+  "scenes": [
+    {
+      "name": "Static",
+      "items": [
+        {
+          "id": 1,
+          "name": "Static Colour",
+          "source": {
+            "kind": "color",
+            "bgra": [
+              40,
+              70,
+              110,
+              255
+            ],
+            "width": 3840,
+            "height": 2160
+          },
+          "visible": true,
+          "locked": false,
+          "keep_running": false,
+          "transform": {
+            "x": 0.0,
+            "y": 0.0,
+            "scale_x": 1.0,
+            "scale_y": 1.0,
+            "crop": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "opacity": 1.0
+          },
+          "video_filters": [],
+          "audio_filters": [],
+          "audio_tracks": 1,
+          "audio_monitor": 0,
+          "audio_volume": 1.0,
+          "audio_muted": false,
+          "audio_balance": 0.0,
+          "audio_sync_ms": 0
+        }
+      ],
+      "vertical": []
+    },
+    {
+      "name": "Live",
+      "items": [
+        {
+          "id": 1,
+          "name": "Display Capture",
+          "source": {
+            "kind": "display_capture",
+            "monitor_index": 0,
+            "capture_cursor": true,
+            "max_fps": 0
+          },
+          "visible": true,
+          "locked": false,
+          "keep_running": false,
+          "transform": {
+            "x": 0.0,
+            "y": 0.0,
+            "scale_x": 1.0,
+            "scale_y": 1.0,
+            "crop": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "opacity": 1.0
+          },
+          "video_filters": [],
+          "audio_filters": [],
+          "audio_tracks": 1,
+          "audio_monitor": 0,
+          "audio_volume": 1.0,
+          "audio_muted": false,
+          "audio_balance": 0.0,
+          "audio_sync_ms": 0
+        }
+      ],
+      "vertical": []
+    },
+    {
+      "name": "Filters A",
+      "items": [
+        {
+          "id": 1,
+          "name": "Display Capture",
+          "source": {
+            "kind": "display_capture",
+            "monitor_index": 0,
+            "capture_cursor": true,
+            "max_fps": 0
+          },
+          "visible": true,
+          "locked": false,
+          "keep_running": false,
+          "transform": {
+            "x": 0.0,
+            "y": 0.0,
+            "scale_x": 1.0,
+            "scale_y": 1.0,
+            "crop": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "opacity": 1.0
+          },
+          "video_filters": [
+            {
+              "enabled": true,
+              "kind": "color_correction",
+              "gamma": 0.0,
+              "contrast": 0.1,
+              "brightness": -0.12,
+              "saturation": 0.5,
+              "hue_shift": 0.0,
+              "opacity": 1.0
+            }
+          ],
+          "audio_filters": [],
+          "audio_tracks": 1,
+          "audio_monitor": 0,
+          "audio_volume": 1.0,
+          "audio_muted": false,
+          "audio_balance": 0.0,
+          "audio_sync_ms": 0
+        }
+      ],
+      "vertical": []
+    },
+    {
+      "name": "Filters B",
+      "items": [
+        {
+          "id": 1,
+          "name": "Display Capture",
+          "source": {
+            "kind": "display_capture",
+            "monitor_index": 0,
+            "capture_cursor": true,
+            "max_fps": 0
+          },
+          "visible": true,
+          "locked": false,
+          "keep_running": false,
+          "transform": {
+            "x": 0.0,
+            "y": 0.0,
+            "scale_x": 1.0,
+            "scale_y": 1.0,
+            "crop": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "opacity": 1.0
+          },
+          "video_filters": [
+            {
+              "enabled": true,
+              "kind": "color_correction",
+              "gamma": 0.0,
+              "contrast": 0.1,
+              "brightness": 0.12,
+              "saturation": 0.5,
+              "hue_shift": 0.0,
+              "opacity": 1.0
+            }
+          ],
+          "audio_filters": [],
+          "audio_tracks": 1,
+          "audio_monitor": 0,
+          "audio_volume": 1.0,
+          "audio_muted": false,
+          "audio_balance": 0.0,
+          "audio_sync_ms": 0
+        }
+      ],
+      "vertical": []
+    },
+    {
+      "name": "FourK",
+      "items": [
+        {
+          "id": 1,
+          "name": "Test Pattern 4K",
+          "source": {
+            "kind": "test_pattern",
+            "width": 3840,
+            "height": 2160
+          },
+          "visible": true,
+          "locked": false,
+          "keep_running": false,
+          "transform": {
+            "x": 0.0,
+            "y": 0.0,
+            "scale_x": 1.0,
+            "scale_y": 1.0,
+            "crop": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "opacity": 1.0
+          },
+          "video_filters": [],
+          "audio_filters": [],
+          "audio_tracks": 1,
+          "audio_monitor": 0,
+          "audio_volume": 1.0,
+          "audio_muted": false,
+          "audio_balance": 0.0,
+          "audio_sync_ms": 0
+        }
+      ],
+      "vertical": []
+    }
+  ],
+  "current": 1,
+  "next_id": 2,
+  "transition": {
+    "kind": {
+      "kind": "fade"
+    },
+    "duration_ms": 300
+  }
+}

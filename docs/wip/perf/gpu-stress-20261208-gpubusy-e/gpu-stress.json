@@ -1,0 +1,513 @@
+{
+  "meta": {
+    "started": "2026-12-08 11:52:50",
+    "finished": "2026-12-08 11:56:38",
+    "host": "KELBOSGAMINGPC",
+    "gpu": "NVIDIA GeForce RTX 4070 Ti SUPER, 621.01, 16376 MiB",
+    "exe": "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\target\\release\\ferrous.exe",
+    "exe_sha256": "4BC79303D5873025A986544C3E97E3AB3AE5EB9B3A505564F0DDB5C41C40CE44",
+    "exe_size": 72976384,
+    "exe_built": "2026-12-08T11:55:48.2393557-05:00",
+    "repo_head": "107d011",
+    "base_profile": "C:\\Users\\Administrator\\AppData\\Roaming\\Ferrous Studio\\profiles\\Default.json",
+    "window_state": {
+      "path": "C:\\Users\\Administrator\\AppData\\Roaming\\Ferrous\\data\\app.ron",
+      "existed": true,
+      "restored": true,
+      "forced_normal": "1440x880 outer for scenarios 1-9; SW_MAXIMIZE for 10/11"
+    },
+    "remote_port": 4455,
+    "seconds": 30,
+    "soak_minutes": 0,
+    "preview_max_fps": 30,
+    "scenarios_requested": [
+      3
+    ],
+    "instruments": [
+      "whole-GPU nvidia-smi utilization.gpu/memory/encoder/decoder + memory.used/total",
+      "per-process GPU Engine counters (tools/lib/gpu.ps1, validated, discarded count kept)",
+      "GPU Process Memory Dedicated Usage (per-process VRAM; nvidia-smi compute-apps is [N/A] for D3D apps)",
+      "app perf/pipe line (FERROUS_PERF_LOG=1, FERROUS_GPU_STATS=1)",
+      "app UI redraws line every 5 s",
+      "Get-Process CPU (machine %) and working set"
+    ],
+    "notes": [
+      "Phases are driven with global hotkeys (F9/F10/F11/Ctrl+Alt+Shift+F12) and obs-websocket scene changes.",
+      "The first second of every phase is discarded.",
+      "app3d_pct is the busiest 3D GPU Engine instance for the app pid (scheduling counter, not card-wide).",
+      "encoder/decoder are whole-GPU nvidia-smi engine utilisation; session count and engine-type presence attribute them to the app."
+    ]
+  },
+  "config_changes": [
+    "video.base=2560x1440, video.output=1920x1080, video.fps=60, gpu_preview=true",
+    "record.output_size=1920x1080, record.encoder=hevc_nvenc, record.folder=<temp>",
+    "stream.server=rtmp://127.0.0.1:1935/live/stress, stream.key=stress (local listener)",
+    "remote.enabled=true, remote.port=4455, remote.allow_network=false",
+    "ui.preview_enabled=true, ui.preview_max_fps=30, ui.layout=<default>, ui.preflight=false",
+    "hotkeys: F9=stream, Ctrl+Alt+Shift+F12=record, F11=replay, F10=save"
+  ],
+  "runs": [
+    {
+      "id": "B",
+      "preview": true,
+      "record": "1920x1080",
+      "base": "2560x1440",
+      "record_dir": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\ferrous-gpu-stress-record-B-115554",
+      "recording_files": [],
+      "recording_mb": 0.0,
+      "config_changes": [
+        "video.base=2560x1440, video.output=1920x1080, video.fps=60, gpu_preview=true",
+        "record.output_size=1920x1080, record.encoder=hevc_nvenc, record.folder=<temp>",
+        "stream.server=rtmp://127.0.0.1:1935/live/stress, stream.key=stress (local listener)",
+        "remote.enabled=true, remote.port=4455, remote.allow_network=false",
+        "ui.preview_enabled=true, ui.preview_max_fps=30, ui.layout=<default>, ui.preflight=false",
+        "hotkeys: F9=stream, Ctrl+Alt+Shift+F12=record, F11=replay, F10=save"
+      ],
+      "stream_receiver": null,
+      "orphaned_ffmpeg_after_stop": 0
+    }
+  ],
+  "scenarios": [
+    {
+      "id": 3,
+      "run": "B",
+      "name": "idle, preview open, live display capture",
+      "note": "display capture monitor 0, no input",
+      "status": "PASS",
+      "status_reason": "",
+      "start": "2026-12-08T11:56:03.9380216-05:00",
+      "end": "2026-12-08T11:56:33.9989627-05:00",
+      "planned_seconds": 30,
+      "actual_seconds": 30.06,
+      "warmup_discarded_samples": 1,
+      "samples": 29,
+      "pipe_lines": 5,
+      "window": {
+        "width": 1424,
+        "height": 841,
+        "foreground": true,
+        "maximised": false
+      },
+      "sweep": null,
+      "transitions": [],
+      "verification": {},
+      "stream_receiver": null,
+      "app_engine_types": {},
+      "app_engine_types_present": {
+        "VideoEncode": 29,
+        "Copy": 29,
+        "VR": 29,
+        "Security": 29,
+        "Security_1": 29,
+        "OFA_0": 29,
+        "3D": 29,
+        "LegacyOverlay": 29,
+        "VideoDecode": 29
+      },
+      "stats": {
+        "gpu_util_pct": {
+          "count": 29,
+          "mean": 14.31,
+          "min": 14.0,
+          "max": 15.0,
+          "p95": 15.0
+        },
+        "gpu_mem_util_pct": {
+          "count": 29,
+          "mean": 2.0,
+          "min": 2.0,
+          "max": 2.0,
+          "p95": 2.0
+        },
+        "encoder_pct": {
+          "count": 29,
+          "mean": 0.0,
+          "min": 0.0,
+          "max": 0.0,
+          "p95": 0.0
+        },
+        "decoder_pct": {
+          "count": 29,
+          "mean": 0.0,
+          "min": 0.0,
+          "max": 0.0,
+          "p95": 0.0
+        },
+        "gpu_mem_used_mb": {
+          "count": 29,
+          "mean": 995.0,
+          "min": 995.0,
+          "max": 995.0,
+          "p95": 995.0
+        },
+        "proc_vram_mb": {
+          "count": 29,
+          "mean": 196.0,
+          "min": 196.0,
+          "max": 196.0,
+          "p95": 196.0
+        },
+        "app3d_pct": {
+          "count": 29,
+          "mean": 13.51,
+          "min": 11.63,
+          "max": 15.42,
+          "p95": 15.36
+        },
+        "app_all_max_pct": {
+          "count": 29,
+          "mean": 13.51,
+          "min": 11.63,
+          "max": 15.42,
+          "p95": 15.36
+        },
+        "cpu_pct": {
+          "count": 29,
+          "mean": 0.64,
+          "min": 0.5,
+          "max": 0.8,
+          "p95": 0.7
+        },
+        "working_set_mb": {
+          "count": 29,
+          "mean": 565.8,
+          "min": 565.8,
+          "max": 565.8,
+          "p95": 565.8
+        },
+        "threads": {
+          "count": 29,
+          "mean": 75.66,
+          "min": 75.0,
+          "max": 76.0,
+          "p95": 76.0
+        },
+        "ui_redraws_per_s": {
+          "count": 29,
+          "mean": 30.22,
+          "min": 30.0,
+          "max": 31.6,
+          "p95": 31.6
+        },
+        "frame_ms": {
+          "count": 29,
+          "mean": 33.18,
+          "min": 32.7,
+          "max": 33.7,
+          "p95": 33.7
+        },
+        "fps": {
+          "count": 29,
+          "mean": 59.99,
+          "min": 59.9,
+          "max": 60.1,
+          "p95": 60.1
+        },
+        "work_p95_ms": {
+          "count": 29,
+          "mean": 5.6,
+          "min": 5.53,
+          "max": 5.67,
+          "p95": 5.67
+        },
+        "compose_passes": {
+          "count": 29,
+          "mean": 0.5,
+          "min": 0.5,
+          "max": 0.5,
+          "p95": 0.5
+        },
+        "readbacks": {
+          "count": 29,
+          "mean": 0.0,
+          "min": 0.0,
+          "max": 0.0,
+          "p95": 0.0
+        },
+        "bgra_readbacks": {
+          "count": 29,
+          "mean": 0.0,
+          "min": 0.0,
+          "max": 0.0,
+          "p95": 0.0
+        },
+        "nv12_passes": {
+          "count": 29,
+          "mean": 0.0,
+          "min": 0.0,
+          "max": 0.0,
+          "p95": 0.0
+        },
+        "vp_blits": {
+          "count": 29,
+          "mean": 0.0,
+          "min": 0.0,
+          "max": 0.0,
+          "p95": 0.0
+        },
+        "encode_submits": {
+          "count": 29,
+          "mean": 0.0,
+          "min": 0.0,
+          "max": 0.0,
+          "p95": 0.0
+        },
+        "sessions": {
+          "count": 29,
+          "mean": 0.0,
+          "min": 0.0,
+          "max": 0.0,
+          "p95": 0.0
+        },
+        "vram_mb": {
+          "count": 29,
+          "mean": 43.0,
+          "min": 43.0,
+          "max": 43.0,
+          "p95": 43.0
+        },
+        "encoder_vram_mb": {
+          "count": 29,
+          "mean": 0.0,
+          "min": 0.0,
+          "max": 0.0,
+          "p95": 0.0
+        },
+        "nv12_vram_mb": {
+          "count": 29,
+          "mean": 0.0,
+          "min": 0.0,
+          "max": 0.0,
+          "p95": 0.0
+        },
+        "canvas_vram_mb": {
+          "count": 29,
+          "mean": 11.0,
+          "min": 11.0,
+          "max": 11.0,
+          "p95": 11.0
+        },
+        "cache_mb": {
+          "count": 29,
+          "mean": 0.0,
+          "min": 0.0,
+          "max": 0.0,
+          "p95": 0.0
+        },
+        "filter_passes": {
+          "count": 29,
+          "mean": 0.0,
+          "min": 0.0,
+          "max": 0.0,
+          "p95": 0.0
+        }
+      },
+      "pipe": {
+        "fps": {
+          "count": 5,
+          "mean": 60.0,
+          "min": 59.9,
+          "max": 60.1,
+          "p95": 60.1
+        },
+        "work_avg": {
+          "count": 5,
+          "mean": 2.67,
+          "min": 2.66,
+          "max": 2.68,
+          "p95": 2.68
+        },
+        "work_p95": {
+          "count": 5,
+          "mean": 5.58,
+          "min": 5.53,
+          "max": 5.65,
+          "p95": 5.65
+        },
+        "work_max": {
+          "count": 5,
+          "mean": 6.15,
+          "min": 5.68,
+          "max": 7.41,
+          "p95": 7.41
+        },
+        "gpu_wait": {
+          "count": 5,
+          "mean": 0.0,
+          "min": 0.0,
+          "max": 0.0,
+          "p95": 0.0
+        },
+        "missed": {
+          "count": 5,
+          "mean": 0.0,
+          "min": 0.0,
+          "max": 0.0,
+          "p95": 0.0
+        },
+        "frame_ms": null,
+        "redraws": null,
+        "compose_passes": {
+          "count": 5,
+          "mean": 0.5,
+          "min": 0.5,
+          "max": 0.5,
+          "p95": 0.5
+        },
+        "readbacks": {
+          "count": 5,
+          "mean": 0.0,
+          "min": 0.0,
+          "max": 0.0,
+          "p95": 0.0
+        },
+        "bgra_readbacks": {
+          "count": 5,
+          "mean": 0.0,
+          "min": 0.0,
+          "max": 0.0,
+          "p95": 0.0
+        },
+        "nv12_passes": {
+          "count": 5,
+          "mean": 0.0,
+          "min": 0.0,
+          "max": 0.0,
+          "p95": 0.0
+        },
+        "vp_blits": {
+          "count": 5,
+          "mean": 0.0,
+          "min": 0.0,
+          "max": 0.0,
+          "p95": 0.0
+        },
+        "encode_submits": {
+          "count": 5,
+          "mean": 0.0,
+          "min": 0.0,
+          "max": 0.0,
+          "p95": 0.0
+        },
+        "sessions": {
+          "count": 5,
+          "mean": 0.0,
+          "min": 0.0,
+          "max": 0.0,
+          "p95": 0.0
+        },
+        "vram_mb": {
+          "count": 5,
+          "mean": 43.0,
+          "min": 43.0,
+          "max": 43.0,
+          "p95": 43.0
+        },
+        "encoder_vram_mb": {
+          "count": 5,
+          "mean": 0.0,
+          "min": 0.0,
+          "max": 0.0,
+          "p95": 0.0
+        },
+        "nv12_vram_mb": {
+          "count": 5,
+          "mean": 0.0,
+          "min": 0.0,
+          "max": 0.0,
+          "p95": 0.0
+        },
+        "canvas_vram_mb": {
+          "count": 5,
+          "mean": 11.0,
+          "min": 11.0,
+          "max": 11.0,
+          "p95": 11.0
+        },
+        "cache_mb": {
+          "count": 5,
+          "mean": 0.0,
+          "min": 0.0,
+          "max": 0.0,
+          "p95": 0.0
+        },
+        "filter_passes": {
+          "count": 5,
+          "mean": 0.0,
+          "min": 0.0,
+          "max": 0.0,
+          "p95": 0.0
+        },
+        "source_nv12": {
+          "count": 5,
+          "mean": 0.0,
+          "min": 0.0,
+          "max": 0.0,
+          "p95": 0.0
+        },
+        "gpu_busy_ms_s": {
+          "count": 5,
+          "mean": 3.12,
+          "min": 3.09,
+          "max": 3.14,
+          "p95": 3.14
+        },
+        "ui_ms_s": {
+          "count": 5,
+          "mean": 1.38,
+          "min": 1.38,
+          "max": 1.39,
+          "p95": 1.39
+        },
+        "compose_gpu_ms_s": {
+          "count": 5,
+          "mean": 1.55,
+          "min": 1.51,
+          "max": 1.57,
+          "p95": 1.57
+        },
+        "encode_gpu_ms_s": {
+          "count": 5,
+          "mean": 0.0,
+          "min": 0.0,
+          "max": 0.0,
+          "p95": 0.0
+        },
+        "other_gpu_ms_s": {
+          "count": 5,
+          "mean": 0.19,
+          "min": 0.18,
+          "max": 0.19,
+          "p95": 0.19
+        },
+        "ts_pairs": {
+          "count": 5,
+          "mean": 451.2,
+          "min": 450.0,
+          "max": 453.0,
+          "p95": 453.0
+        },
+        "ui_ts_pairs": {
+          "count": 5,
+          "mean": 150.4,
+          "min": 150.0,
+          "max": 151.0,
+          "p95": 151.0
+        }
+      }
+    }
+  ],
+  "soak": null,
+  "artifacts": {
+    "csv": "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\docs\\wip\\perf\\gpu-stress-20261208-gpubusy-e\\gpu-stress.csv",
+    "json": "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\docs\\wip\\perf\\gpu-stress-20261208-gpubusy-e\\gpu-stress.json",
+    "markdown": "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\docs\\wip\\perf\\gpu-stress-20261208-gpubusy-e\\gpu-stress.md",
+    "raw_samples": [
+      "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\docs\\wip\\perf\\gpu-stress-20261208-gpubusy-e\\raw\\samples-B.csv"
+    ],
+    "app_logs": [
+      "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\docs\\wip\\perf\\gpu-stress-20261208-gpubusy-e\\raw\\app-B.log"
+    ],
+    "run_log": "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\docs\\wip\\perf\\gpu-stress-20261208-gpubusy-e\\run.log"
+  }
+}

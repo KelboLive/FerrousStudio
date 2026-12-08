@@ -1,0 +1,231 @@
+{
+  "schema_version": 1,
+  "video": {
+    "base_width": 2560,
+    "base_height": 1440,
+    "output_width": 1920,
+    "output_height": 1080,
+    "fps": 60,
+    "renderer": "Auto",
+    "vertical": [
+      1080,
+      1920
+    ],
+    "gpu_priority": true,
+    "zero_copy_encoding": true,
+    "gpu_preview": true,
+    "gpu_link_frames": false
+  },
+  "stream": {
+    "service": "Twitch",
+    "server": "rtmp://live.twitch.tv/app",
+    "key": "",
+    "encoder": {
+      "encoder": "h264_nvenc",
+      "rate_control": "Cbr",
+      "bitrate_kbps": 6000,
+      "quality": 23,
+      "preset": "p5",
+      "keyframe_interval_secs": 2,
+      "b_frames": 2,
+      "custom_args": "",
+      "effort": "auto"
+    },
+    "audio_bitrate_kbps": 160,
+    "audio_track": 0
+  },
+  "record": {
+    "folder": "C:\\Users\\Administrator\\Videos",
+    "format": "Mkv",
+    "same_as_stream": false,
+    "encoder": {
+      "encoder": "hevc_nvenc",
+      "rate_control": "Quality",
+      "bitrate_kbps": 40000,
+      "quality": 22,
+      "preset": "p5",
+      "keyframe_interval_secs": 2,
+      "b_frames": 2,
+      "custom_args": "",
+      "effort": "auto"
+    },
+    "audio_codec": "Aac",
+    "audio_bitrate_kbps": 192,
+    "filename_format": "%Y-%m-%d %H-%M-%S",
+    "audio_tracks": 1,
+    "output_size": [
+      2560,
+      1440
+    ],
+    "join_recovered_segments": true,
+    "vertical_too": false
+  },
+  "audio": {
+    "desktop_device": null,
+    "desktop_enabled": true,
+    "mic_device": null,
+    "mic_enabled": true,
+    "desktop_volume": 1.0,
+    "mic_volume": 1.0,
+    "desktop_name": "",
+    "mic_name": "",
+    "desktop_muted": false,
+    "mic_muted": false,
+    "desktop_filters": [],
+    "mic_filters": [],
+    "desktop_tracks": 1,
+    "mic_tracks": 1,
+    "desktop_monitor": 0,
+    "mic_monitor": 0,
+    "desktop_delay_ms": 0,
+    "mic_delay_ms": 0,
+    "monitor_device": null,
+    "extra_inputs": []
+  },
+  "ffmpeg_path": "",
+  "replay": {
+    "seconds": 30,
+    "format": "Mp4",
+    "vertical_too": false
+  },
+  "hotkeys": [],
+  "remote": {
+    "enabled": false,
+    "port": 4455,
+    "password": "",
+    "allow_network": false
+  },
+  "destinations": [],
+  "links": [],
+  "cpu_mode": "auto",
+  "ui": {
+    "docks": {},
+    "hidden_stats": [],
+    "recent_sources": [],
+    "perf_current_scene_only": false,
+    "setup_done": true,
+    "layout": null,
+    "saved_layouts": {},
+    "lock_layout": false,
+    "mixer_vertical": true,
+    "custom_docks": [
+      {
+        "id": 1,
+        "name": "Browser (WebView2)",
+        "url": "data:text/html,%3Chtml%3E%3Cbody%20style%3D%22margin%3A0%3Bbackground%3A%230d0f18%3Boverflow%3Ahidden%22%3E%3Ccanvas%20id%3Dc%3E%3C%2Fcanvas%3E%3Cscript%3Econst%20c%3Ddocument.getElementById%28%22c%22%29%2Cg%3Dc.getContext%28%222d%22%29%3Blet%20t%3D0%3Bfunction%20f%28%29%7Bt%2B%3D0.03%3Bc.width%3DinnerWidth%3Bc.height%3DinnerHeight%3Bg.fillStyle%3D%22hsl%28%22%2B%28%28t%2A30%29%25360%29%2B%22%2C70%25%2C35%25%29%22%3Bg.fillRect%280%2C0%2Cc.width%2Cc.height%29%3Bg.fillStyle%3D%22%23fff%22%3Bg.fillRect%28%28Math.sin%28t%29%2A0.5%2B0.5%29%2A%28c.width-120%29%2Cc.height%2F2-60%2C120%2C120%29%3BrequestAnimationFrame%28f%29%7Df%28%29%3B%3C%2Fscript%3E%3C%2Fbody%3E%3C%2Fhtml%3E"
+      }
+    ],
+    "preview_enabled": true,
+    "preview_max_fps": 30,
+    "vertical_preview_detail": 0,
+    "preview_slow_when_inactive": true,
+    "layout_rev": 2,
+    "theme": "glass",
+    "glass": 2,
+    "motion": 0,
+    "simple_mode": false,
+    "advanced_layout": null,
+    "ui_scale": 1.0,
+    "high_contrast": false,
+    "meter_patterns": false,
+    "tour_done": true,
+    "onboarding_done": true,
+    "preflight": false,
+    "eric_dismissed": false,
+    "eric_animated": true,
+    "eric_quips": true,
+    "max_fps": 60,
+    "mixer_collapsed_groups": [],
+    "check_updates": true
+  },
+  "recording_presets": [],
+  "soundboard": {
+    "pads": [
+      {
+        "id": "starter-airhorn",
+        "name": "Air horn",
+        "file": "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\docs\\wip\\perf\\dock-scrub-20261208\\config-all\\sounds\\airhorn.wav",
+        "hotkey": "",
+        "mode": "OneShot",
+        "retrigger": "Restart",
+        "volume": 1.0,
+        "color": "#c0392b"
+      },
+      {
+        "id": "starter-applause",
+        "name": "Applause",
+        "file": "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\docs\\wip\\perf\\dock-scrub-20261208\\config-all\\sounds\\applause.wav",
+        "hotkey": "",
+        "mode": "OneShot",
+        "retrigger": "Restart",
+        "volume": 1.0,
+        "color": "#d68910"
+      },
+      {
+        "id": "starter-chime",
+        "name": "Chime",
+        "file": "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\docs\\wip\\perf\\dock-scrub-20261208\\config-all\\sounds\\chime.wav",
+        "hotkey": "",
+        "mode": "OneShot",
+        "retrigger": "Restart",
+        "volume": 1.0,
+        "color": "#2e86c1"
+      },
+      {
+        "id": "starter-doorbell",
+        "name": "Doorbell",
+        "file": "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\docs\\wip\\perf\\dock-scrub-20261208\\config-all\\sounds\\doorbell.wav",
+        "hotkey": "",
+        "mode": "OneShot",
+        "retrigger": "Restart",
+        "volume": 1.0,
+        "color": "#17a589"
+      },
+      {
+        "id": "starter-kick",
+        "name": "Kick",
+        "file": "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\docs\\wip\\perf\\dock-scrub-20261208\\config-all\\sounds\\kick.wav",
+        "hotkey": "",
+        "mode": "OneShot",
+        "retrigger": "Restart",
+        "volume": 1.0,
+        "color": "#7d3c98"
+      },
+      {
+        "id": "starter-snare",
+        "name": "Snare",
+        "file": "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\docs\\wip\\perf\\dock-scrub-20261208\\config-all\\sounds\\snare.wav",
+        "hotkey": "",
+        "mode": "OneShot",
+        "retrigger": "Restart",
+        "volume": 1.0,
+        "color": "#8e44ad"
+      },
+      {
+        "id": "starter-buzzer",
+        "name": "Buzzer",
+        "file": "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\docs\\wip\\perf\\dock-scrub-20261208\\config-all\\sounds\\buzzer.wav",
+        "hotkey": "",
+        "mode": "OneShot",
+        "retrigger": "Restart",
+        "volume": 1.0,
+        "color": "#cb4335"
+      },
+      {
+        "id": "starter-zap",
+        "name": "Zap",
+        "file": "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\docs\\wip\\perf\\dock-scrub-20261208\\config-all\\sounds\\zap.wav",
+        "hotkey": "",
+        "mode": "OneShot",
+        "retrigger": "Restart",
+        "volume": 1.0,
+        "color": "#28b463"
+      }
+    ],
+    "duck_db": 0.0,
+    "duck_channels": [
+      "mic"
+    ],
+    "starters_added": true
+  }
+}

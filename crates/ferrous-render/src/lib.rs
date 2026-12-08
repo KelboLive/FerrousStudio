@@ -995,6 +995,16 @@ impl Renderer {
         }
     }
 
+    /// GPU milliseconds of the whole last compose submission (its passes, the copies between them
+    /// and the encoder feed), once (for the perf log's `other` bucket). `None` if the device cannot
+    /// timestamp an encoder or collection is off.
+    pub fn take_perf_total_ms(&mut self) -> Option<f32> {
+        match &mut self.backend {
+            Backend::Gpu(g) => g.take_perf_total_ms(),
+            Backend::Cpu(_) => None,
+        }
+    }
+
     /// Turns GPU pass timestamp collection on or off (a stats consumer is watching). A no-op on the
     /// CPU path. Off by default: see [`GpuCompositor::set_timestamp_collection`].
     pub fn set_timestamp_collection(&mut self, on: bool) {

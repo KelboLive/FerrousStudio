@@ -292,6 +292,27 @@ impl Layout {
         }
     }
 
+    /// Test-only: replace the whole tree with exactly `docks` (empty = no dock at all). This is
+    /// the `FERROUS_DOCK_SCRUB` startup affordance; no user-facing path calls it. It deliberately
+    /// bypasses the one-canvas guarantee so a probe can measure the true empty floor.
+    pub fn replace_with(&mut self, docks: &[Dock]) {
+        let mut state = DockState::new(docks.iter().take(1).copied().collect());
+        if docks.len() > 1 {
+            let t = state.main_surface_mut();
+            for d in &docks[1..] {
+                if d.wide() {
+                    t.split_below(NodeIndex::root(), 0.5, vec![*d]);
+                } else {
+                    t.split_right(NodeIndex::root(), 0.5, vec![*d]);
+                }
+            }
+        }
+        self.tree = state;
+        self.anchors.clear();
+        self.saved = None;
+        self.mark_dirty();
+    }
+
     pub fn find(&self, d: Dock) -> Option<TabPath> {
         self.tree.find_tab(&d)
     }

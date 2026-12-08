@@ -1,0 +1,4 @@
+time,gpu_util,gpu_mem_util,gpu_enc,gpu_dec,mem_used,mem_total,proc_vram_mb,smi_proc_vram_mb,app3d_max,app3d_sum,app_all_max,app_engines,app_engine_types,app_invalid,app_total,cpu_pct,ws_mb,threads,handles,ffmpeg_count,other_user_gpu
+2026-12-08 11:51:09.228,9,2,0,0,1290,16376,195.7,,0.36,0.36,0.36,48,3D;Copy;LegacyOverlay;OFA_0;Security;Security_1;VideoDecode;VideoEncode;VR,0,48,,372.9,74,948,0,16
+2026-12-08 11:51:10.216,9,2,0,0,1290,16376,195.7,,0.03,0.03,0.03,48,3D;Copy;LegacyOverlay;OFA_0;Security;Security_1;VideoDecode;VideoEncode;VR,0,48,0.3,341.7,74,957,0,16
+2026-12-08 11:51:11.220,6,1,0,0,989,16376,195.7,,0.26,0.26,0.26,48,3D;Copy;LegacyOverlay;OFA_0;Security;Security_1;VideoDecode;VideoEncode;VR,0,48,0.3,341.8,74,949,0,15

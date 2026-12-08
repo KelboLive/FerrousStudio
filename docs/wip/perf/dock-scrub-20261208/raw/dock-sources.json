@@ -1,0 +1,20 @@
+{
+  "dock": "sources",
+  "status": "PASS",
+  "reason": "",
+  "start": "2026-12-08T12:27:56.0841514-05:00",
+  "end": "2026-12-08T12:28:16.2693619-05:00",
+  "samples": 19,
+  "log": "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\docs\\wip\\perf\\dock-scrub-20261208\\config-sources\\ferrous-studio.log",
+  "applied": "[2026-12-08T17:27:50Z INFO  ferrous::app] dock scrub: applied [sources] preview_enabled=false multiview=false",
+  "foreground": true,
+  "window": {
+    "width": 1424,
+    "height": 841
+  },
+  "shots": [
+    "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\docs\\wip\\perf\\dock-scrub-20261208\\shots\\sources-a.png",
+    "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\docs\\wip\\perf\\dock-scrub-20261208\\shots\\sources-b.png"
+  ],
+  "shot_changed": false
+}

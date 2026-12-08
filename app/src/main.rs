@@ -15,6 +15,7 @@ mod docks;
 mod eric;
 mod filters_ui;
 mod fonts;
+mod gpu_probe;
 mod help;
 mod helper;
 mod history;
@@ -120,8 +121,14 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
         let base = create.device_descriptor.clone();
         create.device_descriptor = std::sync::Arc::new(move |adapter: &wgpu::Adapter| {
             let mut d = base(adapter);
+            let timestamps = wgpu::Features::TIMESTAMP_QUERY
+                | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+                | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
             if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
                 d.required_features |= wgpu::Features::TIMESTAMP_QUERY;
+                // The UI-pass probe (gpu_probe.rs) writes its start marker on the encoder and its
+                // end marker inside the pass; ask for those when the adapter has them.
+                d.required_features |= adapter.features() & timestamps;
             }
             d
         });

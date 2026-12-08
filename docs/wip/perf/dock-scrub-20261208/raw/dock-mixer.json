@@ -1,0 +1,20 @@
+{
+  "dock": "mixer",
+  "status": "PASS",
+  "reason": "",
+  "start": "2026-12-08T12:29:52.9443399-05:00",
+  "end": "2026-12-08T12:30:13.1224357-05:00",
+  "samples": 19,
+  "log": "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\docs\\wip\\perf\\dock-scrub-20261208\\config-mixer\\ferrous-studio.log",
+  "applied": "[2026-12-08T17:29:47Z INFO  ferrous::app] dock scrub: applied [mixer] preview_enabled=false multiview=false",
+  "foreground": true,
+  "window": {
+    "width": 1424,
+    "height": 841
+  },
+  "shots": [
+    "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\docs\\wip\\perf\\dock-scrub-20261208\\shots\\mixer-a.png",
+    "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\docs\\wip\\perf\\dock-scrub-20261208\\shots\\mixer-b.png"
+  ],
+  "shot_changed": false
+}

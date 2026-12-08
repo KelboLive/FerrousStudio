@@ -1,0 +1,17 @@
+time,gpu_util,gpu_mem_util,gpu_enc,gpu_dec,mem_used,mem_total,proc_vram_mb,smi_proc_vram_mb,app3d_max,app3d_sum,app_all_max,app_engines,app_engine_types,app_invalid,app_total,cpu_pct,ws_mb,threads,handles,ffmpeg_count,other_user_gpu
+2026-12-08 11:51:48.018,19,3,0,0,1323,16376,195.9,,10.93,10.93,10.93,48,3D;Copy;LegacyOverlay;OFA_0;Security;Security_1;VideoDecode;VideoEncode;VR,0,48,,409.7,74,922,0,16
+2026-12-08 11:51:49.006,46,4,0,0,2347,16376,1220.1,,21.35,21.35,21.35,48,3D;Copy;LegacyOverlay;OFA_0;Security;Security_1;VideoDecode;VideoEncode;VR,0,48,5.6,1674.8,106,995,0,16
+2026-12-08 11:51:50.006,18,3,0,0,2091,16376,964,,9.59,9.59,9.59,48,3D;Copy;LegacyOverlay;OFA_0;Security;Security_1;VideoDecode;VideoEncode;VR,0,48,1.1,649.7,106,996,0,16
+2026-12-08 11:51:51.005,19,3,0,0,2091,16376,964,,7.61,7.61,7.61,48,3D;Copy;LegacyOverlay;OFA_0;Security;Security_1;VideoDecode;VideoEncode;VR,0,48,0.8,649.7,106,996,0,16
+2026-12-08 11:51:52.005,18,3,0,0,2091,16376,964,,7.04,7.04,7.04,48,3D;Copy;LegacyOverlay;OFA_0;Security;Security_1;VideoDecode;VideoEncode;VR,0,48,0.7,651,106,1012,0,16
+2026-12-08 11:51:53.005,18,3,0,0,2091,16376,964,,8.04,8.04,8.04,48,3D;Copy;LegacyOverlay;OFA_0;Security;Security_1;VideoDecode;VideoEncode;VR,0,48,0.7,651,106,1012,0,16
+2026-12-08 11:51:54.005,18,3,0,0,2091,16376,964,,8.03,8.03,8.03,48,3D;Copy;LegacyOverlay;OFA_0;Security;Security_1;VideoDecode;VideoEncode;VR,0,48,0.6,651.3,106,1013,0,16
+2026-12-08 11:51:55.010,27,3,1,0,2166,16376,964,,5.49,5.49,5.49,48,3D;Copy;LegacyOverlay;OFA_0;Security;Security_1;VideoDecode;VideoEncode;VR,0,48,1,651.4,106,1013,7,22
+2026-12-08 11:51:56.006,32,3,1,0,2092,16376,964,,5.95,5.95,5.95,48,3D;Copy;LegacyOverlay;OFA_0;Security;Security_1;VideoDecode;VideoEncode;VR,0,48,0.8,651.5,106,1013,3,18
+2026-12-08 11:51:57.005,19,2,0,0,2078,16376,964,,3.52,3.52,3.52,48,3D;Copy;LegacyOverlay;OFA_0;Security;Security_1;VideoDecode;VideoEncode;VR,0,48,0.9,651.5,106,1013,0,17
+2026-12-08 11:51:58.006,20,2,0,0,2078,16376,964,,3.31,3.31,3.31,48,3D;Copy;LegacyOverlay;OFA_0;Security;Security_1;VideoDecode;VideoEncode;VR,0,48,0.8,651.5,106,1013,0,17
+2026-12-08 11:51:59.005,19,2,0,0,2078,16376,964,,2.56,2.56,2.56,48,3D;Copy;LegacyOverlay;OFA_0;Security;Security_1;VideoDecode;VideoEncode;VR,0,48,0.8,651.5,106,1013,0,17
+2026-12-08 11:52:00.005,19,2,0,0,2078,16376,964,,2.07,2.07,2.07,48,3D;Copy;LegacyOverlay;OFA_0;Security;Security_1;VideoDecode;VideoEncode;VR,0,48,0.8,651.5,106,1013,0,17
+2026-12-08 11:52:01.009,20,2,0,0,2078,16376,964,,2.35,2.35,2.35,48,3D;Copy;LegacyOverlay;OFA_0;Security;Security_1;VideoDecode;VideoEncode;VR,0,48,0.9,651.5,106,1013,0,17
+2026-12-08 11:52:02.010,20,2,0,0,2078,16376,964,,2.52,2.52,2.52,48,3D;Copy;LegacyOverlay;OFA_0;Security;Security_1;VideoDecode;VideoEncode;VR,0,48,0.8,651.6,106,1013,0,17
+2026-12-08 11:52:03.005,19,2,0,0,2078,16376,964,,4.79,4.79,4.79,48,3D;Copy;LegacyOverlay;OFA_0;Security;Security_1;VideoDecode;VideoEncode;VR,0,48,1,651.6,107,1023,0,17

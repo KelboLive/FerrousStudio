@@ -1525,3 +1525,72 @@ A/B switches that already exist and are the fastest way to attribute a number:
 - The tree was edited concurrently while this was written (see the line-number note at the top). R1, R2, Q1
   and Q3 were re-confirmed against the final read; the rest were read once. If a citation does not land,
   `rg -n` the named symbol — none of the findings depend on the number.
+
+---
+
+## 7. Measurement follow-up (M1): the app's whole GPU cost, including the UI pass
+
+**Status:** landed and measured 2026-12-08. This closes the audit's own blind spot: every number in
+sections 1-5 times the *compositor*, and the egui UI pass - the shell's own draw - was outside every
+timestamp pair. The dispute with the OS counters (`GPU Engine` per process vs the app) cannot be
+settled by compositor pass times alone.
+
+**What the compositor timestamps cover** (`GPU per pass:`): main canvas, vertical canvas, the NV12
+conversion passes - all inside `ferrous-render`. **What they did not:** the egui render pass, the
+compose submission's copies/restore passes between the timed passes, and the capture/present legs.
+
+**Now measured, in the app's own line** (one line per 5 s, `FERROUS_PERF_LOG=1` or the Stats dock):
+
+```
+| gpu busy X.XX ms/s (ui A.AA, compose B.BB, encode C.CC, other D.DD), ts pairs N (ui M)
+```
+
+- `ui` - `app/src/gpu_probe.rs`: an `egui_wgpu::CallbackTrait` brackets the `egui_render` pass. The
+  start timestamp is written on egui's own command encoder in `prepare` (before the pass), the end
+  inside the pass from `paint` on the last layer (`Order::Debug`). The feature set is
+  `TIMESTAMP_QUERY | ..._INSIDE_ENCODERS | ..._INSIDE_PASSES`, requested in `app/src/main.rs` only
+  when the adapter advertises them; eframe/egui-wgpu are **not** forked. Results are resolved into
+  the *other* pair's slot on the next frame (query pairs alternate 0/1, so the pair resolved is never
+  the pair being written) and mapped a frame later; two 16-byte read-backs give one sample per UI
+  frame in the steady state.
+- `compose` - the existing main+vertical pass pairs.
+- `encode` - the existing NV12 conversion pass pairs (the conversion, not the NVENC session).
+- `other` - a new encoder-level pair around the whole compose submission
+  (`TIMESTAMP_QUERY_INSIDE_ENCODERS`; `GPU_PASSES` gained `compose total`). `other = total - compose
+  - encode`, so it is measured, not estimated. Devices without the encoder feature fall back to
+  `busy = ui + compose + encode`, `other 0`.
+- `ts pairs (ui)` - pairs read and how many were the UI probe's: a drop is visible as `ui` below the
+  frame count.
+
+Gating: `Engine::report_ui_gpu` is a no-op unless `is_gpu_timestamps` (the existing P1-4 flag), and
+the shell mirrors that into `UiGpuProbe::set_collecting`; with collection off there are no timestamp
+writes, resolves or reads (`timestamp_collection_is_off_by_default_and_counts_nothing`, extended to
+assert the submission pair too). Off by default; no new GPU pass, no new texture.
+
+**Measured** (full method and the OS-counter table in
+[`GPU-STRESS.md`](GPU-STRESS.md#follow-up-the-apps-own-gpu-cost-gpu-busy-beside-the-os-counters);
+3 scenarios, 30 s each, 5 perf lines per phase):
+
+| scenario | app `gpu busy` | ui | compose | encode | other | OS 3D mean | card |
+|---|---|---|---|---|---|---|---|
+| idle, preview closed | 0.05 ms/s (0.005 %) | 0.05 | 0 | 0 | 0 | 0.14 % | 9.72 % |
+| preview open, static | 1.71 ms/s (0.17 %) | 0.05 | 1.48 | 0 | 0.18 | 8.05 % | 13.24 % |
+| preview open, live capture | 3.12 ms/s (0.31 %) | 1.38 | 1.55 | 0 | 0.19 | 13.51 % | 14.31 % |
+
+Cross-checks that the numbers are real and not an instrument artefact:
+
+- the compose term equals `GPU per pass` (0.05 ms/pass) x the pipe counter (0.50 passes/frame at
+  60 engine fps = 30/s) = ~1.5 ms/s, independently of the submission pair;
+- the UI term is 1.38 ms/s at 30 UI frames/s = 46 µs per pass, and 48 µs per pass at the static
+  preview's ~1 redraw/s - a per-pass cost, not a constant;
+- `ui` pairs equal the UI frame count (150/5 s at 30.2 redraws/s): no dropped read;
+- `ts pairs` 451/5 s = 60 compose submissions/s + 30 UI frames/s, exactly the expected pairs;
+- preview closed: compose/conversion are 0 and `busy` is UI-only, as it must be.
+
+**Verdict on the OS dispute:** the app's own GPU time is **3.1 ms/s (0.3 %)** in the live-preview
+scenario where the OS per-process 3D counter reads **13.5 %** (card 14.3 %). The marginal deltas are
+4-5x (opening the preview: app +1.66 ms/s, OS +7.91 pp; adding live capture: app +1.41 ms/s, OS
++5.46 pp), with a 0.14-0.33 % OS floor at 0.05 ms/s of app work: the OS counter is a
+scheduling/occupancy percentage in 0.2 % steps, not busy milliseconds. **Open legs** (stated, not
+measured): the WGC/D3D11 capture path and DWM presentation are outside the app's timestamps, so part
+of the residual gap may be real work; the compositor + conversions + UI are fully accounted for.

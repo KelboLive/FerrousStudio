@@ -556,6 +556,9 @@ pub struct FerrousApp {
     preview_serial: u64,
     /// The window's GPU state (eframe's), for showing the compositor's preview texture directly.
     render_state: Option<eframe::egui_wgpu::RenderState>,
+    /// The shell's own UI-pass GPU cost (see [`crate::gpu_probe`]), reported to the engine's perf
+    /// log while a stats consumer is watching.
+    ui_gpu: crate::gpu_probe::UiGpuProbe,
     /// The compositor's preview texture registered with egui: (generation, id).
     window_preview: Option<(u64, egui::TextureId)>,
     /// The same for the vertical canvas.
@@ -628,6 +631,9 @@ pub struct FerrousApp {
     layout: crate::layout::Layout,
     /// Name typed into View → Saved layouts → Save current.
     layout_name: String,
+    /// Test-only measurement affordance (`FERROUS_DOCK_SCRUB`): when set, the dock tree is replaced
+    /// at startup and the layout is not written back. No user-facing path sets it.
+    dock_scrub: Option<String>,
     /// Pixel widths the program and vertical previews were drawn at last
     /// frame (0 = not drawn), and the preview config last sent.
     preview_px: (u32, u32),
@@ -819,6 +825,7 @@ impl FerrousApp {
         let mut app = Self {
             layout,
             layout_name: String::new(),
+            dock_scrub: None,
             preview_px: (0, 0),
             hover_ids: Vec::new(),
             preview_sent: None,
@@ -843,6 +850,7 @@ impl FerrousApp {
             preview_tex: None,
             preview_serial: 0,
             render_state: cc.wgpu_render_state.clone(),
+            ui_gpu: crate::gpu_probe::UiGpuProbe::new(),
             window_preview: None,
             window_vertical: None,
             window_multiview: None,
@@ -929,6 +937,13 @@ impl FerrousApp {
         // TikTok's runtime, HTTP client and keyring handle are only built when something needs
         // them (its dock shown, or a saved "use TikTok"); a saved setting is one such need, so the
         // next stream still creates a room without opening the dock first.
+        if let Some(spec) = std::env::var("FERROUS_DOCK_SCRUB")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        {
+            app.dock_scrub = Some(spec.clone());
+            app.apply_dock_scrub(&spec);
+        }
         if tiktok_enabled {
             app.ensure_tiktok(&cc.egui_ctx);
         }
@@ -937,6 +952,103 @@ impl FerrousApp {
         }
         crate::startup::app_ready();
         app
+    }
+
+    /// Test-only: `FERROUS_DOCK_SCRUB` replaces the dock tree with the named dock(s) at startup.
+    /// Values: `none`, `all`, `all-no-vertical`, `all-except:stats,performance`, a comma list of
+    /// dock names, `multiview` (the separate window), or `link` (logged as not a dock). The applied
+    /// list is logged; no user-facing path calls this.
+    fn apply_dock_scrub(&mut self, spec: &str) {
+        use crate::layout::Dock;
+        fn dock(name: &str) -> Option<Dock> {
+            Some(match name.trim().to_ascii_lowercase().as_str() {
+                "preview" => Dock::Preview,
+                "vertical" | "vertical-canvas" => Dock::Vertical,
+                "scenes" => Dock::Scenes,
+                "sources" => Dock::Sources,
+                "controls" => Dock::Controls,
+                "mixer" => Dock::Mixer,
+                "properties" => Dock::Properties,
+                "stats" => Dock::Stats,
+                "performance" => Dock::Performance,
+                "tiktok" | "tiktok-live" => Dock::TikTok,
+                "tiktok-chat" | "tiktok-live-chat" => Dock::TikTokChat,
+                "soundboard" => Dock::Soundboard,
+                // The WebView2 dock. The probe profile creates one custom dock with id 1.
+                "browser" | "webview2" | "custom" => Dock::Custom(1),
+                _ => return None,
+            })
+        }
+        let all = [
+            Dock::Scenes,
+            Dock::Sources,
+            Dock::Controls,
+            Dock::Mixer,
+            Dock::Properties,
+            Dock::Stats,
+            Dock::Performance,
+            Dock::TikTok,
+            Dock::TikTokChat,
+            Dock::Soundboard,
+            Dock::Vertical,
+        ];
+        let lower = spec.trim().to_ascii_lowercase();
+        if lower == "link" {
+            log::warn!(
+                "dock scrub: link has no standalone dock in this shell (Link rows live in \
+                 Stats/Performance); no layout applied"
+            );
+            self.layout.replace_with(&[]);
+            return;
+        }
+        if lower == "multiview" {
+            self.layout.replace_with(&[]);
+            self.settings.ui.preview_enabled = false;
+            self.multiview_open = true;
+            log::info!("dock scrub: applied [multiview] preview_enabled=false multiview=true");
+            return;
+        }
+        let mut docks: Vec<Dock> = Vec::new();
+        let mut unknown: Vec<String> = Vec::new();
+        if lower == "none" {
+            // the empty floor
+        } else if lower == "all" {
+            docks.extend(all);
+        } else if lower == "all-no-vertical" {
+            docks.extend(all.into_iter().filter(|d| *d != Dock::Vertical));
+        } else if let Some(rest) = lower.strip_prefix("all-except:") {
+            docks.extend(all);
+            for name in rest.split(',').filter(|n| !n.trim().is_empty()) {
+                if let Some(d) = dock(name) {
+                    docks.retain(|x| *x != d);
+                } else {
+                    unknown.push(name.trim().to_string());
+                }
+            }
+        } else {
+            for name in spec.split(',').filter(|n| !n.trim().is_empty()) {
+                if let Some(d) = dock(name) {
+                    if !docks.contains(&d) {
+                        docks.push(d);
+                    }
+                } else {
+                    unknown.push(name.trim().to_string());
+                }
+            }
+        }
+        for name in &unknown {
+            log::warn!("dock scrub: unknown dock '{name}'");
+        }
+        let preview = docks.iter().any(|d| *d == Dock::Vertical);
+        self.settings.ui.preview_enabled = preview;
+        self.layout.replace_with(&docks);
+        let ids: Vec<&str> = docks.iter().map(|d| d.id()).collect();
+        log::info!(
+            "dock scrub: applied [{}] preview_enabled={} multiview={}",
+            ids.join(","),
+            preview,
+            self.multiview_open
+        );
     }
 
     /// Builds the TikTok stack the first time something needs it: its dock shown, or a saved "use
@@ -6338,7 +6450,9 @@ impl FerrousApp {
                 self.layout.set_anchor(d, m);
             }
         }
-        self.layout.ensure_preview();
+        if self.dock_scrub.is_none() {
+            self.layout.ensure_preview();
+        }
         // `DockArea` changes the tree in place (tab drags and drops, splits, tab switches,
         // floating-window moves), outside the `Layout` helpers. Rather than diff the whole tree,
         // any input event this frame may have done so: mark it, so the layout is re-serialised
@@ -6346,7 +6460,9 @@ impl FerrousApp {
         if ui.input(|i| !i.events.is_empty()) {
             self.layout.mark_dirty();
         }
-        self.layout.store(&mut self.settings.ui);
+        if self.dock_scrub.is_none() {
+            self.layout.store(&mut self.settings.ui);
+        }
     }
 
     /// A custom browser dock. On Windows the live page (a WebView2 child
@@ -8832,6 +8948,14 @@ impl eframe::App for FerrousApp {
         self.hover_ids = hovered;
         self.pace.set_pointer_hover(hover_changed);
         self.schedule_idle_tick(&ctx);
+        // The shell's own GPU cost: hand over the last completed UI-pass sample and add this frame's
+        // timestamp pair to the last layer (a no-op unless a stats consumer is watching). This is
+        // the `ui` term of the perf log's `gpu busy` line.
+        self.ui_gpu.set_collecting(self.engine.is_gpu_timestamps());
+        if let Some(ms) = self.ui_gpu.take_sample() {
+            self.engine.report_ui_gpu(ms);
+        }
+        self.ui_gpu.paint(&ctx);
         crate::startup::end_frame(&ctx);
     }
 }

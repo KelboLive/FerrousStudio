@@ -11,7 +11,7 @@ pub use transition::TransitionStatus;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -615,12 +615,16 @@ struct PerfLog {
     nv12_encode: u64,
     nv12_output: u64,
     nv12_preview: u64,
+    /// The app shell's UI-pass GPU time (microseconds) and sample count over the interval.
+    ui_us: u64,
+    ui_samples: u64,
 }
 
 /// The GPU passes whose time the perf log reports.
-const GPU_PASSES: [&str; 4] = [
+const GPU_PASSES: [&str; 5] = [
     "main canvas",
     "vertical canvas",
+    "compose total",
     "NV12 conversion (main)",
     "NV12 conversion (vertical)",
 ];
@@ -897,7 +901,46 @@ impl PerfLog {
             nv12_encode: 0,
             nv12_output: 0,
             nv12_preview: 0,
+            ui_us: 0,
+            ui_samples: 0,
         }
+    }
+
+    /// Adds the app shell's UI-pass samples for this interval (microseconds, count).
+    fn ui(&mut self, us: u64, samples: u64) {
+        self.ui_us = self.ui_us.saturating_add(us);
+        self.ui_samples = self.ui_samples.saturating_add(samples);
+    }
+
+    /// D8 / GPU-STRESS: the app's own GPU cost per second, from timestamp deltas only.
+    ///
+    /// `ui` is the shell's UI pass (reported through [`Engine::report_ui_gpu`]); the rest come from
+    /// the compositors' timestamp pairs. `compose total` brackets the whole compose submission (the
+    /// timed passes, the copies and restore passes between them, and the encoder feed), so `other`
+    /// is measured work, not a guess: busy = ui + compose-total, and other = the part the named
+    /// passes do not cover.
+    /// When the device cannot write timestamps on an encoder there is no total, and busy is the sum
+    /// of the timed passes with `other` 0.
+    ///
+    /// `ts pairs` counts the timestamp pairs read in the interval (UI samples included): a number
+    /// well below the frame count means reads were dropped, which is an instrument bug, not GPU work.
+    fn gpu_busy_line(&self, interval_s: f32) -> String {
+        let secs = interval_s.max(1e-6);
+        let per_s = |ms_sum: f32| ms_sum / secs;
+        let ui = self.ui_us as f32 / 1000.0 / secs;
+        let compose = per_s(self.gpu[0].0 + self.gpu[1].0);
+        let total = per_s(self.gpu[2].0);
+        let convert = per_s(self.gpu[3].0 + self.gpu[4].0);
+        let (busy, other) = if self.gpu[2].1 > 0 {
+            (ui + total, (total - compose - convert).max(0.0))
+        } else {
+            (ui + compose + convert, 0.0)
+        };
+        let pairs: u64 = self.gpu.iter().map(|(_, c)| u64::from(*c)).sum::<u64>() + self.ui_samples;
+        format!(
+            "| gpu busy {busy:.2} ms/s (ui {ui:.2}, compose {compose:.2}, encode {convert:.2}, other {other:.2}), ts pairs {pairs} (ui {}) ",
+            self.ui_samples
+        )
     }
 
     /// Notes which consumers the NV12 surfaces were made for this frame (E10).
@@ -996,6 +1039,7 @@ impl PerfLog {
                 timed.join(", ")
             }
         ));
+        line.push_str(&self.gpu_busy_line(self.since.elapsed().as_secs_f32()));
         line.push_str(&format!(
             "| main canvas rendered {:.0}% of frames",
             100.0 * self.main_frames as f32 / n
@@ -2039,6 +2083,11 @@ struct Shared {
     /// [`Engine::set_gpu_timestamps`]. The render loop mirrors this into its compositors, so no
     /// environment lookup happens per frame.
     gpu_timestamps: AtomicBool,
+    /// The app shell's own UI-pass GPU time (microseconds) and the number of pass timestamps that
+    /// produced it, summed since the perf log last read them (D8 / GPU-STRESS). Only the eframe
+    /// shell reports it (see [`Engine::report_ui_gpu`]); the Qt shell leaves both at zero.
+    ui_gpu_us: AtomicU64,
+    ui_gpu_samples: AtomicU64,
     multiview_thumbs: Mutex<Vec<Option<Arc<PreviewFrame>>>>,
     /// Multiview tier (b): the grid's request (`Some` = the dock is open and a visible pane holds
     /// it), the sheet publication the shell leases, and what the render loop last did with it. The
@@ -2814,6 +2863,8 @@ impl Engine {
             vertical_preview: Mutex::new(None),
             multiview: AtomicBool::new(false),
             gpu_timestamps: AtomicBool::new(gpu_timestamps_from_env()),
+            ui_gpu_us: AtomicU64::new(0),
+            ui_gpu_samples: AtomicU64::new(0),
             multiview_thumbs: Mutex::new(Vec::new()),
             multiview_grid: Mutex::new(None),
             multiview_sheet: Mutex::new(None),
@@ -3616,6 +3667,21 @@ impl Engine {
     /// number is fabricated.
     pub fn set_gpu_timestamps(&self, active: bool) {
         self.shared.gpu_timestamps.store(active, Ordering::Relaxed);
+    }
+
+    /// Adds one UI-pass GPU sample (milliseconds) to the perf log's `gpu busy` line.
+    ///
+    /// The eframe shell's timestamp probe (a paint callback that brackets the egui render pass)
+    /// calls this once per UI frame it measures; it is a no-op while no stats consumer is watching.
+    /// The Qt shell renders its preview itself and does not report, so its `ui` figure stays 0.
+    pub fn report_ui_gpu(&self, ms: f32) {
+        if !self.is_gpu_timestamps() {
+            return;
+        }
+        self.shared
+            .ui_gpu_us
+            .fetch_add((ms.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
+        self.shared.ui_gpu_samples.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Whether GPU pass timestamps are being collected.
@@ -7907,13 +7973,29 @@ fn render_loop(
         // perf log is off, so the status/bench snapshot stays current; it allocates nothing.
         let mut pipe = compositor.take_pipeline_counters();
         let (main_pass, main_yuv) = compositor.take_perf_ms();
-        let (vert_pass, vert_yuv, vpipe) = match vertical.as_mut() {
+        let main_total = compositor.take_perf_total_ms();
+        let (vert_pass, vert_yuv, vert_total, vpipe) = match vertical.as_mut() {
             Some((_, vr)) => {
                 let (pass, yuv) = vr.take_perf_ms();
-                (pass, yuv, vr.take_pipeline_counters())
+                (
+                    pass,
+                    yuv,
+                    vr.take_perf_total_ms(),
+                    vr.take_pipeline_counters(),
+                )
             }
-            None => (None, None, PipelineCounters::default()),
+            None => (None, None, None, PipelineCounters::default()),
         };
+        // Both canvases submit their own compose work: sum the two submission timings (a canvas
+        // without one contributes nothing; `None` only when neither has it).
+        let compose_total = match (main_total, vert_total) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
+        };
+        // The app shell's UI-pass samples (0 when the shell does not report; the Qt shell). Always
+        // swapped so a stats consumer without the perf log cannot leave them accumulating.
+        let ui_us = shared.ui_gpu_us.swap(0, Ordering::Relaxed);
+        let ui_samples = shared.ui_gpu_samples.swap(0, Ordering::Relaxed);
         // Add the vertical compositor's work. Its gauges are summed, not replaced: both canvases
         // hold their own encoder slots and NV12 pools.
         pipe.add_work(&vpipe);
@@ -7929,7 +8011,8 @@ fn render_loop(
         pipe_total += pipe;
         pipe_frames += 1;
         if let Some(p) = &mut perf_log {
-            p.gpu_passes([main_pass, vert_pass, main_yuv, vert_yuv]);
+            p.gpu_passes([main_pass, vert_pass, compose_total, main_yuv, vert_yuv]);
+            p.ui(ui_us, ui_samples);
             p.pipeline(pipe);
             p.frame(interval_ms, ms, laps.ms, compositor.gpu_wait_ms(), lagged);
         }
@@ -12842,7 +12925,7 @@ mod perf_log_tests {
     fn perf_log_summarises_without_panicking() {
         let mut p = PerfLog::new();
         p.since = Instant::now() - Duration::from_secs(6);
-        p.gpu_passes([Some(1.5), None, Some(0.25), None]);
+        p.gpu_passes([Some(1.5), None, Some(1.6), Some(0.25), None]);
         p.frame(16.7, 4.0, [1.0; 6], 0.5, 3);
         assert!(
             p.work.is_empty(),
@@ -12851,6 +12934,42 @@ mod perf_log_tests {
         assert_eq!(p.gpu[0].1, 0, "the window reset, timings included");
         p.frame(16.7, 4.0, [1.0; 6], 0.5, 3);
         assert_eq!(p.work.len(), 1);
+    }
+
+    /// D8: `gpu busy` is the app's own measured cost per second, from timestamp deltas only. The
+    /// named buckets account for the timed passes; `other` is the rest of the submission (copies,
+    /// restore passes), measured by the encoder pair, not estimated. `ts pairs` makes a dropped
+    /// read visible.
+    #[test]
+    fn gpu_busy_is_the_measured_cost_per_second() {
+        let mut p = PerfLog::new();
+        // Ten frames of one second: 2 ms main canvas, 1 ms vertical, 4 ms for each whole
+        // submission, 0.5 ms of NV12 conversion, and 2 ms of UI pass.
+        for _ in 0..10 {
+            p.gpu_passes([Some(2.0), Some(1.0), Some(4.0), Some(0.5), None]);
+            p.ui(2000, 1);
+        }
+        let line = p.gpu_busy_line(1.0);
+        assert!(line.contains("gpu busy 60.00 ms/s"), "{line}");
+        assert!(line.contains("ui 20.00"), "{line}");
+        assert!(line.contains("compose 30.00"), "{line}");
+        assert!(line.contains("encode 5.00"), "{line}");
+        // 40 ms of submission - 30 compose - 5 convert = 5 ms of untimed submission work.
+        assert!(line.contains("other 5.00"), "{line}");
+        assert!(line.contains("ts pairs 50 (ui 10)"), "{line}");
+    }
+
+    /// Without the encoder feature there is no submission total: busy is the sum of the timed
+    /// passes, and `other` is 0 rather than a fabricated number.
+    #[test]
+    fn gpu_busy_falls_back_to_the_timed_passes() {
+        let mut p = PerfLog::new();
+        for _ in 0..10 {
+            p.gpu_passes([Some(2.0), None, None, Some(0.5), None]);
+        }
+        let line = p.gpu_busy_line(1.0);
+        assert!(line.contains("gpu busy 25.00 ms/s"), "{line}");
+        assert!(line.contains("other 0.00"), "{line}");
     }
 
     /// E10's counter: the line says which consumers an NV12 surface was made for, so two

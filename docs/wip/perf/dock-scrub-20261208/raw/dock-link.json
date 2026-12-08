@@ -1,0 +1,9 @@
+{
+  "dock": "link",
+  "status": "BLOCKED",
+  "reason": "hook did not apply a dock layout",
+  "start": "2026-12-08T12:40:48.6744139-05:00",
+  "end": "2026-12-08T12:40:48.6744495-05:00",
+  "samples": 0,
+  "log": "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\docs\\wip\\perf\\dock-scrub-20261208\\config-link\\ferrous-studio.log"
+}

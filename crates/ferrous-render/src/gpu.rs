@@ -2723,6 +2723,15 @@ const SPARE_TEXTURES: usize = 8;
 const YUV_TIMED: u32 = 4;
 /// Timestamp results for the conversion passes are resolved here (a multiple of the resolve alignment).
 const YUV_TS_OFFSET: u64 = 256;
+/// The compose-submit pair: two queries written on the command encoder itself (before the first pass
+/// and after the last command), so `record` reports the whole submission - the passes, the copies and
+/// restore passes between them, and the encoder feed - not just the timed render passes. Written only
+/// when the device has `TIMESTAMP_QUERY_INSIDE_ENCODERS`.
+const TOTAL_TS_INDEX: u32 = 2 + 2 * YUV_TIMED;
+/// 256-aligned resolve offset for the compose pair (after the NV12 results).
+const TOTAL_TS_OFFSET: u64 = 512;
+/// Where the compose pair lands in a slot's read buffer (after the main pair and the NV12 pairs).
+const TOTAL_TS_SLOT: u64 = 16 + 16 * YUV_TIMED as u64;
 
 /// Cache keys at or above this are shared GPU textures (the rest are frame buffer addresses).
 const SHARED_KEY: usize = 1 << (usize::BITS - 1);
@@ -3994,6 +4003,12 @@ pub struct GpuCompositor {
     /// NV12 conversion passes together.
     perf_pass_ms: Option<f32>,
     perf_yuv_ms: Option<f32>,
+    /// The whole compose submission (passes, copies, encoder feed), handed out once (see
+    /// `take_perf_total_ms`).
+    /// `None` when the device cannot write timestamps on an encoder.
+    perf_total_ms: Option<f32>,
+    /// Whether the device supports `TIMESTAMP_QUERY_INSIDE_ENCODERS` (the compose-submit pair).
+    encoder_timestamps: bool,
     /// NV12 conversion passes timed so far this frame.
     yuv_timed_now: u32,
     /// How long the last read-back waited for the GPU (the CPU time spent blocked, not GPU work).
@@ -4210,14 +4225,22 @@ impl GpuCompositor {
         }))
         .map_err(|e| anyhow::anyhow!("no GPU adapter: {e}"))?;
         let timestamps = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+        // The compose-submit pair is written on the encoder (outside a pass), which is its own
+        // feature; ask for it when the adapter has it so the perf log can report the whole submit.
+        let mut required = wgpu::Features::empty();
+        if timestamps {
+            required |= wgpu::Features::TIMESTAMP_QUERY;
+            if adapter
+                .features()
+                .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
+            {
+                required |= wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+            }
+        }
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("ferrous-compositor"),
-                required_features: if timestamps {
-                    wgpu::Features::TIMESTAMP_QUERY
-                } else {
-                    wgpu::Features::empty()
-                },
+                required_features: required,
                 ..Default::default()
             }))?;
         let serial = NEXT_DEVICE_SERIAL.fetch_add(1, Ordering::Relaxed);
@@ -4246,15 +4269,19 @@ impl GpuCompositor {
             adapter.get_info().backend
         );
         let timestamps = device.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+        let encoder_timestamps = timestamps
+            && device
+                .features()
+                .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
         let timing = timestamps.then(|| {
             let qs = device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("pass time"),
                 ty: wgpu::QueryType::Timestamp,
-                count: 2 + 2 * YUV_TIMED,
+                count: TOTAL_TS_INDEX + 2,
             });
             let resolve = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ts resolve"),
-                size: YUV_TS_OFFSET + 16 * u64::from(YUV_TIMED),
+                size: TOTAL_TS_OFFSET + 16,
                 usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
@@ -4341,7 +4368,7 @@ impl GpuCompositor {
                 bgra: map_buffer(&device, "readback", (padded_row * height) as u64),
                 ts: timing
                     .is_some()
-                    .then(|| map_buffer(&device, "ts read", 16 + 16 * u64::from(YUV_TIMED))),
+                    .then(|| map_buffer(&device, "ts read", TOTAL_TS_SLOT + 16)),
                 yuv_timed: 0,
                 planes: None,
                 done: Arc::new(AtomicUsize::new(0)),
@@ -4444,6 +4471,8 @@ impl GpuCompositor {
             last_gpu_ms: None,
             perf_pass_ms: None,
             perf_yuv_ms: None,
+            perf_total_ms: None,
+            encoder_timestamps,
             yuv_timed_now: 0,
             last_wait_ms: 0.0,
             stalls: 0,
@@ -4505,6 +4534,7 @@ impl GpuCompositor {
             self.last_gpu_ms = None;
             self.perf_pass_ms = None;
             self.perf_yuv_ms = None;
+            self.perf_total_ms = None;
             self.yuv_timed_now = 0;
         }
     }
@@ -4543,6 +4573,13 @@ impl GpuCompositor {
     /// (None when nothing new, collection is off, or the adapter has no timestamps).
     pub fn take_perf_ms(&mut self) -> (Option<f32>, Option<f32>) {
         (self.perf_pass_ms.take(), self.perf_yuv_ms.take())
+    }
+
+    /// GPU milliseconds of the whole compose submission (the timed passes, the copies and restore
+    /// passes between them, and the encoder feed), or `None` when the device cannot timestamp an
+    /// encoder.
+    pub fn take_perf_total_ms(&mut self) -> Option<f32> {
+        self.perf_total_ms.take()
     }
 
     /// Pipeline work since the last call, with the current encoder/VRAM gauges (D8's counts).
@@ -4833,7 +4870,7 @@ impl GpuCompositor {
                 ts: self
                     .timing
                     .is_some()
-                    .then(|| map_buffer(&self.device, "ts read", 16 + 16 * u64::from(YUV_TIMED))),
+                    .then(|| map_buffer(&self.device, "ts read", TOTAL_TS_SLOT + 16)),
                 yuv_timed: 0,
                 planes: None,
                 done: Arc::new(AtomicUsize::new(0)),
@@ -4887,6 +4924,7 @@ impl GpuCompositor {
         self.shared_live = None;
         self.perf_pass_ms = None;
         self.perf_yuv_ms = None;
+        self.perf_total_ms = None;
         self.yuv_timed_now = 0;
         // R2b: the canvas is a new texture (and the picture is gone), so no slot's copy may be
         // skipped until it has been copied again.
@@ -6739,6 +6777,11 @@ impl GpuCompositor {
             },
         };
         let mut enc = self.device.create_command_encoder(&Default::default());
+        if self.encoder_timestamps && self.timestamps_on() {
+            if let Some((qs, ..)) = &self.timing {
+                enc.write_timestamp(qs, TOTAL_TS_INDEX);
+            }
+        }
         let mix = self.pending_mix.take();
         // R2b: the transition mix draws a picture that is **not** the layer set `last_layers`
         // describes (its two scene pictures were prepared with `prepare_transition`, which leaves the
@@ -7059,8 +7102,33 @@ impl GpuCompositor {
         // Timestamp work happens only while a consumer is watching: one resolve + copy per timed
         // pass, then a map in `collect`. With collection off nothing below is recorded.
         let collect_timestamps = self.timestamps_on();
+        self.slots[slot].yuv_timed = if collect_timestamps {
+            self.yuv_timed_now
+        } else {
+            0
+        };
+        #[cfg(windows)]
+        let fed = self.feed_encoders(&mut enc);
         if collect_timestamps {
+            // Close the submission pair after every command of the frame but before any timestamp
+            // command of our own: `compose total` covers the passes, the copies/restores between
+            // them and the encoder feed, and `other` does not include the measurement itself.
+            if self.encoder_timestamps {
+                if let (Some((qs, ..)), Some(_)) = (&self.timing, &self.slots[slot].ts) {
+                    enc.write_timestamp(qs, TOTAL_TS_INDEX + 1);
+                }
+            }
             if let (Some((qs, resolve, _)), Some(ts)) = (&self.timing, &self.slots[slot].ts) {
+                if self.encoder_timestamps {
+                    enc.resolve_query_set(
+                        qs,
+                        TOTAL_TS_INDEX..TOTAL_TS_INDEX + 2,
+                        resolve,
+                        TOTAL_TS_OFFSET,
+                    );
+                    enc.copy_buffer_to_buffer(resolve, TOTAL_TS_OFFSET, ts, TOTAL_TS_SLOT, 16);
+                    self.pipe.timestamp_resolves += 1;
+                }
                 // A zero-damage tile frame records no pass to timestamp; the query set then still
                 // holds the previous composition's sample, which is the closest available reading.
                 enc.resolve_query_set(qs, 0..2, resolve, 0);
@@ -7074,13 +7142,6 @@ impl GpuCompositor {
                 }
             }
         }
-        self.slots[slot].yuv_timed = if collect_timestamps {
-            self.yuv_timed_now
-        } else {
-            0
-        };
-        #[cfg(windows)]
-        let fed = self.feed_encoders(&mut enc);
         let sub = self.queue.submit([enc.finish()]);
         #[cfg(windows)]
         for (k, p, pts) in fed {
@@ -7960,6 +8021,18 @@ impl GpuCompositor {
                                 total += b.saturating_sub(a);
                             }
                             self.perf_yuv_ms = Some(total as f32 * period / 1_000_000.0);
+                        }
+                    }
+                    if self.encoder_timestamps {
+                        if let Ok(data) = ts.slice(..).get_mapped_range() {
+                            let at = TOTAL_TS_SLOT as usize;
+                            let a =
+                                u64::from_le_bytes(data[at..at + 8].try_into().unwrap_or_default());
+                            let b = u64::from_le_bytes(
+                                data[at + 8..at + 16].try_into().unwrap_or_default(),
+                            );
+                            self.perf_total_ms =
+                                (b > a).then(|| (b - a) as f32 * period / 1_000_000.0);
                         }
                     }
                 }
@@ -11055,6 +11128,11 @@ mod tests {
         assert_eq!(c.timestamp_reads, 0, "no timing buffer map/read either");
         assert_eq!(g.last_gpu_ms(), None, "no number is fabricated");
         assert_eq!(g.take_perf_ms(), (None, None));
+        assert_eq!(
+            g.take_perf_total_ms(),
+            None,
+            "no submission timing when nobody watches"
+        );
 
         if g.timing.is_none() {
             eprintln!("adapter has no timestamp queries; the off case is all that can run");
@@ -11064,10 +11142,27 @@ mod tests {
         assert!(g.timestamp_collection());
         let _ = g.compose(&[layer(&frame)]);
         let c = g.take_pipeline_counters();
-        assert_eq!(c.timestamp_resolves, 1, "one resolve per composition");
+        assert_eq!(
+            c.timestamp_resolves,
+            if g.encoder_timestamps { 2 } else { 1 },
+            "the timed passes, plus the whole submission when the encoder can carry a timestamp"
+        );
         assert_eq!(c.timestamp_reads, 1, "the timing buffer is read back once");
         let ms = g.last_gpu_ms().expect("a pass time while collecting");
         assert!((0.0..1000.0).contains(&ms), "sane pass time: {ms}");
+        let total = g.take_perf_total_ms();
+        if g.encoder_timestamps {
+            let total = total.expect("the whole submission, once");
+            assert!(
+                total >= ms,
+                "the submission cannot be shorter than one of its passes: {total} < {ms}"
+            );
+        } else {
+            assert_eq!(
+                total, None,
+                "no submission timing without the encoder feature"
+            );
+        }
         assert_eq!(
             g.take_perf_ms().0,
             Some(ms),
