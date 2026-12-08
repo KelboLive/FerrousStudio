@@ -34,3 +34,6 @@ windows = { workspace = true, features = ["Win32_Media_MediaFoundation", "Win32_
 [features]
 # Entry points for the cargo-fuzz targets; not part of the normal API.
 fuzzing = []
+
+[dev-dependencies]
+ferrous-render = { path = "../ferrous-render" }

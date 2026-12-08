@@ -33,6 +33,42 @@ pub struct SenderConfig {
     pub external_stream: bool,
 }
 
+/// How a JPEG worker can encode one frame.
+enum JpegSource<'a> {
+    /// The GPU's YCbCr, exactly at the Link's size and chroma layout: compress it directly.
+    GpuYuv(&'a [u8]),
+    /// A CPU picture: the worker scales and converts it (the pre-L3 fallback).
+    Bgra,
+    /// Neither: no pixels at all, so the sequence is answered empty and skipped.
+    Empty,
+}
+
+/// Classify a frame for a JPEG worker. The GPU planes' *length* is the proof of their size:
+/// `3/2` bytes a pixel for 4:2:0, `3` for 4:4:4. The frame's own `width`/`height` are the canvas,
+/// which may be larger than a scaled Link; requiring equality (the pre-L3 rule) is why a scaled
+/// Link fell back to BGRA. A plane set at another size (a recording's encoder size), video-range
+/// planes, or no planes at all fall back to the CPU picture.
+fn jpeg_source(f: &VideoFrame, w: u32, h: u32, full_chroma: bool) -> JpegSource<'_> {
+    let pixels = (w as usize).checked_mul(h as usize);
+    if f.nv12_jfif {
+        if let (Some(n), Some(pixels)) = (f.nv12.as_deref(), pixels) {
+            let want = if full_chroma {
+                pixels * 3
+            } else {
+                pixels * 3 / 2
+            };
+            if n.len() == want {
+                return JpegSource::GpuYuv(n.as_slice());
+            }
+        }
+    }
+    if f.data.is_empty() {
+        JpegSource::Empty
+    } else {
+        JpegSource::Bgra
+    }
+}
+
 /// The codec facts a UI needs to name what this sender puts on the wire. Published once at
 /// [`LinkSender::start`] and read back through [`SenderStats::codec`]; the counters that change per
 /// message stay as atomics on [`SenderStats`] itself.
@@ -69,6 +105,17 @@ pub struct SenderStats {
     pub kbps: AtomicU32,
     /// JPEGs made straight from the GPU's YCbCr (no BGRA read-back, no colour conversion).
     pub frames_from_gpu_yuv: AtomicU64,
+    /// JPEGs that could **not** take that path and were encoded from a BGRA copy instead: the GPU's
+    /// YCbCr is not at the Link's size/layout (a different target size, video-range planes, no GPU
+    /// YCbCr), or another consumer needed the canvas pass. A scaled or 4:4:4 Link *does* take the
+    /// path now (L3), so a rising count means the fallback, not the geometry. AUDIT-LINK-FULL L3:
+    /// the complement of [`SenderStats::frames_from_gpu_yuv`], so "is this link really zero-copy?"
+    /// has an answer instead of being inferred from a bandwidth number.
+    pub frames_from_bgra: AtomicU64,
+    /// Times the JPEG encode orderer gave up on a sequence number that was never answered (L16).
+    /// One event means one picture was never sent and the rest kept moving, instead of the picture
+    /// freezing for every receiver while the sender still answered PINGs.
+    pub orderer_stalls: AtomicU64,
 
     /// The ordered-queue cap this Link runs with, in bytes: `queue_budget(&SenderConfig)` at start
     /// (2 s of video + 1 s of audio on a hardware Link, 2 s of PCM on JPEG/lossless, minimum 64 KB).
@@ -91,6 +138,10 @@ pub struct SenderStats {
     /// (see `sample_queues`), so it is a gauge, not a per-message counter; the depth that bounds a
     /// slow receiver is still the client's own `queued` atomic. Lets the soak/UI tell a sender
     /// backlog from a receiver backlog. Unit: bytes.
+    ///
+    /// This is **only the app-level queue**. The kernel holds more that the app can neither count
+    /// nor drop ([`SenderStats::kernel_sndbuf_bytes`] + the peer's receive buffer), so the honest
+    /// worst case is `queue_bytes + kernel_sndbuf + peer recv buffer` — see `protocol::socket_buffers`.
     pub queue_bytes: AtomicU64,
     /// Highest depth one client's ordered queue reached in a sample, in bytes (the max the audit
     /// asks for alongside the sum). Unit: bytes.
@@ -103,6 +154,15 @@ pub struct SenderStats {
     /// Clients cut because their ordered queue passed [`queue_budget`] (each cut is a disconnect
     /// the receiver sees). Counts alongside [`SenderStats::frames_dropped`].
     pub queue_cuts: AtomicU64,
+    /// The **kernel** send buffer of the newest accepted connection, bytes, as the OS reports it
+    /// (AUDIT-LINK-FULL L1). Published so a UI/soak can print the real backlog bound instead of
+    /// assuming [`SenderStats::queue_bytes`] is all of it. This is capacity, not occupancy: no TCP
+    /// stack exposes "bytes queued in the kernel", so the honest statement is
+    /// `queue_bytes + kernel_sndbuf_bytes + the receiver's receive buffer ≤ worst-case backlog`.
+    /// 0 until a receiver has connected (or where the platform cannot report it).
+    pub kernel_sndbuf_bytes: AtomicU64,
+    /// The same connection's kernel receive buffer (what the peer may have in flight towards us).
+    pub kernel_rcvbuf_bytes: AtomicU64,
 }
 
 impl SenderStats {
@@ -122,7 +182,7 @@ impl SenderStats {
     /// for the `FERROUS_PERF_LOG` timer. Formats (allocates) only when called.
     pub fn stats_line(&self) -> String {
         format!(
-            "clients {} | sent {} dropped {} skipped {} static {} | {} kbps | quality {} | queue {} KB (max/client {} KB) / {} video (max {})",
+            "clients {} | sent {} dropped {} skipped {} static {} | {} kbps | quality {} | queue {} KB (max/client {} KB) / {} video (max {}) | kernel buffers {} / {} KB | gpu-yuv {} bgra {} | orderer stalls {}",
             self.clients.load(Ordering::Relaxed),
             self.frames_sent.load(Ordering::Relaxed),
             self.frames_dropped.load(Ordering::Relaxed),
@@ -134,6 +194,11 @@ impl SenderStats {
             self.queue_bytes_max.load(Ordering::Relaxed) / 1024,
             self.queue_frames.load(Ordering::Relaxed),
             self.queue_frames_max.load(Ordering::Relaxed),
+            self.kernel_sndbuf_bytes.load(Ordering::Relaxed) / 1024,
+            self.kernel_rcvbuf_bytes.load(Ordering::Relaxed) / 1024,
+            self.frames_from_gpu_yuv.load(Ordering::Relaxed),
+            self.frames_from_bgra.load(Ordering::Relaxed),
+            self.orderer_stalls.load(Ordering::Relaxed),
         )
     }
 }
@@ -325,6 +390,77 @@ impl std::io::Read for ChanReader {
         out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
         self.pos += n;
         Ok(n)
+    }
+}
+
+/// How long the JPEG orderer waits for a missing sequence number before it gives up on it (L16).
+/// Pictures are encoded in a handful of milliseconds, so a second of silence means the worker that
+/// took that picture is gone (panic, allocation failure) and no later `seq` will ever answer it.
+const ORDERER_STALL: Duration = Duration::from_secs(1);
+/// How often the orderer wakes while no encode completes, so a stall is noticed without traffic.
+const ORDERER_TICK: Duration = Duration::from_millis(100);
+
+/// Puts encoded JPEGs back in dispatch order, and gives up on a sequence that never arrives.
+///
+/// AUDIT-LINK-FULL L16: this used to block on `next` for ever, so one lost `seq` stopped every
+/// receiver's picture while the sender kept listening and answering PINGs — a freeze with no
+/// watchdog. JPEG pictures are independent, so skipping the missing one is safe and invisible
+/// beyond the dropped picture itself (counted as `orderer_stalls`).
+struct SenderOrderer {
+    pending: std::collections::BTreeMap<u64, (Vec<u8>, Video)>,
+    next: u64,
+    last_advance: Instant,
+    stalls: u64,
+}
+
+impl SenderOrderer {
+    fn new() -> Self {
+        Self {
+            pending: Default::default(),
+            next: 0,
+            last_advance: Instant::now(),
+            stalls: 0,
+        }
+    }
+
+    /// Takes one encoded picture and returns what is ready to broadcast, in order.
+    fn push(&mut self, seq: u64, body: Vec<u8>, kind: Video) -> Vec<(Vec<u8>, Video)> {
+        self.pending.insert(seq, (body, kind));
+        self.drain()
+    }
+
+    fn drain(&mut self) -> Vec<(Vec<u8>, Video)> {
+        let mut out = Vec::new();
+        while let Some(item) = self.pending.remove(&self.next) {
+            self.next += 1;
+            out.push(item);
+        }
+        if !out.is_empty() {
+            self.last_advance = Instant::now();
+        }
+        out
+    }
+
+    fn stalled_for(&self, now: Instant) -> Option<Duration> {
+        let waited = now.saturating_duration_since(self.last_advance);
+        (!self.pending.is_empty() && waited >= ORDERER_STALL).then_some(waited)
+    }
+
+    /// Skips the missing sequence number(s); returns `(skipped, stall count)`.
+    fn skip_ahead(&mut self) -> (u64, u64) {
+        let Some(&first) = self.pending.keys().next() else {
+            return (0, self.stalls);
+        };
+        let skipped = first.saturating_sub(self.next);
+        self.next = first;
+        self.stalls += 1;
+        self.last_advance = Instant::now();
+        (skipped, self.stalls)
+    }
+
+    #[cfg(test)]
+    fn waiting(&self) -> usize {
+        self.pending.len()
     }
 }
 
@@ -587,7 +723,9 @@ impl LinkSender {
             let last_warned: Arc<Mutex<std::collections::HashMap<std::net::IpAddr, Instant>>> =
                 Arc::default();
             // The per-IP handshake limit the docs promise (LINK_THREAT_MODEL L-6): without it a peer
-            // could retry a PIN guess as fast as it could connect, eight at a time.
+            // could retry a PIN guess as fast as it could connect, eight at a time. It counts
+            // **failed** handshakes only (L4), so a receiver that reconnects quickly on a correct PIN
+            // never spends its budget.
             let handshakes = Arc::new(crate::receiver::HandshakeLimiter::new());
             threads.push(thread::Builder::new().name("link-accept".into()).spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
@@ -607,8 +745,8 @@ impl LinkSender {
                                 pending.fetch_sub(1, Ordering::Relaxed);
                                 continue;
                             }
-                            let (hello, pin, clients, force_key, stats, in_thread, last_warned) =
-                                (hello.clone(), pin.clone(), clients.clone(), force_key.clone(), stats.clone(), pending.clone(), last_warned.clone());
+                            let (hello, pin, clients, force_key, stats, in_thread, last_warned, limiter) =
+                                (hello.clone(), pin.clone(), clients.clone(), force_key.clone(), stats.clone(), pending.clone(), last_warned.clone(), handshakes.clone());
                             let spawned = thread::Builder::new().name("link-handshake".into()).spawn(move || {
                                 let result = handshake(stream, &hello, &pin);
                                 in_thread.fetch_sub(1, Ordering::Relaxed);
@@ -627,6 +765,10 @@ impl LinkSender {
                                         }
                                     }
                                     Err(e) => {
+                                        // A failed handshake (wrong PIN, a different build, a truncated
+                                        // record) is what spends the per-IP budget; a completed one
+                                        // above never does.
+                                        limiter.failed(addr.ip());
                                         // A receiver that keeps retrying would log this every
                                         // couple of seconds: once a minute per address is enough.
                                         let now = Instant::now();
@@ -729,6 +871,9 @@ impl LinkSender {
                         stats.clone(),
                     );
                     threads.push(thread::Builder::new().name(format!("link-jpeg-{i}")).spawn(move || {
+                        // L17: encode work stays below normal, so a game/the receiver's own encoder
+                        // keeps the cores. The receiver's decode workers mirror this only on request
+                        // (see `receiver::WorkerPriority`): the pair has to measure that trade.
                         ferrous_core::cpu::background_thread_priority();
                         let mut enc = match codec::JpegEncoder::with_chroma(full_chroma) {
                             Ok(e) => e,
@@ -740,17 +885,29 @@ impl LinkSender {
                                 continue;
                             };
                             let (seq, ts, f, q) = (job.seq, job.ts, job.frame, job.quality);
-                            // The GPU already made JPEG's YCbCr at this size (as OBS hands obs-teleport
-                            // its I420): compress that, no BGRA involved.
-                            let r = match f.nv12.as_ref() {
-                                Some(yuv) if f.nv12_jfif && !full_chroma && (f.width, f.height) == (w, h) => {
+                            // The GPU already made JPEG's YCbCr at this size (as OBS hands
+                            // obs-teleport its I420): compress that, no BGRA involved. The plane
+                            // length proves the size, so a scaled link whose canvas is larger
+                            // still takes this path, and a 4:4:4 link takes it when the pass wrote
+                            // full-resolution chroma. Otherwise (no GPU YCbCr at this size, or the
+                            // wrong chroma layout) the picture is encoded from BGRA, which for a
+                            // scaled link also means a CPU box filter — counted (L3).
+                            let r = match jpeg_source(&f, w, h, full_chroma) {
+                                JpegSource::GpuYuv(yuv) => {
                                     static ONCE: std::sync::Once = std::sync::Once::new();
                                     ONCE.call_once(|| log::info!("Ferrous Link: JPEG straight from the GPU's YCbCr (no BGRA read-back)"));
                                     wstats.frames_from_gpu_yuv.fetch_add(1, Ordering::Relaxed);
-                                    enc.encode_jfif_nv12(w, h, yuv, q, ts)
+                                    if full_chroma {
+                                        enc.encode_jfif_i444(w, h, yuv, q, ts)
+                                    } else {
+                                        enc.encode_jfif_nv12(w, h, yuv, q, ts)
+                                    }
                                 }
-                                _ if f.data.is_empty() => Err(anyhow::anyhow!("frame has no pixels")),
-                                _ => enc.encode(&codec::scale(&f, w, h), q, ts),
+                                JpegSource::Empty => Err(anyhow::anyhow!("frame has no pixels")),
+                                JpegSource::Bgra => {
+                                    wstats.frames_from_bgra.fetch_add(1, Ordering::Relaxed);
+                                    enc.encode(&codec::scale(&f, w, h), q, ts)
+                                }
                             };
                             match r {
                                 Ok(payload) => {
@@ -769,16 +926,42 @@ impl LinkSender {
                     let (clients, stats) = (clients.clone(), stats.clone());
                     threads.push(thread::Builder::new().name("link-order".into()).spawn(
                         move || {
-                            let mut pending = std::collections::BTreeMap::new();
-                            let mut next = 0u64;
-                            for (seq, body, kind) in done_rx {
-                                pending.insert(seq, (body, kind));
-                                while let Some((body, kind)) = pending.remove(&next) {
-                                    next += 1;
-                                    if !body.is_empty() {
-                                        broadcast_video(&clients, &stats, body, kind);
-                                        stats.frames_sent.fetch_add(1, Ordering::Relaxed);
+                            let mut orderer = SenderOrderer::new();
+                            let send = |body: Vec<u8>, kind: Video| {
+                                if body.is_empty() {
+                                    return;
+                                }
+                                broadcast_video(&clients, &stats, body, kind);
+                                stats.frames_sent.fetch_add(1, Ordering::Relaxed);
+                            };
+                            loop {
+                                match done_rx.recv_timeout(ORDERER_TICK) {
+                                    Ok((seq, body, kind)) => {
+                                        for (body, kind) in orderer.push(seq, body, kind) {
+                                            send(body, kind);
+                                        }
                                     }
+                                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                                        // L16: a sequence never answered would freeze every receiver
+                                        // for ever. JPEG pictures are independent: skip it.
+                                        let Some(waited) = orderer.stalled_for(Instant::now())
+                                        else {
+                                            continue;
+                                        };
+                                        let (skipped, count) = orderer.skip_ahead();
+                                        stats.orderer_stalls.store(count, Ordering::Relaxed);
+                                        log::warn!(
+                                            "Ferrous Link: the encode orderer waited {} ms for a \
+                                             missing picture (stall {}); skipped {skipped} \
+                                             sequence number(s) so the picture keeps moving",
+                                            waited.as_millis(),
+                                            count
+                                        );
+                                        for (body, kind) in orderer.drain() {
+                                            send(body, kind);
+                                        }
+                                    }
+                                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
                                 }
                             }
                         },
@@ -1339,6 +1522,19 @@ fn add_client(
     addr: SocketAddr,
 ) -> bool {
     protocol::tune_socket(&stream);
+    // What the kernel actually gave this connection (AUDIT-LINK-FULL L1): the app-level queue is not
+    // the whole backlog, so publish the capacity the UI/soak has to add to it. A new client may have
+    // negotiated a different window than the last one, so this is a plain store, not a max.
+    {
+        let (send, recv) = protocol::socket_buffers(&stream);
+        if send > 0 && recv > 0 {
+            stats.kernel_sndbuf_bytes.store(send, Ordering::Relaxed);
+            stats.kernel_rcvbuf_bytes.store(recv, Ordering::Relaxed);
+            log::debug!(
+                "Ferrous Link: {addr} kernel buffers {send} B send / {recv} B receive (autotuned)"
+            );
+        }
+    }
     let (tx, rx) = crossbeam_channel::unbounded::<Arc<Vec<u8>>>();
     let (wake, woken) = crossbeam_channel::bounded::<()>(1);
     let queued = Arc::new(AtomicU64::new(0));
@@ -1638,6 +1834,35 @@ mod tests {
         }
     }
 
+    /// L16: an encoded picture whose sequence number never completes must not stop the stream for
+    /// every receiver. The orderer skips it after a bounded wait and keeps broadcasting, in order.
+    #[test]
+    fn a_missing_encode_sequence_is_skipped_not_frozen() {
+        let mut o = SenderOrderer::new();
+        assert_eq!(o.push(0, vec![1], Video::Independent).len(), 1);
+        // Sequence 1 never completes; 2 and 3 do.
+        assert!(o.push(2, vec![2], Video::Independent).is_empty());
+        assert!(o.push(3, vec![3], Video::Independent).is_empty());
+        assert_eq!(o.waiting(), 2);
+        assert!(o.stalled_for(Instant::now()).is_none(), "just happened");
+        assert!(
+            o.stalled_for(Instant::now() + ORDERER_STALL + Duration::from_millis(1))
+                .is_some(),
+            "a second without the picture is a stall"
+        );
+        let (skipped, count) = o.skip_ahead();
+        assert_eq!((skipped, count), (1, 1));
+        let ready = o.drain();
+        assert_eq!(
+            ready.iter().map(|(b, _)| b[0]).collect::<Vec<_>>(),
+            vec![2, 3],
+            "the waiting pictures still go out, in order"
+        );
+        assert_eq!(o.waiting(), 0);
+        // And the next picture continues without a second stall.
+        assert_eq!(o.push(4, vec![4], Video::Independent).len(), 1);
+    }
+
     /// C4: a backed-up JPEG queue keeps the newest couple of pictures and reports the stale ones as
     /// dropped, instead of growing to `workers * 2` and parking every picture a second late.
     #[test]
@@ -1699,5 +1924,61 @@ mod tests {
         assert!(push_jpeg_job(&mut queue, jpeg_job(5, true)).is_none());
         assert_eq!(queue.len(), 4, "join refreshes are never shed");
         assert!(queue.iter().all(|j| j.must_send));
+    }
+    /// L3: a scaled or 4:4:4 link takes the GPU's YCbCr when the planes are exactly at the link's
+    /// size and in its chroma layout. The frame's canvas size is irrelevant (that was the old rule
+    /// that forced a BGRA read-back + CPU scale), and the fallback is still the BGRA arm.
+    #[test]
+    fn a_gpu_yuv_frame_is_taken_at_the_link_size_in_either_chroma_layout() {
+        let (w, h) = (1280u32, 720u32);
+        let pixels = (w * h) as usize;
+        let mut f = VideoFrame::new(1920, 1080, vec![0; 1920 * 1080 * 4]);
+        f.nv12_jfif = true;
+        let classify = |f: &VideoFrame, full: bool| match jpeg_source(f, w, h, full) {
+            JpegSource::GpuYuv(_) => "gpu",
+            JpegSource::Bgra => "bgra",
+            JpegSource::Empty => "empty",
+        };
+
+        f.nv12 = Some(Arc::new(vec![0; pixels * 3 / 2]));
+        assert_eq!(
+            classify(&f, false),
+            "gpu",
+            "a 720p 4:2:0 plane set on a 1080p canvas is the scaled link's picture"
+        );
+        assert_eq!(classify(&f, true), "bgra", "not 4:4:4: fall back");
+
+        f.nv12 = Some(Arc::new(vec![0; pixels * 3]));
+        assert_eq!(classify(&f, true), "gpu", "4:4:4 at the link size");
+        assert_eq!(classify(&f, false), "bgra", "not 4:2:0: fall back");
+
+        // The encoder's own size (a recording's NV12) is not the link's: fall back.
+        f.nv12 = Some(Arc::new(vec![0; 1920 * 1080 * 3 / 2]));
+        assert_eq!(classify(&f, false), "bgra");
+
+        // Video-range NV12 is a different colour space; the JPEG path must not take it.
+        f.nv12 = Some(Arc::new(vec![0; pixels * 3 / 2]));
+        f.nv12_jfif = false;
+        assert_eq!(classify(&f, false), "bgra");
+
+        // No planes at all: the CPU picture, exactly as before.
+        f.nv12_jfif = true;
+        f.nv12 = None;
+        assert_eq!(classify(&f, false), "bgra");
+    }
+
+    /// A frame with neither picture is the empty arm (an empty sequence answer), not a BGRA encode.
+    #[test]
+    fn a_frame_with_no_pixels_is_not_counted_as_the_bgra_fallback() {
+        let f = VideoFrame {
+            width: 64,
+            height: 32,
+            data: Arc::new(Vec::new()),
+            nv12: None,
+            nv12_jfif: false,
+            gpu: None,
+            src_nv12: None,
+        };
+        assert!(matches!(jpeg_source(&f, 64, 32, false), JpegSource::Empty));
     }
 }

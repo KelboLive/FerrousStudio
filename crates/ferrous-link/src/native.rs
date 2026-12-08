@@ -71,6 +71,8 @@ impl NativeDecoder {
         let thread = thread::Builder::new()
             .name("link-native-dec".into())
             .spawn(move || {
+                // L17: the in-process hardware decoder is decode-side work (opt-in policy).
+                crate::receiver::apply_decode_priority();
                 let result = run(rx, w, h, fps, &timeline, &stats, &mut |codec| {
                     make_decoder(codec, w, h)
                 });

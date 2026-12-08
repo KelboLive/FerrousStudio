@@ -51,6 +51,18 @@
 //!   pictures. The state lines carry `frames_idle_skipped` and `audio_chunks_dropped` (C9), plus
 //!   `poll_paused`/`poll_resumed` events, so the transition and the resume picture are evidence.
 //!   The soak script does not pass these flags, so its behaviour is unchanged.
+//!
+//! * **C10** (reconnect policy and the honest session state) is visible in the state lines as
+//!   `state` (`connecting`/`live`/`recovering`/`stalled`/`reconnecting`/`stopped`), `attempts` and
+//!   `retry_in_ms`; `stalled` (and `connected: false`) arrives 1.5 s into a silence, long before the
+//!   3 s session deadline. A `connected`/`disconnected` event follows the flag, so the
+//!   orchestrator's "disconnect clears" check sees the stall too.
+//! * **L16** (a stalled picture orderer) is `orderer_stalls` + `orderer_stall_ms` on both roles: a
+//!   non-zero count means a worker died and the picture skipped ahead instead of freezing.
+
+// The state lines are one big `serde_json::json!` object; adding keys (L1/L6/L7/L8) pushes the
+// macro past the default expansion limit.
+#![recursion_limit = "256"]
 
 use std::fs::File;
 use std::io::Write;
@@ -602,6 +614,12 @@ fn sender_line(
         "frames_dropped": s.frames_dropped.load(Ordering::Relaxed),
         "frames_skipped": s.frames_skipped.load(Ordering::Relaxed),
         "frames_static_skipped": s.frames_static_skipped.load(Ordering::Relaxed),
+        // L3: which encode path each picture took. gpu-yuv > 0 proves the zero-copy YCbCr path is
+        // active; bgra > 0 is the fallback (scaled / 4:4:4 / no GPU YCbCr).
+        "frames_from_gpu_yuv": s.frames_from_gpu_yuv.load(Ordering::Relaxed),
+        "frames_from_bgra": s.frames_from_bgra.load(Ordering::Relaxed),
+        // L16: encode-orderer stalls (a worker died; the picture skipped instead of freezing).
+        "orderer_stalls": s.orderer_stalls.load(Ordering::Relaxed),
         "bytes_sent": s.bytes_sent.load(Ordering::Relaxed),
         "kbps": s.kbps.load(Ordering::Relaxed),
         "quality": s.quality.load(Ordering::Relaxed),
@@ -614,6 +632,10 @@ fn sender_line(
         "queue_frames": s.queue_frames.load(Ordering::Relaxed),
         "queue_frames_max": s.queue_frames_max.load(Ordering::Relaxed),
         "queue_cuts": s.queue_cuts.load(Ordering::Relaxed),
+        // L1: the kernel buffers this connection negotiated (bytes, capacity not occupancy). The
+        // honest worst-case backlog is queue_bytes + these, not queue_bytes alone.
+        "kernel_sndbuf_bytes": s.kernel_sndbuf_bytes.load(Ordering::Relaxed),
+        "kernel_rcvbuf_bytes": s.kernel_rcvbuf_bytes.load(Ordering::Relaxed),
         "pushes": pushes,
         "audio_pushes": audio_pushes,
         "static_refresh_pushes": static_refresh_pushes,
@@ -702,6 +724,13 @@ fn run_receiver(o: &Opts) -> anyhow::Result<()> {
         // link state. Asking while disconnected is exactly the T1 assertion. While paused nothing
         // asks, which is the C5 idle state (the receiver must release the ring and stop decoding).
         let connected = rx.stats.connected.load(Ordering::Relaxed);
+        // C10: `connected` also goes false while the transport is *stalled* (session still open). A
+        // picture handed over then has not outlived the connection — only one handed over after the
+        // session ended has. The stale gate therefore keys off the session state, not the flag.
+        let session_over = matches!(
+            rx.stats.session_state(),
+            ferrous_link::LinkSession::Reconnecting | ferrous_link::LinkSession::Stopped
+        );
         let frame = if poll_paused { None } else { rx.latest_frame() };
         if !poll_paused {
             counters.polls += 1;
@@ -760,8 +789,10 @@ fn run_receiver(o: &Opts) -> anyhow::Result<()> {
             } else if disconnected_since.is_none() {
                 disconnected_since = Some(now);
             }
-            // 500 ms of grace: a picture queued just before the socket died is not stale yet.
+            // 500 ms of grace: a picture queued just before the socket died is not stale yet. Only a
+            // picture handed over after the *session* ended (not merely stalled) is stale (C10).
             if counters.ever_connected
+                && session_over
                 && disconnected_since
                     .is_some_and(|d| now.duration_since(d) > Duration::from_millis(500))
                 && frame.is_some()
@@ -831,6 +862,15 @@ fn receiver_line(
         "wall_ms": wall_ms(),
         "t_ms": elapsed_ms,
         "connected": st.connected.load(Ordering::Relaxed),
+        // C10: the state a UI binds. `connected` stays for old consumers (false in every state but
+        // live/recovering); `state` separates "dead transport" from "no picture yet".
+        "state": st.session_state().as_str(),
+        "attempts": st.attempt(),
+        "retry_in_ms": st.retry_in_ms(),
+        "awaiting_picture": st.awaiting_picture(),
+        // L16: a decoder worker that died, skipped instead of frozen.
+        "orderer_stalls": st.orderer_stalls.load(Ordering::Relaxed),
+        "orderer_stall_ms": st.orderer_stall_ms.load(Ordering::Relaxed),
         "sender": st.sender_name.lock().clone(),
         "codec": st.codec.lock().clone(),
         "error": st.error.lock().clone(),
@@ -848,7 +888,40 @@ fn receiver_line(
         // the playout line discarded to stay inside its latency bound.
         "frames_idle_skipped": st.frames_idle_skipped.load(Ordering::Relaxed),
         "audio_chunks_dropped": st.audio_chunks_dropped.load(Ordering::Relaxed),
+        // §14.14: the receive-side audio path, measured (buffer depth, underruns, jitter hold).
+        "audio_chunks_received": st.audio_chunks_received.load(Ordering::Relaxed),
+        "audio_chunks_played": st.audio_chunks_played.load(Ordering::Relaxed),
+        "audio_late_chunks": st.audio_late_chunks.load(Ordering::Relaxed),
+        "audio_underruns": st.audio_underruns.load(Ordering::Relaxed),
+        "audio_silence_ms": st.audio_silence_ms.load(Ordering::Relaxed),
+        "audio_buffer_ms": st.audio_buffer_ms.load(Ordering::Relaxed),
+        "audio_hold_ms": st.audio_hold_ms.load(Ordering::Relaxed),
+        "audio_jitter_ms": st.audio_jitter_ms.load(Ordering::Relaxed),
+        "audio_late_play_ms": st.audio_late_play_ms.load(Ordering::Relaxed),
+        "audio_drift_ppm": st.audio_drift_ppm.load(Ordering::Relaxed),
+        // L6: samples removed with those chunks (the post-stall batch the mixer could not hold).
+        "audio_samples_cut": st.audio_samples_cut.load(Ordering::Relaxed),
         "decode_errors": st.decode_errors.load(Ordering::Relaxed),
+        // L7: pictures the decoders never saw because they were all busy (not a decode failure).
+        "decode_backlog_drops": st.decode_backlog_drops.load(Ordering::Relaxed),
+        // L8: the receiver's ring memory, so a soak can assert the bound instead of inferring it
+        // from the process working set.
+        "timeline_frames": st.timeline_frames.load(Ordering::Relaxed),
+        "timeline_bytes": st.timeline_bytes.load(Ordering::Relaxed),
+        // §14.12: the adaptive ring cap and why. `timeline_cap_reason` is the sentence a UI shows.
+        "timeline_cap": st.timeline_cap.load(Ordering::Relaxed),
+        "timeline_cap_p95_ms": st.timeline_cap_p95_us.load(Ordering::Relaxed) as f64 / 1000.0,
+        "timeline_cap_reason": format!(
+            "p95 {:.1} ms, display {:.1} ms -> {} frames",
+            st.timeline_cap_p95_us.load(Ordering::Relaxed) as f64 / 1000.0,
+            st.frame_period_us() as f64 / 1000.0,
+            st.timeline_cap.load(Ordering::Relaxed),
+        ),
+        // L1: this side's kernel buffers at connect. Together with the sender's `kernel_sndbuf_bytes`
+        // the soak can print the real worst-case backlog, not just the app queue.
+        "socket_send_bytes": st.socket_send_bytes.load(Ordering::Relaxed),
+        "socket_recv_bytes": st.socket_recv_bytes.load(Ordering::Relaxed),
+        "frame_period_us": st.frame_period_us(),
         "quality": quality,
         "display_fps": o.display_fps,
         "polls": counters.polls,

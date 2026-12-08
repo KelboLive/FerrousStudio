@@ -519,6 +519,30 @@ fn a_dropped_sender_counts_an_unexpected_disconnect_and_the_next_one_a_reconnect
         r.stats.reconnect_ms.load(Ordering::Relaxed) > 0,
         "the reconnect latency includes the retry interval and must be latched"
     );
+    // C10: the retry schedule is fast (250 ms) for the first window, so a returned sender comes back
+    // in about a second instead of the old fixed 2 s sleep.
+    assert!(
+        r.stats.reconnect_ms.load(Ordering::Relaxed) <= 2_000,
+        "reconnected after {} ms",
+        r.stats.reconnect_ms.load(Ordering::Relaxed)
+    );
+    // C10's recovery half: the reconnected receiver shows a picture without waiting for a natural
+    // refresh — the sender forces a keyframe/real picture for a joining client, which is the only
+    // "keyframe request" the protocol needs (there is no wire message for it, by design).
+    assert!(
+        pump(&s2, &r, &f, 5).is_some(),
+        "no picture after the reconnect (state {:?}, recv {}, dec {}, disp {}, sent {})",
+        r.stats.session_state(),
+        r.stats.frames_received.load(Ordering::Relaxed),
+        r.stats.frames_decoded.load(Ordering::Relaxed),
+        r.stats.frames_displayed.load(Ordering::Relaxed),
+        s2.stats.frames_sent.load(Ordering::Relaxed),
+    );
+    assert_eq!(
+        r.stats.session_state(),
+        ferrous_link::receiver::LinkSession::Live,
+        "the picture puts the session back to live"
+    );
 }
 
 fn read_pake_share(port: u16) -> Vec<u8> {

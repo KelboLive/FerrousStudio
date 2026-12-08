@@ -45,7 +45,7 @@ pub mod tsdemux;
 
 pub use discovery::{discovered, Announcement};
 pub use quality::LinkQuality;
-pub use receiver::{LinkReceiver, ReceiverStats};
+pub use receiver::{LinkReceiver, LinkSession, ReceiverStats};
 pub use sender::{LinkSender, SenderStats};
 pub use timing::LatencySummary;
 

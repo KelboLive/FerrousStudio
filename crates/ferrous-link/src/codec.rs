@@ -201,6 +201,46 @@ impl JpegEncoder {
         let n = self.c.compress_yuv_to_slice(image, &mut self.jpeg)?;
         Ok(payload(ts, w, h, &self.jpeg[..n]))
     }
+
+    /// Compresses JPEG-ready YCbCr **4:4:4** (BT.601 full range): a Y plane, then one interleaved
+    /// Cb/Cr pair per pixel (`w * h * 3` bytes) — the GPU's full-chroma pass writes exactly this.
+    /// Only the planar split is done here; no colour conversion and no subsampling.
+    pub fn encode_jfif_i444(
+        &mut self,
+        w: u32,
+        h: u32,
+        i444: &[u8],
+        quality: u8,
+        ts: u64,
+    ) -> anyhow::Result<Vec<u8>> {
+        let (wu, hu) = (w as usize, h as usize);
+        let n = wu * hu;
+        anyhow::ensure!(n > 0 && i444.len() >= n * 3, "bad 4:4:4 YCbCr frame");
+        let q = quality.clamp(10, 100);
+        if q != self.quality {
+            self.c.set_quality(i32::from(q))?;
+            self.quality = q;
+        }
+        let (luma, chroma) = i444.split_at(n);
+        // The planar buffer is reused; `reserve` is a no-op once it is big enough.
+        self.planar.clear();
+        self.planar.reserve(n * 3);
+        self.planar.extend_from_slice(luma);
+        self.planar.extend(chroma[..n * 2].iter().step_by(2));
+        self.planar
+            .extend(chroma[..n * 2].iter().skip(1).step_by(2));
+        self.c.set_subsamp(turbojpeg::Subsamp::None)?;
+        self.reserve_jpeg(wu, hu)?;
+        let image = turbojpeg::YuvImage {
+            pixels: self.planar.as_slice(),
+            width: wu,
+            align: 1,
+            height: hu,
+            subsamp: turbojpeg::Subsamp::None,
+        };
+        let n = self.c.compress_yuv_to_slice(image, &mut self.jpeg)?;
+        Ok(payload(ts, w, h, &self.jpeg[..n]))
+    }
 }
 
 /// Decodes whole-frame JPEGs into recycled BGRA buffers.
@@ -769,5 +809,68 @@ mod tests {
                     && p[2].abs_diff(128) <= 1),
             "grey stays grey"
         );
+    }
+    /// L3: the GPU's 4:4:4 planes (Y, then one interleaved Cb/Cr pair per pixel) encode to the same
+    /// picture as the BGRA 4:4:4 path: no colour shift, no subsampling surprise.
+    #[test]
+    fn encode_jfif_i444_matches_the_bgra_path() {
+        let (w, h) = (64u32, 32u32);
+        // A saturated, high-chroma pattern — the case 4:4:4 exists for.
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let c = if (x / 4 + y / 4) % 2 == 0 {
+                    [0u8, 0, 255, 255] // red
+                } else {
+                    [255u8, 0, 0, 255] // blue
+                };
+                bgra.extend_from_slice(&c);
+            }
+        }
+        let frame = VideoFrame::new(w, h, bgra.clone());
+
+        // The same JFIF conversion the render pass performs, per pixel.
+        let n = (w * h) as usize;
+        let mut i444 = Vec::with_capacity(n * 3);
+        for p in bgra.as_chunks::<4>().0 {
+            let (b, g, r) = (p[0] as f32, p[1] as f32, p[2] as f32);
+            let y = 0.299 * r + 0.587 * g + 0.114 * b;
+            i444.push(y.round().clamp(0.0, 255.0) as u8);
+        }
+        for p in bgra.as_chunks::<4>().0 {
+            let (b, g, r) = (p[0] as f32, p[1] as f32, p[2] as f32);
+            let y = 0.299 * r + 0.587 * g + 0.114 * b;
+            i444.push((128.0 + (b - y) / 1.772).round().clamp(0.0, 255.0) as u8);
+            i444.push((128.0 + (r - y) / 1.402).round().clamp(0.0, 255.0) as u8);
+        }
+
+        let mut enc = JpegEncoder::new().expect("encoder");
+        let gpu = enc.encode_jfif_i444(w, h, &i444, 95, 1).expect("i444");
+        // The reference is the 4:4:4 BGRA path, not the default 4:2:0 encoder.
+        let mut enc_cpu = JpegEncoder::with_chroma(true).expect("encoder");
+        let cpu = enc_cpu.encode(&frame, 95, 2).expect("bgra");
+
+        let mut dec = JpegDecoder::new().expect("decoder");
+        let a = dec.decode(&gpu[16..], w, h).expect("decode gpu");
+        let b = dec.decode(&cpu[16..], w, h).expect("decode cpu");
+        let (mut sq, mut worst) = (0.0f64, 0i32);
+        for (pa, pb) in a
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(b.data.as_chunks::<4>().0)
+        {
+            for c in 0..3 {
+                let d = pa[c] as i32 - pb[c] as i32;
+                sq += f64::from(d * d);
+                worst = worst.max(d.abs());
+            }
+        }
+        let mse = sq / (a.data.len() / 4 * 3) as f64;
+        let psnr = 10.0 * (255.0f64 * 255.0 / mse.max(1e-9)).log10();
+        eprintln!("GPU 4:4:4 vs BGRA 4:4:4: PSNR {psnr:.2} dB, worst channel {worst}");
+        assert!(psnr >= 40.0, "PSNR {psnr:.2} dB");
+        assert!(worst <= 8, "worst channel difference {worst}");
     }
 }

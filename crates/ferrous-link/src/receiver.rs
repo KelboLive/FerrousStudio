@@ -6,7 +6,9 @@ use std::io::{BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering,
+};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -22,6 +24,76 @@ use crate::quality::{LinkQuality, QualityWindow};
 use crate::timing::{Clock, FrameStamp, LatencySummary, LatencyWindow, DISPLAY_LATE_US};
 
 pub type AudioSink = Arc<dyn Fn(&[f32]) + Send + Sync>;
+
+/// What a receiver is doing right now, as a UI must show it.
+///
+/// AUDIT-LINK-FULL C10/L16: `connected` alone is not enough — a dead socket used to stay "connected"
+/// for up to the 3 s session deadline, and a stalled decode orderer froze the picture while the
+/// transport was perfectly healthy. The state is derived (see [`ReceiverStats::session_state`]) so a
+/// surface never has to combine the flags itself:
+///
+/// * [`LinkSession::Connecting`] — no session has come up yet (first attempts, discovery, wrong PIN).
+/// * [`LinkSession::Live`] — a session is up and a picture has been handed to the consumer.
+/// * [`LinkSession::Recovering`] — a session is up but no picture yet: the first frame after a
+///   (re)connect, or the keyframe a lossless/hardware link needs. The transport is fine; the picture
+///   is not there yet, so the UI must not claim it is.
+/// * [`LinkSession::Stalled`] — the session object still exists but nothing has arrived for
+///   [`STALL_AFTER`]; `connected` is false in this state. If data resumes inside [`SESSION_SILENCE`]
+///   the receiver returns to Live with the same session; otherwise it ends and reconnects.
+/// * [`LinkSession::Reconnecting`] — between sessions, including the backoff wait. `retry_in_ms()`
+///   says how long until the next attempt.
+/// * [`LinkSession::Stopped`] — the receiver was dropped / the engine stopped the source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkSession {
+    Connecting,
+    Live,
+    Recovering,
+    Stalled,
+    Reconnecting,
+    Stopped,
+}
+
+impl LinkSession {
+    /// Stable lowercase name for the engine state / FFI JSON / soak log.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Connecting => "connecting",
+            Self::Live => "live",
+            Self::Recovering => "recovering",
+            Self::Stalled => "stalled",
+            Self::Reconnecting => "reconnecting",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    pub(crate) const fn as_u8(self) -> u8 {
+        match self {
+            Self::Connecting => 0,
+            Self::Live => 1,
+            Self::Recovering => 2,
+            Self::Stalled => 3,
+            Self::Reconnecting => 4,
+            Self::Stopped => 5,
+        }
+    }
+
+    pub(crate) const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Live,
+            2 => Self::Recovering,
+            3 => Self::Stalled,
+            4 => Self::Reconnecting,
+            5 => Self::Stopped,
+            _ => Self::Connecting,
+        }
+    }
+}
+
+impl std::fmt::Display for LinkSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Live numbers for the UI, the stats dock and the B11 latency budget.
 ///
@@ -75,7 +147,15 @@ pub struct ReceiverStats {
     /// Video frames accepted for presentation (kept for the UI and older consumers). This includes
     /// `REPEAT` messages, so on a static scene it tracks the sender's frame cadence.
     pub frames: AtomicU64,
+    /// Decode attempts that **failed** (the decoder returned no picture, a corrupt/oversized
+    /// payload). AUDIT-LINK-FULL L7: this used to also count pictures the receive thread could not
+    /// hand to a busy decoder, which made a healthy but overloaded receiver read as broken. Those
+    /// are [`ReceiverStats::decode_backlog_drops`].
     pub decode_errors: AtomicU64,
+    /// Pictures dropped because every decode worker was busy and the job queue was full — the
+    /// receiver could not keep up, the decoder did nothing wrong. Also counted in
+    /// [`ReceiverStats::frames_dropped`]. Unit: pictures.
+    pub decode_backlog_drops: AtomicU64,
     pub error: Mutex<Option<String>>,
 
     /// Video messages read off the socket (JPEG/lossless `VIDEO`, or decoded pictures for the
@@ -90,7 +170,10 @@ pub struct ReceiverStats {
     /// superseded by a newer due picture in the same tick).
     pub frames_dropped: AtomicU64,
     /// Pictures that missed their due time (pacer moved them forward, or the consumer handed them
-    /// out more than 5 ms after they were due).
+    /// out more than **one frame period** after they were due). AUDIT-LINK-FULL L5: the reference is
+    /// the link's own frame period, not a fixed 5 ms, because the consumer polls on its own tick —
+    /// at 60 Hz the poll alone puts the mean hand-off ~8.3 ms after `due`, so a 5 ms threshold
+    /// labelled ~70 % of a healthy link "late" and the counter could not gate anything.
     pub frames_late: AtomicU64,
     /// Pictures the receiver did not decode because nothing asked for a picture for a second (C5):
     /// the source is configured but not being drawn. They are also counted in `frames_dropped`;
@@ -101,13 +184,94 @@ pub struct ReceiverStats {
     /// after a disconnect would mean a picture outlived the connection (the soak's stale-frame gate).
     pub stale_frame_polls: AtomicU64,
     /// Audio chunks the playout line discarded to keep A/V latency bounded (the 0.4 s / 64 000
-    /// sample queue caps, or a due time too far in the future). Cumulative across sessions; the
+    /// sample queue caps, a due time too far in the future, or a post-stall batch larger than the
+    /// mixer can hold — see [`ReceiverStats::audio_samples_cut`]). Cumulative across sessions; the
     /// counter C9 was missing, so an audio gap can be explained instead of guessed at.
     pub audio_chunks_dropped: AtomicU64,
+    /// Interleaved samples removed from those chunks. AUDIT-LINK-FULL L6: the release thread hands
+    /// the mixer at most 60 ms per call (the mixer's own per-channel queue is 60 ms and it discards
+    /// the excess **silently**), so after a stall the oldest audio is cut here and counted, instead
+    /// of disappearing inside `ferrous-audio` with `audio_chunks_dropped == 0`. Unit: interleaved
+    /// samples (48 kHz stereo → 96 000/s).
+    pub audio_samples_cut: AtomicU64,
+
+    /// **The receive-side audio path, measured** (AUDIT-LINK-FULL §14.14).
+    ///
+    /// `audio_chunks_received` counts non-empty `AUDIO` messages that reached the jitter buffer;
+    /// `audio_chunks_played` the ones handed to the sink; `audio_late_chunks` the ones whose mapped
+    /// due time had already passed on arrival (they play immediately, which is a *shorter* hold, not
+    /// a drop); `audio_underruns` the times the sink was starved for more than
+    /// [`AUDIO_UNDERRUN_AFTER_US`], with `audio_silence_ms` their total length. The current queue
+    /// span is `audio_buffer_ms` — the buffer depth a soak plots over time to see clock drift.
+    pub audio_chunks_received: AtomicU64,
+    pub audio_chunks_played: AtomicU64,
+    pub audio_late_chunks: AtomicU64,
+    pub audio_underruns: AtomicU64,
+    pub audio_silence_ms: AtomicU64,
+    pub audio_buffer_ms: AtomicU32,
+    /// The audio jitter buffer: the extra hold it adds on top of the pacer's delay (ms; 0 means
+    /// audio rides the picture's clock), and the arrival-jitter p95 that sized it (ms).
+    pub audio_hold_ms: AtomicU32,
+    pub audio_jitter_ms: AtomicU32,
+    /// How late the newest sink call was against its first chunk's due time (ms; 0 = on time). This
+    /// is the *release* lateness, the only part of A/V sync this end can measure without the mixer:
+    /// the audio's scheduled offset from the picture is `audio_hold_ms` by construction.
+    pub audio_late_play_ms: AtomicU32,
+    /// Clock drift between the two ends from the queue-depth slope over the last
+    /// [`AUDIO_DRIFT_WINDOW_US`], ppm (positive = the queue is growing). Only meaningful after the
+    /// first minute and on a link whose queue is actually occupied; the 30-minute pair run is the
+    /// measurement that decides whether a correction is needed.
+    pub audio_drift_ppm: AtomicI32,
+
+    /// Pictures the timeline is holding (the due-order queue plus the `current` picture), and the
+    /// pixels they keep alive in system memory, bytes. AUDIT-LINK-FULL L8: this is the receiver's
+    /// bounded "ring memory", so a soak can assert it instead of inferring it from the process
+    /// working set (which also holds the pools and the shell). A 1080p BGRA picture is 8.29 MB, so
+    /// the ceiling (32) is ~265 MB and the idle cap (~1) is ~8 MB; a picture kept on the GPU
+    /// counts 0 here (its memory is VRAM, not this gauge).
+    pub timeline_frames: AtomicU32,
+    pub timeline_bytes: AtomicU64,
+    /// The timeline's current **cap** on decoded pictures, and the hand-off p95 (µs) it was derived
+    /// from (AUDIT-LINK-FULL §14.12). The cap is sized from the p95 and the link's frame period
+    /// between a floor and a memory ceiling, so a quiet link holds a handful of pictures instead of
+    /// the whole ring: e.g. "p95 29 ms, display 16.7 ms → 5 frames". `timeline_cap_p95_us` is 0 until
+    /// the first adaptation.
+    pub timeline_cap: AtomicU32,
+    pub timeline_cap_p95_us: AtomicU64,
+
+    /// The receiving socket's kernel buffer sizes at connect, bytes (AUDIT-LINK-FULL L1), as
+    /// `getsockopt` reports them after `protocol::tune_socket`. The sender can only see its own send
+    /// buffer, so the receiver publishes the other half of the honest worst-case backlog:
+    /// `sender queue + sender SO_SNDBUF + this SO_RCVBUF`. Capacity, not occupancy; with autotuning
+    /// on, the window the stack actually uses can grow past this baseline during the session.
+    pub socket_send_bytes: AtomicU64,
+    pub socket_recv_bytes: AtomicU64,
 
     /// How long the *current* session has been connected (0 when not connected). The monotonic start
     /// instant is also what [`ReceiverStats::connected_secs`] subtracts; it is cleared on disconnect.
     connected_since: Mutex<Option<Instant>>,
+
+    /// The receiver's live state, in [`LinkSession::as_u8`] form (C10). `Live` also means
+    /// "`awaiting_picture` may be true", which [`ReceiverStats::session_state`] reports as
+    /// [`LinkSession::Recovering`].
+    state: AtomicU8,
+    /// A picture has not been handed to the consumer yet in this session (the first frame after a
+    /// connect, or the keyframe a lossless/hardware link needs). Cleared by `record_displayed`.
+    awaiting_picture: AtomicBool,
+    /// A message arrived in this session; the reconnect loop uses it to tell "this session came up"
+    /// from "the attempt never connected" without reading the volatile `connected` flag.
+    had_message: AtomicBool,
+    /// Consecutive attempts since the last session that reached a message. Drives the backoff and is
+    /// published so a UI can say "attempt 6, next in 1.8 s".
+    attempts: AtomicU32,
+    /// When the next attempt is due, for [`ReceiverStats::retry_in_ms`]; `None` while not waiting.
+    retry_until: Mutex<Option<Instant>>,
+
+    /// Pictures the decode orderer skipped because one sequence number was never answered (L16).
+    /// One event, however many pictures were waiting; `orderer_stall_ms` is the longest wait.
+    pub orderer_stalls: AtomicU64,
+    pub orderer_stall_ms: AtomicU32,
+
     /// Time from the start of a connection attempt (resolve + TCP connect + handshake) to the first
     /// message of the session, ms. Latched per connection.
     pub connect_ms: AtomicU32,
@@ -136,6 +300,10 @@ pub struct ReceiverStats {
 
     /// When false, none of the counters/rings above are touched: measuring costs one relaxed load.
     timing_enabled: AtomicBool,
+    /// The link's own frame period, µs, from the session's Hello (`begin_quality`). The reference
+    /// for [`ReceiverStats::frames_late`] (L5): a picture is late when it missed its own slot, not
+    /// when the consumer's poll phase made it a few milliseconds late.
+    period_us: AtomicU64,
     recv_to_decode: LatencyWindow,
     recv_to_display: LatencyWindow,
     decode_to_display: LatencyWindow,
@@ -159,6 +327,7 @@ impl Default for ReceiverStats {
             rtt_ms: AtomicU32::new(0),
             frames: AtomicU64::new(0),
             decode_errors: AtomicU64::new(0),
+            decode_backlog_drops: AtomicU64::new(0),
             error: Mutex::new(None),
             frames_received: AtomicU64::new(0),
             frames_decoded: AtomicU64::new(0),
@@ -168,6 +337,30 @@ impl Default for ReceiverStats {
             frames_idle_skipped: AtomicU64::new(0),
             stale_frame_polls: AtomicU64::new(0),
             audio_chunks_dropped: AtomicU64::new(0),
+            audio_samples_cut: AtomicU64::new(0),
+            audio_chunks_received: AtomicU64::new(0),
+            audio_chunks_played: AtomicU64::new(0),
+            audio_late_chunks: AtomicU64::new(0),
+            audio_underruns: AtomicU64::new(0),
+            audio_silence_ms: AtomicU64::new(0),
+            audio_buffer_ms: AtomicU32::new(0),
+            audio_hold_ms: AtomicU32::new(0),
+            audio_jitter_ms: AtomicU32::new(0),
+            audio_late_play_ms: AtomicU32::new(0),
+            audio_drift_ppm: AtomicI32::new(0),
+            timeline_frames: AtomicU32::new(0),
+            timeline_bytes: AtomicU64::new(0),
+            timeline_cap: AtomicU32::new(0),
+            timeline_cap_p95_us: AtomicU64::new(0),
+            socket_send_bytes: AtomicU64::new(0),
+            socket_recv_bytes: AtomicU64::new(0),
+            state: AtomicU8::new(LinkSession::Connecting.as_u8()),
+            awaiting_picture: AtomicBool::new(false),
+            had_message: AtomicBool::new(false),
+            attempts: AtomicU32::new(0),
+            retry_until: Mutex::new(None),
+            orderer_stalls: AtomicU64::new(0),
+            orderer_stall_ms: AtomicU32::new(0),
             connected_since: Mutex::new(None),
             connect_ms: AtomicU32::new(0),
             reconnect_ms: AtomicU32::new(0),
@@ -181,6 +374,7 @@ impl Default for ReceiverStats {
             last_frame_due_us: AtomicU64::new(0),
             last_frame_displayed_us: AtomicU64::new(0),
             timing_enabled: AtomicBool::new(true),
+            period_us: AtomicU64::new(1_000_000 / 60),
             recv_to_decode: LatencyWindow::default(),
             recv_to_display: LatencyWindow::default(),
             decode_to_display: LatencyWindow::default(),
@@ -220,6 +414,88 @@ impl ReceiverStats {
     pub(crate) fn begin_quality(&self, fps: u32) {
         self.quality.set_frame_rate(fps);
         self.quality.reset();
+        // The same period is what "late" is measured against (L5).
+        self.period_us
+            .store(1_000_000 / u64::from(fps.max(1)), Ordering::Relaxed);
+    }
+
+    /// What the receiver is doing right now (C10/L16). Derived, so a UI never has to combine
+    /// `connected` with anything: a live session that has not shown a picture yet is
+    /// [`LinkSession::Recovering`], and a dead transport is [`LinkSession::Stalled`] or
+    /// [`LinkSession::Reconnecting`] — never "live".
+    pub fn session_state(&self) -> LinkSession {
+        match LinkSession::from_u8(self.state.load(Ordering::Relaxed)) {
+            LinkSession::Live if self.awaiting_picture.load(Ordering::Relaxed) => {
+                LinkSession::Recovering
+            }
+            other => other,
+        }
+    }
+
+    /// A session is up and the transport delivered something within [`STALL_AFTER`]. False while
+    /// stalled, reconnecting, stopped, and before the first session.
+    pub fn is_live(&self) -> bool {
+        matches!(
+            self.session_state(),
+            LinkSession::Live | LinkSession::Recovering
+        )
+    }
+
+    /// True while a session is up but has not handed a picture to the consumer yet: the first frame
+    /// after a (re)connect, or the keyframe a lossless/hardware link has to wait for. This is the
+    /// "recovering" half of C10: the transport is fine, the picture is not there yet.
+    pub fn awaiting_picture(&self) -> bool {
+        self.awaiting_picture.load(Ordering::Relaxed)
+    }
+
+    /// Consecutive connection attempts since the last session that reached a message (0 after a live
+    /// session). The backoff and the UI both read it.
+    pub fn attempt(&self) -> u32 {
+        self.attempts.load(Ordering::Relaxed)
+    }
+
+    /// Milliseconds until the next attempt while [`LinkSession::Reconnecting`], else 0.
+    pub fn retry_in_ms(&self) -> u32 {
+        let until = *self.retry_until.lock();
+        until.map_or(0, |at| {
+            millis_u32(at.saturating_duration_since(Instant::now()))
+        })
+    }
+
+    /// Publishes the state; keeps `connected` in step so a consumer that only knows that flag can
+    /// never show "live" through a dead socket (C10). `Stalled` and `Reconnecting` are not connected.
+    pub(crate) fn set_state(&self, next: LinkSession) {
+        self.state.store(next.as_u8(), Ordering::Relaxed);
+        if matches!(next, LinkSession::Live | LinkSession::Recovering) {
+            self.connected.store(true, Ordering::Relaxed);
+        } else {
+            self.connected.store(false, Ordering::Relaxed);
+            if next != LinkSession::Stalled {
+                // A stall keeps the session (and its clock) alive; ending one does not.
+                self.awaiting_picture.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Nothing has arrived for [`STALL_AFTER`] but the session still exists: report it immediately
+    /// instead of waiting out the 3 s session deadline (C10). `connected` goes false here.
+    pub(crate) fn mark_stalled(&self) {
+        if self.state.load(Ordering::Relaxed) == LinkSession::Live.as_u8() {
+            log::warn!(
+                "Ferrous Link: no data for {} ms; the link is stalled",
+                STALL_AFTER.as_millis()
+            );
+            self.set_state(LinkSession::Stalled);
+        }
+    }
+
+    /// Data arrived again inside the session: back to live (the picture may still be missing, which
+    /// `awaiting_picture` reports as `Recovering`).
+    pub(crate) fn mark_resumed(&self) {
+        if self.state.load(Ordering::Relaxed) == LinkSession::Stalled.as_u8() {
+            log::info!("Ferrous Link: data resumed; the link is live again");
+            self.set_state(LinkSession::Live);
+        }
     }
 
     /// One frame message reached the socket thread. `ts_us` is the sender's dispatch stamp, which
@@ -277,7 +553,7 @@ impl ReceiverStats {
         self.frames_idle_skipped.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// A poll was handed the same picture (timeline serial) as the previous poll. Allocation-free.
+    /// One poll was handed the same picture (timeline serial) as the previous poll. Allocation-free.
     #[inline]
     pub(crate) fn record_stale_poll(&self) {
         if !self.timing_enabled() {
@@ -286,8 +562,21 @@ impl ReceiverStats {
         self.stale_frame_polls.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// The decode orderer gave up waiting for a missing sequence number (L16). One event however
+    /// many pictures were waiting behind it; `orderer_stall_ms` keeps the longest wait, so a UI can
+    /// say "froze for 1.2 s" instead of showing nothing.
+    pub(crate) fn record_orderer_stall(&self, waited: Duration) {
+        self.orderer_stalls.fetch_add(1, Ordering::Relaxed);
+        self.orderer_stall_ms
+            .fetch_max(millis_u32(waited), Ordering::Relaxed);
+    }
+
     /// A connection attempt reached its first message: latch how long it took, start the session's
     /// connected clock, and count it as a reconnection when a previous session had ended.
+    ///
+    /// Also the transition to `Live`/`Recovering` (C10): the session is up, but no picture has been
+    /// handed over yet in it, so [`ReceiverStats::session_state`] reports `Recovering` until
+    /// `record_displayed` runs.
     pub(crate) fn record_connected(
         &self,
         now: Instant,
@@ -299,6 +588,11 @@ impl ReceiverStats {
             Ordering::Relaxed,
         );
         *self.connected_since.lock() = Some(now);
+        self.awaiting_picture.store(true, Ordering::Relaxed);
+        self.had_message.store(true, Ordering::Relaxed);
+        self.attempts.store(0, Ordering::Relaxed);
+        *self.retry_until.lock() = None;
+        self.set_state(LinkSession::Live);
         if let Some(from) = reconnect_from {
             self.reconnect_ms.store(
                 millis_u32(now.saturating_duration_since(from)),
@@ -311,8 +605,29 @@ impl ReceiverStats {
     /// The session ended (any reason): the connected clock stops here. The caller decides whether
     /// the end counts as an [`ReceiverStats::unexpected_disconnects`] event.
     pub(crate) fn mark_disconnected(&self) {
-        self.connected.store(false, Ordering::Relaxed);
         *self.connected_since.lock() = None;
+        self.awaiting_picture.store(false, Ordering::Relaxed);
+        self.set_state(LinkSession::Reconnecting);
+    }
+
+    /// Whether the session that just ended had reached a message (used by the reconnect loop to tell
+    /// a dead session from an attempt that never connected). Clears the flag for the next attempt.
+    pub(crate) fn take_had_message(&self) -> bool {
+        self.had_message.swap(false, Ordering::Relaxed)
+    }
+
+    /// The reconnect loop is about to wait `delay` before its next attempt (C10): publish the state
+    /// and the countdown so the UI can say "reconnecting, next in 1.8 s" instead of showing a
+    /// frozen picture as live.
+    pub(crate) fn begin_retry_wait(&self, ever_connected: bool, delay: Duration) {
+        self.attempts.fetch_add(1, Ordering::Relaxed);
+        let until = Instant::now() + delay;
+        *self.retry_until.lock() = Some(until);
+        self.set_state(if ever_connected {
+            LinkSession::Reconnecting
+        } else {
+            LinkSession::Connecting
+        });
     }
 
     /// Seconds the current session has been connected, 0 when it is not. Read by the UI; not a
@@ -333,6 +648,8 @@ impl ReceiverStats {
             return;
         }
         self.frames_displayed.fetch_add(1, Ordering::Relaxed);
+        // A picture reached the consumer: the session is no longer "recovering" (C10).
+        self.awaiting_picture.store(false, Ordering::Relaxed);
         self.last_displayed_us
             .store(displayed_us, Ordering::Relaxed);
         self.last_frame_received_us
@@ -358,7 +675,11 @@ impl ReceiverStats {
         self.handoff_age.record(age_us);
         self.handoff
             .record(stamp.sched_lat_us.saturating_add(age_us));
-        let late = stamp.late || age_us > DISPLAY_LATE_US;
+        // "Late" means it missed its own frame slot (L5): the consumer's tick adds 0…1 period, so
+        // only beyond a whole period does the picture actually arrive a slot behind. The old fixed
+        // 5 ms was below one tick and saturated at ~0.7 on a healthy 60 Hz link.
+        let period_us = self.period_us.load(Ordering::Relaxed).max(1);
+        let late = stamp.late || age_us > period_us.saturating_add(DISPLAY_LATE_US);
         if late {
             self.frames_late.fetch_add(1, Ordering::Relaxed);
         }
@@ -369,6 +690,12 @@ impl ReceiverStats {
     /// `(p50, p95)` receive→decode-complete in microseconds over the rolling window.
     pub fn recv_to_decode_percentiles(&self) -> Option<(u64, u64)> {
         self.recv_to_decode.percentiles()
+    }
+
+    /// The link's own frame period in microseconds (from the session's Hello), i.e. what
+    /// [`ReceiverStats::frames_late`] is measured against. 16 667 until a session starts.
+    pub fn frame_period_us(&self) -> u64 {
+        self.period_us.load(Ordering::Relaxed).max(1)
     }
 
     /// `(p50, p95)` receive→handed-to-consumer in microseconds over the rolling window.
@@ -407,7 +734,8 @@ impl ReceiverStats {
         let (p50, p95) = self.recv_to_display_percentiles().unwrap_or((0, 0));
         let handoff = self.handoff_latency().unwrap_or_default();
         format!(
-            "frames recv {} dec {} disp {} drop {} late {} idle {} stale {} | recv->decode p50 {:.2} ms / p95 {:.2} ms | recv->display p50 {:.2} ms / p95 {:.2} ms | handoff p50 {:.2} ms / p95 {:.2} ms / max {:.2} ms ({} samples) | audio dropped {} | {}",
+            "state {} | frames recv {} dec {} disp {} drop {} late {} idle {} stale {} | recv->decode p50 {:.2} ms / p95 {:.2} ms | recv->display p50 {:.2} ms / p95 {:.2} ms | handoff p50 {:.2} ms / p95 {:.2} ms / max {:.2} ms ({} samples) | ring cap {} (p95 {} ms) | audio recv {} played {} late {} dropped {} cut {} underruns {} silence {} ms | audio buffer {} ms (hold {} ms of jitter {} ms) | decode backlog {} | orderer stalls {} ({} ms) | {}",
+            self.session_state(),
             self.frames_received.load(Ordering::Relaxed),
             self.frames_decoded.load(Ordering::Relaxed),
             self.frames_displayed.load(Ordering::Relaxed),
@@ -423,7 +751,21 @@ impl ReceiverStats {
             handoff.p95_us as f64 / 1000.0,
             handoff.max_us as f64 / 1000.0,
             handoff.samples,
+            self.timeline_cap.load(Ordering::Relaxed),
+            self.timeline_cap_p95_us.load(Ordering::Relaxed) as f64 / 1000.0,
+            self.audio_chunks_received.load(Ordering::Relaxed),
+            self.audio_chunks_played.load(Ordering::Relaxed),
+            self.audio_late_chunks.load(Ordering::Relaxed),
             self.audio_chunks_dropped.load(Ordering::Relaxed),
+            self.audio_samples_cut.load(Ordering::Relaxed),
+            self.audio_underruns.load(Ordering::Relaxed),
+            self.audio_silence_ms.load(Ordering::Relaxed),
+            self.audio_buffer_ms.load(Ordering::Relaxed),
+            self.audio_hold_ms.load(Ordering::Relaxed),
+            self.audio_jitter_ms.load(Ordering::Relaxed),
+            self.decode_backlog_drops.load(Ordering::Relaxed),
+            self.orderer_stalls.load(Ordering::Relaxed),
+            self.orderer_stall_ms.load(Ordering::Relaxed),
             self.quality.snapshot().summary(),
         )
     }
@@ -477,13 +819,66 @@ pub(crate) struct Timeline {
     /// first ask. The source being drawn is the only thing that keeps decoding worth doing, so this
     /// is the idle state: see [`Timeline::trim_idle`] and [`IDLE_AFTER_US`].
     last_take_us: Option<u64>,
+    /// How many decoded pictures may wait before the oldest is dropped (AUDIT-LINK-FULL L8/§14.12).
+    /// Starts at the ceiling and adapts from the measured hand-off p95 between [`TIMELINE_FLOOR`]
+    /// and [`TIMELINE_CEILING`]; published as `timeline_cap` with the p95 that produced it.
+    cap: usize,
+    /// When the cap was last re-derived, so the p95 window is sampled once a second, not per frame.
+    last_adapt: Instant,
 }
 
-/// More waiting than this means nobody is taking frames (the source isn't
-/// on screen): drop the oldest rather than hold seconds of video. The jitter delay never exceeds 150 ms
-/// (9 to 22 frames at 60 to 144 fps), so 32 never costs a live picture, and a 1080p picture is 3 MB (NV12)
-/// to 8 MB (BGRA): the old 240 held up to 2 GB when a Link source was running but not drawn.
-const TIMELINE_MAX: usize = 32;
+/// The floor of the adaptive timeline cap: enough for the picture being shown, one decode in
+/// flight, the pacer's minimum hold and a small burst, at any sane frame rate.
+const TIMELINE_FLOOR: usize = 4;
+/// The ceiling of the adaptive cap — **also the memory bound**: at 1080p BGRA one picture is
+/// 8.29 MB, so 32 + the current one is ≤ 273 MB (100 MB as NV12). The cap never exceeds this
+/// whatever the p95 says.
+///
+/// More waiting than this means nobody is taking frames (the source isn't on screen): drop the oldest
+/// rather than hold seconds of video. The jitter delay never exceeds 150 ms (9 to 22 frames at 60 to
+/// 144 fps), so the ceiling never costs a live picture, and a 1080p picture is 3 MB (NV12) to 8 MB
+/// (BGRA): the old 240 held up to 2 GB when a Link source was running but not drawn.
+///
+/// The enforced cap is `Timeline::cap`: it starts here and adapts down to what the measured p95 needs
+/// (see [`timeline_cap_for`]) — a quiet link keeps a handful of pictures instead of 32.
+const TIMELINE_CEILING: usize = 32;
+/// A few pictures of headroom on top of the p95-derived cover: the one being shown, one finishing
+/// decode, and one arriving in the same tick.
+const TIMELINE_SLACK: usize = 2;
+/// How much of the measured hand-off p95 the ring must cover. `p95` is the age of a picture when it
+/// is displayed, and the pacer's jitter delay is part of it, so this scales with the delay the link
+/// is actually using; 1.5 leaves room for a burst without keeping seconds of stale video.
+const TIMELINE_COVER: f64 = 1.5;
+/// How often the cap is re-derived from the 512-sample hand-off window. One second: the window is
+/// ~8 s at 60 fps, so reacting faster would only add noise.
+const TIMELINE_ADAPT: Duration = Duration::from_secs(1);
+
+/// The timeline's cap from the measured hand-off p95 and the link's own frame period:
+/// `ceil(p95 × TIMELINE_COVER / period) + TIMELINE_SLACK`, clamped to
+/// [`TIMELINE_FLOOR`]..=[`TIMELINE_CEILING`]. A pure function so the rule is testable and the pair
+/// run adjusts `TIMELINE_COVER`/`TIMELINE_SLACK` rather than code.
+fn timeline_cap_for(p95_us: u64, period_us: u64) -> usize {
+    let period = period_us.max(1) as f64;
+    let cover = (p95_us as f64 * TIMELINE_COVER / period).ceil() as usize;
+    // Saturating: a corrupt/extreme p95 must clamp to the ceiling, not overflow.
+    cover
+        .saturating_add(TIMELINE_SLACK)
+        .clamp(TIMELINE_FLOOR, TIMELINE_CEILING)
+}
+
+/// Hysteresis for the cap: **raise at once** (a jittery link must never drop a picture it could
+/// hold), **lower one frame per adapt tick** and only when the target is more than one frame below
+/// (a p95 hovering on a boundary must not make the cap flap). A stable link therefore settles at
+/// the target (or one frame above it) and stops moving.
+fn timeline_cap_step(current: usize, target: usize) -> usize {
+    if target > current {
+        target
+    } else if target + 1 < current {
+        current - 1
+    } else {
+        current
+    }
+}
 
 /// A consumer that has not asked for a picture for this long has stopped drawing the source. At that
 /// point the ring is trimmed to one picture and the JPEG receive path skips the decode entirely (C5):
@@ -498,6 +893,12 @@ impl Timeline {
 
     /// The receive-path timing counters are updated when a new picture is handed out.
     pub(crate) fn with_stats(stats: Option<Arc<ReceiverStats>>) -> Self {
+        if let Some(stats) = &stats {
+            // Until the first p95 exists the cap is the ceiling: the safe (memory-bounded) value.
+            stats
+                .timeline_cap
+                .store(TIMELINE_CEILING as u32, Ordering::Relaxed);
+        }
         Self {
             clock: Clock::new(),
             queue: Default::default(),
@@ -507,12 +908,72 @@ impl Timeline {
             handed_seq: None,
             session: 0,
             last_take_us: None,
+            cap: TIMELINE_CEILING,
+            last_adapt: Instant::now(),
         }
     }
 
     /// Microseconds on the local presentation clock.
     pub(crate) fn now_us(&self) -> u64 {
         self.clock.now_us()
+    }
+
+    /// Re-derives the picture cap from the measured hand-off p95, at most once per
+    /// [`TIMELINE_ADAPT`] (AUDIT-LINK-FULL §14.12).
+    ///
+    /// The p95 is the age of a picture when the consumer took it, and it contains the pacer's jitter
+    /// delay — the very thing that makes decoded pictures wait — so the cap grows with the delay the
+    /// link is actually using. Until a sample exists the cap stays at the ceiling; the step is
+    /// `raise at once, lower one frame per tick` (see [`timeline_cap_step`]).
+    fn adapt_cap(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.last_adapt) < TIMELINE_ADAPT {
+            return;
+        }
+        self.last_adapt = now;
+        let Some(stats) = &self.stats else { return };
+        let Some(handoff) = stats.handoff_latency() else {
+            return;
+        };
+        if handoff.samples == 0 {
+            return;
+        }
+        let target = timeline_cap_for(handoff.p95_us, stats.frame_period_us());
+        self.cap = timeline_cap_step(self.cap, target);
+        stats.timeline_cap.store(self.cap as u32, Ordering::Relaxed);
+        stats
+            .timeline_cap_p95_us
+            .store(handoff.p95_us, Ordering::Relaxed);
+    }
+
+    /// The cap currently enforced, pictures. (Tests read it; the UI reads the published copy.)
+    #[cfg(test)]
+    fn cap(&self) -> usize {
+        self.cap
+    }
+
+    /// Publishes the ring's occupancy (L8) into [`ReceiverStats`]: how many pictures it holds and
+    /// how many bytes of system pixels they keep alive. Recomputed rather than maintained as a
+    /// running total, so it cannot drift when a drop path forgets to subtract; at most
+    /// [`TIMELINE_CEILING`] + 1 entries, on the receive/poll path, so it is a handful of loads.
+    fn publish_retained(&self) {
+        let Some(stats) = &self.stats else { return };
+        if !stats.timing_enabled() {
+            return;
+        }
+        let mut frames = 0u32;
+        let mut bytes = 0u64;
+        for (_, frame, _) in &self.queue {
+            if let Some(f) = frame {
+                frames += 1;
+                bytes += frame_bytes(f);
+            }
+        }
+        if let Some((f, _)) = &self.current {
+            frames += 1;
+            bytes += frame_bytes(f);
+        }
+        stats.timeline_frames.store(frames, Ordering::Relaxed);
+        stats.timeline_bytes.store(bytes, Ordering::Relaxed);
     }
 
     /// Nobody has asked for a picture for [`IDLE_AFTER_US`]: the source is not being drawn.
@@ -552,11 +1013,14 @@ impl Timeline {
             }
             self.current = Some(newest);
         }
+        self.publish_retained();
         true
     }
 
     /// `frame: None` repeats the picture already showing.
     fn push(&mut self, due: u64, frame: Option<VideoFrame>, mut stamp: FrameStamp) {
+        // §14.12: the cap follows the measured p95 (once a second, not per picture).
+        self.adapt_cap(Instant::now());
         stamp.due_us = due;
         stamp.seq = self.next_seq;
         self.next_seq += 1;
@@ -568,9 +1032,11 @@ impl Timeline {
             return;
         }
         // Too much waiting means nobody is taking frames: keep the newest old picture as the
-        // fallback "current" (as before) and count the ones it superseded as dropped.
+        // fallback "current" (as before) and count the ones it superseded as dropped. The cap is
+        // the adaptive one (§14.12) — never above `TIMELINE_CEILING`, never below the floor.
+        let cap = self.cap;
         let mut fallback: Option<(VideoFrame, FrameStamp)> = None;
-        while self.queue.len() > TIMELINE_MAX {
+        while self.queue.len() > cap {
             let (_, frame, stamp) = self.queue.pop_front().expect("len > 0");
             if let Some(f) = frame {
                 if let Some((_, _)) = fallback.replace((f, stamp)) {
@@ -583,6 +1049,7 @@ impl Timeline {
         if fallback.is_some() {
             self.current = fallback;
         }
+        self.publish_retained();
     }
 
     /// The newest frame whose time has come. `nv12_only` matches
@@ -597,6 +1064,7 @@ impl Timeline {
         self.handed_seq = None;
         // Ends the session for any decoder that still holds a `PlayOut` (see the field comment).
         self.session = self.session.wrapping_add(1);
+        self.publish_retained();
     }
 
     fn take_due(&mut self, nv12_only: bool) -> Option<VideoFrame> {
@@ -622,6 +1090,9 @@ impl Timeline {
                 fresh += 1;
             }
         }
+        // The gauge is refreshed before the hand-off: the queue just shrank, `current` may have
+        // changed, and no borrow of `current` is live yet here.
+        self.publish_retained();
         let (frame, stamp) = self.current.as_mut()?;
         if resumed {
             stamp.due_us = now;
@@ -696,36 +1167,41 @@ fn explain(addr: &str, e: &anyhow::Error) -> String {
     }
 }
 
-/// Per-source-address handshake rate limit: at most [`HANDSHAKE_LIMIT`] handshakes per address per
-/// [`HANDSHAKE_WINDOW`], tracking at most [`HANDSHAKE_MAX_IPS`] addresses.
+/// Per-source-address handshake rate limit: at most [`HANDSHAKE_LIMIT`] **failed** handshakes per
+/// address per [`HANDSHAKE_WINDOW`], tracking at most [`HANDSHAKE_MAX_IPS`] addresses.
 ///
-/// This is the mechanism `docs/LINK_THREAT_MODEL.md` (L-6) and `docs/LINK_PROTOCOL_V4.md` already
-/// promise ("12 attempts per 10 s per IP, on top of the 8 concurrent handshake cap") and that the
-/// code did not have: without it any peer could retry a PIN guess as fast as it could
-/// connect/disconnect, eight at a time.
+/// This is the mechanism `docs/LINK_THREAT_MODEL.md` (L-6) and `docs/LINK_PROTOCOL_V4.md` promise
+/// ("12 attempts per 10 s per IP, on top of the 8 concurrent handshake cap"), refined by
+/// AUDIT-LINK-FULL L4: it counts **outcomes, not attempts**. A completed handshake proves the peer
+/// is legitimate, so it must not spend the budget — otherwise a receiver reconnecting quickly (a
+/// sender restart, a decoder watchdog, or the 250 ms retry window C10 proposes) locks itself out
+/// with "too many pairing attempts" on a correct PIN. A wrong PIN is still throttled, because every
+/// guess *fails*.
 ///
-/// The accept loop that must consult it lives in `sender.rs` (owned by another lane), so the
-/// limiter is implemented and tested here and wired in with one call before a handshake starts:
+/// The accept loop that must consult it lives in `sender.rs`:
 ///
 /// ```ignore
 /// static HANDSHAKES: OnceLock<HandshakeLimiter> = OnceLock::new();
-/// if let Err(refused) = HANDSHAKES.get_or_init(HandshakeLimiter::new).check(peer.ip()) {
+/// let limiter = HANDSHAKES.get_or_init(HandshakeLimiter::new);
+/// if let Err(refused) = limiter.check(peer.ip()) {
 ///     log::warn!("Ferrous Link: {}", refused.message(peer.ip()));
 ///     let _ = sock.shutdown(Shutdown::Both);
 ///     continue;
 /// }
+/// // ... run the handshake ...
+/// if handshake_failed { limiter.failed(peer.ip()); }
 /// ```
 ///
-/// A legitimate user who retries too fast gets [`HandshakeRefusal::message`] (check the PIN, wait
+/// A legitimate user who mistypes the PIN gets [`HandshakeRefusal::message`] (check the PIN, wait
 /// the stated seconds) instead of the old behaviour: a silently dropped socket that surfaced as
-/// "failed to fill whole buffer". A wrong PIN now costs at most [`HANDSHAKE_LIMIT`] attempts per
-/// window. The map is capped: past [`HANDSHAKE_MAX_IPS`] the longest-idle address is evicted, so a
-/// flood from many addresses cannot make it grow (an evicted address may get one extra window,
-/// which is the price of the bound).
+/// "failed to fill whole buffer". The map is capped: past [`HANDSHAKE_MAX_IPS`] the longest-idle
+/// address is evicted, so a flood from many addresses cannot make it grow (an evicted address may
+/// get one extra window, which is the price of the bound).
 pub struct HandshakeLimiter {
     inner: Mutex<HashMap<IpAddr, Attempts>>,
 }
 
+/// Failed handshakes from one address inside the current window.
 #[derive(Clone, Copy)]
 struct Attempts {
     window_start: Instant,
@@ -782,13 +1258,43 @@ impl HandshakeLimiter {
         }
     }
 
-    /// Counts one handshake attempt from `ip`; `Err` while that address is over the limit.
+    /// Whether `ip` may attempt a handshake now; `Err` while that address has failed too often in the
+    /// current window. **Read-only**: a completed handshake costs nothing (L4).
     pub fn check(&self, ip: IpAddr) -> Result<(), HandshakeRefusal> {
         self.check_at(ip, Instant::now())
     }
 
+    /// Records one **failed** handshake from `ip`. This is the only thing that spends the budget.
+    pub fn failed(&self, ip: IpAddr) {
+        self.failed_at(ip, Instant::now())
+    }
+
     /// `check` with an explicit clock, so the window can be tested without sleeping.
     fn check_at(&self, ip: IpAddr, now: Instant) -> Result<(), HandshakeRefusal> {
+        let mut map = self.inner.lock();
+        let Some(entry) = map.get_mut(&ip) else {
+            return Ok(());
+        };
+        if now.saturating_duration_since(entry.window_start) >= HANDSHAKE_WINDOW {
+            // The previous window is over: nothing has failed in this one yet.
+            entry.window_start = now;
+            entry.count = 0;
+            entry.last = now;
+            return Ok(());
+        }
+        entry.last = now;
+        if entry.count >= HANDSHAKE_LIMIT {
+            let elapsed = now.saturating_duration_since(entry.window_start);
+            return Err(HandshakeRefusal {
+                retry_after: HANDSHAKE_WINDOW.saturating_sub(elapsed),
+            });
+        }
+        Ok(())
+    }
+
+    /// `failed` with an explicit clock. Creating an entry is what evicts the longest-idle address,
+    /// so a peer that only ever succeeds never grows the map.
+    fn failed_at(&self, ip: IpAddr, now: Instant) {
         let mut map = self.inner.lock();
         if !map.contains_key(&ip) && map.len() >= HANDSHAKE_MAX_IPS {
             if let Some(oldest) = map.iter().min_by_key(|(_, a)| a.last).map(|(k, _)| *k) {
@@ -805,14 +1311,7 @@ impl HandshakeLimiter {
             entry.count = 0;
         }
         entry.last = now;
-        if entry.count >= HANDSHAKE_LIMIT {
-            let elapsed = now.saturating_duration_since(entry.window_start);
-            return Err(HandshakeRefusal {
-                retry_after: HANDSHAKE_WINDOW.saturating_sub(elapsed),
-            });
-        }
-        entry.count += 1;
-        Ok(())
+        entry.count = entry.count.saturating_add(1);
     }
 
     /// Addresses currently tracked (never above [`HANDSHAKE_MAX_IPS`]).
@@ -821,10 +1320,130 @@ impl HandshakeLimiter {
     }
 }
 
+/// The session ended because the transport stopped delivering data (not because the peer said
+/// something wrong). C10: this is *transient* — retry at the fast step — while a PIN/version/bad-
+/// picture error is permanent and must not be retried four times a second (it would bury the message
+/// and spend the sender's handshake budget).
+#[derive(Debug)]
+struct TransportLost(Duration);
+
+impl std::fmt::Display for TransportLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no data for {} ms", self.0.as_millis())
+    }
+}
+
+impl std::error::Error for TransportLost {}
+
+/// The decode orderer gave up on a missing picture (L16). Reconnecting is the recovery, so the retry
+/// is transient.
+#[derive(Debug)]
+struct DecodeStalled;
+
+impl std::fmt::Display for DecodeStalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the decode orderer stalled")
+    }
+}
+
+impl std::error::Error for DecodeStalled {}
+
+/// Whether a failed attempt is worth the fast retry step (C10).
+///
+/// Transient: the peer is absent, restarting or silent — refused/reset/aborted/EOF/broken pipe, a
+/// read timeout, our own silence deadline, or the decode orderer giving up. Everything else is a
+/// configuration, protocol or authentication failure (`"Gaming PC" needs a PIN`, a different build, a
+/// picture size this PC cannot use): it will not fix itself in 250 ms, so those retries go straight
+/// to the slow step and the useful message stays on screen.
+fn is_transient_failure(e: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::*;
+    if e.downcast_ref::<TransportLost>().is_some() || e.downcast_ref::<DecodeStalled>().is_some() {
+        return true;
+    }
+    match e.downcast_ref::<std::io::Error>() {
+        Some(io) => matches!(
+            io.kind(),
+            ConnectionRefused
+                | ConnectionReset
+                | ConnectionAborted
+                | NotConnected
+                | BrokenPipe
+                | UnexpectedEof
+                | TimedOut
+                | WouldBlock
+        ),
+        None => false,
+    }
+}
+
+/// The attempt number that maps to the 2 s cap in [`retry_delay`]; a permanent failure starts there
+/// so it is retried once every 2 s instead of four times a second.
+const SLOW_ATTEMPT: u32 = 4;
+
 /// IP addresses and DNS/computer names: letters, digits, '-' and '.'.
 fn looks_like_host(t: &str) -> bool {
     t.chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+}
+
+/// The retry step while a failure is young: a sender restart, a settings apply or a cable replug is
+/// back within one of these, which is what makes the soak's 3 s reconnect bound easy (C10).
+const FAST_RETRY: Duration = Duration::from_millis(250);
+/// How long the fast step keeps applying after the first failure of an outage. Bounded so a
+/// receiver pointed at a powered-off PC does not wake four times a second for ever, and so a wrong
+/// PIN cannot spend the sender's per-IP handshake budget faster than the limiter expects.
+const FAST_RETRY_WINDOW: Duration = Duration::from_secs(10);
+/// The slowest retry. Never worse than the fixed 2 s the old code used.
+const RETRY_CAP: Duration = Duration::from_secs(2);
+
+/// When no message has arrived for this long the receiver reports [`LinkSession::Stalled`] and
+/// `connected` false (C10). The sender answers a PING every second even on a static scene, so this
+/// is one missed PING plus scheduling slack — long before the 3 s session deadline.
+const STALL_AFTER: Duration = Duration::from_millis(1_500);
+/// The session gives up (and reconnects) after this much silence. It used to be the *only* deadline,
+/// which is why a dead socket could look connected for three seconds.
+const SESSION_SILENCE: Duration = Duration::from_secs(3);
+
+/// The delay before reconnect attempt number `attempt` (1 = the first retry after a failure).
+///
+/// `fast` is the first [`FAST_RETRY_WINDOW`] of an outage: a flat 250 ms. Afterwards the step doubles
+/// from 250 ms to [`RETRY_CAP`] (250/500/1000/2000), so a dead peer costs at most one wake every 2 s.
+/// `jitter_bp` is ±2 000 basis points (±20 %); the caller derives it so several receivers on one PC
+/// (or two PCs) do not retry in lockstep. It is a parameter so the schedule itself is testable.
+fn retry_delay(attempt: u32, fast: bool, jitter_bp: i32) -> Duration {
+    let base = if fast {
+        FAST_RETRY
+    } else {
+        let step = 1u32 << attempt.saturating_sub(1).min(3);
+        (FAST_RETRY * step).min(RETRY_CAP)
+    };
+    let ms = base.as_millis() as i64;
+    let jittered = ms + ms * i64::from(jitter_bp.clamp(-2_000, 2_000)) / 10_000;
+    Duration::from_millis(jittered.max(25) as u64)
+}
+
+/// A deterministic pseudo-random ±20 % for [`retry_delay`], from the clock and the attempt number.
+fn jitter_bp(attempt: u32) -> i32 {
+    let seed = protocol::now_us()
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(u64::from(attempt).wrapping_mul(2_654_435_761));
+    ((seed >> 33) % 4_001) as i32 - 2_000
+}
+
+/// Sleeps up to `delay`, returning false if `stop` was set first (so a dropped receiver never waits
+/// out a backoff).
+fn wait_unless_stopped(delay: Duration, stop: &AtomicBool) -> bool {
+    let deadline = Instant::now() + delay;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        thread::sleep((deadline - now).min(Duration::from_millis(20)));
+    }
 }
 
 impl LinkReceiver {
@@ -851,16 +1470,16 @@ impl LinkReceiver {
         let thread = thread::Builder::new()
             .name("link-receive".into())
             .spawn(move || {
-                // Reconnect loop. `last_ended` and `ever_connected` are what turn a bare retry into
-                // observability: the time from the previous session's end to the next first message
-                // is the reconnect latency (it includes the fixed retry interval), and a session
-                // that had connected and then ended while we were not asked to stop is an
-                // unexpected disconnect rather than a failed attempt.
+                // Reconnect loop (C10). `last_ended`/`ever_connected` turn a bare retry into
+                // observability; `first_failure` drives the fast-then-backoff schedule.
                 let mut last_ended: Option<Instant> = None;
                 let mut ever_connected = false;
+                let mut first_failure: Option<Instant> = None;
+                let mut failed_attempts: u32 = 0;
                 while !st2.load(Ordering::Relaxed) {
                     let attempt_start = Instant::now();
                     let reconnect_from = if ever_connected { last_ended } else { None };
+                    let mut transient = true;
                     match resolve(&t) {
                         Some(addr) => {
                             if let Err(e) = session(
@@ -875,34 +1494,51 @@ impl LinkReceiver {
                                 attempt_start,
                                 reconnect_from,
                             ) {
+                                transient = is_transient_failure(&e);
                                 *s2.error.lock() = Some(explain(&addr, &e));
                             }
                         }
                         None => {
+                            transient = false;
                             *s2.error.lock() = Some(format!(
                                 "Looking for \"{t}\" on the network… If it doesn't appear, type the sending PC's IP address \
                                  (ipconfig → IPv4 Address) and allow Ferrous through Windows Firewall on both PCs."
                             ))
                         }
                     }
-                    // `session` leaves `connected` true if it ever delivered a message, so read it
-                    // before clearing the live state.
-                    let was_connected = s2.connected.load(Ordering::Relaxed);
+                    // Did this attempt reach a message? Reading it before clearing the live state is
+                    // what separates "the session died" from "the attempt never connected".
+                    let had_message = s2.take_had_message();
                     s2.mark_disconnected();
-                    if was_connected {
+                    if had_message {
                         ever_connected = true;
                         last_ended = Some(Instant::now());
+                        first_failure = None;
+                        failed_attempts = 0;
                         if !st2.load(Ordering::Relaxed) {
                             s2.unexpected_disconnects.fetch_add(1, Ordering::Relaxed);
                         }
+                    } else {
+                        // A refused connection, a wrong PIN, a sender that is still down: keep the
+                        // fast window's start so the schedule stays deterministic per outage.
+                        first_failure.get_or_insert_with(Instant::now);
+                        failed_attempts = failed_attempts.saturating_add(1);
                     }
-                    for _ in 0..20 {
-                        if st2.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        thread::sleep(Duration::from_millis(100));
+                    if !transient {
+                        // A wrong PIN, a different build, an unusable picture size: retrying it
+                        // every 250 ms only buries the message and spends the sender's handshake
+                        // budget. Start at the 2 s cap instead.
+                        failed_attempts = failed_attempts.max(SLOW_ATTEMPT);
+                    }
+                    let fast = transient
+                        && first_failure.is_some_and(|t| t.elapsed() < FAST_RETRY_WINDOW);
+                    let delay = retry_delay(failed_attempts, fast, jitter_bp(failed_attempts));
+                    s2.begin_retry_wait(ever_connected, delay);
+                    if !wait_unless_stopped(delay, &st2) {
+                        break;
                     }
                 }
+                s2.set_state(LinkSession::Stopped);
             })
             .expect("spawn link receiver");
         registry()
@@ -978,6 +1614,19 @@ fn audio_pcm(p: &[u8]) -> &[u8] {
     p.get(8..).unwrap_or(&[])
 }
 
+/// The system-memory bytes one picture keeps alive: BGRA pixels, NV12 planes, or 0 for a picture
+/// that only exists as a shared GPU texture (that memory is counted by the GPU budget, not here).
+fn frame_bytes(f: &VideoFrame) -> u64 {
+    let mut n = f.data.len() as u64;
+    if let Some(nv12) = &f.nv12 {
+        n += nv12.len() as u64;
+    }
+    if let Some(nv12) = &f.src_nv12 {
+        n += nv12.len() as u64;
+    }
+    n
+}
+
 /// No PING/PONG round trip has completed yet in this session: the sender's wall clock and the
 /// receiver's monotonic clock have no known offset, so a sender timestamp cannot be turned into a
 /// local instant yet.
@@ -1016,9 +1665,72 @@ struct AudioChunk {
     samples: Vec<f32>,
 }
 
+/// The audio arrival-jitter window (AUDIT-LINK-FULL §14.14): for each chunk after the first, the
+/// deviation of its arrival spacing from its sender-timestamp spacing, in µs. A *constant* transit
+/// (a fixed offset, or one machine's clock ahead of the other's) contributes nothing — it cancels
+/// between two chunks, exactly like `quality.rs` does for video. Sample count is a power of two so
+/// the ring index is a mask.
+struct AudioJitter {
+    last: Option<(u64, u64)>,
+    ring: [u64; AUDIO_JITTER_WINDOW],
+    head: u64,
+}
+
+impl Default for AudioJitter {
+    fn default() -> Self {
+        Self {
+            last: None,
+            ring: [0; AUDIO_JITTER_WINDOW],
+            head: 0,
+        }
+    }
+}
+
+impl AudioJitter {
+    /// One chunk: its sender timestamp and its local arrival. Returns the absolute deviation in µs,
+    /// or `None` for the first chunk / a chunk without a timestamp.
+    fn record(&mut self, ts_us: u64, arrived_us: u64) -> Option<u64> {
+        if ts_us == 0 {
+            return None;
+        }
+        let previous = self.last.replace((ts_us, arrived_us));
+        let (prev_ts, prev_arrived) = previous?;
+        let ts_gap = ts_us.saturating_sub(prev_ts);
+        if ts_gap == 0 {
+            return None;
+        }
+        let arrival_gap = arrived_us.saturating_sub(prev_arrived);
+        let deviation = arrival_gap.abs_diff(ts_gap);
+        self.ring[(self.head as usize) & (AUDIO_JITTER_WINDOW - 1)] = deviation;
+        self.head += 1;
+        Some(deviation)
+    }
+
+    /// p95 of the deviations in the window, µs, or `None` before two chunks.
+    fn p95_us(&self) -> Option<u64> {
+        let n = self.head.min(AUDIO_JITTER_WINDOW as u64) as usize;
+        if n == 0 {
+            return None;
+        }
+        let mut samples = [0u64; AUDIO_JITTER_WINDOW];
+        samples[..n].copy_from_slice(&self.ring[..n]);
+        let samples = &mut samples[..n];
+        samples.sort_unstable();
+        Some(samples[((n as f64 * 0.95) as usize).min(n - 1)])
+    }
+}
+
 struct AudioQueue {
     chunks: VecDeque<AudioChunk>,
     samples: usize,
+    /// Arrival jitter of the last [`AUDIO_JITTER_WINDOW`] chunks, and the extra hold it needs.
+    jitter: AudioJitter,
+    /// Extra hold on top of the pacer's mapping, µs: the audio-specific jitter buffer.
+    hold_us: u64,
+    /// When the hold was last re-derived (the queue's own µs clock).
+    last_adapt_us: u64,
+    /// The depth (span, ms) and time the drift window started from, if one is open.
+    drift_base: Option<(u64, u32)>,
 }
 
 /// Buffered audio must never cost more than this much wall time: the video pacer's delay tops out
@@ -1028,9 +1740,108 @@ const AUDIO_QUEUE_MAX_SPAN_US: u64 = 400_000;
 /// Absolute cap: 64 000 interleaved samples = 32 000 stereo frames ≈ 0.67 s at 48 kHz. Catches the
 /// case where every chunk was clamped to "play now" (a stall) and so contributes no span.
 const AUDIO_QUEUE_MAX_SAMPLES: usize = 64_000;
+/// The most audio handed to the sink in **one** call, in interleaved samples: 60 ms of 48 kHz stereo.
+///
+/// AUDIT-LINK-FULL L6: the mixer this feeds keeps at most 60 ms queued per channel and silently
+/// discards the excess (`ferrous-audio`, `MixPass::max_queue`). Handing it a 300 ms post-stall batch
+/// therefore lost ~240 ms with `audio_chunks_dropped == 0` — an audible gap no counter explained.
+/// The release loop now trims the batch itself and counts what it cut.
+const AUDIO_BATCH_MAX_SAMPLES: usize = 48_000 * 2 * 60 / 1000;
+/// The same bound as wall time, for chunks whose due times are spread out.
+const AUDIO_BATCH_MAX_SPAN_US: u64 = 60_000;
 /// How long the release thread sleeps when the queue is empty or the head is far away. Sets the
 /// worst case for stopping the thread (one tick).
 const AUDIO_TICK: Duration = Duration::from_millis(20);
+
+// --- The audio jitter buffer (AUDIT-LINK-FULL §14.14) -------------------------------------------
+//
+// Audio is scheduled on the same sender→local mapping as video (`ts + base + pacer delay`), so on a
+// clean link it rides the picture and adds nothing. That mapping is sized for *video* decode
+// lateness; an audio message delayed by a retransmit that did not delay a video frame arrives after
+// its due time, plays "now", and the next one can leave a hole. So the buffer adds a **minimum**
+// hold sized from the measured audio arrival jitter, capped so A/V sync cannot be traded away:
+//
+//   extra = clamp(jitter_p95 + SLACK - video_delay, 0, MAX)
+//
+// On loopback (jitter ≈ 1 ms, video delay ≈ 17 ms) extra is 0: the numbers stay comparable with
+// every earlier run. On a jittery link it grows to absorb the spread, and never more than MAX.
+
+/// The most extra hold the buffer may add, µs. 50 ms is inside the usual ±80 ms lip-sync tolerance
+/// and about three 60 Hz frames; beyond that a hole would be replaced by a visible desync.
+const AUDIO_HOLD_MAX_US: u64 = 50_000;
+/// Headroom above the measured p95 before the buffer holds it (the worst case is p95, not the max).
+const AUDIO_JITTER_SLACK_US: u64 = 5_000;
+/// Samples in the jitter window: 256 chunks ≈ 2.6 s at the engine's 10 ms audio chunks.
+const AUDIO_JITTER_WINDOW: usize = 256;
+/// How often the hold is re-derived from the jitter window.
+const AUDIO_ADAPT_US: u64 = 1_000_000;
+/// Lowering the hold is capped at this per tick; raising it is immediate (the ring's rule).
+const AUDIO_HOLD_STEP_DOWN_US: u64 = 5_000;
+/// A sink starved for longer than this is an underrun: two 10 ms chunks plus slack. Below it the
+/// mixer's own queue covers the gap, which is why the threshold is not one chunk.
+const AUDIO_UNDERRUN_AFTER_US: u64 = 30_000;
+/// The window the queue-depth slope is measured over before a drift estimate is published. One
+/// minute: the depth is a noisy gauge (0-40 ms of span on a healthy link), so a shorter window would
+/// report noise as drift. The 30-minute pair run is the measurement that matters.
+const AUDIO_DRIFT_WINDOW_US: u64 = 60_000_000;
+
+/// The extra hold the audio buffer adds on top of the video pacer's delay:
+/// `clamp(jitter_p95 + AUDIO_JITTER_SLACK_US - video_delay, 0, AUDIO_HOLD_MAX_US)`.
+///
+/// A permanent offset does not appear here: it is a constant transit, absorbed by the pacer's
+/// sliding-minimum `base`, exactly like a clock difference. Only the *spread* is buffered.
+fn audio_hold_for(jitter_p95_us: u64, video_delay_us: u64) -> u64 {
+    jitter_p95_us
+        .saturating_add(AUDIO_JITTER_SLACK_US)
+        .saturating_sub(video_delay_us)
+        .min(AUDIO_HOLD_MAX_US)
+}
+
+/// Hysteresis for the hold: raise at once, lower by at most [`AUDIO_HOLD_STEP_DOWN_US`] per tick,
+/// with a dead band of the same size so a jitter estimate hovering on a boundary cannot make the
+/// audio buffer breathe. Same shape as the ring's `timeline_cap_step`.
+fn audio_hold_step(current: u64, target: u64) -> u64 {
+    if target > current {
+        target
+    } else if target + AUDIO_HOLD_STEP_DOWN_US < current {
+        current - AUDIO_HOLD_STEP_DOWN_US
+    } else {
+        current
+    }
+}
+
+/// When a chunk is due, on the local presentation clock: the sender timestamp mapped through the
+/// pacer (`base + delay`) plus this buffer's extra hold. Split out so the A/V arithmetic is a pure
+/// function of the same numbers the wire and the pacer use.
+fn audio_due_us(ts_us: u64, base_us: i64, video_delay_us: i64, extra_hold_us: u64) -> u64 {
+    (ts_us as i64)
+        .saturating_add(base_us)
+        .saturating_add(video_delay_us)
+        .saturating_add(extra_hold_us as i64)
+        .max(0) as u64
+}
+
+/// Clock drift between the two ends, from how far the audio queue moved over a run: positive means
+/// the queue grew (this end consumes slower than the sender produces). `queue_delta_us` is
+/// `end - start` of the queue's span, `elapsed_us` the wall time between the two samples.
+fn drift_ppm(queue_delta_us: i64, elapsed_us: u64) -> f64 {
+    if elapsed_us == 0 {
+        return 0.0;
+    }
+    queue_delta_us as f64 / elapsed_us as f64 * 1_000_000.0
+}
+
+/// How long `ppm` of drift takes to consume a queue budget. `None` for zero drift (the queue does
+/// not move), so a report can say "never" instead of dividing by zero. Used by the drift test and
+/// quoted in the audit; the receiver publishes the ppm itself (`audio_drift_ppm`).
+#[cfg(test)]
+fn time_to_fill(ppm: f64, budget_us: u64) -> Option<Duration> {
+    if ppm <= 0.0 {
+        return None;
+    }
+    let secs = budget_us as f64 / ppm;
+    Some(Duration::from_secs_f64(secs))
+}
 
 /// Audio held until its due time, then handed to the mixer from its own thread.
 ///
@@ -1044,6 +1855,10 @@ const AUDIO_TICK: Duration = Duration::from_millis(20);
 /// outright (it is corrupt, or a clock step not yet re-anchored). **Underflow** (nothing due) just
 /// leaves the queue empty and the mixer plays its own silence: the audio stutters, it does not
 /// shift permanently. Drops are logged once at session end.
+///
+/// The batch handed to the sink is capped at [`AUDIO_BATCH_MAX_SAMPLES`] (60 ms) because that is all
+/// the mixer can hold; anything older is cut here and counted ([`ReceiverStats::audio_samples_cut`]),
+/// so a post-stall gap is attributable instead of silent (L6).
 struct AudioDelay {
     line: Arc<AudioLine>,
     stop: Arc<AtomicBool>,
@@ -1061,6 +1876,10 @@ struct AudioLine {
     period_us: u64,
     /// Shared with [`ReceiverStats`]: every discarded chunk is visible in the UI and the soak (C9).
     stats: Arc<ReceiverStats>,
+    /// When the last sink call's audio **ends** on this clock (µs): the anchor for underruns.
+    last_play_end_us: AtomicU64,
+    /// When the current underrun started (0 = not in one), so it is counted once per gap.
+    underrun_since_us: AtomicU64,
 }
 
 impl AudioDelay {
@@ -1076,6 +1895,10 @@ impl AudioDelay {
             queue: Mutex::new(AudioQueue {
                 chunks: VecDeque::new(),
                 samples: 0,
+                jitter: AudioJitter::default(),
+                hold_us: 0,
+                last_adapt_us: 0,
+                drift_base: None,
             }),
             ready: Condvar::new(),
             sink,
@@ -1083,6 +1906,8 @@ impl AudioDelay {
             pace,
             period_us: 1_000_000 / u64::from(fps.max(1)),
             stats,
+            last_play_end_us: AtomicU64::new(0),
+            underrun_since_us: AtomicU64::new(0),
         });
         let (line2, stop2) = (line.clone(), stop.clone());
         let thread = match thread::Builder::new()
@@ -1120,6 +1945,31 @@ impl AudioDelay {
             .and_then(|b| b.try_into().ok())
             .map(u64::from_be_bytes)
             .filter(|t| *t != 0);
+        self.line
+            .stats
+            .audio_chunks_received
+            .fetch_add(1, Ordering::Relaxed);
+        let mut q = self.line.queue.lock();
+        // §14.14: measure the arrival jitter and re-derive the buffer's extra hold once a second.
+        if let Some(ts) = ts {
+            q.jitter.record(ts, arrived_us);
+        }
+        if now.saturating_sub(q.last_adapt_us) >= AUDIO_ADAPT_US {
+            q.last_adapt_us = now;
+            if let Some(p95) = q.jitter.p95_us() {
+                let video_delay = self.line.pace.delay_us.load(Ordering::Relaxed).max(0) as u64;
+                let target = audio_hold_for(p95, video_delay);
+                q.hold_us = audio_hold_step(q.hold_us, target);
+                self.line
+                    .stats
+                    .audio_hold_ms
+                    .store((q.hold_us / 1000) as u32, Ordering::Relaxed);
+                self.line
+                    .stats
+                    .audio_jitter_ms
+                    .store((p95 / 1000) as u32, Ordering::Relaxed);
+            }
+        }
         let due_us = match ts {
             Some(ts) => {
                 let base = self.line.pace.base_us.load(Ordering::Relaxed);
@@ -1127,22 +1977,30 @@ impl AudioDelay {
                     // No video frame has reached the pacer yet (the first burst of a session) or the
                     // hardware stream owns the picture clock: keep one frame of hold, which is the
                     // video side's minimum, instead of playing ahead of it.
-                    arrived_us.saturating_add(self.line.period_us)
+                    arrived_us
+                        .saturating_add(self.line.period_us)
+                        .saturating_add(q.hold_us)
                 } else {
                     let delay = self.line.pace.delay_us.load(Ordering::Relaxed);
-                    // Already late (a stall, or audio arriving after its picture): play now.
-                    (ts as i64)
-                        .saturating_add(base)
-                        .saturating_add(delay)
-                        .max(now as i64) as u64
+                    // The same mapping the picture uses, plus this buffer's extra hold. A chunk whose
+                    // time has already passed plays now (a shorter hold, counted as late).
+                    audio_due_us(ts, base, delay, q.hold_us).max(now)
                 }
             }
-            None => arrived_us.saturating_add(self.line.period_us),
+            None => arrived_us
+                .saturating_add(self.line.period_us)
+                .saturating_add(q.hold_us),
         };
+        if due_us <= now {
+            self.line
+                .stats
+                .audio_late_chunks
+                .fetch_add(1, Ordering::Relaxed);
+        }
         // The published base is the *minimum* transit, so a legitimate due is never more than the
-        // pacer's 150 ms delay after `now`. Anything this far out is a corrupt timestamp or a clock
-        // step the pacer has not re-anchored yet: drop it rather than park the queue behind it (and
-        // rather than play it at an unrelated moment).
+        // pacer's delay plus this buffer's hold after `now`. Anything this far out is a corrupt
+        // timestamp or a clock step the pacer has not re-anchored yet: drop it rather than park the
+        // queue behind it (and rather than play it at an unrelated moment).
         if due_us > now.saturating_add(AUDIO_QUEUE_MAX_SPAN_US) {
             self.line
                 .stats
@@ -1150,7 +2008,6 @@ impl AudioDelay {
                 .fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let mut q = self.line.queue.lock();
         q.samples += samples.len();
         q.chunks.push_back(AudioChunk { due_us, samples });
         while q.chunks.len() > 1 {
@@ -1167,6 +2024,34 @@ impl AudioDelay {
                 .stats
                 .audio_chunks_dropped
                 .fetch_add(1, Ordering::Relaxed);
+        }
+        // The depth a soak plots over time: the *duration of audio queued* (interleaved samples at
+        // 48 kHz stereo = 96 per ms), which is non-zero for a single 20 ms chunk. Drift shows up here.
+        {
+            let depth_ms = (q.samples as u64 / 96) as u32;
+            self.line
+                .stats
+                .audio_buffer_ms
+                .store(depth_ms, Ordering::Relaxed);
+            // §14.14: clock drift, from how far the depth moved over the window. Positive = the
+            // queue grew (this end consumes slower than the sender produces).
+            match q.drift_base {
+                Some((base_us, base_ms))
+                    if now.saturating_sub(base_us) >= AUDIO_DRIFT_WINDOW_US =>
+                {
+                    let ppm = drift_ppm(
+                        (i64::from(depth_ms) - i64::from(base_ms)) * 1000,
+                        now.saturating_sub(base_us),
+                    );
+                    self.line
+                        .stats
+                        .audio_drift_ppm
+                        .store(ppm.round() as i32, Ordering::Relaxed);
+                    q.drift_base = Some((now, depth_ms));
+                }
+                None => q.drift_base = Some((now, depth_ms)),
+                _ => {}
+            }
         }
         drop(q);
         self.line.ready.notify_one();
@@ -1192,8 +2077,12 @@ impl Drop for AudioDelay {
     }
 }
 
-/// The audio release loop: pop everything that is due, play it in one sink call, otherwise wait for
-/// the head's due time (or one tick, so `stop` is seen promptly).
+/// The audio release loop: play the newest run of due chunks the sink can take in one call, count
+/// whatever had to be cut, otherwise wait for the head's due time (or one tick, so `stop` is seen).
+///
+/// The batch is capped at [`AUDIO_BATCH_MAX_SAMPLES`] / [`AUDIO_BATCH_MAX_SPAN_US`]: after a stall
+/// every queued chunk is "due now", and handing all of them to the mixer would make it discard the
+/// excess silently (L6). Cutting here keeps the loss visible in `audio_samples_cut`.
 fn run_audio(line: Arc<AudioLine>, stop: Arc<AtomicBool>) {
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -1203,29 +2092,124 @@ fn run_audio(line: Arc<AudioLine>, stop: Arc<AtomicBool>) {
         let mut q = line.queue.lock();
         match q.chunks.front().map(|c| c.due_us) {
             None => {
+                open_underrun(&line, now);
                 line.ready.wait_for(&mut q, AUDIO_TICK);
             }
             Some(due) if due <= now => {
-                let mut out: Vec<f32> = Vec::new();
+                // Take every due chunk off the queue, then decide what the sink may have.
+                let mut due_now: Vec<AudioChunk> = Vec::new();
                 while let Some(c) = q.chunks.front() {
                     if c.due_us > now {
                         break;
                     }
                     let c = q.chunks.pop_front().expect("front exists");
                     q.samples -= c.samples.len();
+                    due_now.push(c);
+                }
+                // The depth the soak plots: the audio still queued after this release, as its
+                // duration (interleaved samples at 48 kHz stereo = 96 per ms).
+                line.stats
+                    .audio_buffer_ms
+                    .store((q.samples as u64 / 96) as u32, Ordering::Relaxed);
+                drop(q);
+                let cut = trim_batch(&mut due_now);
+                if cut.0 > 0 {
+                    line.stats
+                        .audio_chunks_dropped
+                        .fetch_add(cut.0, Ordering::Relaxed);
+                    line.stats
+                        .audio_samples_cut
+                        .fetch_add(cut.1, Ordering::Relaxed);
+                }
+                if due_now.is_empty() {
+                    continue;
+                }
+                let total: usize = due_now.iter().map(|c| c.samples.len()).sum();
+                let chunks_played = due_now.len() as u64;
+                // Release lateness against the first chunk actually played (the batch was trimmed).
+                let first_due = due_now.first().map_or(now, |c| c.due_us);
+                line.stats.audio_late_play_ms.store(
+                    ((now.saturating_sub(first_due)) / 1000).min(u64::from(u32::MAX)) as u32,
+                    Ordering::Relaxed,
+                );
+                let mut out: Vec<f32> = Vec::with_capacity(total);
+                for c in due_now {
                     out.extend_from_slice(&c.samples);
                 }
-                drop(q);
                 if !out.is_empty() {
                     (line.sink)(&out);
+                    line.stats
+                        .audio_chunks_played
+                        .fetch_add(chunks_played, Ordering::Relaxed);
+                    // When this call's audio ends on the local clock: the anchor underruns are
+                    // measured from (interleaved samples at 48 kHz → 20.833 µs per sample).
+                    let played_us = (out.len() as u64).saturating_mul(1_000_000) / 96_000;
+                    line.last_play_end_us
+                        .store(now.saturating_add(played_us), Ordering::Relaxed);
+                    // Audio is flowing again: close an open underrun and add its length.
+                    let since = line.underrun_since_us.swap(0, Ordering::Relaxed);
+                    if since > 0 {
+                        line.stats
+                            .audio_silence_ms
+                            .fetch_add(now.saturating_sub(since) / 1000, Ordering::Relaxed);
+                    }
                 }
             }
             Some(due) => {
+                open_underrun(&line, now);
                 let wait = Duration::from_micros(due - now).min(AUDIO_TICK);
                 line.ready.wait_for(&mut q, wait);
             }
         }
     }
+}
+
+/// Counts an underrun the first time the sink has been starved for longer than
+/// [`AUDIO_UNDERRUN_AFTER_US`], and remembers when the silence began so its length is added when the
+/// next call plays.
+///
+/// **The underrun policy is deliberate: silence, counted.** Nothing is repeated and nothing is
+/// stretched: a repeated sample is a DC step (a click) and a hold is a tone, while the mixer's own
+/// 60 ms queue covers anything shorter than [`AUDIO_UNDERRUN_AFTER_US`]. The next chunk is scheduled
+/// on the same absolute clock, so the audio resumes in sync; the gap is reported here instead of
+/// being silent in both senses.
+fn open_underrun(line: &Arc<AudioLine>, now: u64) {
+    let last_end = line.last_play_end_us.load(Ordering::Relaxed);
+    if last_end == 0 || now <= last_end.saturating_add(AUDIO_UNDERRUN_AFTER_US) {
+        return;
+    }
+    if line
+        .underrun_since_us
+        .compare_exchange(0, last_end, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        line.stats.audio_underruns.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Drops the oldest chunks of a due batch until the rest fits what the sink can hold in one call.
+/// Returns `(chunks cut, interleaved samples cut)`.
+fn trim_batch(due: &mut Vec<AudioChunk>) -> (u64, u64) {
+    let mut samples: usize = due.iter().map(|c| c.samples.len()).sum();
+    let mut chunks = 0u64;
+    let mut samples_cut = 0u64;
+    // Keep at least the newest chunk even if it alone is over the cap (a hostile/huge message is
+    // already bounded by MAX_MESSAGE; dropping everything would play nothing at all).
+    while due.len() > 1 {
+        let span = due
+            .last()
+            .expect("non-empty")
+            .due_us
+            .saturating_sub(due[0].due_us);
+        if samples <= AUDIO_BATCH_MAX_SAMPLES && span <= AUDIO_BATCH_MAX_SPAN_US {
+            break;
+        }
+        let old = due.remove(0);
+        samples -= old.samples.len();
+        chunks += 1;
+        samples_cut += old.samples.len() as u64;
+    }
+    (chunks, samples_cut)
 }
 
 /// Stops the pinger thread however `session` is left, including early `?` returns.
@@ -1355,6 +2339,8 @@ impl StreamDecoder {
         thread::Builder::new()
             .name("link-stream-dec".into())
             .spawn(move || {
+                // L17: the FFmpeg-fed hardware decode is decode work too.
+                apply_decode_priority();
                 let len = w as usize * h as usize * 3 / 2;
                 let mut pool = ferrous_core::FramePool::default();
                 // The decoder hands frames out unevenly (network bursts, decode bunching). Showing each one the
@@ -1562,6 +2548,82 @@ impl Drop for StreamSink {
     }
 }
 
+/// How long the presenter waits for a missing sequence number before it concludes the decode that
+/// should have produced it is never coming (L16). A 1080p JPEG decode p99 is ~14 ms and the deepest
+/// queue in front of the workers is a few pictures, so 1 s is unambiguous: it means a worker died
+/// (panic, allocation failure on a large keyframe) or a decoder wedged.
+const ORDERER_STALL: Duration = Duration::from_secs(1);
+/// How often the presenter wakes while no decode completes, so a stall is noticed without traffic.
+const ORDERER_TICK: Duration = Duration::from_millis(100);
+
+/// Puts decoded pictures back in sequence order, and gives up on a sequence that never arrives.
+///
+/// AUDIT-LINK-FULL L16: the orderer used to wait for ever for `next`, so a single lost sequence
+/// number froze the picture while the socket kept running and `connected` stayed true. It now
+/// notices the gap after [`ORDERER_STALL`], counts it, and the presenter either skips ahead (JPEG,
+/// whose pictures are independent) or ends the session for a fresh keyframe (lossless, where a
+/// skipped delta corrupts the chain).
+struct Orderer {
+    pending: std::collections::BTreeMap<u64, Decoded>,
+    next: u64,
+    last_advance: Instant,
+    stalls: u64,
+}
+
+impl Orderer {
+    fn new() -> Self {
+        Self {
+            pending: Default::default(),
+            next: 0,
+            last_advance: Instant::now(),
+            stalls: 0,
+        }
+    }
+
+    /// Inserts one decoded picture and returns every picture that is now in order.
+    fn push(&mut self, d: Decoded) -> Vec<Decoded> {
+        self.pending.insert(d.seq, d);
+        self.drain()
+    }
+
+    /// Every picture that can be handed on right now, in sequence order.
+    fn drain(&mut self) -> Vec<Decoded> {
+        let mut out = Vec::new();
+        while let Some(d) = self.pending.remove(&self.next) {
+            self.next += 1;
+            out.push(d);
+        }
+        if !out.is_empty() {
+            self.last_advance = Instant::now();
+        }
+        out
+    }
+
+    /// How long `next` has been missing while newer pictures wait, once that is a stall.
+    fn stalled_for(&self, now: Instant) -> Option<Duration> {
+        let waited = now.saturating_duration_since(self.last_advance);
+        (!self.pending.is_empty() && waited >= ORDERER_STALL).then_some(waited)
+    }
+
+    /// Gives up on the missing sequence number(s) and continues from the oldest waiting picture.
+    /// Returns how many sequence numbers were skipped and how many stalls this orderer has counted.
+    fn skip_ahead(&mut self) -> (u64, u64) {
+        let Some(&first) = self.pending.keys().next() else {
+            return (0, self.stalls);
+        };
+        let skipped = first.saturating_sub(self.next);
+        self.next = first;
+        self.stalls += 1;
+        self.last_advance = Instant::now();
+        (skipped, self.stalls)
+    }
+
+    #[cfg(test)]
+    fn waiting(&self) -> usize {
+        self.pending.len()
+    }
+}
+
 /// A frame (or repeat) on its way from the network to the timeline.
 struct Decoded {
     seq: u64,
@@ -1729,6 +2791,178 @@ fn millis_u32(d: Duration) -> u32 {
     d.as_millis().min(u128::from(u32::MAX)) as u32
 }
 
+/// How Link schedules its CPU-heavy **worker** threads (AUDIT-LINK-FULL L17).
+///
+/// This is thread priority, not process priority: `SetThreadPriority` on the calling worker, so only
+/// the Link's own decode/presenter threads move — the engine's render and compose threads and the
+/// user's game keep their own priority. The trade is the one the sender already made for its encode
+/// workers: *a late picture is a dropped frame on the display; a starved game is a stutter the user
+/// feels*. On the 3900X the receiver is also the encoder host, so its normal-priority decode workers
+/// compete with both.
+///
+/// The **default keeps today's behaviour (normal)** because the trade has not been measured on the
+/// real pair, and it cannot be: in a loopback run the decoder and the encoder share one box, so
+/// lowering the decode threads starves the encoder too and the hand-off p95 moves for the wrong
+/// reason. `FERROUS_LINK_DECODE_PRIORITY=below` opts in; the pair run (with a game or an encoder
+/// saturating the CPU) decides whether that becomes the default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkerPriority {
+    Normal,
+    BelowNormal,
+}
+
+impl WorkerPriority {
+    const fn as_u8(self) -> u8 {
+        match self {
+            Self::Normal => 0,
+            Self::BelowNormal => 1,
+        }
+    }
+
+    const fn from_u8(v: u8) -> Self {
+        if v == 1 {
+            Self::BelowNormal
+        } else {
+            Self::Normal
+        }
+    }
+}
+
+/// `FERROUS_LINK_DECODE_PRIORITY` parsed once. `u8::MAX` = not read yet.
+static DECODE_PRIORITY: AtomicU8 = AtomicU8::new(u8::MAX);
+
+/// The policy from the environment value (`None` when unset): `below` or `1` asks for below-normal,
+/// anything else is normal. Split out so it is testable without touching the process environment.
+fn priority_from(value: Option<&str>) -> WorkerPriority {
+    match value.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("below") || v == "1" => WorkerPriority::BelowNormal,
+        _ => WorkerPriority::Normal,
+    }
+}
+
+fn decode_priority() -> WorkerPriority {
+    let cached = DECODE_PRIORITY.load(Ordering::Relaxed);
+    if cached != u8::MAX {
+        return WorkerPriority::from_u8(cached);
+    }
+    let p = priority_from(
+        std::env::var("FERROUS_LINK_DECODE_PRIORITY")
+            .ok()
+            .as_deref(),
+    );
+    DECODE_PRIORITY.store(p.as_u8(), Ordering::Relaxed);
+    p
+}
+
+/// Applies the decode/presenter priority to the **calling** thread. Call it at the top of each Link
+/// decode worker and of the presenter/orderer; never on the socket thread or `link-audio`.
+pub(crate) fn apply_decode_priority() {
+    if decode_priority() == WorkerPriority::BelowNormal {
+        ferrous_core::cpu::background_thread_priority();
+    }
+}
+
+#[cfg(test)]
+fn force_decode_priority(p: WorkerPriority) -> WorkerPriority {
+    let previous = WorkerPriority::from_u8(DECODE_PRIORITY.load(Ordering::Relaxed));
+    DECODE_PRIORITY.store(p.as_u8(), Ordering::Relaxed);
+    previous
+}
+
+/// Reads length-prefixed records while keeping partial framing across deadline wake-ups.
+///
+/// The session has to wake up *before* it gives up, so it can publish [`LinkSession::Stalled`] at
+/// [`STALL_AFTER`] instead of waiting out the 3 s session deadline (C10). The generic
+/// `protocol::read_raw_interruptible` cannot report "the deadline passed" without losing the bytes of
+/// a half-read record, so this keeps them: a timeout returns `Ok(None)` and the next call resumes
+/// exactly where the last one stopped.
+struct FrameReader {
+    len: [u8; 4],
+    len_filled: usize,
+    body: Vec<u8>,
+    body_filled: usize,
+    have_len: bool,
+}
+
+impl FrameReader {
+    fn new() -> Self {
+        Self {
+            len: [0; 4],
+            len_filled: 0,
+            body: Vec::new(),
+            body_filled: 0,
+            have_len: false,
+        }
+    }
+
+    /// One whole message, or `Ok(None)` when `deadline` passed with no complete record. The socket
+    /// must have a read timeout (it does), so the deadline is checked between short reads.
+    fn next(
+        &mut self,
+        r: &mut impl std::io::Read,
+        max: usize,
+        stop: &AtomicBool,
+        deadline: Instant,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        use std::io::ErrorKind;
+        let timed_out =
+            |e: &std::io::Error| matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut);
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                anyhow::bail!("stopped");
+            }
+            if !self.have_len {
+                match r.read(&mut self.len[self.len_filled..]) {
+                    Ok(0) => return Err(std::io::Error::from(ErrorKind::UnexpectedEof).into()),
+                    Ok(n) => {
+                        self.len_filled += n;
+                        if self.len_filled < 4 {
+                            continue;
+                        }
+                        let len = u32::from_be_bytes(self.len) as usize;
+                        if len > max {
+                            anyhow::bail!("message too large ({len} bytes, limit {max})");
+                        }
+                        self.body.clear();
+                        self.body.resize(len, 0);
+                        self.body_filled = 0;
+                        self.have_len = true;
+                        if len == 0 {
+                            // A zero-length record is legal framing and must not read the body
+                            // (a zero-length read looks like EOF).
+                            self.have_len = false;
+                            self.len_filled = 0;
+                            return Ok(Some(Vec::new()));
+                        }
+                    }
+                    Err(e) if timed_out(&e) => {
+                        if Instant::now() >= deadline {
+                            return Ok(None);
+                        }
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+                continue;
+            }
+            match r.read(&mut self.body[self.body_filled..]) {
+                Ok(0) => return Err(std::io::Error::from(ErrorKind::UnexpectedEof).into()),
+                Ok(n) => self.body_filled += n,
+                Err(e) if timed_out(&e) => {
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+            if self.body_filled == self.body.len() {
+                self.have_len = false;
+                self.len_filled = 0;
+                return Ok(Some(std::mem::take(&mut self.body)));
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn session(
     addr: &str,
@@ -1748,6 +2982,15 @@ fn session(
         .ok_or_else(|| anyhow::anyhow!("can't resolve {addr}"))?;
     let mut stream = TcpStream::connect_timeout(&sock, Duration::from_secs(3))?;
     protocol::tune_socket(&stream);
+    // The other half of the backlog bound (L1): what this side's kernel may hold for us. Autotuned,
+    // so this is the baseline the stack started from.
+    {
+        let (send, recv) = protocol::socket_buffers(&stream);
+        if send > 0 && recv > 0 {
+            stats.socket_send_bytes.store(send, Ordering::Relaxed);
+            stats.socket_recv_bytes.store(recv, Ordering::Relaxed);
+        }
+    }
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     *stream_slot.lock() = Some(stream.try_clone()?);
@@ -1804,6 +3047,13 @@ fn session(
     // sleeping PC becomes a reconnect instead of a frozen picture that still reports "connected".
     stream.set_read_timeout(Some(Duration::from_millis(200)))?;
     stream.set_write_timeout(None)?;
+    // The reader is a **clone**, and on Windows a duplicated socket keeps the options it had when it
+    // was duplicated (measured: a timeout set on the original afterwards never reaches the clone).
+    // Without this line the session's reader kept the handshake's 5 s timeout, so a dead socket was
+    // only noticed after 5 s — and the 1.5 s stall / 3 s silence deadlines below never fired on time.
+    reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(200)))?;
     *stats.sender_name.lock() = hello.name.clone();
     *stats.codec.lock() = format!("{:?}", hello.codec);
     *stats.error.lock() = None;
@@ -1822,6 +3072,7 @@ fn session(
     {
         let (tx, alive) = (tx.clone(), alive.clone());
         let mut w = stream.try_clone()?;
+        let stats = stats.clone();
         thread::spawn(move || {
             while alive.load(Ordering::Relaxed) {
                 let Ok(sealed) = tx.lock().seal(protocol::frame(
@@ -1831,6 +3082,12 @@ fn session(
                     break;
                 };
                 if protocol::write_raw(&mut w, &sealed).is_err() {
+                    // A failed write is the earliest proof the transport is dead (the peer's socket
+                    // is gone, or TCP gave up). Shut the socket so the reader wakes now instead of
+                    // waiting out the silence deadline — the receiver can then say "stalled" and
+                    // reconnect without the app ever showing a frozen picture as live (C10).
+                    stats.mark_stalled();
+                    let _ = w.shutdown(Shutdown::Both);
                     break;
                 }
                 let _ = w.flush();
@@ -1880,6 +3137,8 @@ fn session(
                 thread::Builder::new()
                     .name(format!("link-decode-{i}"))
                     .spawn(move || {
+                        // L17: decode work yields to the game and the encoder on this PC (opt-in).
+                        apply_decode_priority();
                         let mut jpeg = codec::JpegDecoder::new().ok();
                         let mut lossless = LosslessDecoder::default();
                         for (seq, arrived, body) in job_rx {
@@ -1916,6 +3175,10 @@ fn session(
         }
     }
     drop((job_rx, done_tx.clone()));
+    // Set by the presenter when a lossless orderer stalls: skipping a delta would corrupt the chain,
+    // so the session ends and reconnects (the sender forces a keyframe for a joining client, which is
+    // the recovery path — no wire message needed).
+    let decode_stalled = Arc::new(AtomicBool::new(false));
     let presenter = {
         let (timeline, stats, offset, fps, pace) = (
             timeline.clone(),
@@ -1924,58 +3187,101 @@ fn session(
             hello.fps,
             pace.clone(),
         );
+        let codec = hello.codec;
+        let stalled_flag = decode_stalled.clone();
         thread::Builder::new()
             .name("link-present".into())
             .spawn(move || {
+                // L17: the orderer/presenter is decode-side work; same policy as the workers.
+                apply_decode_priority();
                 let mut pacer = Pacer::new(fps, pace);
-                let mut pending = std::collections::BTreeMap::new();
-                let mut next = 0u64;
-                for d in done_rx {
-                    pending.insert(d.seq, d);
-                    while let Some(d) = pending.remove(&next) {
-                        next += 1;
-                        if d.frame.is_none() && !d.repeat {
-                            stats.decode_errors.fetch_add(1, Ordering::Relaxed);
-                            stats.record_dropped();
-                            continue;
+                let mut orderer = Orderer::new();
+                // One picture, from decode completion to the timeline (or the counters that say why
+                // it never got there).
+                let mut present = |d: Decoded| {
+                    if d.frame.is_none() && !d.repeat {
+                        stats.decode_errors.fetch_add(1, Ordering::Relaxed);
+                        stats.record_dropped();
+                        return;
+                    }
+                    if d.frame.is_some() {
+                        stats.record_decode(d.arrived, d.decoded_us);
+                    }
+                    let mut t = timeline.lock();
+                    let ready = t.now_us();
+                    let (due, late) = pacer.due(d.ts, d.arrived, ready);
+                    // A repeat only means something once a picture is showing.
+                    if d.repeat && t.current.is_none() && t.queue.is_empty() {
+                        return;
+                    }
+                    // Capture to on-screen: network + decode + jitter delay. The consumer takes
+                    // the picture on its next tick, so this is the *scheduled* latency; the real
+                    // hand-off is stamped by `record_displayed` (see `handoff_latency`).
+                    let shown_wall = protocol::now_us() as i64 + (due as i64 - ready as i64);
+                    let off = *offset.lock();
+                    // Before the first PONG there is no sender→local clock mapping: keep the old
+                    // `latency_ms` behaviour (offset 0) but do not put a clock-difference-sized
+                    // sample into the hand-off window, which would poison its max.
+                    let known_clock = off != NO_OFFSET;
+                    let lat = shown_wall + (if known_clock { off } else { 0 }) - d.ts as i64;
+                    let lat_us = lat.max(0) as u64;
+                    let sched_lat_us = if d.ts == 0 || !known_clock { 0 } else { lat_us };
+                    stats.latency_ms.store(
+                        (lat_us / 1000).min(u64::from(u32::MAX)) as u32,
+                        Ordering::Relaxed,
+                    );
+                    let stamp = FrameStamp {
+                        received_us: d.arrived,
+                        decoded_us: d.decoded_us,
+                        due_us: due,
+                        sched_lat_us,
+                        late,
+                        seq: 0,
+                    };
+                    t.push(due, d.frame, stamp);
+                    drop(t);
+                    stats.frames.fetch_add(1, Ordering::Relaxed);
+                };
+                loop {
+                    match done_rx.recv_timeout(ORDERER_TICK) {
+                        Ok(d) => {
+                            for d in orderer.push(d) {
+                                present(d);
+                            }
                         }
-                        if d.frame.is_some() {
-                            stats.record_decode(d.arrived, d.decoded_us);
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                            // L16: is a sequence number missing while newer pictures wait?
+                            let Some(waited) = orderer.stalled_for(Instant::now()) else {
+                                continue;
+                            };
+                            let (skipped, count) = orderer.skip_ahead();
+                            stats.record_orderer_stall(waited);
+                            log::warn!(
+                                "Ferrous Link: the decode orderer waited {} ms for a missing picture \
+                                 (stall {}); skipped {skipped} sequence number(s). {}",
+                                waited.as_millis(),
+                                count,
+                                if codec == CodecKind::Lossless {
+                                    "Lossless deltas need a keyframe: reconnecting"
+                                } else {
+                                    "JPEG pictures are independent: continuing with the newest"
+                                }
+                            );
+                            if codec == CodecKind::Lossless {
+                                // A skipped delta would corrupt every later picture until the next
+                                // keyframe (120 frames away). Reconnect instead: the sender forces a
+                                // keyframe for a joining receiver.
+                                stalled_flag.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            // JPEG: drop the frozen picture so the consumer cannot keep showing it,
+                            // then hand over whatever is waiting (all due in the past → the newest).
+                            timeline.lock().clear();
+                            for d in orderer.drain() {
+                                present(d);
+                            }
                         }
-                        let mut t = timeline.lock();
-                        let ready = t.now_us();
-                        let (due, late) = pacer.due(d.ts, d.arrived, ready);
-                        // A repeat only means something once a picture is showing.
-                        if d.repeat && t.current.is_none() && t.queue.is_empty() {
-                            continue;
-                        }
-                        // Capture to on-screen: network + decode + jitter delay. The consumer takes
-                        // the picture on its next tick, so this is the *scheduled* latency; the real
-                        // hand-off is stamped by `record_displayed` (see `handoff_latency`).
-                        let shown_wall = protocol::now_us() as i64 + (due as i64 - ready as i64);
-                        let off = *offset.lock();
-                        // Before the first PONG there is no sender→local clock mapping: keep the old
-                        // `latency_ms` behaviour (offset 0) but do not put a clock-difference-sized
-                        // sample into the hand-off window, which would poison its max.
-                        let known_clock = off != NO_OFFSET;
-                        let lat = shown_wall + (if known_clock { off } else { 0 }) - d.ts as i64;
-                        let lat_us = lat.max(0) as u64;
-                        let sched_lat_us = if d.ts == 0 || !known_clock { 0 } else { lat_us };
-                        stats.latency_ms.store(
-                            (lat_us / 1000).min(u64::from(u32::MAX)) as u32,
-                            Ordering::Relaxed,
-                        );
-                        let stamp = FrameStamp {
-                            received_us: d.arrived,
-                            decoded_us: d.decoded_us,
-                            due_us: due,
-                            sched_lat_us,
-                            late,
-                            seq: 0,
-                        };
-                        t.push(due, d.frame, stamp);
-                        drop(t);
-                        stats.frames.fetch_add(1, Ordering::Relaxed);
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
                     }
                 }
             })?
@@ -1997,20 +3303,41 @@ fn session(
     // Hardware stream: bytes arriving but no picture coming out means the
     // decoder never found the stream's parameters; reconnecting joins afresh.
     let mut stream_watch = (Instant::now(), stats.frames.load(Ordering::Relaxed));
+    let mut framed = FrameReader::new();
     let result = loop {
         if stop.load(Ordering::Relaxed) {
             break Ok(());
         }
-        let session_silence = Duration::from_secs(3);
-        let raw = match protocol::read_raw_interruptible(
-            &mut reader,
-            protocol::MAX_MESSAGE,
-            stop,
-            Some(last_rx + session_silence),
-        ) {
-            Ok(r) => {
+        // L16: the presenter gave up on a missing lossless delta; only a fresh session (and the
+        // sender's forced keyframe on join) can resynchronise the chain.
+        if decode_stalled.load(Ordering::Relaxed) {
+            let e = anyhow::Error::new(DecodeStalled);
+            stats.error.lock().replace(format!("link lost: {e}"));
+            break Err(e);
+        }
+        // Two deadlines on one silence clock (C10): `STALL_AFTER` publishes `Stalled` (and makes
+        // `connected` false) without tearing the session down, `SESSION_SILENCE` ends it. Before the
+        // stall fires, the read waits for the stall; after it, for the session end — so a dead socket
+        // costs one wake per socket timeout, not a spin.
+        let now = Instant::now();
+        let end_at = last_rx + SESSION_SILENCE;
+        if now >= end_at {
+            let e = anyhow::Error::new(TransportLost(SESSION_SILENCE));
+            stats.error.lock().replace(format!("link lost: {e}"));
+            break Err(e);
+        }
+        let stall_at = last_rx + STALL_AFTER;
+        let deadline = if now < stall_at { stall_at } else { end_at };
+        let raw = match framed.next(&mut reader, protocol::MAX_MESSAGE, stop, deadline) {
+            Ok(Some(r)) => {
                 last_rx = Instant::now();
+                stats.mark_resumed();
                 r
+            }
+            // The stall deadline passed while the session is still inside its silence budget.
+            Ok(None) => {
+                stats.mark_stalled();
+                continue;
             }
             Err(e) => {
                 stats.error.lock().replace(format!("link lost: {e}"));
@@ -2059,7 +3386,15 @@ fn session(
                 // resumes normally. Lossless deltas and the hardware stream must keep decoding (a
                 // missed delta breaks the chain and the receiver cannot request a keyframe from
                 // here); for those only the ring is capped, by `trim_idle`/`push`.
-                if hello.codec == CodecKind::Jpeg && timeline.lock().trim_idle() {
+                //
+                // C10: the **first** picture of a session is never idle-skipped. A source that is
+                // re-drawn exactly when its link reconnects would otherwise lose the one picture the
+                // new session brings (a static sender then only repeats), and the UI would sit in
+                // `Recovering` with nothing to show. One decode per session is bounded and cheap.
+                if hello.codec == CodecKind::Jpeg
+                    && !stats.awaiting_picture()
+                    && timeline.lock().trim_idle()
+                {
                     stats.record_idle_skip();
                     continue;
                 }
@@ -2074,9 +3409,10 @@ fn session(
                     match job_tx.try_send(job) {
                         Ok(()) => seq += 1,
                         // Every decoder busy and a backlog waiting: this PC
-                        // can't decode this fast; skip rather than lag.
+                        // can't decode this fast; skip rather than lag. That is a backlog drop,
+                        // not a decode failure (L7) — the decoder never saw the picture.
                         Err(crossbeam_channel::TrySendError::Full(_)) => {
-                            stats.decode_errors.fetch_add(1, Ordering::Relaxed);
+                            stats.decode_backlog_drops.fetch_add(1, Ordering::Relaxed);
                             stats.record_dropped();
                         }
                         Err(_) => break Err(anyhow::anyhow!("decoder stopped")),
@@ -2286,12 +3622,579 @@ mod hostile_input_tests {
 }
 
 #[cfg(test)]
+mod reconnect_tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    /// A bounded poll: `f` until it is true or `limit` passes. Returns the final answer.
+    fn wait_until(mut f: impl FnMut() -> bool, limit: Duration) -> bool {
+        let end = Instant::now() + limit;
+        while Instant::now() < end {
+            if f() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        f()
+    }
+
+    /// C10: the retry schedule is fast for the first window, then doubles to a 2 s cap, and the
+    /// jitter only widens it by ±20 %.
+    #[test]
+    fn the_retry_schedule_is_fast_then_backs_off() {
+        // Inside the fast window every attempt is one step, whatever its number.
+        for attempt in 1..40 {
+            assert_eq!(
+                retry_delay(attempt, true, 0),
+                FAST_RETRY,
+                "attempt {attempt} inside the fast window"
+            );
+        }
+        // After it, 250 / 500 / 1000 / 2000 and then the cap.
+        let slow: Vec<u64> = (1..=6)
+            .map(|a| retry_delay(a, false, 0).as_millis() as u64)
+            .collect();
+        assert_eq!(slow, vec![250, 500, 1000, 2000, 2000, 2000]);
+        assert!(
+            slow.iter().max().copied().unwrap() <= RETRY_CAP.as_millis() as u64,
+            "never worse than the old fixed 2 s"
+        );
+        // Jitter is bounded and actually applied.
+        for bp in [-2_000, -1_000, 0, 1_000, 2_000] {
+            let d = retry_delay(4, false, bp).as_millis() as i64;
+            assert!((1_600..=2_400).contains(&d), "jitter {bp} bp gave {d} ms");
+        }
+        assert_ne!(retry_delay(4, false, -2_000), retry_delay(4, false, 2_000));
+        // The jitter source stays inside its own bound.
+        for attempt in 0..1_000 {
+            assert!((-2_000..=2_000).contains(&jitter_bp(attempt)));
+        }
+        // A stop during the wait returns immediately, so a dropped receiver never sleeps out the
+        // backoff.
+        let stop = AtomicBool::new(false);
+        let t = Instant::now();
+        assert!(wait_unless_stopped(Duration::from_millis(30), &stop));
+        assert!(t.elapsed() >= Duration::from_millis(25));
+        let stop = AtomicBool::new(true);
+        let t = Instant::now();
+        assert!(!wait_unless_stopped(Duration::from_secs(5), &stop));
+        assert!(t.elapsed() < Duration::from_millis(100), "stopped at once");
+    }
+
+    /// C10: a session that has come up but not shown a picture yet is `Recovering`, not `Live`;
+    /// `connected` follows the state so a UI can never show "live" through a dead socket.
+    #[test]
+    fn the_state_says_recovering_until_a_picture_is_displayed() {
+        let stats = ReceiverStats::default();
+        assert_eq!(stats.session_state(), LinkSession::Connecting);
+        assert!(!stats.connected.load(Ordering::Relaxed));
+
+        stats.record_connected(Instant::now(), Instant::now(), None);
+        assert_eq!(stats.session_state(), LinkSession::Recovering);
+        assert!(stats.connected.load(Ordering::Relaxed));
+
+        let stamp = FrameStamp {
+            received_us: 1,
+            decoded_us: 2,
+            due_us: 3,
+            sched_lat_us: 0,
+            late: false,
+            seq: 1,
+        };
+        stats.record_displayed(&stamp, 4);
+        assert_eq!(stats.session_state(), LinkSession::Live);
+
+        // A dead transport is never "live".
+        stats.mark_stalled();
+        assert_eq!(stats.session_state(), LinkSession::Stalled);
+        assert!(!stats.connected.load(Ordering::Relaxed));
+        assert!(!stats.is_live());
+
+        // Data back inside the session: live again, same session clock.
+        stats.mark_resumed();
+        assert_eq!(stats.session_state(), LinkSession::Live);
+
+        // Session over: reconnecting, and the "recovering" flag is not carried into it.
+        stats.mark_disconnected();
+        assert_eq!(stats.session_state(), LinkSession::Reconnecting);
+        assert!(!stats.awaiting_picture());
+        stats.set_state(LinkSession::Stopped);
+        assert_eq!(stats.session_state(), LinkSession::Stopped);
+        assert!(!stats.is_live());
+    }
+
+    /// The receive-side stall deadline is short enough to matter and long enough not to fire on a
+    /// live link: the sender answers a PING every second, so 1.5 s is one missed PING plus slack.
+    #[test]
+    fn the_stall_deadline_is_between_one_and_two_seconds() {
+        assert!(STALL_AFTER >= Duration::from_secs(1));
+        assert!(STALL_AFTER < SESSION_SILENCE);
+        assert!(SESSION_SILENCE <= Duration::from_secs(3));
+        assert!(FAST_RETRY <= Duration::from_millis(250));
+        assert!(FAST_RETRY_WINDOW >= Duration::from_secs(5));
+    }
+
+    /// C10 end to end on one machine: a fake sender speaks the handshake, sends one picture, then
+    /// goes silent. The receiver must go `Stalled` (and `connected` false) inside the stall bound,
+    /// end the session, reconnect on the fast step, and show the picture from the new session.
+    #[test]
+    fn a_silent_transport_is_stalled_then_reconnected() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let accepts: Arc<Mutex<Vec<Instant>>> = Arc::default();
+        let seen = accepts.clone();
+        // Two sessions, each with one real JPEG record; the first then falls silent.
+        std::thread::spawn(move || {
+            for i in 0..2u64 {
+                let Ok((s, _)) = listener.accept() else {
+                    return;
+                };
+                seen.lock().push(Instant::now());
+                std::thread::spawn(move || {
+                    let mut s = s;
+                    let hello = Hello {
+                        proto: protocol::PROTO_VERSION,
+                        name: "Fake".into(),
+                        width: 64,
+                        height: 32,
+                        fps: 60,
+                        codec: CodecKind::Jpeg,
+                        audio: false,
+                        encrypted: false,
+                    };
+                    if protocol::write_raw(&mut s, &serde_json::to_vec(&hello).unwrap()).is_err() {
+                        return;
+                    }
+                    // The receiver's AUTH is the only record it sends unprompted.
+                    if protocol::read_raw_limited(&mut s, protocol::MAX_HANDSHAKE).is_err() {
+                        return;
+                    }
+                    let f = VideoFrame::new(64, 32, vec![90u8; 64 * 32 * 4]);
+                    let mut enc = codec::JpegEncoder::new().expect("jpeg encoder");
+                    let payload = enc.encode(&f, 80, i + 1).expect("encode");
+                    let _ = protocol::write_raw(&mut s, &protocol::frame(kind::VIDEO, &payload));
+                    // Hold the socket open but silent: the shape of a Wi-Fi drop or a wedged peer.
+                    std::thread::sleep(Duration::from_secs(6));
+                });
+            }
+        });
+
+        let r = LinkReceiver::start(
+            &format!("127.0.0.1:{port}"),
+            "",
+            PathBuf::from("ffmpeg"),
+            None,
+        );
+        // Poll like the compositor does; the picture is only "displayed" when someone takes it.
+        let poll = |r: &LinkReceiver| {
+            let _ = r.latest_frame();
+        };
+
+        assert!(
+            wait_until(
+                || {
+                    poll(&r);
+                    r.stats.frames_displayed.load(Ordering::Relaxed) >= 1
+                },
+                Duration::from_secs(5)
+            ),
+            "the fake session's picture was never displayed"
+        );
+        assert_eq!(r.stats.session_state(), LinkSession::Live);
+        assert!(r.stats.connected.load(Ordering::Relaxed));
+
+        // Silence: `Stalled` (connected false) must arrive inside the stall bound, well before the
+        // 3 s session deadline.
+        // The consumer keeps polling throughout: a source nobody draws is idle by design (C5), and
+        // this test is about a source that is being drawn.
+        let stalled_at = Instant::now();
+        assert!(
+            wait_until(
+                || {
+                    poll(&r);
+                    r.stats.session_state() == LinkSession::Stalled
+                },
+                STALL_AFTER + Duration::from_secs(1)
+            ),
+            "state stayed {:?}",
+            r.stats.session_state()
+        );
+        let stall_latency = stalled_at.elapsed();
+        assert!(
+            !r.stats.connected.load(Ordering::Relaxed),
+            "connected must be false while stalled (the app may not say live)"
+        );
+
+        // The session ends and the receiver waits in `Reconnecting` with a countdown.
+        assert!(
+            wait_until(
+                || {
+                    poll(&r);
+                    r.stats.session_state() == LinkSession::Reconnecting
+                },
+                SESSION_SILENCE + Duration::from_secs(2)
+            ),
+            "never went reconnecting: {:?}",
+            r.stats.session_state()
+        );
+        let reconnecting_at = Instant::now();
+        let mut saw_retry = 0u32;
+        assert!(
+            wait_until(
+                || {
+                    poll(&r);
+                    saw_retry = saw_retry.max(r.stats.retry_in_ms());
+                    accepts.lock().len() >= 2
+                },
+                FAST_RETRY + Duration::from_secs(2)
+            ),
+            "the receiver did not reconnect on the fast step"
+        );
+        assert!(saw_retry > 0, "retry_in_ms is published while waiting");
+        let second_accept = accepts.lock()[1];
+        let gap = second_accept.saturating_duration_since(reconnecting_at);
+        assert!(
+            gap <= Duration::from_millis(1_500),
+            "reconnect took {gap:?} after the session ended (stall found after {stall_latency:?})"
+        );
+
+        // The new session delivers its picture without waiting for any refresh.
+        assert!(
+            wait_until(
+                || {
+                    poll(&r);
+                    r.stats.frames_displayed.load(Ordering::Relaxed) >= 2
+                        && r.stats.session_state() == LinkSession::Live
+                },
+                Duration::from_secs(5)
+            ),
+            "no picture after the reconnect (state {:?})",
+            r.stats.session_state()
+        );
+        assert_eq!(r.stats.reconnects.load(Ordering::Relaxed), 1);
+        let reconnect_ms = r.stats.reconnect_ms.load(Ordering::Relaxed);
+        assert!(
+            reconnect_ms > 0 && reconnect_ms <= 2_000,
+            "reconnect latched at {reconnect_ms} ms"
+        );
+        assert!(
+            r.stats.unexpected_disconnects.load(Ordering::Relaxed) == 1,
+            "one dead session, one disconnect"
+        );
+    }
+
+    /// C10: only transport failures get the fast retry. A wrong PIN or a version mismatch retried
+    /// four times a second only buries the message (and spends the sender's handshake budget).
+    #[test]
+    fn only_transport_failures_use_the_fast_retry() {
+        use std::io::{Error, ErrorKind};
+        let io = |kind| anyhow::Error::new(Error::from(kind));
+        for kind in [
+            ErrorKind::ConnectionRefused,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::NotConnected,
+            ErrorKind::BrokenPipe,
+            ErrorKind::UnexpectedEof,
+            ErrorKind::TimedOut,
+            ErrorKind::WouldBlock,
+        ] {
+            assert!(is_transient_failure(&io(kind)), "{kind:?}");
+        }
+        assert!(is_transient_failure(&anyhow::Error::new(TransportLost(
+            Duration::from_secs(3)
+        ))));
+        assert!(is_transient_failure(&anyhow::Error::new(DecodeStalled)));
+        for msg in [
+            "\"Gaming PC\" needs a PIN",
+            "\"Gaming PC\" runs a different Ferrous Studio version",
+            "\"Gaming PC\" announced a picture size this PC can't use",
+            "bad handshake",
+        ] {
+            assert!(
+                !is_transient_failure(&anyhow::anyhow!(msg.to_string())),
+                "{msg}"
+            );
+        }
+        // A permanent failure starts at the 2 s cap, not at 250 ms.
+        assert!(retry_delay(SLOW_ATTEMPT, false, 0) >= Duration::from_secs(2));
+    }
+
+    /// L17: the policy is opt-in, so the default keeps today's behaviour until the pair measures it.
+    #[test]
+    fn the_decode_priority_policy_is_opt_in() {
+        assert_eq!(priority_from(None), WorkerPriority::Normal);
+        assert_eq!(priority_from(Some("")), WorkerPriority::Normal);
+        assert_eq!(priority_from(Some("normal")), WorkerPriority::Normal);
+        assert_eq!(priority_from(Some("0")), WorkerPriority::Normal);
+        assert_eq!(priority_from(Some("below")), WorkerPriority::BelowNormal);
+        assert_eq!(priority_from(Some(" BELOW ")), WorkerPriority::BelowNormal);
+        assert_eq!(priority_from(Some("1")), WorkerPriority::BelowNormal);
+    }
+
+    /// L17 mechanism: `SetThreadPriority` on the worker thread, not the process. Read back with
+    /// `GetThreadPriority` so the test proves the OS saw it.
+    #[cfg(windows)]
+    #[test]
+    fn the_decode_priority_moves_the_worker_thread_not_the_process() {
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, GetCurrentThread, GetPriorityClass, GetThreadPriority,
+            THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        let class_before = unsafe { GetPriorityClass(GetCurrentProcess()) };
+        let read = |policy: WorkerPriority| {
+            force_decode_priority(policy);
+            std::thread::spawn(|| {
+                apply_decode_priority();
+                // SAFETY: reads this thread's own priority.
+                unsafe { GetThreadPriority(GetCurrentThread()) }
+            })
+            .join()
+            .expect("the probe thread")
+        };
+        let previous = force_decode_priority(WorkerPriority::Normal);
+        assert_eq!(
+            read(WorkerPriority::Normal),
+            THREAD_PRIORITY_NORMAL.0,
+            "the default leaves the worker at normal priority"
+        );
+        assert_eq!(
+            read(WorkerPriority::BelowNormal),
+            THREAD_PRIORITY_BELOW_NORMAL.0,
+            "the opt-in lowers the worker thread"
+        );
+        force_decode_priority(previous);
+        assert_eq!(
+            unsafe { GetPriorityClass(GetCurrentProcess()) },
+            class_before,
+            "the process priority class is untouched: threads only"
+        );
+    }
+
+    /// §14.12: the cap never leaves [floor, ceiling] for any p95/period, grows with latency and
+    /// shrinks with a longer frame period.
+    #[test]
+    fn the_timeline_cap_covers_the_p95_between_floor_and_ceiling() {
+        for period in [0u64, 4_000, 6_944, 8_333, 16_667, 33_333, 100_000] {
+            for p95 in [
+                0u64,
+                1,
+                1_000,
+                5_000,
+                18_000,
+                29_000,
+                60_000,
+                150_000,
+                250_000,
+                1_000_000,
+                u64::MAX,
+            ] {
+                let cap = timeline_cap_for(p95, period);
+                assert!(
+                    (TIMELINE_FLOOR..=TIMELINE_CEILING).contains(&cap),
+                    "p95 {p95} us / period {period} us -> {cap}"
+                );
+            }
+        }
+        // More latency needs more room; a faster display needs more pictures for the same time.
+        assert!(timeline_cap_for(60_000, 16_667) > timeline_cap_for(18_000, 16_667));
+        assert!(timeline_cap_for(60_000, 16_667) > timeline_cap_for(60_000, 33_333));
+        // The documented example: p95 29 ms at 60 fps = ceil(29 * 1.5 / 16.7) + 2 = 5.
+        assert_eq!(timeline_cap_for(29_000, 16_667), 5);
+        assert_eq!(timeline_cap_for(0, 16_667), TIMELINE_FLOOR);
+    }
+
+    /// §14.12 hysteresis: raise at once, lower one frame per tick, with a one-frame dead band so a
+    /// p95 sitting on a boundary cannot make the cap flap.
+    #[test]
+    fn the_timeline_cap_raises_at_once_and_lowers_without_oscillating() {
+        assert_eq!(
+            timeline_cap_step(4, 10),
+            10,
+            "a jittery link gets room at once"
+        );
+        assert_eq!(
+            timeline_cap_step(10, 4),
+            9,
+            "lowering is one frame per tick"
+        );
+        assert_eq!(timeline_cap_step(5, 5), 5);
+        assert_eq!(timeline_cap_step(5, 4), 5, "one frame of dead band");
+        // A stable link settles and then stays put.
+        let mut cap = TIMELINE_CEILING;
+        for _ in 0..64 {
+            cap = timeline_cap_step(cap, 5);
+        }
+        assert_eq!(cap, 6, "settles one frame above the target");
+        for _ in 0..32 {
+            assert_eq!(timeline_cap_step(cap, 5), cap);
+        }
+        // A target that wobbles by a frame does not move it.
+        for target in [5usize, 6, 5, 6] {
+            assert_eq!(timeline_cap_step(cap, target), cap, "target {target}");
+        }
+    }
+
+    /// §14.12 end to end on the timeline: it starts at the ceiling, and a quiet link's measured p95
+    /// walks it down to the sized value and publishes the p95 behind it.
+    #[test]
+    fn a_quiet_link_tightens_the_ring_from_the_ceiling() {
+        let stats = Arc::new(ReceiverStats::default());
+        stats.begin_quality(60); // 16 667 µs period
+        let mut timeline = Timeline::with_stats(Some(stats.clone()));
+        assert_eq!(timeline.cap(), TIMELINE_CEILING);
+        assert_eq!(
+            stats.timeline_cap.load(Ordering::Relaxed) as usize,
+            TIMELINE_CEILING,
+            "the published cap starts at the memory ceiling"
+        );
+
+        // 60 healthy hand-offs: scheduled 25 ms + 4 ms late = 29 ms.
+        for i in 0..60u64 {
+            let stamp = FrameStamp {
+                received_us: i * 16_667,
+                decoded_us: i * 16_667 + 2_000,
+                due_us: i * 16_667 + 25_000,
+                sched_lat_us: 25_000,
+                late: false,
+                seq: i,
+            };
+            stats.record_displayed(&stamp, i * 16_667 + 29_000);
+        }
+        // One adapt tick per call: 40 simulated seconds is enough to walk 32 -> target.
+        let mut now = Instant::now();
+        for _ in 0..40 {
+            now += TIMELINE_ADAPT + Duration::from_millis(1);
+            timeline.adapt_cap(now);
+        }
+        assert_eq!(timeline.cap(), 6, "p95 29 ms -> target 5, settled at 6");
+        assert_eq!(stats.timeline_cap.load(Ordering::Relaxed), 6);
+        assert_eq!(stats.timeline_cap_p95_us.load(Ordering::Relaxed), 29_000);
+    }
+
+    /// L16: one picture's sequence number never arrives (a worker died). The orderer must not wait
+    /// for ever: it skips, counts the stall, and the newest waiting picture still comes through.
+    #[test]
+    fn a_missing_picture_is_skipped_and_counted_not_frozen() {
+        let frame = || {
+            Some(Decoded {
+                seq: 0,
+                ts: 0,
+                arrived: 0,
+                decoded_us: 0,
+                frame: Some(VideoFrame::new(2, 2, vec![7u8; 16])),
+                repeat: false,
+            })
+        };
+        let mut o = Orderer::new();
+        let mut zero = frame().unwrap();
+        zero.seq = 0;
+        assert_eq!(o.push(zero).len(), 1, "the first picture is in order");
+        // Sequence 1 never arrives; 2 and 3 do.
+        for seq in [2u64, 3] {
+            let mut d = frame().unwrap();
+            d.seq = seq;
+            assert!(o.push(d).is_empty(), "held behind the missing picture");
+        }
+        assert_eq!(o.waiting(), 2);
+        assert!(
+            o.stalled_for(Instant::now()).is_none(),
+            "not a stall yet: it has only just happened"
+        );
+        let later = Instant::now() + ORDERER_STALL + Duration::from_millis(1);
+        assert!(o.stalled_for(later).is_some(), "a second is a stall");
+        let (skipped, count) = o.skip_ahead();
+        assert_eq!((skipped, count), (1, 1), "one sequence number was skipped");
+        let out = o.drain();
+        assert_eq!(
+            out.iter().map(|d| d.seq).collect::<Vec<_>>(),
+            vec![2, 3],
+            "everything waiting is delivered, in order"
+        );
+        assert_eq!(o.waiting(), 0);
+        // The stream continues normally afterwards.
+        let mut four = frame().unwrap();
+        four.seq = 4;
+        assert_eq!(o.push(four).len(), 1);
+    }
+}
+
+#[cfg(test)]
 mod receive_timing_tests {
     use super::*;
     use crate::timing::FrameStamp;
 
     fn frame() -> VideoFrame {
         VideoFrame::new(2, 2, vec![17u8; 2 * 2 * 4])
+    }
+
+    /// L8: the timeline publishes how many pictures and bytes it is holding, so a soak can assert
+    /// the ring's bound instead of inferring it from the process working set.
+    #[test]
+    fn the_timeline_publishes_its_retained_pictures_and_bytes() {
+        let stats = Arc::new(ReceiverStats::default());
+        let mut timeline = Timeline::with_stats(Some(stats.clone()));
+        assert!(timeline.take_due(false).is_none());
+        let base = timeline.now_us();
+        let per_picture = frame().byte_len() as u64;
+        for i in 0..4u64 {
+            timeline.push(
+                base + 10_000 * i,
+                Some(frame()),
+                FrameStamp {
+                    received_us: base,
+                    decoded_us: base,
+                    due_us: base,
+                    sched_lat_us: 0,
+                    late: false,
+                    seq: 0,
+                },
+            );
+        }
+        assert_eq!(stats.timeline_frames.load(Ordering::Relaxed), 4);
+        assert_eq!(
+            stats.timeline_bytes.load(Ordering::Relaxed),
+            4 * per_picture,
+            "four 2x2 BGRA pictures"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        // One poll takes the newest due picture; the three it superseded are released.
+        assert!(timeline.take_due(false).is_some());
+        assert_eq!(stats.timeline_frames.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.timeline_bytes.load(Ordering::Relaxed), per_picture);
+        // A disconnect releases even that one.
+        timeline.clear();
+        assert_eq!(stats.timeline_frames.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.timeline_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    /// L8: an idle source keeps one picture, and the gauge says so (the C5 memory bound).
+    #[test]
+    fn an_idle_timeline_publishes_one_picture() {
+        let stats = Arc::new(ReceiverStats::default());
+        let mut timeline = Timeline::with_stats(Some(stats.clone()));
+        let base = timeline.now_us();
+        for _ in 0..10u64 {
+            timeline.push(
+                base,
+                Some(frame()),
+                FrameStamp {
+                    received_us: base,
+                    decoded_us: base,
+                    due_us: base,
+                    sched_lat_us: 0,
+                    late: false,
+                    seq: 0,
+                },
+            );
+        }
+        // No poll for longer than IDLE_AFTER_US is simulated by the timeline's own clock: it is
+        // idle from construction here, so every push trims to the newest picture.
+        assert_eq!(stats.timeline_frames.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            stats.timeline_bytes.load(Ordering::Relaxed),
+            frame().byte_len() as u64
+        );
     }
 
     #[test]
@@ -2390,6 +4293,46 @@ mod receive_timing_tests {
         let line = stats.stats_line();
         assert!(line.contains("frames recv 0 dec 100 disp 100"), "{line}");
         assert!(line.contains("recv->display p50 20.00 ms"), "{line}");
+    }
+
+    /// AUDIT-LINK-FULL L5: "late" must mean "missed its slot", not "the consumer's poll phase put it
+    /// a few ms after `due`". The old fixed 5 ms threshold was below one 60 Hz tick, so ~70 % of a
+    /// healthy link's pictures counted as late and the counter could not gate anything.
+    #[test]
+    fn late_means_missing_a_slot_not_the_poll_phase() {
+        let stats = ReceiverStats::default();
+        stats.begin_quality(60);
+        let due = 100_000u64;
+        let stamp = |late| FrameStamp {
+            received_us: 90_000,
+            decoded_us: 95_000,
+            due_us: due,
+            sched_lat_us: 20_000,
+            late,
+            seq: 0,
+        };
+        // A consumer polls somewhere inside [0, one period): never late, at any rate.
+        for age in [0, 4_000, 8_300, 16_000] {
+            stats.record_displayed(&stamp(false), due + age);
+        }
+        assert_eq!(
+            stats.frames_late.load(Ordering::Relaxed),
+            0,
+            "the poll phase is not lateness (period {} µs)",
+            stats.frame_period_us()
+        );
+        // A picture handed over a whole slot after its due time did miss it.
+        stats.record_displayed(&stamp(false), due + 16_667 + 5_000 + 1);
+        assert_eq!(stats.frames_late.load(Ordering::Relaxed), 1);
+        // The pacer's own flag (decode finished after `due`) still counts, however early it is shown.
+        stats.record_displayed(&stamp(true), due);
+        assert_eq!(stats.frames_late.load(Ordering::Relaxed), 2);
+        // The same rule at 240 Hz: one 240 Hz period still fits, three do not.
+        stats.begin_quality(240);
+        assert_eq!(stats.frame_period_us(), 4_166);
+        stats.record_displayed(&stamp(false), due + 4_100);
+        stats.record_displayed(&stamp(false), due + 4_166 * 3);
+        assert_eq!(stats.frames_late.load(Ordering::Relaxed), 3);
     }
 
     /// C3: the enforced latency used to be the pacer's *scheduled* number, sampled once a second.
@@ -2779,6 +4722,228 @@ mod audio_delay_tests {
         v
     }
 
+    /// §14.14: the hold covers the measured spread above the video delay, never more, and a
+    /// *constant* offset never reaches it (it is absorbed by the pacer's sliding-minimum base).
+    #[test]
+    fn the_audio_hold_covers_jitter_above_the_video_delay() {
+        let period = 16_667;
+        // Clean link: 1-2 ms of jitter is under the video's own delay -> no extra hold.
+        assert_eq!(audio_hold_for(0, period), 0);
+        assert_eq!(audio_hold_for(2_000, period), 0);
+        // 30 ms of spread: hold the deficit, plus the slack.
+        assert_eq!(audio_hold_for(30_000, period), 30_000 + 5_000 - period);
+        // A 120 ms burst is clamped: A/V sync is not traded away beyond the ceiling.
+        assert_eq!(audio_hold_for(120_000, period), AUDIO_HOLD_MAX_US);
+        assert_eq!(audio_hold_for(30_000, 0), 35_000);
+        // Monotone in jitter, never above the ceiling.
+        let mut previous = 0;
+        for jitter in (0..=200_000).step_by(5_000) {
+            let hold = audio_hold_for(jitter, period);
+            assert!(hold <= AUDIO_HOLD_MAX_US);
+            assert!(hold >= previous, "{jitter}");
+            previous = hold;
+        }
+    }
+
+    /// Hysteresis: raise at once, lower 5 ms per tick, one-frame-ish dead band.
+    #[test]
+    fn the_audio_hold_raises_at_once_and_lowers_slowly() {
+        assert_eq!(audio_hold_step(0, 18_000), 18_000);
+        assert_eq!(audio_hold_step(18_000, 0), 13_000);
+        assert_eq!(audio_hold_step(5_000, 3_000), 5_000, "inside the dead band");
+        let mut hold = 0;
+        for _ in 0..40 {
+            hold = audio_hold_step(hold, 20_000);
+        }
+        assert_eq!(hold, 20_000, "raised at once and stays");
+        for _ in 0..40 {
+            hold = audio_hold_step(hold, 0);
+        }
+        assert!(
+            hold <= AUDIO_HOLD_STEP_DOWN_US,
+            "walked down to the target band"
+        );
+    }
+
+    /// The window measures spacing deviation, so a constant transit (a fixed 40 ms offset, or the two
+    /// machines' clocks differing) is not jitter; an alternating delay is.
+    #[test]
+    fn the_audio_jitter_window_ignores_a_constant_transit() {
+        let mut jitter = AudioJitter::default();
+        for i in 0..64u64 {
+            jitter.record(i * 10_000, i * 10_000 + 40_000);
+        }
+        assert_eq!(
+            jitter.p95_us(),
+            Some(0),
+            "a permanent 40 ms offset is not jitter"
+        );
+
+        let mut bursty = AudioJitter::default();
+        for i in 0..64u64 {
+            let arrival = i * 10_000 + if i % 2 == 0 { 0 } else { 30_000 };
+            bursty.record(i * 10_000, arrival);
+        }
+        let p95 = bursty.p95_us().expect("samples");
+        assert!((25_000..=30_000).contains(&p95), "p95 {p95}");
+
+        // A duplicate timestamp contributes nothing rather than dividing by zero.
+        let mut dup = AudioJitter::default();
+        dup.record(10_000, 10_000);
+        assert_eq!(dup.record(10_000, 10_010), None);
+    }
+
+    /// The scheduled A/V offset is exactly the extra hold, and it does not grow with the timeline:
+    /// with the same mapping, audio for `ts` is `hold` later than the picture for `ts`, always.
+    #[test]
+    fn the_av_offset_is_the_extra_hold_and_does_not_drift() {
+        let (base, delay, hold) = (5_000i64, 16_667i64, 18_333u64);
+        let first = audio_due_us(1_000_000, base, delay, hold) as i64;
+        let picture = 1_000_000 + base + delay;
+        assert_eq!(first - picture, hold as i64);
+        // Ten minutes of timestamps later, the same offset.
+        for minute in 0..10 {
+            let ts = 1_000_000 + minute * 60 * 1_000_000;
+            let audio = audio_due_us(ts, base, delay, hold) as i64;
+            assert_eq!(audio - (ts as i64 + base + delay), hold as i64);
+        }
+        // And the hold is bounded, so the offset is inside the documented tolerance.
+        assert!(hold <= AUDIO_HOLD_MAX_US);
+        // Without a hold, audio rides the picture exactly (the loopback shape).
+        assert_eq!(audio_due_us(1_000_000, base, delay, 0) as i64, picture);
+    }
+
+    /// §14.14 drift arithmetic: 90 ms of queue growth over 30 minutes is 50 ppm, and the 400 ms
+    /// budget buys 2.2 hours at that rate.
+    #[test]
+    fn the_drift_arithmetic_matches_the_queue_slope() {
+        let ppm = drift_ppm(90_000, 30 * 60 * 1_000_000);
+        assert!((ppm - 50.0).abs() < 0.001, "{ppm}");
+        let fill = time_to_fill(50.0, AUDIO_QUEUE_MAX_SPAN_US).expect("non-zero drift");
+        assert!((fill.as_secs_f64() - 8_000.0).abs() < 1.0, "{:?}", fill);
+        assert_eq!(drift_ppm(0, 30 * 60 * 1_000_000), 0.0);
+        assert_eq!(time_to_fill(0.0, AUDIO_QUEUE_MAX_SPAN_US), None);
+        assert_eq!(drift_ppm(5_000, 0), 0.0, "no elapsed time is not a rate");
+    }
+
+    /// A 120 ms starvation is a counted underrun with a deliberate **silence** policy: nothing is
+    /// repeated or stretched, the next chunk plays on its own schedule, and the gap is reported.
+    #[test]
+    fn a_gap_underruns_counts_silence_and_resumes_without_repeating() {
+        let heard: Arc<Mutex<Vec<usize>>> = Arc::default();
+        let h = heard.clone();
+        let sink: AudioSink = Arc::new(move |s: &[f32]| h.lock().push(s.len()));
+        let clock = Clock::new();
+        let pace = Arc::new(PaceClock::default());
+        pace.base_us.store(0, Ordering::Relaxed);
+        pace.delay_us.store(0, Ordering::Relaxed);
+        let stats = Arc::new(ReceiverStats::default());
+        let delay = AudioDelay::start(
+            sink,
+            clock,
+            60,
+            pace,
+            Arc::new(AtomicBool::new(false)),
+            stats.clone(),
+        );
+        let now = clock.now_us();
+        // Five 20 ms chunks, already due: they play into the mixer.
+        for i in 0..5u64 {
+            delay.push(&audio_payload(now + i * 20_000, 960, 0.2), now);
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        let played_before = stats.audio_chunks_played.load(Ordering::Relaxed);
+        assert!(played_before >= 5, "played {played_before}");
+        // Stay silent for 120 ms: the sink is starved, which is an underrun.
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(
+            stats.audio_underruns.load(Ordering::Relaxed) >= 1,
+            "a 120 ms starvation must be counted"
+        );
+        // Audio comes back: it plays on its own schedule, closing the gap in the counter.
+        for i in 0..5u64 {
+            delay.push(&audio_payload(now + 400_000 + i * 20_000, 960, 0.2), now);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            stats.audio_silence_ms.load(Ordering::Relaxed) >= 50,
+            "the silence length is reported ({} ms)",
+            stats.audio_silence_ms.load(Ordering::Relaxed)
+        );
+        assert!(
+            stats.audio_chunks_played.load(Ordering::Relaxed) > played_before,
+            "audio resumed"
+        );
+        // Nothing was invented to fill the hole: every played sample came from a pushed chunk.
+        let total: usize = heard.lock().iter().sum();
+        assert_eq!(total, 10 * 960, "5 + 5 chunks, no repeats");
+    }
+
+    /// A duplicate / out-of-order timestamp is not fatal: it is due in the past, plays immediately,
+    /// and is counted as a late chunk (never as a drop).
+    #[test]
+    fn a_duplicate_or_old_timestamp_is_counted_late_not_dropped() {
+        let sink: AudioSink = Arc::new(|_: &[f32]| {});
+        let clock = Clock::new();
+        let pace = Arc::new(PaceClock::default());
+        pace.base_us.store(0, Ordering::Relaxed);
+        pace.delay_us.store(0, Ordering::Relaxed);
+        let stats = Arc::new(ReceiverStats::default());
+        let delay = AudioDelay::start(
+            sink,
+            clock,
+            60,
+            pace,
+            Arc::new(AtomicBool::new(false)),
+            stats.clone(),
+        );
+        // Let the clock's epoch be old enough to express "a timestamp in the past".
+        std::thread::sleep(Duration::from_millis(5));
+        let now = clock.now_us();
+        delay.push(&audio_payload(now + 40_000, 960, 0.2), now);
+        // Older timestamp (a replayed/duplicated chunk): due in the past, plays now.
+        delay.push(&audio_payload(now - 1_000, 960, 0.2), now);
+        assert_eq!(stats.audio_chunks_received.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            stats.audio_late_chunks.load(Ordering::Relaxed),
+            1,
+            "the old chunk is late, not dropped"
+        );
+        assert_eq!(stats.audio_chunks_dropped.load(Ordering::Relaxed), 0);
+    }
+
+    /// The queue depth is published while audio waits and drops back to zero after it plays.
+    #[test]
+    fn the_audio_buffer_depth_is_published() {
+        let sink: AudioSink = Arc::new(|_: &[f32]| {});
+        let clock = Clock::new();
+        let pace = Arc::new(PaceClock::default());
+        pace.base_us.store(0, Ordering::Relaxed);
+        pace.delay_us.store(0, Ordering::Relaxed);
+        let stats = Arc::new(ReceiverStats::default());
+        let delay = AudioDelay::start(
+            sink,
+            clock,
+            60,
+            pace,
+            Arc::new(AtomicBool::new(false)),
+            stats.clone(),
+        );
+        let now = clock.now_us();
+        // Chunks due over the next 100 ms: the queue holds them.
+        for i in 1..=5u64 {
+            delay.push(&audio_payload(now + i * 20_000, 960, 0.2), now);
+        }
+        let depth = stats.audio_buffer_ms.load(Ordering::Relaxed);
+        assert!(depth >= 40, "five 10 ms chunks queued: got {depth} ms");
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            stats.audio_buffer_ms.load(Ordering::Relaxed),
+            0,
+            "played: nothing waits"
+        );
+    }
+
     #[test]
     fn audio_waits_for_the_picture_then_plays() {
         let heard: Arc<Mutex<Vec<f32>>> = Arc::default();
@@ -2857,6 +5022,86 @@ mod audio_delay_tests {
         open.store(true, Ordering::Relaxed);
     }
 
+    /// L6: the batch handed to the mixer never exceeds what it can hold (60 ms), and what was cut
+    /// is counted, so a post-stall gap is attributable instead of silent.
+    #[test]
+    fn a_post_stall_batch_is_cut_to_what_the_mixer_holds_and_counted() {
+        let calls: Arc<Mutex<Vec<usize>>> = Arc::default();
+        let open = Arc::new(AtomicBool::new(false));
+        let (calls_sink, open_sink) = (calls.clone(), open.clone());
+        let sink: AudioSink = Arc::new(move |s: &[f32]| {
+            calls_sink.lock().push(s.len());
+            // Park the release thread on the first chunk so the rest queue up behind it.
+            while !open_sink.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let clock = Clock::new();
+        let pace = Arc::new(PaceClock::default());
+        pace.base_us.store(0, Ordering::Relaxed);
+        pace.delay_us.store(0, Ordering::Relaxed);
+        let stats = Arc::new(ReceiverStats::default());
+        let delay = AudioDelay::start(
+            sink,
+            clock,
+            60,
+            pace,
+            Arc::new(AtomicBool::new(false)),
+            stats.clone(),
+        );
+        let now = clock.now_us();
+        delay.push(&audio_payload(now, 960, 0.25), now);
+        std::thread::sleep(Duration::from_millis(40));
+        // A 300 ms stall's worth of audio, all "due now" when the sink comes back.
+        for _ in 0..30 {
+            delay.push(&audio_payload(now, 960, 0.25), now);
+        }
+        open.store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(200));
+        let calls = calls.lock();
+        let longest = calls.iter().copied().max().unwrap_or(0);
+        assert!(
+            longest <= AUDIO_BATCH_MAX_SAMPLES,
+            "the sink got {longest} samples in one call (cap {AUDIO_BATCH_MAX_SAMPLES})"
+        );
+        let cut = stats.audio_samples_cut.load(Ordering::Relaxed);
+        assert!(
+            cut > 0,
+            "the cut batch must be counted, not silently trimmed"
+        );
+        let dropped = stats.audio_chunks_dropped.load(Ordering::Relaxed);
+        assert!(dropped > 0, "the cut chunks are chunks dropped");
+        assert_eq!(
+            cut,
+            dropped * 960,
+            "every cut chunk is a 10 ms chunk here: {cut} samples / {dropped} chunks"
+        );
+    }
+
+    #[test]
+    fn trim_batch_keeps_the_newest_sixty_milliseconds() {
+        let chunk = |i: u64| AudioChunk {
+            due_us: 1_000_000 + i * 10_000,
+            samples: vec![0.0; 960],
+        };
+        let mut due: Vec<AudioChunk> = (0..20).map(chunk).collect();
+        let (chunks, samples) = trim_batch(&mut due);
+        assert_eq!((chunks, samples), (14, 14 * 960), "20 × 10 ms → keep 6");
+        assert_eq!(due.len(), 6);
+        assert_eq!(due[0].due_us, 1_000_000 + 14 * 10_000, "the newest six");
+        // Already small enough: nothing cut.
+        let mut due: Vec<AudioChunk> = (0..3).map(chunk).collect();
+        assert_eq!(trim_batch(&mut due), (0, 0));
+        assert_eq!(due.len(), 3);
+        // One oversized chunk is still played (better than silence), not counted as cut.
+        let mut due = vec![AudioChunk {
+            due_us: 0,
+            samples: vec![0.0; AUDIO_BATCH_MAX_SAMPLES * 2],
+        }];
+        assert_eq!(trim_batch(&mut due), (0, 0));
+        assert_eq!(due.len(), 1);
+    }
+
     #[test]
     fn an_unschedulable_audio_timestamp_is_dropped_not_queued() {
         let heard: Arc<Mutex<Vec<f32>>> = Arc::default();
@@ -2894,16 +5139,20 @@ mod handshake_limit_tests {
     }
 
     #[test]
-    fn twelve_handshakes_per_window_then_a_refusal_with_advice() {
+    fn twelve_failed_handshakes_per_window_then_a_refusal_with_advice() {
         let limiter = HandshakeLimiter::new();
         let peer = ip(0);
         let now = Instant::now();
         for _ in 0..HANDSHAKE_LIMIT {
-            assert!(limiter.check_at(peer, now).is_ok());
+            assert!(
+                limiter.check_at(peer, now).is_ok(),
+                "under the limit while the failures accumulate"
+            );
+            limiter.failed_at(peer, now);
         }
         let refused = limiter
             .check_at(peer, now)
-            .expect_err("13th must be refused");
+            .expect_err("the 13th attempt must be refused");
         assert!(refused.retry_after <= HANDSHAKE_WINDOW);
         let msg = refused.message(peer);
         let peer_text = peer.to_string();
@@ -2915,6 +5164,34 @@ mod handshake_limit_tests {
         assert!(limiter.check_at(peer, now + HANDSHAKE_WINDOW).is_ok());
     }
 
+    /// AUDIT-LINK-FULL L4: a receiver that reconnects quickly on a correct PIN must never spend the
+    /// budget — a completed handshake is not an attempt. This is what lets C10 retry every 250 ms
+    /// without a self-lockout.
+    #[test]
+    fn successful_handshakes_never_spend_the_budget() {
+        let limiter = HandshakeLimiter::new();
+        let peer = ip(0);
+        let now = Instant::now();
+        // Five reconnects a second for a minute, each one completing: 300 check+success pairs, five
+        // times the per-window limit, all inside overlapping windows.
+        for i in 0..300u32 {
+            let t = now + Duration::from_millis(u64::from(i) * 200);
+            assert!(limiter.check_at(peer, t).is_ok(), "attempt {i}");
+        }
+        assert_eq!(
+            limiter.tracked(),
+            0,
+            "a peer that only succeeds is not tracked"
+        );
+        // A failure still counts, and enough of them still lock the address out.
+        limiter.failed_at(peer, now);
+        assert_eq!(limiter.tracked(), 1);
+        for _ in 1..HANDSHAKE_LIMIT {
+            limiter.failed_at(peer, now);
+        }
+        assert!(limiter.check_at(peer, now).is_err());
+    }
+
     #[test]
     fn tracked_addresses_are_capped() {
         let limiter = HandshakeLimiter::new();
@@ -2923,6 +5200,7 @@ mod handshake_limit_tests {
             assert!(limiter
                 .check_at(ip(i), now + Duration::from_millis(u64::from(i)))
                 .is_ok());
+            limiter.failed_at(ip(i), now + Duration::from_millis(u64::from(i)));
         }
         assert!(
             limiter.tracked() <= HANDSHAKE_MAX_IPS,

@@ -132,13 +132,57 @@ impl Cipher {
     }
 }
 
-/// Big socket buffers: a 1080p JPEG frame is several hundred KB, and the
-/// OS defaults (64 KB on some Windows setups) stall the sender mid-frame.
+/// Socket tuning for a Link connection.
+///
+/// **The send/receive buffers are left to the OS** (AUDIT-LINK-FULL L1). This used to pin both at
+/// 4 MB "because a 1080p JPEG is several hundred KB and some Windows defaults are 64 KB", but setting
+/// `SO_SNDBUF`/`SO_RCVBUF` explicitly disables the stack's autotuning and turns the buffer into a
+/// fixed amount of *stale video the application can never see or drop*: at 1080p60 q85 (9–15 MB/s) 4 MB
+/// is **0.27–0.44 s**, at 40 Mbps 0.8 s, at 20 Mbps 1.6 s — more than the 250 ms bound the soak
+/// enforces, and invisible to `queue_bytes` (which counts only what is still in the app's newest-wins
+/// deque). Autotuning sizes the buffer to the path's bandwidth-delay product, which is what a
+/// low-latency link wants; the app-level queue budget (`sender::queue_budget`) still bounds what the
+/// app holds.
+///
+/// `FERROUS_LINK_SNDBUF` / `FERROUS_LINK_RCVBUF` (bytes) pin a size when a measurement needs a fixed
+/// one; both are off by default. [`socket_buffers`] reports what the connection actually ended up
+/// with, so a UI/soak can print the real bound instead of assuming it.
 pub fn tune_socket(s: &std::net::TcpStream) {
     let sock = socket2::SockRef::from(s);
-    let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
-    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
     let _ = s.set_nodelay(true);
+    if let Some(bytes) = env_buffer("FERROUS_LINK_SNDBUF") {
+        let _ = sock.set_send_buffer_size(bytes);
+    }
+    if let Some(bytes) = env_buffer("FERROUS_LINK_RCVBUF") {
+        let _ = sock.set_recv_buffer_size(bytes);
+    }
+}
+
+/// A buffer size from the environment, in bytes; `None` when unset, zero or unparsable.
+fn env_buffer(name: &str) -> Option<usize> {
+    parse_buffer(std::env::var_os(name).as_deref())
+}
+
+/// [`env_buffer`]'s parsing, split out so it can be tested without touching the process environment.
+fn parse_buffer(value: Option<&std::ffi::OsStr>) -> Option<usize> {
+    let v = value?.to_str()?.trim().parse().ok()?;
+    (v > 0).then_some(v)
+}
+
+/// The connection's effective `(send, receive)` kernel buffer sizes in bytes, as the OS reports them
+/// (`getsockopt(SO_SNDBUF/SO_RCVBUF)`); `(0, 0)` where the platform cannot say.
+///
+/// This is the **capacity**, not the occupancy: no TCP stack exposes "how many bytes are queued in
+/// the kernel" portably, and Windows does not expose it at all. It matters because the honest
+/// worst-case backlog of a Link is `queue_budget + SO_SNDBUF + peer SO_RCVBUF`, of which the app only
+/// counts the first term — publishing the other two is what lets a UI stop pretending `queue_bytes`
+/// is the whole story.
+pub fn socket_buffers(s: &std::net::TcpStream) -> (u64, u64) {
+    let sock = socket2::SockRef::from(s);
+    match (sock.send_buffer_size(), sock.recv_buffer_size()) {
+        (Ok(send), Ok(recv)) => (send as u64, recv as u64),
+        _ => (0, 0),
+    }
 }
 
 /// Writes length-prefixed messages, sealing them when the link has a PIN.
@@ -353,6 +397,41 @@ mod tests {
         let salt = random_hex(16).expect("salt");
         assert_eq!(salt.len(), 32);
         assert_ne!(salt, "0".repeat(32));
+    }
+
+    /// AUDIT-LINK-FULL L1: the buffers are the OS's, not a 4 MB pin, and the connection can report
+    /// what it actually got (that is what the sender publishes instead of pretending `queue_bytes`
+    /// is the whole backlog).
+    #[test]
+    fn tuning_leaves_the_buffers_to_the_os_and_reports_them() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _peer = listener.accept().unwrap().0;
+        tune_socket(&stream);
+        let (send, recv) = socket_buffers(&stream);
+        eprintln!("loopback kernel buffers after tune_socket: {send} / {recv} bytes");
+        assert!(send > 0 && recv > 0, "the OS reports {send}/{recv}");
+        assert!(
+            send < 4 * 1024 * 1024 && recv < 4 * 1024 * 1024,
+            "no 4 MB pin: {send}/{recv}"
+        );
+        // 1080p60 q85 is 9-15 MB/s, so a 4 MB buffer was 0.27-0.44 s of stale video; the OS default
+        // here is a fraction of one frame's worth and grows with the path instead.
+        assert!(
+            send <= 1024 * 1024,
+            "a small default, grown by autotuning: {send}"
+        );
+    }
+
+    #[test]
+    fn buffer_overrides_parse_and_reject_junk() {
+        use std::ffi::OsStr;
+        assert_eq!(parse_buffer(Some(OsStr::new("524288"))), Some(512 * 1024));
+        assert_eq!(parse_buffer(Some(OsStr::new(" 65536 "))), Some(65536));
+        assert_eq!(parse_buffer(Some(OsStr::new("0"))), None);
+        assert_eq!(parse_buffer(Some(OsStr::new("-1"))), None);
+        assert_eq!(parse_buffer(Some(OsStr::new("big"))), None);
+        assert_eq!(parse_buffer(None), None);
     }
 
     struct Flaky {
