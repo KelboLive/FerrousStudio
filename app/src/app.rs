@@ -9,7 +9,7 @@ use eframe::egui::{
 };
 use ferrous_capture::{MonitorInfo, WindowInfo};
 use ferrous_core::{
-    HotkeyAction, SceneCollection, Settings, SourceConfig, TextAlign, Transform,
+    HotkeyAction, OutputMode, SceneCollection, Settings, SourceConfig, TextAlign, Transform,
     TransitionDirection, TransitionKind,
 };
 use ferrous_engine::{Engine, EngineEvent};
@@ -535,6 +535,145 @@ enum StartKind {
     Replay,
 }
 
+/// The canvas docks a mode change wants on screen. `None` when the mode did not move: loading a
+/// profile and re-applying an unchanged one both leave the saved layout (and a dock the user has
+/// opened or closed since) exactly as it is.
+///
+/// `Preview` comes first so `Layout::open` puts the vertical canvas beside it (its own rule), never
+/// below the whole window.
+fn layout_for_mode_change(old: OutputMode, new: OutputMode) -> Option<Vec<crate::layout::Dock>> {
+    use crate::layout::Dock;
+    (old != new).then(|| match new {
+        OutputMode::Landscape => vec![Dock::Preview],
+        OutputMode::Vertical => vec![Dock::Vertical],
+        OutputMode::Both => vec![Dock::Preview, Dock::Vertical],
+    })
+}
+
+/// The narrowest a single canvas pane may be when `Both` shares the preview area. Below two of
+/// these, two canvases side by side are slivers, so they stack instead.
+const MIN_CANVAS_PANE_W: f32 = 260.0;
+
+/// `Both` is side by side only when the preview pane can give each canvas at least
+/// [`MIN_CANVAS_PANE_W`]; otherwise the preview keeps the top half and the vertical canvas takes the
+/// bottom.
+fn both_side_by_side(preview_pane_w: f32) -> bool {
+    preview_pane_w >= 2.0 * MIN_CANVAS_PANE_W
+}
+
+/// The preview pane's width from the last laid-out frame, when it is on the main surface.
+fn preview_pane_width(layout: &crate::layout::Layout) -> Option<f32> {
+    let path = layout.find(crate::layout::Dock::Preview)?;
+    if !path.surface.is_main() {
+        return None;
+    }
+    let width = layout.tree.leaf(path.node_path()).ok()?.rect().width();
+    width.is_finite().then_some(width)
+}
+
+/// Splits the preview pane for `dock`, `beside` it (side by side) or below it (stacked). `false`
+/// when the preview is not on the main surface, so the caller can fall back to `open`.
+fn split_preview_pane(
+    layout: &mut crate::layout::Layout,
+    dock: crate::layout::Dock,
+    beside: bool,
+) -> bool {
+    let Some(path) = layout.find(crate::layout::Dock::Preview) else {
+        return false;
+    };
+    if !path.surface.is_main() {
+        return false;
+    }
+    {
+        let tree = layout.tree.main_surface_mut();
+        if beside {
+            tree.split_right(path.node, 0.5, vec![dock]);
+        } else {
+            tree.split_below(path.node, 0.5, vec![dock]);
+        }
+    }
+    layout.mark_dirty();
+    true
+}
+
+/// Applies [`layout_for_mode_change`] to the real tree, once per mode change.
+///
+/// A lone preview dock is *replaced in place* (same pane, same split) rather than left for the new
+/// dock to split against, so switching Landscape → Vertical reads as the preview changing canvas
+/// and the rest of the layout does not move. Opening the target before closing the other is what
+/// the pair rules (`Layout::can_close`: a preview closes only beside a vertical one) require.
+///
+/// This takes no `Context`, so it cannot move keyboard focus: the focused widget keeps it unless its
+/// own dock disappears, and the canvas docks hold no text fields.
+fn set_canvas_layout(
+    layout: &mut crate::layout::Layout,
+    want: &[crate::layout::Dock],
+    viewport_w: f32,
+) {
+    use crate::layout::Dock;
+    let want_preview = want.contains(&Dock::Preview);
+    let want_vertical = want.contains(&Dock::Vertical);
+    if want_preview && want_vertical {
+        // Preview is the anchor. A lone vertical dock is swapped for it first, so the pair reads as
+        // one preview area with two canvases rather than a new row in the window.
+        if !layout.is_open(Dock::Preview) && layout.is_open(Dock::Vertical) {
+            replace_dock_in_place(layout, Dock::Vertical, Dock::Preview);
+        }
+        layout.open(Dock::Preview);
+        if !layout.is_open(Dock::Vertical) {
+            // Room is measured from the preview pane itself (the window width only when the pane
+            // has not been laid out yet): two canvases side by side need two usable widths.
+            let pane = preview_pane_width(layout).unwrap_or(viewport_w * 0.35);
+            if !split_preview_pane(layout, Dock::Vertical, both_side_by_side(pane)) {
+                layout.open(Dock::Vertical);
+            }
+        }
+        return;
+    }
+    let (from, to) = if want_preview {
+        (Dock::Vertical, Dock::Preview)
+    } else if want_vertical {
+        (Dock::Preview, Dock::Vertical)
+    } else {
+        return;
+    };
+    if layout.is_open(to) {
+        // Already where the user put it: only the other one has to go.
+        layout.close(from);
+    } else if layout.is_open(from) {
+        replace_dock_in_place(layout, from, to);
+    } else {
+        layout.open(to);
+    }
+}
+
+/// Puts `to` in the pane `from` occupies (same leaf, same split) and removes `from`.
+fn replace_dock_in_place(
+    layout: &mut crate::layout::Layout,
+    from: crate::layout::Dock,
+    to: crate::layout::Dock,
+) {
+    let Some(path) = layout.find(from) else {
+        layout.open(to);
+        return;
+    };
+    let node = egui_stack::NodePath {
+        surface: path.surface,
+        node: path.node,
+    };
+    if let Ok(leaf) = layout.tree.leaf_mut(node) {
+        leaf.append_tab(to);
+    }
+    if let Some(p) = layout.find(to) {
+        let _ = layout.tree.set_active_tab(p);
+    }
+    if let Some(p) = layout.find(from) {
+        layout.tree.remove_tab(p);
+    }
+    layout.remferrous_anchor(from);
+    layout.mark_dirty();
+}
+
 pub struct FerrousApp {
     pub(crate) engine: Engine,
     pub(crate) settings: Settings,
@@ -552,6 +691,20 @@ pub struct FerrousApp {
     /// The restored window size has been checked (a tiny saved size is replaced, once).
     window_checked: bool,
     selected: Option<u64>,
+    /// Which canvas the Sources list's eye/transform commands edit (the Preview dock follows it).
+    /// The output mode's primary at launch, and only where a canvas exists; see
+    /// [`FerrousApp::editing_vertical`].
+    edit_vertical: bool,
+    /// Last frame's content size, for layout decisions that need room (the `Both` split).
+    viewport: Vec2,
+    /// A mode applied while an output was live: that output keeps the canvas it started on, so the
+    /// mode is for the next start. The status bar warns while this is set; a change back to the
+    /// running mode clears it.
+    output_mode_deferred: Option<OutputMode>,
+    /// A canvas layout owed by a mode change. The switch runs inside the dock tree, which is moved
+    /// out for the `DockArea` show; the change is applied right after the tree is back, so it edits
+    /// the live tree and takes effect on the next frame.
+    pending_canvas_layout: Option<Vec<crate::layout::Dock>>,
     preview_tex: Option<TextureHandle>,
     preview_serial: u64,
     /// The window's GPU state (eframe's), for showing the compositor's preview texture directly.
@@ -781,6 +934,10 @@ impl FerrousApp {
             None => settings.video.gpu_preview,
         };
         share_window_device(cc, &settings, gpu_preview);
+        // A vertical-only profile starts editing the canvas its output actually reads. A profile
+        // with no vertical canvas always starts on the landscape one.
+        let edit_vertical =
+            settings.output.primary_is_vertical() && settings.video.vertical.is_some();
         // A saved "use TikTok for the next stream" has to work without opening the dock first.
         let tiktok_enabled = crate::tiktok::saved_enabled();
         // GoXLR and monitor enumeration are deferred until after the first frame (see `tick`):
@@ -847,6 +1004,10 @@ impl FerrousApp {
             pace,
             window_checked: false,
             selected: None,
+            edit_vertical,
+            viewport: Vec2::new(1440.0, 880.0),
+            output_mode_deferred: None,
+            pending_canvas_layout: None,
             preview_tex: None,
             preview_serial: 0,
             render_state: cc.wgpu_render_state.clone(),
@@ -1039,7 +1200,7 @@ impl FerrousApp {
         for name in &unknown {
             log::warn!("dock scrub: unknown dock '{name}'");
         }
-        let preview = docks.iter().any(|d| *d == Dock::Vertical);
+        let preview = docks.contains(&Dock::Vertical);
         self.settings.ui.preview_enabled = preview;
         self.layout.replace_with(&docks);
         let ids: Vec<&str> = docks.iter().map(|d| d.id()).collect();
@@ -2053,6 +2214,10 @@ impl FerrousApp {
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         let st = self.engine.status();
+        // The deferred-mode warning only exists while an output runs (see `adopt_settings`).
+        if !self.live_output_running() {
+            self.output_mode_deferred = None;
+        }
         let bar = ui.max_rect();
         ui.painter().hline(
             bar.x_range(),
@@ -2085,6 +2250,28 @@ impl FerrousApp {
         ));
         row(StatusCell::label("fps").group());
         row(StatusCell::value(format!("{:.1}", st.fps), theme::text()));
+        // The mode is the one value that decides what this pipeline is making, so it is always
+        // answerable here without opening a dock or Settings. Muted when it is what will start;
+        // warn while a running output still keeps the canvas it started on.
+        let deferred = self.output_mode_deferred.is_some();
+        row(StatusCell::label("output").group());
+        row(StatusCell::value(
+            format!(
+                "{} · {}",
+                crate::settings_ui::output_mode_name(self.settings.output),
+                crate::settings_ui::output_sessions_text(&self.settings)
+            ),
+            if deferred {
+                theme::warn()
+            } else {
+                theme::muted()
+            },
+        )
+        .tip(if deferred {
+            "The running output keeps the canvas it started on; this mode starts on the next start."
+        } else {
+            "Landscape, Vertical or Both: the same value as the canvas header and Settings → Stream."
+        }));
         if !self.settings.ui.simple_mode {
             row(StatusCell::label("render").group());
             row(StatusCell::value(
@@ -2474,10 +2661,78 @@ impl FerrousApp {
         self.selected = None;
     }
 
+    /// The Sources dock's editing-canvas switch: it decides which canvas the eye and the source
+    /// menu act on, and which canvas the Preview dock shows. It is not an output switch — that is
+    /// the canvas header (or Settings → Stream), and this one can never contradict it: a canvas the
+    /// mode cannot output (or that does not exist) is disabled and says why.
+    fn canvas_edit_switch(&mut self, ui: &mut egui::Ui) {
+        use ferrous_core::OutputMode;
+        let mode = self.settings.output;
+        let has_vertical = self.vertical_size().is_some();
+        // Landscape is the primary in Landscape and Both; Vertical is the primary alone, so the
+        // landscape canvas is not composed then. Land a broken Vertical-with-no-canvas profile on
+        // the canvas that does exist.
+        let landscape_enabled = mode != OutputMode::Vertical || !has_vertical;
+        let vertical_enabled = has_vertical;
+        let tips = [
+            if !landscape_enabled {
+                Some(
+                    "This profile outputs the 9:16 canvas only. Choose Both in Settings → Stream \
+                     to edit the 16:9 one.",
+                )
+            } else {
+                None
+            },
+            if !vertical_enabled {
+                Some(
+                    "The vertical canvas is off. Turn it on in Settings → Video → Canvas to edit \
+                     it.",
+                )
+            } else if mode == OutputMode::Landscape {
+                Some(
+                    "A vertical destination still uses this canvas. Editing it here changes what \
+                     that destination streams.",
+                )
+            } else {
+                None
+            },
+        ];
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = theme::SPACE_S;
+            ui.label(
+                RichText::new("Editing")
+                    .font(theme::font_ui(theme::TYPE_MICRO))
+                    .color(theme::muted()),
+            )
+            .on_hover_text(
+                "Which canvas the eye and the Transform commands edit. The Preview follows it.",
+            );
+            let selected = usize::from(self.editing_vertical());
+            if let Some(picked) = crate::settings_ui::segmented(
+                ui,
+                "sources_edit_canvas",
+                "Editing canvas",
+                None,
+                &["Landscape", "Vertical"],
+                selected,
+                &[landscape_enabled, vertical_enabled],
+                &tips,
+                theme::font_ui(theme::TYPE_MICRO),
+                theme::control_height_compact(),
+            ) {
+                self.edit_vertical = picked == 1;
+                // Switching is navigation, not a scene write: draw the other canvas this frame.
+                ui.ctx().request_repaint();
+            }
+        });
+        ui.add_space(theme::SPACE_XS);
+    }
+
     fn sources_dock(&mut self, ui: &mut egui::Ui) {
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             widgets::dock_title(ui, "Sources");
+            self.canvas_edit_switch(ui);
             ui.set_min_height(ui.available_height());
             let list_h = (ui.available_height() - widgets::TOOLBAR_HEIGHT).max(30.0);
             egui::ScrollArea::vertical()
@@ -2496,9 +2751,13 @@ impl FerrousApp {
                         let selected = self.selected == Some(id);
                         let mut rename_done = None;
                         let mut toggle_vertical = None;
+                        let mut toggle_eye = None;
                         let mut open_props = false;
                         let mut menu_action = None;
                         let vertical_on = self.vertical_size().is_some();
+                        // The canvas this row's eye, "(hidden)" and menu act on. The other canvas
+                        // is only used to tell the eye it is hidden there too.
+                        let editing_vertical = self.editing_vertical();
                         let (clip_item, clip_filters) =
                             (self.clip_item.is_some(), self.clip_filters.is_some());
                         let has_size = self
@@ -2532,10 +2791,26 @@ impl FerrousApp {
                             .1;
                         let resp =
                             ui.interact(row, egui::Id::new(("source_row", id)), Sense::click());
+                        // Visibility is per canvas: the eye reads the canvas being edited, and the
+                        // other canvas only dims it with a tooltip (one icon, two canvases).
+                        let vertical_here =
+                            vertical_vis.iter().find(|(i, _)| *i == id).map(|(_, v)| *v);
+                        let vis_here = if editing_vertical {
+                            vertical_here.unwrap_or(item.visible)
+                        } else {
+                            item.visible
+                        };
+                        let vis_other = if !vertical_on {
+                            None
+                        } else if editing_vertical {
+                            Some(item.visible)
+                        } else {
+                            Some(vertical_here.unwrap_or(item.visible))
+                        };
                         // A hidden source says so in words as well as in colour: the eye
                         // icon is the same shape on and off, so colour would be the only
                         // cue (and the accessible name already carries "(hidden)").
-                        let row_name = if item.visible {
+                        let row_name = if vis_here {
                             item.name.clone()
                         } else {
                             format!("{} (hidden)", item.name)
@@ -2571,8 +2846,8 @@ impl FerrousApp {
                             open_props = true;
                         }
                         // The rows are painted by hand, so keyboard activation is handled here: Enter
-                        // selects and opens Properties, Space toggles visibility, and the arrows move
-                        // between sources.
+                        // selects and opens Properties, Space toggles visibility on the canvas being
+                        // edited, and the arrows move between sources.
                         if resp.has_focus() {
                             if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                 *selected_slot = Some(id);
@@ -2580,7 +2855,7 @@ impl FerrousApp {
                             }
                             if ui.input(|i| i.key_pressed(egui::Key::Space)) {
                                 *selected_slot = Some(id);
-                                item.visible = !item.visible;
+                                toggle_eye = Some(id);
                             }
                             let target = if ui.input_mut(|i| {
                                 i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
@@ -2605,49 +2880,62 @@ impl FerrousApp {
                                 .max_rect(row.shrink2(Vec2::new(theme::SPACE_S, 0.0)))
                                 .layout(Layout::right_to_left(Align::Center)),
                             |ui| {
-                                // One slot per toggle, always reserved, so the eye does not
-                                // move when the lock or the vertical toggle appears: the
-                                // right-hand column is fixed (left-to-right: vertical, eye,
-                                // lock) and the name ellipsises before it.
+                                // Two slots, always reserved, so the eye does not move when the
+                                // lock appears: the right-hand column is fixed (left-to-right:
+                                // eye, lock) and the name ellipsises before it. Per-canvas
+                                // visibility is the eye's tooltip, not a second icon.
                                 let slot = theme::control_height_compact();
-                                let icon =
-                                    |ui: &mut egui::Ui, ic: Icon, on: bool, tip: &str| -> bool {
-                                        let (rect, resp) = ui
-                                            .allocate_exact_size(Vec2::splat(slot), Sense::click());
-                                        let radius = theme::radius_control();
-                                        let p = ui.painter();
-                                        if resp.hovered() {
-                                            p.rect_filled(rect, radius, theme::hover_fill());
-                                        }
-                                        let side = rect.width().min(rect.height()).min(14.0);
-                                        icons::paint(
-                                            p,
-                                            egui::Rect::from_center_size(
-                                                rect.center(),
-                                                Vec2::splat(side),
-                                            ),
-                                            ic,
-                                            if on {
-                                                theme::text()
-                                            } else {
-                                                theme::disabled(theme::muted())
-                                            },
-                                            1.7,
+                                let icon = |ui: &mut egui::Ui,
+                                            ic: Icon,
+                                            on: bool,
+                                            dim: bool,
+                                            tip: &str|
+                                 -> bool {
+                                    let (rect, resp) =
+                                        ui.allocate_exact_size(Vec2::splat(slot), Sense::click());
+                                    let radius = theme::radius_control();
+                                    let p = ui.painter();
+                                    if resp.hovered() {
+                                        p.rect_filled(rect, radius, theme::hover_fill());
+                                    }
+                                    let side = rect.width().min(rect.height()).min(14.0);
+                                    icons::paint(
+                                        p,
+                                        egui::Rect::from_center_size(
+                                            rect.center(),
+                                            Vec2::splat(side),
+                                        ),
+                                        ic,
+                                        if !on {
+                                            theme::disabled(theme::muted())
+                                        } else if dim {
+                                            // On here, hidden on the other canvas.
+                                            theme::muted()
+                                        } else {
+                                            theme::text()
+                                        },
+                                        1.7,
+                                    );
+                                    if resp.has_focus() {
+                                        p.rect_stroke(
+                                            rect,
+                                            radius,
+                                            theme::focus_ring(),
+                                            StrokeKind::Inside,
                                         );
-                                        if resp.has_focus() {
-                                            p.rect_stroke(
-                                                rect,
-                                                radius,
-                                                theme::focus_ring(),
-                                                StrokeKind::Inside,
-                                            );
-                                        }
-                                        resp.on_hover_text(tip).clicked()
-                                    };
-                                // Only the eye is always shown: it is the source's state. The lock and the
-                                // vertical toggle appear on the selected or hovered row, or when they are
-                                // switched off, so a list of sources stays readable. The right-click menu
-                                // also has Show/Hide and Lock. A hidden toggle keeps its slot.
+                                    }
+                                    resp.widget_info(|| {
+                                        egui::WidgetInfo::selected(
+                                            egui::Role::CheckBox,
+                                            true,
+                                            on,
+                                            tip,
+                                        )
+                                    });
+                                    resp.on_hover_text(tip).clicked()
+                                };
+                                // The lock is the source's, not a canvas's: the model has one
+                                // lock per item and it gates dragging on either canvas.
                                 let row_active = selected || resp.hovered();
                                 let lock_shown = row_active || item.locked;
                                 if lock_shown
@@ -2659,35 +2947,34 @@ impl FerrousApp {
                                             Icon::Unlock
                                         },
                                         item.locked,
-                                        "Lock position",
+                                        false,
+                                        "Lock position (both canvases)",
                                     )
                                 {
                                     item.locked = !item.locked;
                                 } else if !lock_shown {
                                     ui.allocate_space(Vec2::splat(slot));
                                 }
-                                if icon(ui, Icon::Eye, item.visible, "Show / hide") {
-                                    item.visible = !item.visible;
-                                }
-                                if vertical_on {
-                                    let vis = vertical_vis
-                                        .iter()
-                                        .find(|(i, _)| *i == id)
-                                        .map(|(_, v)| *v)
-                                        .unwrap_or(item.visible);
-                                    let shown = row_active || !vis;
-                                    if shown
-                                        && icon(
-                                            ui,
-                                            Icon::Monitor,
-                                            vis,
-                                            "Show / hide on the vertical canvas",
-                                        )
-                                    {
-                                        toggle_vertical = Some(id);
-                                    } else if !shown {
-                                        ui.allocate_space(Vec2::splat(slot));
+                                // One eye for the canvas being edited, dimmed when the source is
+                                // hidden on the other one; the tooltip says which.
+                                let other_name = if editing_vertical {
+                                    "Landscape"
+                                } else {
+                                    "Vertical"
+                                };
+                                let eye_tip = match (vis_here, vis_other) {
+                                    (true, Some(false)) => {
+                                        format!("Visible here · hidden on {other_name}")
                                     }
+                                    (false, Some(true)) => {
+                                        format!("Hidden here · visible on {other_name}")
+                                    }
+                                    (false, Some(false)) => "Hidden on both canvases".to_string(),
+                                    _ => "Show / hide".to_string(),
+                                };
+                                if icon(ui, Icon::Eye, vis_here, vis_other == Some(false), &eye_tip)
+                                {
+                                    toggle_eye = Some(id);
                                 }
                                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                     if let Some(Rename::Item(rid, buf)) = rename {
@@ -2712,7 +2999,7 @@ impl FerrousApp {
                                         }
                                     }
                                     let mut text = RichText::new(&row_name);
-                                    if !item.visible {
+                                    if !vis_here {
                                         text = text.color(theme::muted());
                                     }
                                     if errored {
@@ -2729,7 +3016,7 @@ impl FerrousApp {
                             },
                         );
                         let state = MenuState {
-                            visible: item.visible,
+                            visible: vis_here,
                             locked: item.locked,
                             keep_running: item.keep_running,
                             color: item.color,
@@ -2744,6 +3031,9 @@ impl FerrousApp {
                             can_lower: row_idx + 1 < ids.len(),
                         };
                         resp.context_menu(|ui| menu_action = source_menu(ui, state));
+                        if toggle_vertical.is_none() {
+                            toggle_vertical = toggle_eye.filter(|_| editing_vertical);
+                        }
                         if let Some(id) = toggle_vertical {
                             if let Some((w, h)) = self.vertical_size() {
                                 let (mw, mh) = self.canvas_size();
@@ -2754,6 +3044,11 @@ impl FerrousApp {
                                 ) {
                                     p.visible = !p.visible;
                                 }
+                            }
+                        } else if toggle_eye.is_some() {
+                            // Landscape: the item's own visible flag, as before.
+                            if let Some(item) = self.item_mut(id) {
+                                item.visible = !item.visible;
                             }
                         }
                         if let Some(name) = rename_done {
@@ -2768,7 +3063,8 @@ impl FerrousApp {
                             menu_action = Some(SourceAction::Properties);
                         }
                         if let Some(a) = menu_action {
-                            self.source_action(id, a, false);
+                            // Transform commands apply to the canvas the list is editing.
+                            self.source_action(id, a, editing_vertical);
                         }
                     }
                     // OBS's keys: F2 renames, Del removes, Ctrl+C / Ctrl+V copy and paste (as a reference).
@@ -3406,6 +3702,19 @@ impl FerrousApp {
                     )
                     .show_inside(root, |ui| {
                         let (cw, ch) = self.canvas_size();
+                        // The one grid rule: fit the cells' aspect (the canvas's) to the window,
+                        // charging for empty cells. Nine 16:9 cells give 3 x 3 here; nine 9:16
+                        // cells give 5 x 2 rather than a narrow strip. The request uses this
+                        // shape on the next frame, before the sheet is composed.
+                        let area = ui.available_size();
+                        let columns = crate::docks::multiview::fit_columns(
+                            self.scenes.scenes.len(),
+                            cw / ch.max(1.0),
+                            area.x / area.y.max(1.0),
+                        );
+                        if self.multiview_dock.columns != columns {
+                            self.multiview_dock.columns = columns;
+                        }
                         let canvas = (cw as u32, ch as u32);
                         let present_sheet = self.render_state.is_some()
                             && self.engine.window_multiview_sheet_supported();
@@ -4696,6 +5005,105 @@ impl FerrousApp {
 
     // ------------------------------------------------------ right: controls
 
+    /// Whether an output is running (or starting): the engine keeps a live output on the canvas it
+    /// started on, so the mode switch may only change the next start while this is true.
+    fn live_output_running(&self) -> bool {
+        self.engine.is_streaming()
+            || self.engine.is_recording()
+            || self.is_starting(StartKind::Stream)
+            || self.is_starting(StartKind::Record)
+    }
+
+    /// Applies a mode chosen in a canvas header: immediately, on the one `Settings.output` value
+    /// that Settings → Stream also edits, and says what actually happened. A live output keeps its
+    /// canvas, so the toast says "next start" instead of pretending it changed shape.
+    fn set_output_mode(&mut self, mode: OutputMode) {
+        if self.settings.output == mode {
+            return;
+        }
+        // A mode that needs the vertical canvas is only selectable once it exists; Settings →
+        // Video → Canvas has the switch and the one-click default.
+        if mode != OutputMode::Landscape && self.settings.video.vertical.is_none() {
+            return;
+        }
+        let live = self.live_output_running();
+        let mut next = self.settings.clone();
+        next.output = mode;
+        match self.engine.apply_settings(next.clone()) {
+            Ok(()) => {
+                self.adopt_settings(next);
+                if let Err(e) = self
+                    .library
+                    .save_profile(&self.active.profile, &self.settings)
+                {
+                    self.toast(format!("Couldn't save the profile: {e}"), true);
+                }
+                let text = crate::settings_ui::output_apply_toast(&self.settings, mode, live);
+                self.toast(text, false);
+            }
+            Err(e) => self.toast(e.to_string(), true),
+        }
+    }
+
+    /// The output-mode switch in a canvas dock's header: `Landscape · Vertical · Both`, centred in
+    /// the header row between the tab title (left) and the close/grip affordances (right). The
+    /// title ellipsises into what the centred control leaves; the control never shrinks or moves
+    /// with the selection (equal segments). Sizes and the session count are on hover.
+    fn canvas_header_switch(&mut self, ui: &mut egui::Ui, bar: Rect, dock: crate::layout::Dock) {
+        let font = theme::font_ui(theme::TYPE_BODY);
+        let labels = ["Landscape", "Vertical", "Both"];
+        let width = crate::settings_ui::segmented_width(ui, &labels, &font, theme::SPACE_L);
+        let pos = egui::pos2(
+            bar.center().x - width / 2.0,
+            bar.center().y - theme::control_height() / 2.0,
+        );
+        let has_vertical = self.settings.video.vertical.is_some();
+        let sizes: Vec<String> = OutputMode::ALL
+            .iter()
+            .map(|mode| {
+                if *mode != OutputMode::Landscape && !has_vertical {
+                    "Turn on the vertical canvas in Settings → Video → Canvas.".to_string()
+                } else {
+                    crate::settings_ui::output_consequence_for(&self.settings, *mode)
+                }
+            })
+            .collect();
+        let tips: Vec<Option<&str>> = sizes.iter().map(|size| Some(size.as_str())).collect();
+        let enabled = [true, has_vertical, has_vertical];
+        let selected = OutputMode::ALL
+            .iter()
+            .position(|mode| *mode == self.settings.output)
+            .unwrap_or(0);
+        let detail = format!(
+            ", {}",
+            crate::settings_ui::output_sessions_text(&self.settings)
+        );
+        let picked = egui::Area::new(egui::Id::new(("canvas_header_output", dock.id())))
+            .fixed_pos(pos)
+            // Middle, not Foreground: above the dock body it belongs to, below a modal window
+            // (Settings) that may overlap the header.
+            .order(egui::Order::Middle)
+            .show(ui.ctx(), |ui| {
+                ui.set_width(width);
+                crate::settings_ui::segmented(
+                    ui,
+                    "canvas_header_mode",
+                    "Output mode",
+                    Some(&detail),
+                    &labels,
+                    selected,
+                    &enabled,
+                    &tips,
+                    font.clone(),
+                    theme::control_height(),
+                )
+            })
+            .inner;
+        if let Some(index) = picked {
+            self.set_output_mode(OutputMode::ALL[index]);
+        }
+    }
+
     fn controls_dock(&mut self, ui: &mut egui::Ui) {
         if self.settings.ui.simple_mode {
             return self.simple_controls(ui);
@@ -4720,7 +5128,14 @@ impl FerrousApp {
             };
             let st = self.engine.status();
             ui.horizontal(|ui| {
-                widgets::dock_title(ui, "Controls");
+                if theme::is_in_dock() {
+                    // The tab names the dock, but this row also carries the Settings/Recordings
+                    // actions and the LIVE/REC pills: without its own title it reads as an empty
+                    // bordered header.
+                    theme::label(ui, "Controls");
+                } else {
+                    widgets::dock_title(ui, "Controls");
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .small_button("📁")
@@ -6396,7 +6811,34 @@ impl FerrousApp {
         // Settings came from outside the editor: write them even if they match the last save.
         self.saved_settings = None;
 
-        if vertical_was_off && self.settings.video.vertical.is_some() {
+        // The editing canvas and the docks follow the mode's primary when the mode changes. `Both`
+        // keeps whichever canvas the user was editing; a canvas that no longer exists lands on
+        // landscape. A load never reaches here, and an apply that did not move the mode is a no-op
+        // (`layout_for_mode_change` returns `None`), so a saved layout and a manual dock are not
+        // touched every frame or on every Apply.
+        let mode_change = layout_for_mode_change(old.output, self.settings.output);
+        if let Some(want) = &mode_change {
+            if self.live_output_running() {
+                // A running output keeps the canvas it started on. Remember the mode it is still
+                // on so the status bar warns until it stops; changing back clears the warning.
+                if self.output_mode_deferred == Some(self.settings.output) {
+                    self.output_mode_deferred = None;
+                } else if self.output_mode_deferred.is_none() {
+                    self.output_mode_deferred = Some(old.output);
+                }
+            } else {
+                self.output_mode_deferred = None;
+            }
+            self.edit_vertical = self.settings.output.primary_is_vertical();
+            // Applied after the dock tree is back in place (see `dock_area`): this may be running
+            // inside the tree show, which has it moved out.
+            self.pending_canvas_layout = Some(want.clone());
+        }
+        if self.edit_vertical && self.vertical_size().is_none() {
+            self.edit_vertical = false;
+        }
+        if vertical_was_off && self.settings.video.vertical.is_some() && mode_change.is_none() {
+            // Turning the canvas on by hand still shows it (the mode switch did not run).
             self.layout.open(crate::layout::Dock::Vertical);
         }
     }
@@ -6412,6 +6854,21 @@ impl FerrousApp {
         style.dock_area_padding = Some(egui::Margin::same(theme::SPACE_M as i8));
         let locked = self.settings.ui.lock_layout || self.settings.ui.simple_mode;
         let mates = self.layout.mates();
+        // The canvas header's centred mode switch reserves its width in the tab title, so a long
+        // title ellipsises before it rather than running under the control. One instance for this
+        // frame's dock tree (and its floating windows).
+        let switch_font = theme::font_ui(theme::TYPE_BODY);
+        let switch_w = crate::settings_ui::segmented_width(
+            ui,
+            &["Landscape", "Vertical", "Both"],
+            &switch_font,
+            theme::SPACE_L,
+        );
+        let painter = crate::layout::TabPainter {
+            // Studio mode's Preview is the Program view, not an editable canvas: no switch, no
+            // reserved gap.
+            center_reserve_w: if self.studio_mode { 0.0 } else { switch_w },
+        };
         let mut tree = std::mem::replace(
             &mut self.layout.tree,
             egui_stack::DockState::new(Vec::new()),
@@ -6434,7 +6891,7 @@ impl FerrousApp {
             // The tab strip is chrome, not the crate's default: 12 pt title inset, the close
             // action in a 20 pt column, a 2 pt accent underline under the active tab
             // (docs/UI-POLISH.md §6.6; the painter lives in `layout.rs`).
-            .painter(&crate::layout::TAB_PAINTER)
+            .painter(&painter)
             .hidable_tab_bars(false)
             .tab_context_menus(false)
             .draggable_tabs(!locked)
@@ -6449,6 +6906,11 @@ impl FerrousApp {
             if let Some(m) = mate {
                 self.layout.set_anchor(d, m);
             }
+        }
+        // A mode change that happened while the tree was shown (the switch lives in a canvas
+        // header, inside it) edits the live tree now; one frame later the new canvas is on screen.
+        if let Some(want) = self.pending_canvas_layout.take() {
+            set_canvas_layout(&mut self.layout, &want, self.viewport.x);
         }
         if self.dock_scrub.is_none() {
             self.layout.ensure_preview();
@@ -6660,7 +7122,9 @@ impl FerrousApp {
     fn central(&mut self, ui: &mut egui::Ui) {
         let full = ui.available_rect_before_wrap().shrink(1.0);
         if !self.studio_mode {
-            self.preview(ui, full);
+            // The Preview dock is the canvas being edited: the Sources switch moves it between the
+            // landscape and vertical canvases, and drags target the one on screen.
+            self.canvas_pane(ui, full, self.editing_vertical());
             if self.edit_scene().items.is_empty() && self.settings.ui.preview_enabled {
                 let p = ui.painter_at(full);
                 p.text(
@@ -6878,6 +7342,12 @@ impl FerrousApp {
             self.engine.set_preview_config(cfg);
             self.preview_sent = Some(cfg);
         }
+    }
+
+    /// Which canvas the Sources list's eye and transform commands edit, and which canvas the
+    /// Preview dock shows. Never vertical without a vertical canvas to edit.
+    fn editing_vertical(&self) -> bool {
+        self.edit_vertical && self.vertical_size().is_some()
     }
 
     fn vertical_size(&self) -> Option<(f32, f32)> {
@@ -8691,6 +9161,7 @@ impl eframe::App for FerrousApp {
         crate::startup::begin_frame();
         self.frames_seen = self.frames_seen.saturating_add(1);
         self.tick_wait = None;
+        self.viewport = ui.ctx().content_rect().size();
         self.fix_tiny_window(ui.ctx());
         // The window redraws at most `max_fps` times a second, however many things ask for a
         // repaint (preview frames, meters, input): on a 240 Hz display it otherwise drew ~190
@@ -9459,104 +9930,28 @@ fn disclosure_row(ui: &mut egui::Ui, label: &str, open: bool, height: f32) -> eg
     resp
 }
 
-/// The `Simple | Advanced` segmented control: one container, two equal halves,
-/// one selected fill plus its rail, hover on the half under the pointer, and the
-/// focus ring around the whole control. Returns the mode the user picked.
+/// The `Simple | Advanced` segmented control: the one `settings_ui::segmented` component, with the
+/// same equal segments, selected fill + 2 pt rail, hover lift, focus ring and arrow-key handling as
+/// the canvas header's mode switch. Returns the mode the user picked.
 fn mode_switch(ui: &mut egui::Ui, simple: bool) -> Option<bool> {
-    let font = theme::font_ui(theme::TYPE_BODY);
-    let widest = ["Simple", "Advanced"]
-        .iter()
-        .map(|t| {
-            ui.painter()
-                .layout_no_wrap((*t).to_owned(), font.clone(), theme::text())
-                .size()
-                .x
-        })
-        .fold(0.0_f32, f32::max);
-    let half_w = widest + 2.0 * theme::SPACE_M;
-    let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(half_w * 2.0, theme::control_height()),
-        Sense::click(),
-    );
-    let r = theme::radius_control();
-    let cut = rect.center().x;
-    let halves = [
-        Rect::from_min_max(rect.min, egui::pos2(cut, rect.max.y)),
-        Rect::from_min_max(egui::pos2(cut, rect.min.y), rect.max),
+    let labels = ["Simple", "Advanced"];
+    let tips = [
+        Some("Just scenes, sources, the preview, the mixer and the big buttons."),
+        Some("Every panel and menu: studio mode, transitions, filters, stats, more."),
     ];
-    let hovered = ui
-        .ctx()
-        .pointer_latest_pos()
-        .filter(|_| resp.hovered())
-        .and_then(|pos| halves.iter().position(|h| h.contains(pos)));
-    let selected = usize::from(!simple);
-    let p = ui.painter();
-    p.rect_filled(rect, r, theme::control_fill());
-    p.rect_stroke(
-        rect,
-        r,
-        Stroke::new(1.0, theme::line_soft()),
-        StrokeKind::Inside,
-    );
-    for (i, half) in halves.iter().enumerate() {
-        let outer = r as u8;
-        let corner = CornerRadius {
-            nw: if i == 0 { outer } else { 0 },
-            sw: if i == 0 { outer } else { 0 },
-            ne: if i == 1 { outer } else { 0 },
-            se: if i == 1 { outer } else { 0 },
-        };
-        if i == selected {
-            p.rect_filled(*half, corner, theme::selected_fill());
-            // The fill alone is not the language: selected always carries the rail.
-            theme::selection_rail(p, *half, if i == 0 { r } else { 0.0 }, theme::accent());
-        } else if hovered == Some(i) {
-            p.rect_filled(*half, corner, theme::hover_fill());
-        }
-        p.text(
-            half.center(),
-            Align2::CENTER_CENTER,
-            if i == 0 { "Simple" } else { "Advanced" },
-            font.clone(),
-            if i == selected {
-                theme::text()
-            } else {
-                theme::muted()
-            },
-        );
-    }
-    if resp.has_focus() {
-        p.rect_stroke(rect, r, theme::focus_ring(), StrokeKind::Inside);
-    }
-    let picked = resp
-        .interact_pointer_pos()
-        .filter(|_| resp.clicked())
-        .and_then(|pos| halves.iter().position(|h| h.contains(pos)));
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::Role::Button,
-            true,
-            simple,
-            format!("Mode: {}", if simple { "Simple" } else { "Advanced" }),
-        )
-    });
-    match hovered {
-        Some(0) => {
-            let _ = resp
-                .clone()
-                .on_hover_text("Just scenes, sources, the preview, the mixer and the big buttons.");
-        }
-        Some(1) => {
-            let _ = resp.clone().on_hover_text(
-                "Every panel and menu: studio mode, transitions, filters, stats, more.",
-            );
-        }
-        _ => {}
-    }
-    picked.map(|i| i == 0)
+    crate::settings_ui::segmented(
+        ui,
+        "title_mode",
+        "Mode",
+        None,
+        &labels,
+        usize::from(!simple),
+        &[true, true],
+        &tips,
+        theme::font_ui(theme::TYPE_BODY),
+        theme::control_height(),
+    )
+    .map(|index| index == 0)
 }
 
 /// A status chip ("● LIVE 00:42", "REC 00:03:12"): the one chip style, shared by
@@ -9787,6 +10182,7 @@ impl egui_stack::TabViewer for DockViewer<'_> {
         use crate::layout::Dock;
         match tab {
             Dock::Preview if self.app.studio_mode => "Preview  ·  Program".into(),
+            Dock::Preview if self.app.editing_vertical() => "Preview  ·  Vertical".into(),
             Dock::Properties => match self.app.selected.and_then(|id| {
                 self.app
                     .item_mut(id)
@@ -9815,6 +10211,22 @@ impl egui_stack::TabViewer for DockViewer<'_> {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
+        // The canvas docks carry the output-mode switch in their header, centred between the tab
+        // title and the close/grip actions. Drawn as a foreground area over the tab bar; the tab
+        // painter reserves its width so the title ellipsises first.
+        if matches!(
+            *tab,
+            crate::layout::Dock::Preview | crate::layout::Dock::Vertical
+        ) && !self.app.studio_mode
+        {
+            let body = ui.max_rect();
+            let pad = theme::pad();
+            let bar = Rect::from_min_max(
+                egui::pos2(body.left() - pad, body.top() - pad - theme::tab_height()),
+                egui::pos2(body.right() + pad, body.top() - pad),
+            );
+            self.app.canvas_header_switch(ui, bar, *tab);
+        }
         // The tab body paints the flat glass film; this adds the concept's top-to-bottom falloff
         // and lit top/left edge before the content, so it sits behind rows and controls.
         theme::glass_body(ui.painter(), ui.max_rect(), theme::radius());
@@ -10517,9 +10929,10 @@ fn capture_limit_ui_dxgi(ui: &mut egui::Ui, max_fps: &mut u32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        fmt_bytes, hotkey_event, mixer_strip_row, needs_preview_repaint, pointer_need, press_start,
-        scene_can_animate, status_detail, status_gap_before, stop_summary, write_commit,
-        HotkeyEvent, PointerNeed, PressStart, StatusCell, StatusDetail, MIXER_STRIP_MAX_W,
+        both_side_by_side, fmt_bytes, hotkey_event, layout_for_mode_change, mixer_strip_row,
+        needs_preview_repaint, pointer_need, press_start, scene_can_animate, set_canvas_layout,
+        status_detail, status_gap_before, stop_summary, write_commit, HotkeyEvent, PointerNeed,
+        PressStart, StatusCell, StatusDetail, MIN_CANVAS_PANE_W, MIXER_STRIP_MAX_W,
         STATUS_FULL_MIN, STATUS_SESSION_MIN,
     };
     use crate::canvas_drag;
@@ -10528,6 +10941,85 @@ mod tests {
     use ferrous_core::Transform;
     use ferrous_engine::{StopReport, StopStatus};
     use std::time::Duration;
+
+    /// A mode change names its canvas dock(s), Preview first; a load (or an apply that did not
+    /// move the mode) wants nothing, so a saved layout and a manually opened dock survive.
+    #[test]
+    fn a_mode_change_opens_its_canvas_docks_and_a_load_does_not() {
+        use crate::layout::Dock;
+        use ferrous_core::OutputMode;
+        for mode in OutputMode::ALL {
+            assert_eq!(layout_for_mode_change(mode, mode), None, "{mode:?}");
+        }
+        assert_eq!(
+            layout_for_mode_change(OutputMode::Both, OutputMode::Landscape),
+            Some(vec![Dock::Preview])
+        );
+        assert_eq!(
+            layout_for_mode_change(OutputMode::Landscape, OutputMode::Vertical),
+            Some(vec![Dock::Vertical])
+        );
+        // Preview first: `Layout::open` puts the vertical canvas beside it.
+        assert_eq!(
+            layout_for_mode_change(OutputMode::Vertical, OutputMode::Both),
+            Some(vec![Dock::Preview, Dock::Vertical])
+        );
+    }
+
+    /// Applying the mode's docks swaps a lone preview in place (same pane), keeps every other
+    /// dock, makes `Both` show both, and a repeat apply (None) leaves a manual close alone.
+    #[test]
+    fn applying_a_mode_replaces_the_preview_dock_in_place_and_keeps_the_rest() {
+        use crate::layout::{Dock, Layout};
+        use ferrous_core::{OutputMode, Settings};
+        let mut layout = Layout::load(&Settings::default().ui);
+        layout.replace_with(&[Dock::Scenes, Dock::Controls, Dock::Vertical]);
+
+        let vertical_pane = layout.find(Dock::Vertical).map(|p| p.node_path());
+        let want = layout_for_mode_change(OutputMode::Vertical, OutputMode::Landscape).unwrap();
+        set_canvas_layout(&mut layout, &want, 1280.0);
+        assert!(layout.is_open(Dock::Preview), "landscape wants the preview");
+        assert!(!layout.is_open(Dock::Vertical));
+        assert!(layout.is_open(Dock::Scenes) && layout.is_open(Dock::Controls));
+        assert_eq!(
+            layout.find(Dock::Preview).map(|p| p.node_path()),
+            vertical_pane,
+            "the preview takes the vertical dock's pane, so nothing else reflows"
+        );
+
+        let want = layout_for_mode_change(OutputMode::Landscape, OutputMode::Vertical).unwrap();
+        set_canvas_layout(&mut layout, &want, 1280.0);
+        assert!(
+            layout.is_open(Dock::Vertical),
+            "vertical wants the 9:16 dock"
+        );
+        assert!(!layout.is_open(Dock::Preview));
+
+        let want = layout_for_mode_change(OutputMode::Vertical, OutputMode::Both).unwrap();
+        set_canvas_layout(&mut layout, &want, 1280.0);
+        assert!(layout.is_open(Dock::Preview) && layout.is_open(Dock::Vertical));
+
+        // The user closes one afterwards; an apply that does not move the mode does not reopen it.
+        layout.close(Dock::Vertical);
+        assert!(!layout.is_open(Dock::Vertical));
+        assert_eq!(
+            layout_for_mode_change(OutputMode::Both, OutputMode::Both),
+            None
+        );
+    }
+
+    /// `Both` shares the preview area side by side only when each canvas gets a usable width; a
+    /// narrow pane stacks instead of collapsing one to a sliver.
+    #[test]
+    fn both_is_side_by_side_only_with_room_for_two_canvases() {
+        assert!(!both_side_by_side(MIN_CANVAS_PANE_W * 2.0 - 0.1));
+        assert!(both_side_by_side(MIN_CANVAS_PANE_W * 2.0));
+        assert!(
+            !both_side_by_side(400.0),
+            "a 200 pt canvas pane is a sliver"
+        );
+        assert!(both_side_by_side(900.0));
+    }
 
     /// The preview repaint decision covers every cause: a new publication, a UI change, and the
     /// pane appearing/resizing. A reset serial (a compositor reconnect) is just a difference.

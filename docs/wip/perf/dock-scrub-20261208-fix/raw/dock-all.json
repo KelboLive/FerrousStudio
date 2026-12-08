@@ -1,0 +1,20 @@
+{
+  "dock": "all",
+  "status": "PASS",
+  "reason": "",
+  "start": "2026-12-08T14:53:30.7951326-05:00",
+  "end": "2026-12-08T14:53:40.9808142-05:00",
+  "samples": 9,
+  "log": "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\docs\\wip\\perf\\dock-scrub-20261208-fix\\config-all\\ferrous-studio.log",
+  "applied": "[2026-12-08T19:53:25Z INFO  ferrous::app] dock scrub: applied [scenes,sources,controls,mixer,properties,stats,performance,tiktok,tiktok-chat,soundboard,vertical] preview_enabled=true multiview=false",
+  "foreground": true,
+  "window": {
+    "width": 1424,
+    "height": 841
+  },
+  "shots": [
+    "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\docs\\wip\\perf\\dock-scrub-20261208-fix\\shots\\all-a.png",
+    "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\docs\\wip\\perf\\dock-scrub-20261208-fix\\shots\\all-b.png"
+  ],
+  "shot_changed": true
+}

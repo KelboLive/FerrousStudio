@@ -198,3 +198,53 @@ artifacts; they are reported as seen.
 - `docs/wip/perf/dock-scrub-20261208/run.log` — phase log, build-lane waits, exe hash.
 - `docs/wip/perf/dock-scrub-20261208/raw/` — per-dock samples, app logs, dock status JSON.
 - `docs/wip/perf/dock-scrub-20261208/shots/` — two screenshots per measured dock.
+
+## Fix pass (visual defects 1-8)
+
+**Written:** 2026-12-08, the polish lane. Re-captured with the same harness at
+**`docs/wip/perf/dock-scrub-20261208-fix/`** (same 10 s phase, same single-dock layout; the app was
+rebuilt from this change). The single-dock numbers are unchanged within noise (performance 0.21 vs
+0.19 ms/s). The **all-docks** row is now **3.74 ms/s** (3.78 max) and **4.6 %** app 3D, down from
+4.00 and 14.8 % — not a render change: the synthetic all-open tree no longer overlaps its leaves, so
+the vertical canvas gets a smaller share of the window. It remains the only dock that costs anything.
+
+**The multiview grid rule.** The live sheet fits the **cells' aspect** to the **window's aspect**.
+For `count` tiles of aspect `cell_aspect` (the canvas's width / height) in an `area_aspect` window,
+every `cols` in 1..=6 is tried with `rows = ceil(count / cols)`; the winner minimises
+
+```
+|ln((cell_aspect * cols / rows) / area_aspect)| + 0.12 * empty_cells
+```
+
+(letterboxing left by the grid, plus a charge for unused cells; ties keep more columns). On a 16:9
+canvas in the 984x601 multiview window this is **3 x 3**; on a 9:16 canvas it is **5 x 2**, because
+the cells themselves stay 9:16 rather than the grid pretending the canvas is landscape. The dock's
+initial 1-column shape was a second bug: it was computed before any scene existed and never
+recomputed when `set_tiles` arrived.
+
+| # | defect | fix | file |
+|---|---|---|---|
+| 1 | multiview 1x9 strip, labels dominate tiles | aspect-fit grid rule (`MultiviewDock::fit_columns`); `set_tiles` recomputes the default shape on a count change; tile plates capped to 55 % width / 25 % height and elided with `…` | `app/src/docks.rs` (multiview), `app/src/app.rs` (`multiview_window`) |
+| 2 | Performance cards clipped, no scrollbar | the card area already scrolls; egui's floating scroll bars were invisible at rest (`dormant_*_opacity` 0). The thumb now stays visible while content overflows (still `VisibleWhenNeeded`) | `app/src/theme.rs`, `app/src/docks.rs` (`dock_scroll`) |
+| 3 | tab labels clip mid-glyph | the synthetic all-open tree put every narrow dock in overlapping leaves, so the next leaf's plate covered the title (that is what read as `Ce`). `Layout::replace_with` now keeps narrow docks in **one** tab strip and stacks wide docks below it; `TabPainter::tab_width` returns the style's equal-share floor so a long title is elided by the painter (max rows 1, `…`) inside the 20 pt close column, with the full name on hover | `app/src/layout.rs` (docks chrome lane, idle; taken here) |
+| 4 | Controls empty bordered header | inside a dock the header row now carries a `CONTROLS` section label beside the gear/folder actions; the card sheen that drew the box is gone | `app/src/app.rs`, `app/src/theme.rs` |
+| 5 | Mixer loudness label and chip 1,300 px apart | the target chip moved onto the verdict row, a `SPACE_M` gap after the sentence, with the sentence width measured against the chip | `app/src/mixer.rs` |
+| 6 | TikTok labels and toggles at opposite edges | each toggle is grouped a 12 pt gap after its label instead of right-aligned across the card | `crates/ferrous-tiktok/src/dock.rs` |
+| 7 | disabled `Go LIVE` painted red | disabled `big_button` uses the neutral control fill and weak ink; egui's 40 % disabled alpha carries the state, no accent | `crates/ferrous-tiktok/src/dock.rs` |
+| 8 | empty docks painted a card surface | in-dock `theme::card()` no longer adds the glass sheen; the dock body's own film is the one surface (floating cards keep both) | `app/src/theme.rs` |
+
+Screenshots: `docs/wip/perf/dock-scrub-20261208-fix/shots/` — `multiview-a.png` (3x3, small
+labels), `performance-a.png` (visible thumb), `all-a.png` (one tab strip, full labels, separate
+close columns), `controls-a.png`, `mixer-a.png`, `tiktok-a.png`, `scenes-a.png`, `sources-a.png`,
+`properties-a.png`, `soundboard-a.png`.
+
+Limits of this pass: the all-open strip at 1424 px is wide enough for every title, so the capture
+shows full names rather than `…`; the elision is exercised by the `a_tab_title_that_does_not_fit_is_
+elided_not_clipped` test at a 60 pt share. The 10 s capture has no pointer over a tab, so the
+hover text (the tab's full title, from `TabPaint::title`) is not in a screenshot. There is still a
+partial card row at the bottom of the Performance viewport while it scrolls, which is normal for a
+scroll region and is now indicated by the thumb. The all-open capture has a Windows Firewall prompt
+from the TikTok network helper over its lower-right; it is an OS dialog, not part of the dock
+chrome.
+
+

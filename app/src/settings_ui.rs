@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, ComboBox, DragValue, RichText};
 use ferrous_core::capability::{Capability, EncoderClass};
 use ferrous_core::{
-    AudioCodec, EncoderSettings, HardwareFacts, RateControl, RecordingFormat, RendererMode,
-    Settings, STREAM_SERVICES,
+    AudioCodec, Canvas, EncoderSettings, HardwareFacts, OutputMode, RateControl, RecordingFormat,
+    RendererMode, Settings, STREAM_SERVICES,
 };
 use ferrous_encode::{catalog, ProbeResult};
 use parking_lot::Mutex;
@@ -483,6 +483,297 @@ fn paint_icon_button(
     enabled && (response.clicked() || activated)
 }
 
+/// The consequence line under the output switch: the canvas (or canvases) this mode outputs and
+/// the encoder sessions a start opens. `Both` without a vertical canvas is one session because the
+/// engine has nothing to compose a companion from.
+pub(crate) fn output_consequence(settings: &Settings) -> String {
+    output_consequence_for(settings, settings.output)
+}
+
+/// [`output_consequence`] for a mode the profile does not have yet (the Controls switch's hovers
+/// preview each mode without cloning the profile).
+pub(crate) fn output_consequence_for(settings: &Settings, mode: OutputMode) -> String {
+    let size = |w: u32, h: u32| format!("{w} × {h}");
+    let (bw, bh) = (settings.video.base_width, settings.video.base_height);
+    match mode {
+        OutputMode::Landscape => format!("{} · 1 session", size(bw, bh)),
+        OutputMode::Vertical => match settings.video.vertical {
+            Some((w, h)) => format!("{} · 1 session", size(w, h)),
+            None => "No vertical canvas · 1 session".to_string(),
+        },
+        OutputMode::Both => match settings.video.vertical {
+            Some((w, h)) => format!("{} + {} · 2 sessions", size(bw, bh), size(w, h)),
+            None => format!("{} · 1 session", size(bw, bh)),
+        },
+    }
+}
+
+/// The short name of a mode, for a toast or a control row (`Landscape`, not `Landscape (16:9)`).
+pub(crate) fn output_mode_name(mode: OutputMode) -> &'static str {
+    match mode {
+        OutputMode::Landscape => "Landscape",
+        OutputMode::Vertical => "Vertical",
+        OutputMode::Both => "Both",
+    }
+}
+
+/// Output sessions a start opens right now: `Both` needs a vertical canvas for its second one.
+pub(crate) fn output_session_count(settings: &Settings) -> usize {
+    match settings.output {
+        OutputMode::Both if settings.video.vertical.is_some() => 2,
+        _ => 1,
+    }
+}
+
+/// `1 session` / `2 sessions`: the switch's accessible-name detail and the Controls toast.
+pub(crate) fn output_sessions_text(settings: &Settings) -> String {
+    let count = output_session_count(settings);
+    format!("{count} session{}", if count == 1 { "" } else { "s" })
+}
+
+/// The Controls switch's toast. While an output is live the engine keeps it on the canvas it
+/// started on, so the only true sentence is that the choice takes effect on the next start.
+pub(crate) fn output_apply_toast(settings: &Settings, mode: OutputMode, live: bool) -> String {
+    if live {
+        format!(
+            "Output: {} · takes effect on the next start",
+            output_mode_name(mode)
+        )
+    } else {
+        format!(
+            "Output: {} · {}",
+            output_mode_name(mode),
+            output_consequence_for(settings, mode)
+        )
+    }
+}
+
+/// One sentence of plain language for the selected mode. `Vertical`'s is the exact promise the
+/// engine keeps: the horizontal canvas is not composed, so it is not an output.
+fn output_sentence(mode: OutputMode) -> &'static str {
+    match mode {
+        OutputMode::Landscape => {
+            "Landscape records and streams the 16:9 canvas; a vertical destination still uses the \
+             9:16 one."
+        }
+        OutputMode::Vertical => {
+            "Vertical records and streams the 9:16 canvas only; the horizontal canvas is not \
+             composed."
+        }
+        OutputMode::Both => {
+            "Both writes the 16:9 picture and its 9:16 companion, in two encoder sessions."
+        }
+    }
+}
+
+/// Whether the selected mode cannot start without `video.vertical`: `Vertical` is the primary
+/// canvas itself, and `Both` needs it for the companion. The engine refuses both at start, so the
+/// page offers the fix rather than letting Go Live fail.
+fn output_needs_vertical(settings: &Settings) -> bool {
+    settings.output != OutputMode::Landscape && settings.video.vertical.is_none()
+}
+
+/// A compact text action (a link that is a button): the Ghost button's ink and hover at the compact
+/// height, for a row with room for words but not for another surface.
+pub(crate) fn link_button(ui: &mut egui::Ui, label: &str, tip: Option<&str>) -> bool {
+    button(
+        ui,
+        label,
+        Btn::Ghost,
+        true,
+        theme::control_height_compact(),
+        tip,
+    )
+}
+
+/// The fixed width [`segmented`] allocates for `labels`: every segment is
+/// `max(label widths) + 2 x padding`, so the control never changes width as the selection moves.
+pub(crate) fn segmented_width(
+    ui: &egui::Ui,
+    labels: &[&str],
+    font: &egui::FontId,
+    padding: f32,
+) -> f32 {
+    let widest = labels
+        .iter()
+        .map(|label| {
+            ui.painter()
+                .layout_no_wrap((*label).to_owned(), font.clone(), theme::text())
+                .size()
+                .x
+        })
+        .fold(0.0_f32, f32::max);
+    (widest + 2.0 * padding) * labels.len() as f32
+}
+
+/// The one segmented control: equal-width segments (fixed width), 28 pt row height where the caller
+/// asks for it, a 6 pt container with 4 pt inner segment corners, the selected segment in
+/// `selected_fill()` plus the 2 pt rail, hover filling an inactive segment and lifting its label to
+/// `TEXT` without moving anything, and disabled segments at 40 % with no hover.
+///
+/// Settings' `Landscape · Vertical · Both`, the canvas header's copy, the Sources dock's
+/// `Landscape | Vertical` and the title bar's `Simple | Advanced` are the same component, so they
+/// cannot drift apart. Arrow keys move the selection while the control has focus (a disabled
+/// segment is skipped), and Enter/Space applies the selected one.
+///
+/// `detail` is appended to the accessible name (`Output mode: Vertical, 1 session`).
+/// Returns the segment the user picked, if any.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn segmented(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    name: &str,
+    detail: Option<&str>,
+    labels: &[&str],
+    selected: usize,
+    enabled: &[bool],
+    tips: &[Option<&str>],
+    font: egui::FontId,
+    height: f32,
+) -> Option<usize> {
+    debug_assert_eq!(labels.len(), enabled.len());
+    // Equal segments: the widest label plus the 16 pt inset on both sides. This is the whole
+    // control's width, fixed wherever the selection is, so nothing moves when it changes.
+    let segment_w = segmented_width(ui, labels, &font, theme::SPACE_L) / labels.len().max(1) as f32;
+    let size = egui::vec2(segment_w * labels.len() as f32, height);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let resp = ui.interact(rect, ui.make_persistent_id(id_salt), egui::Sense::click());
+    let radius = theme::radius_control();
+    let inner = (radius - 2.0).max(0.0);
+    let (outer, inner) = (radius as u8, inner as u8);
+    // 6 pt on the container's outer corners, 4 pt where a segment meets another segment.
+    let corners = |index: usize| egui::CornerRadius {
+        nw: if index == 0 { outer } else { inner },
+        sw: if index == 0 { outer } else { inner },
+        ne: if index + 1 == labels.len() {
+            outer
+        } else {
+            inner
+        },
+        se: if index + 1 == labels.len() {
+            outer
+        } else {
+            inner
+        },
+    };
+    let index_at = |x: f32| -> Option<usize> {
+        let at = ((x - rect.left()) / segment_w).floor();
+        (0.0..labels.len() as f32)
+            .contains(&at)
+            .then_some(at as usize)
+    };
+    let segment = |index: usize| {
+        egui::Rect::from_min_size(
+            egui::pos2(rect.left() + segment_w * index as f32, rect.top()),
+            egui::vec2(segment_w, rect.height()),
+        )
+    };
+    let hovered = ui
+        .ctx()
+        .pointer_latest_pos()
+        .filter(|_| resp.hovered())
+        .and_then(|pos| index_at(pos.x));
+    let p = ui.painter();
+    p.rect_filled(rect, radius, theme::control_fill());
+    p.rect_stroke(
+        rect,
+        radius,
+        egui::Stroke::new(1.0, theme::line_soft()),
+        egui::StrokeKind::Inside,
+    );
+    for (index, label) in labels.iter().enumerate() {
+        let seg = segment(index);
+        let on = index == selected;
+        let hovered_here = hovered == Some(index) && enabled[index] && !on;
+        if on {
+            p.rect_filled(seg, corners(index), theme::selected_fill());
+            // The fill alone is not the language: selected always carries the rail.
+            theme::selection_rail(
+                p,
+                seg,
+                if index == 0 { radius } else { inner as f32 },
+                theme::accent(),
+            );
+        } else if hovered_here {
+            p.rect_filled(seg, corners(index), theme::hover_fill());
+        }
+        let ink = if on || hovered_here {
+            theme::text()
+        } else if enabled[index] {
+            theme::muted()
+        } else {
+            theme::disabled(theme::muted())
+        };
+        let baseline = theme::ink_baseline_in(ui, seg, &font);
+        p.text(
+            egui::pos2(seg.center().x, baseline),
+            egui::Align2::CENTER_BOTTOM,
+            *label,
+            font.clone(),
+            ink,
+        );
+    }
+    if resp.has_focus() {
+        ui.painter()
+            .rect_stroke(rect, radius, theme::focus_ring(), egui::StrokeKind::Inside);
+    }
+    // A segment the user cannot pick says why; a live one only speaks when there is something to
+    // say (its sizes/session count, or nothing).
+    let tip = hovered.and_then(|index| tips.get(index).copied().flatten());
+    if let Some(tip) = tip {
+        let _ = resp.clone().on_hover_text(tip);
+    }
+    if hovered.is_some_and(|index| enabled[index]) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::Role::Button,
+            enabled.iter().any(|on| *on),
+            true,
+            format!(
+                "{name}: {}{}",
+                labels.get(selected).copied().unwrap_or_default(),
+                detail.unwrap_or_default()
+            ),
+        )
+    });
+    let clicked = resp
+        .interact_pointer_pos()
+        .filter(|_| resp.clicked())
+        .and_then(|pos| index_at(pos.x))
+        .filter(|index| enabled[*index]);
+    if clicked.is_some() {
+        return clicked;
+    }
+    if resp.has_focus() && !ui.ctx().egui_wants_keyboard_input() {
+        // Enter/Space applies the selection the arrows moved to.
+        let activate =
+            ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
+        if activate && enabled.get(selected).copied().unwrap_or(false) {
+            return Some(selected);
+        }
+        // Keyboard: Left/Right move to the previous/next enabled segment, wrapping once.
+        let left = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft));
+        let right = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight));
+        let step = match (left, right) {
+            (true, false) => -1i32,
+            (false, true) => 1,
+            _ => 0,
+        };
+        if step != 0 {
+            let n = labels.len() as i32;
+            for k in 1..=n {
+                let at = (selected as i32 + step * k).rem_euclid(n) as usize;
+                if enabled[at] {
+                    return Some(at);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// One rail row: a decorative icon in the fixed 20 pt column, the label left-aligned on
 /// [`RAIL_LABEL_X`], and an optional pending-changes count on the right. Selected uses the same
 /// language as a dock row (`selected_fill()` plus the 2 pt left rail). The icon is painted, never a
@@ -830,6 +1121,11 @@ const INDEX: &[(&str, Tab, &str)] = &[
         "Canvas and output resolution",
         Tab::Video,
         "base size 1080p 1440p 4k scale",
+    ),
+    (
+        "Output mode",
+        Tab::Stream,
+        "landscape vertical both 9:16 16:9 sessions tiktok shorts reels multistream",
     ),
     ("Frame rate", Tab::Video, "fps 30 60 120 144"),
     (
@@ -1432,10 +1728,26 @@ fn home_cards(draft: &Settings, facts: &HardwareFacts) -> Vec<HomeCard> {
             rows: vec![
                 HomeRow {
                     label: "Canvas",
-                    value: format!(
-                        "{} × {} · {} fps",
-                        draft.video.base_width, draft.video.base_height, draft.video.fps
-                    ),
+                    value: match draft.output {
+                        OutputMode::Landscape => format!(
+                            "{} × {} · {} fps",
+                            draft.video.base_width, draft.video.base_height, draft.video.fps
+                        ),
+                        OutputMode::Vertical => match draft.video.vertical {
+                            Some((w, h)) => format!("{w} × {h} · {} fps", draft.video.fps),
+                            None => "Vertical canvas off".to_string(),
+                        },
+                        OutputMode::Both => match draft.video.vertical {
+                            Some((w, h)) => format!(
+                                "{} × {} + {w} × {h} · {} fps",
+                                draft.video.base_width, draft.video.base_height, draft.video.fps
+                            ),
+                            None => format!(
+                                "{} × {} · {} fps",
+                                draft.video.base_width, draft.video.base_height, draft.video.fps
+                            ),
+                        },
+                    },
                 },
                 HomeRow {
                     label: "Stream",
@@ -2673,9 +2985,113 @@ impl SettingsWindow {
         }
     }
 
+    /// The one switch for what the primary output is made for, with its consequence on the next
+    /// line: the canvas sizes and the number of encoder sessions a start opens. `Vertical` without
+    /// a vertical canvas offers the fix here instead of failing at Go Live.
+    ///
+    /// Stream's per-destination canvas and Recording's read-only summary both read this value, so
+    /// there is exactly one place that can disagree — and it is this row.
+    fn output_mode_control(&mut self, ui: &mut egui::Ui, focus: Option<&str>) {
+        let mut fix_vertical = false;
+        egui::Grid::new("stream_output")
+            .num_columns(2)
+            .spacing([theme::SPACE_L, theme::SPACE_S])
+            .show(ui, |ui| {
+                focus_row_label(ui, "output", "Mode", focus);
+                ui.vertical(|ui| {
+                    let selected = OutputMode::ALL
+                        .iter()
+                        .position(|mode| *mode == self.draft.output)
+                        .unwrap_or(0);
+                    let sessions = format!(", {}", output_sessions_text(&self.draft));
+                    if let Some(index) = segmented(
+                        ui,
+                        "output_mode",
+                        "Output mode",
+                        Some(&sessions),
+                        &["Landscape", "Vertical", "Both"],
+                        selected,
+                        &[true; 3],
+                        &[None; 3],
+                        theme::font_ui(theme::TYPE_BODY),
+                        theme::control_height(),
+                    ) {
+                        self.draft.output = OutputMode::ALL[index];
+                        ui.ctx().request_repaint();
+                    }
+                    ui.add_space(theme::SPACE_XS);
+                    // The consequence: exactly what this mode outputs and what it costs in
+                    // sessions. Equal to the diff row's value, so the pending panel repeats it
+                    // rather than saying something different.
+                    let needs_vertical = output_needs_vertical(&self.draft);
+                    ui.label(
+                        RichText::new(output_consequence(&self.draft))
+                            .font(theme::font_mono(theme::TYPE_BODY))
+                            .color(if needs_vertical {
+                                theme::warn()
+                            } else {
+                                theme::text()
+                            }),
+                    );
+                    ui.add_space(theme::SPACE_XS);
+                    // One sentence of plain language for the selected mode; it wraps instead of
+                    // clipping when the interface scale narrows the control column.
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(output_sentence(self.draft.output))
+                                .font(theme::font_ui(theme::TYPE_MICRO))
+                                .color(theme::muted()),
+                        )
+                        .wrap(),
+                    );
+                    if needs_vertical {
+                        ui.add_space(theme::SPACE_XS);
+                        // Wraps instead of clipping when the interface scale makes the control
+                        // column narrower than the sentence plus the fix.
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = theme::SPACE_S;
+                            ui.label(
+                                RichText::new(if self.draft.output == OutputMode::Both {
+                                    "Both needs the vertical canvas for its second canvas."
+                                } else {
+                                    "Vertical output needs the vertical canvas."
+                                })
+                                .font(theme::font_ui(theme::TYPE_MICRO))
+                                .color(theme::warn()),
+                            );
+                            fix_vertical = link_button(
+                                ui,
+                                "Turn on the vertical canvas",
+                                Some(
+                                    "Turns it on at 1080 × 1920 and opens Video → Canvas, where the \
+                                     size is set.",
+                                ),
+                            );
+                        });
+                    }
+                });
+                ui.end_row();
+            });
+        if fix_vertical {
+            // The fix is applied to the draft (one pending row) and the exact control it moved is
+            // opened and ringed, so the size is one glance away.
+            self.draft.video.vertical = Some((1080, 1920));
+            self.tab = Tab::Video;
+            self.sub = 0;
+            self.search.clear();
+            self.pending_field = Some(("video.vertical".to_string(), Instant::now()));
+            ui.ctx().request_repaint();
+        }
+    }
+
     fn stream_tab(&mut self, ui: &mut egui::Ui, probe: &ProbeState) {
         let focus = self.pending_field_path();
+        // First on the page: what this output is made for, with its consequence. It is the one
+        // choice the rest of the page and Recording follow.
+        section(ui, "Output");
+        self.output_mode_control(ui, focus.as_deref());
         self.preset_row(ui, probe);
+        section(ui, "Stream service");
         let s = &mut self.draft.stream;
         egui::Grid::new("stream")
             .num_columns(2)
@@ -2752,9 +3168,31 @@ impl SettingsWindow {
             focus.as_deref(),
         );
 
+        section(ui, "Output");
+        self.output_mode_control(ui, focus.as_deref());
+
         section(ui, "Additional destinations (multistream)");
         ui.label(RichText::new("Each destination starts with Start Streaming and has its own canvas, encoder and bitrate. Leave the main server empty to stream only to these.").font(theme::font_ui(theme::TYPE_MICRO)).color(theme::muted()));
+        let output_mode = self.draft.output;
         let has_vertical = self.draft.video.vertical.is_some();
+        // The canvas selector is shown only where the choice can actually differ: `Vertical` derives
+        // every destination's canvas from the mode, and without a vertical canvas there is only one
+        // canvas to stream. Either way a second control would be a value the user cannot change
+        // (or one that silently disagrees with Output above).
+        let canvas_selectable = output_mode != OutputMode::Vertical && has_vertical;
+        if !canvas_selectable {
+            ui.label(
+                RichText::new(if output_mode == OutputMode::Vertical {
+                    "Every destination streams the vertical canvas; the per-destination canvas is \
+                     set by Output above."
+                } else {
+                    "Every destination streams the landscape canvas. Turn on the vertical canvas in \
+                     Video → Canvas to give a destination the 9:16 one."
+                })
+                .font(theme::font_ui(theme::TYPE_MICRO))
+                .color(theme::muted()),
+            );
+        }
         let mut remove = None;
         for (i, d) in self.draft.destinations.iter_mut().enumerate() {
             ui.push_id(("dest", i), |ui| {
@@ -2765,17 +3203,19 @@ impl SettingsWindow {
                             .accessible_name(format!("Destination {} enabled", i + 1));
                         ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(160.0))
                             .accessible_name(format!("Destination {} name", i + 1));
-                        ComboBox::from_id_salt("canvas").selected_text(match d.canvas { ferrous_core::Canvas::Main => "Main canvas", ferrous_core::Canvas::Vertical => "Vertical canvas" }).show_ui(ui, |ui| {
-                            ui.selectable_value(&mut d.canvas, ferrous_core::Canvas::Main, "Main canvas");
-                            ui.selectable_value(&mut d.canvas, ferrous_core::Canvas::Vertical, "Vertical canvas");
-                        }).response.accessible_name(format!("Destination {} canvas", i + 1));
+                        if canvas_selectable {
+                            ComboBox::from_id_salt("canvas").selected_text(match d.canvas { Canvas::Main => "Main canvas", Canvas::Vertical => "Vertical canvas" }).show_ui(ui, |ui| {
+                                ui.selectable_value(&mut d.canvas, Canvas::Main, "Main canvas");
+                                ui.selectable_value(&mut d.canvas, Canvas::Vertical, "Vertical canvas");
+                            }).response.accessible_name(format!("Destination {} canvas", i + 1));
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if icon_button(ui, "✖", &format!("Remove destination {}", i + 1), true) {
                                 remove = Some(i);
                             }
                         });
                     });
-                    if d.canvas == ferrous_core::Canvas::Vertical && !has_vertical {
+                    if d.canvas == Canvas::Vertical && !has_vertical {
                         ui.colored_label(theme::warn(), "Turn on the vertical canvas in Settings > Video.");
                     }
                     ui.checkbox(&mut d.ask_each_time, "Ask for server and key each time I go live (TikTok issues new ones per session)")
@@ -2859,10 +3299,66 @@ impl SettingsWindow {
         });
     }
 
+    /// Recording has no canvas control of its own: Output mode on Stream decides it, and this row
+    /// says what that means instead of offering a second value that could disagree. The action
+    /// opens the one control.
+    fn recording_follows(&mut self, ui: &mut egui::Ui) {
+        let mode = self.draft.output;
+        let mut open_stream = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = theme::SPACE_S;
+            label_cell(ui, "Recording follows");
+            ui.label(
+                RichText::new(output_mode_name(mode))
+                    .font(theme::font_ui(theme::TYPE_BODY))
+                    .color(theme::text()),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(CONTROL_X);
+            open_stream = link_button(
+                ui,
+                "Change in Stream",
+                Some("Opens Stream → Output, the one place this is set."),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(CONTROL_X);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(match mode {
+                        OutputMode::Landscape => {
+                            "One 16:9 file, from the same canvas the stream uses."
+                        }
+                        OutputMode::Vertical => {
+                            "One 9:16 file; the horizontal canvas is not recorded."
+                        }
+                        OutputMode::Both => {
+                            "Two files: the 16:9 recording and its 9:16 companion, in two encoder \
+                             sessions."
+                        }
+                    })
+                    .font(theme::font_ui(theme::TYPE_MICRO))
+                    .color(theme::muted()),
+                )
+                .wrap(),
+            );
+        });
+        if open_stream {
+            self.tab = Tab::Stream;
+            self.sub = 0;
+            self.search.clear();
+            ui.ctx().request_repaint();
+        }
+    }
+
     /// Recording, split into the three sections its sub-nav declares: the file, the encoder it
     /// shares with Stream, and the replay buffer. No control is lost or duplicated.
     fn record_tab(&mut self, ui: &mut egui::Ui, probe: &ProbeState) {
         let focus = self.pending_field_path();
+        self.recording_follows(ui);
         match self.sub {
             1 => {
                 crate::presets_ui::quick_row(ui, &mut self.presets, &mut self.draft, probe);
@@ -6745,6 +7241,29 @@ mod navigation_tests {
         assert_eq!(row("Files & updates", "Updates"), "Manual only");
         assert_eq!(row("Files & updates", "Recordings"), "D:\\Clips");
 
+        // The Canvas row follows the output mode: a vertical profile never shows the 16:9 size as
+        // its canvas.
+        let mut vertical = draft.clone();
+        vertical.video.vertical = Some((1080, 1920));
+        vertical.output = OutputMode::Vertical;
+        let cards = home_cards(&vertical, &facts);
+        let canvas = |cards: &[HomeCard]| {
+            cards
+                .iter()
+                .find(|card| card.title == "Output")
+                .and_then(|card| card.rows.iter().find(|row| row.label == "Canvas"))
+                .map(|row| row.value.clone())
+                .unwrap()
+        };
+        assert_eq!(canvas(&cards), "1080 × 1920 · 30 fps");
+        vertical.output = OutputMode::Both;
+        let cards = home_cards(&vertical, &facts);
+        assert_eq!(canvas(&cards), "2560 × 1440 + 1080 × 1920 · 30 fps");
+        vertical.output = OutputMode::Vertical;
+        vertical.video.vertical = None;
+        let cards = home_cards(&vertical, &facts);
+        assert_eq!(canvas(&cards), "Vertical canvas off");
+
         // A known machine fills the hardware card from `HardwareFacts`, not from the draft.
         let facts = HardwareFacts {
             nvenc: true,
@@ -6816,5 +7335,205 @@ mod navigation_tests {
         );
         assert_eq!(Tab::Recording.section_for_path("replay.seconds"), Some(2));
         assert_eq!(Tab::General.section_for_path("ui.theme"), None);
+    }
+}
+
+#[cfg(test)]
+mod output_mode_tests {
+    use super::*;
+    use crate::settings_diff::{diff, Baseline};
+
+    fn settings(mode: OutputMode, vertical: Option<(u32, u32)>) -> Settings {
+        let mut s = Settings {
+            output: mode,
+            ..Settings::default()
+        };
+        s.video.base_width = 1920;
+        s.video.base_height = 1080;
+        s.video.vertical = vertical;
+        s
+    }
+
+    /// The consequence under the switch is exactly the canvas (or canvases) the engine outputs and
+    /// the sessions it opens, so a user can see the cost before pressing Go Live.
+    #[test]
+    fn the_consequence_names_each_canvas_and_the_session_count() {
+        let sizes = [
+            (OutputMode::Landscape, None, "1920 × 1080 · 1 session"),
+            (
+                OutputMode::Vertical,
+                Some((1080, 1920)),
+                "1080 × 1920 · 1 session",
+            ),
+            (
+                OutputMode::Both,
+                Some((1080, 1920)),
+                "1920 × 1080 + 1080 × 1920 · 2 sessions",
+            ),
+        ];
+        for (mode, vertical, want) in sizes {
+            assert_eq!(output_consequence(&settings(mode, vertical)), want);
+            assert!(
+                !output_needs_vertical(&settings(mode, vertical)),
+                "{mode:?}"
+            );
+        }
+
+        // Without the vertical canvas, Vertical has no canvas at all and Both has only one, so
+        // both say so and offer the inline fix instead of showing a second canvas that will not
+        // exist.
+        let no_vertical = settings(OutputMode::Vertical, None);
+        assert_eq!(
+            output_consequence(&no_vertical),
+            "No vertical canvas · 1 session"
+        );
+        assert!(output_needs_vertical(&no_vertical));
+        let both = settings(OutputMode::Both, None);
+        assert_eq!(output_consequence(&both), "1920 × 1080 · 1 session");
+        assert!(output_needs_vertical(&both));
+        // Landscape never needs it: the vertical canvas is not part of that output.
+        assert!(!output_needs_vertical(&settings(
+            OutputMode::Landscape,
+            None
+        )));
+    }
+
+    /// The plain sentence is per mode, and Vertical's is the engine's own promise word for word.
+    #[test]
+    fn the_sentence_explains_the_selected_mode() {
+        assert_eq!(
+            output_sentence(OutputMode::Vertical),
+            "Vertical records and streams the 9:16 canvas only; the horizontal canvas is not composed."
+        );
+        for mode in OutputMode::ALL {
+            let sentence = output_sentence(mode);
+            assert!(sentence.ends_with('.'), "{mode:?}");
+            assert!(!sentence.contains("  "), "{mode:?}");
+        }
+        assert_ne!(
+            output_sentence(OutputMode::Landscape),
+            output_sentence(OutputMode::Both)
+        );
+    }
+
+    /// Changing the mode is one pending row in Stream, with the encoder cost chip, whatever else
+    /// the profile says; that is the row the spec asks the panel to show.
+    #[test]
+    fn changing_the_mode_is_one_stream_row_that_recreates_the_encoder() {
+        let base = Settings::default();
+        let mut live = base.clone();
+        live.output = OutputMode::Both;
+        let changes = diff(&Baseline::capture(&base), &live);
+        assert_eq!(changes.len(), 1, "{changes:#?}");
+        let change = &changes[0];
+        assert_eq!(change.key_path, "output");
+        assert_eq!(change.label, "Output mode");
+        assert_eq!(change.section, crate::settings_diff::Section::Stream);
+        assert_eq!(change.before.text, "Landscape (16:9)");
+        assert_eq!(change.after.text, "Both (one of each)");
+        assert_eq!(
+            change.cost.map(|cost| cost.label()),
+            Some("recreates the encoder on the next start")
+        );
+    }
+}
+
+#[cfg(test)]
+mod output_switch_tests {
+    use super::*;
+
+    fn settings(mode: OutputMode, vertical: Option<(u32, u32)>) -> Settings {
+        let mut s = Settings {
+            output: mode,
+            ..Settings::default()
+        };
+        s.video.base_width = 1920;
+        s.video.base_height = 1080;
+        s.video.vertical = vertical;
+        s
+    }
+
+    /// The Controls switch's toast: idle says exactly what the mode outputs; live never claims the
+    /// running stream changed shape.
+    #[test]
+    fn the_toast_is_honest_about_a_live_output() {
+        let vertical = settings(OutputMode::Vertical, Some((1080, 1920)));
+        assert_eq!(
+            output_apply_toast(&vertical, OutputMode::Vertical, false),
+            "Output: Vertical · 1080 × 1920 · 1 session"
+        );
+        assert_eq!(
+            output_apply_toast(&vertical, OutputMode::Vertical, true),
+            "Output: Vertical · takes effect on the next start"
+        );
+        let both = settings(OutputMode::Both, Some((1080, 1920)));
+        assert_eq!(
+            output_apply_toast(&both, OutputMode::Both, false),
+            "Output: Both · 1920 × 1080 + 1080 × 1920 · 2 sessions"
+        );
+        let landscape = settings(OutputMode::Landscape, None);
+        assert_eq!(
+            output_apply_toast(&landscape, OutputMode::Landscape, false),
+            "Output: Landscape · 1920 × 1080 · 1 session"
+        );
+    }
+
+    /// The accessible name the switch reports: the active label plus the real session count (Both
+    /// without a vertical canvas is one session, because there is nothing to compose the second
+    /// from).
+    #[test]
+    fn the_accessible_detail_counts_the_sessions_the_start_would_open() {
+        let modes = [
+            (OutputMode::Landscape, None, "1 session"),
+            (OutputMode::Vertical, Some((1080, 1920)), "1 session"),
+            (OutputMode::Both, Some((1080, 1920)), "2 sessions"),
+            (OutputMode::Both, None, "1 session"),
+        ];
+        for (mode, vertical, want) in modes {
+            let s = settings(mode, vertical);
+            assert_eq!(output_sessions_text(&s), want, "{mode:?}");
+            assert_eq!(
+                output_session_count(&s),
+                if want == "2 sessions" { 2 } else { 1 },
+                "{mode:?}"
+            );
+        }
+        // The two states the spec names, as the assembled accessible name.
+        let vertical = settings(OutputMode::Vertical, Some((1080, 1920)));
+        assert_eq!(
+            format!(
+                "Output mode: {}, {}",
+                output_mode_name(vertical.output),
+                output_sessions_text(&vertical)
+            ),
+            "Output mode: Vertical, 1 session"
+        );
+        let both = settings(OutputMode::Both, Some((1080, 1920)));
+        assert_eq!(
+            format!(
+                "Output mode: {}, {}",
+                output_mode_name(both.output),
+                output_sessions_text(&both)
+            ),
+            "Output mode: Both, 2 sessions"
+        );
+        assert_eq!(output_mode_name(OutputMode::Landscape), "Landscape");
+        assert_eq!(output_mode_name(OutputMode::Vertical), "Vertical");
+        assert_eq!(output_mode_name(OutputMode::Both), "Both");
+    }
+
+    /// A mode the Controls switch shows sizes for must preview that mode's consequence, not the
+    /// profile's current one.
+    #[test]
+    fn the_hover_previews_each_mode() {
+        let s = settings(OutputMode::Landscape, Some((1080, 1920)));
+        assert_eq!(
+            output_consequence_for(&s, OutputMode::Both),
+            "1920 × 1080 + 1080 × 1920 · 2 sessions"
+        );
+        assert_eq!(
+            output_consequence_for(&s, OutputMode::Vertical),
+            "1080 × 1920 · 1 session"
+        );
     }
 }

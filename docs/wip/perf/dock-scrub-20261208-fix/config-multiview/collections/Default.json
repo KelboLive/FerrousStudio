@@ -1,0 +1,364 @@
+{
+  "scenes": [
+    {
+      "name": "Scene 1",
+      "vertical": [],
+      "items": [
+        {
+          "id": 1,
+          "name": "Display Capture",
+          "source": {
+            "kind": "display_capture",
+            "monitor_index": 0,
+            "capture_cursor": true,
+            "max_fps": 0
+          },
+          "visible": true,
+          "locked": false,
+          "keep_running": false,
+          "transform": {
+            "x": 0.0,
+            "y": 0.0,
+            "scale_x": 1.0,
+            "scale_y": 1.0,
+            "crop": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "opacity": 1.0
+          },
+          "video_filters": [],
+          "audio_filters": [],
+          "audio_tracks": 1,
+          "audio_monitor": 0,
+          "audio_volume": 1.0,
+          "audio_muted": false,
+          "audio_balance": 0.0,
+          "audio_sync_ms": 0
+        }
+      ]
+    },
+    {
+      "name": "Scene 2",
+      "vertical": [],
+      "items": [
+        {
+          "id": 2,
+          "name": "Pattern 2",
+          "source": {
+            "kind": "test_pattern",
+            "width": 1280,
+            "height": 720
+          },
+          "visible": true,
+          "locked": false,
+          "keep_running": false,
+          "transform": {
+            "x": 0.0,
+            "y": 0.0,
+            "scale_x": 1.0,
+            "scale_y": 1.0,
+            "crop": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "opacity": 1.0
+          },
+          "video_filters": [],
+          "audio_filters": [],
+          "audio_tracks": 1,
+          "audio_monitor": 0,
+          "audio_volume": 1.0,
+          "audio_muted": false,
+          "audio_balance": 0.0,
+          "audio_sync_ms": 0
+        }
+      ]
+    },
+    {
+      "name": "Scene 3",
+      "vertical": [],
+      "items": [
+        {
+          "id": 3,
+          "name": "Pattern 3",
+          "source": {
+            "kind": "test_pattern",
+            "width": 1280,
+            "height": 720
+          },
+          "visible": true,
+          "locked": false,
+          "keep_running": false,
+          "transform": {
+            "x": 0.0,
+            "y": 0.0,
+            "scale_x": 1.0,
+            "scale_y": 1.0,
+            "crop": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "opacity": 1.0
+          },
+          "video_filters": [],
+          "audio_filters": [],
+          "audio_tracks": 1,
+          "audio_monitor": 0,
+          "audio_volume": 1.0,
+          "audio_muted": false,
+          "audio_balance": 0.0,
+          "audio_sync_ms": 0
+        }
+      ]
+    },
+    {
+      "name": "Scene 4",
+      "vertical": [],
+      "items": [
+        {
+          "id": 4,
+          "name": "Pattern 4",
+          "source": {
+            "kind": "test_pattern",
+            "width": 1280,
+            "height": 720
+          },
+          "visible": true,
+          "locked": false,
+          "keep_running": false,
+          "transform": {
+            "x": 0.0,
+            "y": 0.0,
+            "scale_x": 1.0,
+            "scale_y": 1.0,
+            "crop": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "opacity": 1.0
+          },
+          "video_filters": [],
+          "audio_filters": [],
+          "audio_tracks": 1,
+          "audio_monitor": 0,
+          "audio_volume": 1.0,
+          "audio_muted": false,
+          "audio_balance": 0.0,
+          "audio_sync_ms": 0
+        }
+      ]
+    },
+    {
+      "name": "Scene 5",
+      "vertical": [],
+      "items": [
+        {
+          "id": 5,
+          "name": "Pattern 5",
+          "source": {
+            "kind": "test_pattern",
+            "width": 1280,
+            "height": 720
+          },
+          "visible": true,
+          "locked": false,
+          "keep_running": false,
+          "transform": {
+            "x": 0.0,
+            "y": 0.0,
+            "scale_x": 1.0,
+            "scale_y": 1.0,
+            "crop": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "opacity": 1.0
+          },
+          "video_filters": [],
+          "audio_filters": [],
+          "audio_tracks": 1,
+          "audio_monitor": 0,
+          "audio_volume": 1.0,
+          "audio_muted": false,
+          "audio_balance": 0.0,
+          "audio_sync_ms": 0
+        }
+      ]
+    },
+    {
+      "name": "Scene 6",
+      "vertical": [],
+      "items": [
+        {
+          "id": 6,
+          "name": "Pattern 6",
+          "source": {
+            "kind": "test_pattern",
+            "width": 1280,
+            "height": 720
+          },
+          "visible": true,
+          "locked": false,
+          "keep_running": false,
+          "transform": {
+            "x": 0.0,
+            "y": 0.0,
+            "scale_x": 1.0,
+            "scale_y": 1.0,
+            "crop": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "opacity": 1.0
+          },
+          "video_filters": [],
+          "audio_filters": [],
+          "audio_tracks": 1,
+          "audio_monitor": 0,
+          "audio_volume": 1.0,
+          "audio_muted": false,
+          "audio_balance": 0.0,
+          "audio_sync_ms": 0
+        }
+      ]
+    },
+    {
+      "name": "Scene 7",
+      "vertical": [],
+      "items": [
+        {
+          "id": 7,
+          "name": "Pattern 7",
+          "source": {
+            "kind": "test_pattern",
+            "width": 1280,
+            "height": 720
+          },
+          "visible": true,
+          "locked": false,
+          "keep_running": false,
+          "transform": {
+            "x": 0.0,
+            "y": 0.0,
+            "scale_x": 1.0,
+            "scale_y": 1.0,
+            "crop": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "opacity": 1.0
+          },
+          "video_filters": [],
+          "audio_filters": [],
+          "audio_tracks": 1,
+          "audio_monitor": 0,
+          "audio_volume": 1.0,
+          "audio_muted": false,
+          "audio_balance": 0.0,
+          "audio_sync_ms": 0
+        }
+      ]
+    },
+    {
+      "name": "Scene 8",
+      "vertical": [],
+      "items": [
+        {
+          "id": 8,
+          "name": "Pattern 8",
+          "source": {
+            "kind": "test_pattern",
+            "width": 1280,
+            "height": 720
+          },
+          "visible": true,
+          "locked": false,
+          "keep_running": false,
+          "transform": {
+            "x": 0.0,
+            "y": 0.0,
+            "scale_x": 1.0,
+            "scale_y": 1.0,
+            "crop": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "opacity": 1.0
+          },
+          "video_filters": [],
+          "audio_filters": [],
+          "audio_tracks": 1,
+          "audio_monitor": 0,
+          "audio_volume": 1.0,
+          "audio_muted": false,
+          "audio_balance": 0.0,
+          "audio_sync_ms": 0
+        }
+      ]
+    },
+    {
+      "name": "Scene 9",
+      "vertical": [],
+      "items": [
+        {
+          "id": 9,
+          "name": "Pattern 9",
+          "source": {
+            "kind": "test_pattern",
+            "width": 1280,
+            "height": 720
+          },
+          "visible": true,
+          "locked": false,
+          "keep_running": false,
+          "transform": {
+            "x": 0.0,
+            "y": 0.0,
+            "scale_x": 1.0,
+            "scale_y": 1.0,
+            "crop": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "opacity": 1.0
+          },
+          "video_filters": [],
+          "audio_filters": [],
+          "audio_tracks": 1,
+          "audio_monitor": 0,
+          "audio_volume": 1.0,
+          "audio_muted": false,
+          "audio_balance": 0.0,
+          "audio_sync_ms": 0
+        }
+      ]
+    }
+  ],
+  "current": 0,
+  "next_id": 10,
+  "transition": {
+    "kind": {
+      "kind": "fade"
+    },
+    "duration_ms": 300
+  }
+}

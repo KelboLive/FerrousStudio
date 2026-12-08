@@ -110,6 +110,9 @@ impl Section {
             "record" | "replay" | "recording_presets" => Self::Recording,
             "video" | "cpu_mode" => Self::Video,
             "audio" | "soundboard" => Self::Audio,
+            // The output mode is chosen on Stream and read by Recording, so its one row belongs
+            // to the page that owns the control.
+            "output" => Self::Stream,
             "hotkeys" => Self::Hotkeys,
             "links" => Self::Link,
             "remote" | "ffmpeg_path" => Self::Advanced,
@@ -864,6 +867,7 @@ const LABELS: &[(&str, &str)] = &[
     ("ffmpeg_path", "FFmpeg path"),
     ("hotkeys", "Hotkeys"),
     ("links", "Ferrous Link outputs"),
+    ("output", "Output mode"),
     ("record.audio_bitrate_kbps", "Recording audio bitrate"),
     ("record.audio_codec", "Recording audio codec"),
     ("record.audio_tracks", "Recording audio tracks"),
@@ -1366,6 +1370,24 @@ fn keywords_for(path: &str) -> Vec<String> {
             add_keyword(&mut out, word);
         }
     }
+    if last == "output" {
+        for word in [
+            "landscape",
+            "vertical",
+            "both",
+            "9:16",
+            "16:9",
+            "portrait",
+            "canvas",
+            "sessions",
+            "tiktok",
+            "shorts",
+            "reels",
+            "multistream",
+        ] {
+            add_keyword(&mut out, word);
+        }
+    }
     if last.ends_with("_width") || last.ends_with("_height") {
         for word in [
             "resolution",
@@ -1588,6 +1610,15 @@ fn enum_value(path: &[String], value: &Value) -> Option<FieldValue> {
             "Main" => "Main canvas",
             "Vertical" => "Vertical canvas",
             other => return Some(plain(humanise_segment(other))),
+        }));
+    }
+    // `Settings::output`: the strings the segmented control's pending row shows.
+    if last == "output" && path.len() == 1 {
+        return Some(plain(match text {
+            "landscape" => "Landscape (16:9)",
+            "vertical" => "Vertical (9:16)",
+            "both" => "Both (one of each)",
+            other => return Some(plain(humanise_tag(other))),
         }));
     }
     if last == "cpu_mode" {
@@ -2147,6 +2178,9 @@ fn cost_for_segments(segments: &[String]) -> Option<Cost> {
             }
         }
         "ffmpeg_path" => Some(Cost::Encoder),
+        // The mode decides the primary canvas and the session count: the next start builds its
+        // encoder plan from it, and nothing running now is interrupted.
+        "output" => Some(Cost::Encoder),
         "links" => Some(Cost::Links),
         "remote" => Some(Cost::Remote),
         // `ui`, `hotkeys`, `soundboard` (ducking), `replay`, `recording_presets` and `cpu_mode`
@@ -2359,6 +2393,7 @@ mod tests {
             ("record.encoder.preset", Some(Cost::Encoder)),
             ("record.same_as_stream", Some(Cost::Encoder)),
             ("ffmpeg_path", Some(Cost::Encoder)),
+            ("output", Some(Cost::Encoder)),
             ("destinations.0.encoder.preset", Some(Cost::Encoder)),
             ("destinations", None),
             ("links.0.enabled", Some(Cost::Links)),
@@ -2372,6 +2407,29 @@ mod tests {
         ];
         for (path, expected) in cases {
             assert_eq!(cost_for(path), expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn the_output_mode_is_one_stream_row_with_the_encoder_cost() {
+        let changes = changes_after(|s| s.output = ferrous_core::OutputMode::Both);
+        let change = only(&changes);
+        assert_eq!(change.section, Section::Stream);
+        assert_eq!(change.key_path, "output");
+        assert_eq!(change.label, "Output mode");
+        assert_eq!(change.before.text, "Landscape (16:9)");
+        assert_eq!(change.after.text, "Both (one of each)");
+        assert_eq!(change.cost, Some(Cost::Encoder));
+        // The names people type find it, and its label is in the same table every field uses.
+        let defaults = defaults_json();
+        for query in ["vertical", "landscape", "both", "9:16", "tiktok"] {
+            assert!(
+                search(index(), query, &defaults)
+                    .hits
+                    .iter()
+                    .any(|hit| hit.field.key_path == "output"),
+                "{query} did not find the output mode"
+            );
         }
     }
 

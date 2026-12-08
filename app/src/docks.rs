@@ -24,10 +24,13 @@ use crate::theme;
 // `theme.rs`). The only number that stays local is the readout row: a readout is a compact
 // control, so it asks the theme for that height.
 
-/// The dock's scroll bars: one width, one colour, and only while the pointer is over the dock.
-/// Floating bars sit on the content instead of taking a column, so a scrolling dock never
-/// reflows. The shell-wide default belongs in `theme.rs`; this keeps the Stats surfaces identical
-/// until it moves there.
+/// The dock's scroll bars: one width, one colour, and a resting thumb. Floating bars sit on the
+/// content instead of taking a column, so a scrolling dock never reflows. The shell-wide default
+/// belongs in `theme.rs`; this keeps the Stats surfaces identical until it moves there.
+///
+/// egui's floating default hides the bar until the pointer enters the dock (`dormant_*_opacity`
+/// 0), which made a clipped Performance card row look like the end of the list. The dormant
+/// values below keep the thumb visible while the content overflows, without adding a column.
 fn dock_scroll(ui: &mut egui::Ui) {
     let scroll = &mut ui.style_mut().spacing.scroll;
     scroll.bar_width = theme::SPACE_S;
@@ -35,6 +38,8 @@ fn dock_scroll(ui: &mut egui::Ui) {
     scroll.floating_allocated_width = 0.0;
     scroll.handle_min_length = theme::control_height_compact();
     scroll.foreground_color = true;
+    scroll.dormant_background_opacity = 0.10;
+    scroll.dormant_handle_opacity = 1.0;
 }
 
 /// Menus line their items up on a 24 pt rhythm instead of egui's default.
@@ -2643,8 +2648,16 @@ pub mod multiview {
         }
 
         /// Replaces the tile list and bumps the serial when it actually changed.
+        ///
+        /// The default grid is a function of the tile count (`2/3/4` columns), so the shape is
+        /// recomputed when the count changes: a dock created before the first scene was known
+        /// (one column) would otherwise stay a 1 x N strip. A rename (same count) keeps the
+        /// shape, and `fit_columns` may refine it from the window's aspect on the next draw.
         pub fn set_tiles(&mut self, tiles: Vec<MultiviewTile>) {
             if self.tiles != tiles {
+                if self.tiles.len() != tiles.len() {
+                    self.columns = default_columns(tiles.len());
+                }
                 self.tiles = tiles;
                 self.touch();
             }
@@ -3168,6 +3181,47 @@ pub mod multiview {
         }
     }
 
+    /// The column count that fits `count` cells of `cell_aspect` (the canvas's width / height)
+    /// into an `area_aspect` window. This is the **one grid rule** for the live sheet:
+    ///
+    /// For every `cols` in 1..=6 (with `rows = ceil(count / cols)`, `rows <= 6`) it minimises
+    /// `|ln(grid_aspect / area_aspect)| + 0.12 x empty_cells`, where
+    /// `grid_aspect = cell_aspect x cols / rows`. The first term is the letterboxing the grid
+    /// would leave; the second is the cost of an unfilled cell, so a grid that fills the window
+    /// wins over one that leaves a third of it black. A tie keeps more columns (side by side
+    /// beats stacked). On a 16:9 canvas in a 16:10 window, nine tiles give 3 x 3; on a 9:16
+    /// canvas in the same window they give 5 x 2, because the cells themselves stay 9:16.
+    pub fn fit_columns(count: usize, cell_aspect: f32, area_aspect: f32) -> u32 {
+        if count <= 1 {
+            return 1;
+        }
+        let cell_aspect = if cell_aspect.is_finite() && cell_aspect > 0.0 {
+            cell_aspect
+        } else {
+            16.0 / 9.0
+        };
+        let area_aspect = if area_aspect.is_finite() && area_aspect > 0.0 {
+            area_aspect
+        } else {
+            cell_aspect
+        };
+        let count = count as u32;
+        let mut best = (f32::INFINITY, 1u32);
+        for cols in 1..=MAX_COLUMNS.min(count) {
+            let rows = count.div_ceil(cols);
+            if rows > MAX_COLUMNS {
+                continue;
+            }
+            let grid_aspect = cell_aspect * cols as f32 / rows as f32;
+            let cost = (grid_aspect / area_aspect).ln().abs()
+                + 0.12 * (cols.saturating_mul(rows).saturating_sub(count) as f32);
+            if cost < best.0 {
+                best = (cost, cols);
+            }
+        }
+        best.1
+    }
+
     /// The tile picture width for a request: `canvas / TILE_DIVISOR` by default, even (the
     /// sheet's derivation rounds height to even, so a width that is already even keeps the tile
     /// a scaled copy rather than a crop), and inside the sheet contract's bounds.
@@ -3221,26 +3275,38 @@ pub mod multiview {
         super::pill(ui, text, tone)
     }
 
-    /// A tile's name tag, top-left, on a translucent plate. Skipped when the tile is too small
-    /// for the label to fit, so a long scene name can never spill into its neighbour. Micro type
-    /// in the UI face and a plate dark enough to read over any picture.
+    /// A tile's name tag, top-left, on a translucent plate. The plate is capped to at most 55 % of
+    /// the cell's width and a quarter of its height, and a longer name elides with `…`, so a label
+    /// can never cover most of the picture it names. Skipped when the cell is too small to hold a
+    /// micro line plus its inset, so a long scene name can never spill into its neighbour. Micro
+    /// type in the UI face and a plate dark enough to read over any picture.
     fn tile_tag(painter: &egui::Painter, rect: Rect, label: &str) {
         let inset = theme::SPACE_XS;
         let pad = Vec2::splat(theme::SPACE_XS);
-        // 64 x 32 is the smallest tile that holds a 4 pt plate around one micro line, so the
-        // fit check below can never reject a tag after deciding to draw one.
+        // 64 x 32 is the smallest cell that can hold a plate at all; below a quarter of the height
+        // the plate would dominate the picture, so it is dropped instead.
         if rect.width() < 64.0 || rect.height() < 32.0 {
             return;
         }
-        let galley = painter.layout_no_wrap(
+        let max_w = (rect.width() * 0.55).max(32.0);
+        let mut job = egui::text::LayoutJob::simple(
             label.to_owned(),
             theme::font_ui(theme::TYPE_MICRO),
             Color32::WHITE,
+            max_w,
         );
-        let tag = Rect::from_min_size(rect.min + Vec2::splat(inset), galley.size() + pad * 2.0);
-        if tag.max.x > rect.max.x - 2.0 || tag.max.y > rect.max.y - 2.0 {
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        job.wrap.overflow_character = Some('\u{2026}');
+        let galley = painter.layout_job(job);
+        let size = galley.size() + pad * 2.0;
+        if size.y > rect.height() * 0.25
+            || size.x + 2.0 * inset > rect.width()
+            || size.y + 2.0 * inset > rect.height()
+        {
             return;
         }
+        let tag = Rect::from_min_size(rect.min + Vec2::splat(inset), size);
         painter.rect_filled(tag, theme::radius_control(), Color32::from_black_alpha(200));
         painter.galley(tag.min + pad, galley, Color32::WHITE);
     }
@@ -3296,6 +3362,35 @@ pub mod multiview {
             // Changing the tile list bumps the serial too, so a swap cannot be memoised away.
             dock.set_tiles(vec![MultiviewTile::Scene("Only".into())]);
             assert_eq!(dock.request((1280, 720)).unwrap().tiles[0].serial, 2);
+        }
+
+        #[test]
+        fn the_grid_follows_the_tile_list_when_it_arrives_late() {
+            // The dock is constructed before the scenes are known (`new(Vec::new())`), so its
+            // shape is 1 x 1 until `set_tiles` says how many there are. It must not stay a strip.
+            let mut dock = MultiviewDock::new(Vec::new());
+            assert_eq!(dock.columns, 1);
+            dock.set_tiles(
+                (0..9)
+                    .map(|i| MultiviewTile::Scene(format!("Scene {i}")))
+                    .collect(),
+            );
+            assert_eq!(dock.columns, 3);
+            assert_eq!(dock.shape(), (3, 3, 9));
+        }
+
+        #[test]
+        fn the_aspect_rule_fits_the_cells_to_the_window() {
+            // A landscape window around 1000 x 640 (1.563): nine 16:9 cells make a 3 x 3 grid;
+            // nine 9:16 cells need 5 x 2 so the cells themselves stay portrait.
+            let window = 1000.0 / 640.0;
+            assert_eq!(fit_columns(9, 16.0 / 9.0, window), 3);
+            assert_eq!(fit_columns(9, 9.0 / 16.0, window), 5);
+            assert_eq!(fit_columns(4, 16.0 / 9.0, window), 2);
+            assert_eq!(fit_columns(1, 16.0 / 9.0, window), 1);
+            // Degenerate aspects fall back to the canvas aspect / one column, never a panic.
+            assert!(fit_columns(9, f32::NAN, window) >= 1);
+            assert!(fit_columns(9, 16.0 / 9.0, 0.0) >= 1);
         }
 
         #[test]

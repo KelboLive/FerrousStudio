@@ -1,0 +1,20 @@
+{
+  "dock": "multiview",
+  "status": "PASS",
+  "reason": "",
+  "start": "2026-12-08T14:51:42.2939889-05:00",
+  "end": "2026-12-08T14:51:52.4770385-05:00",
+  "samples": 9,
+  "log": "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\docs\\wip\\perf\\dock-scrub-20261208-fix\\config-multiview\\ferrous-studio.log",
+  "applied": "[2026-12-08T19:51:36Z INFO  ferrous::app] dock scrub: applied [multiview] preview_enabled=false multiview=true",
+  "foreground": true,
+  "window": {
+    "width": 984,
+    "height": 601
+  },
+  "shots": [
+    "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\docs\\wip\\perf\\dock-scrub-20261208-fix\\shots\\multiview-a.png",
+    "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\docs\\wip\\perf\\dock-scrub-20261208-fix\\shots\\multiview-b.png"
+  ],
+  "shot_changed": false
+}

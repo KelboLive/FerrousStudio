@@ -1677,51 +1677,68 @@ pub mod loudness {
                     ui.label(line);
                 }
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let label = target.label();
-                let chip = loudness_chip(
-                    ui,
-                    &label,
-                    &format!("Loudness target: {label}"),
-                    theme::accent(),
-                    "Loudness target. Click to cycle Streaming -14, Broadcast -23 and Custom. Choose Custom to type a number.",
-                );
-                if chip.clicked() {
-                    target.cycle();
-                }
-                if target.preset() == LoudnessPreset::Custom {
-                    let mut custom = target.custom();
-                    let edit = ui.add(
-                        egui::DragValue::new(&mut custom)
-                            .range(LOUDNESS_TARGET_MIN..=LOUDNESS_TARGET_MAX)
-                            .speed(0.25)
-                            .suffix(" LUFS"),
-                    );
-                    if edit.changed() {
-                        target.set_custom(custom);
-                    }
-                }
-            });
         });
         // The verdict owns a fixed 16 pt row, so `no reading yet` and the sentence sit
         // on the same baseline and the first reading cannot push the limiter row down.
         // The optional reading is dropped rather than cut when the dock is too narrow.
+        //
+        // The target chip is on this row, a bounded gap after the verdict, not at the dock's far
+        // edge: the label and the chip it explains read as one unit however wide the dock is.
         let width = ui.available_width();
         let colour = loudness_colour(verdict.state);
         let font = theme::font_ui(theme::TYPE_BODY);
-        let line = verdict_line(&verdict, width, |s| {
+        let chip_label = target.label();
+        // Same geometry `loudness_chip` allocates: the micro galley plus its 8 pt halves.
+        let chip_w = ui
+            .painter()
+            .layout_no_wrap(
+                chip_label.clone(),
+                theme::font_ui(theme::TYPE_MICRO),
+                theme::accent(),
+            )
+            .size()
+            .x
+            + 2.0 * theme::SPACE_S;
+        let text_width = (width - chip_w - theme::SPACE_M).max(96.0);
+        let line = verdict_line(&verdict, text_width, |s| {
             ui.painter()
                 .layout_no_wrap(s.to_owned(), font.clone(), colour)
                 .size()
                 .x
         });
-        let galley = wrapped(ui, &line, font, colour, width, 1);
-        let (row, _) = ui.allocate_exact_size(Vec2::new(width, STRIP_DB_H), Sense::hover());
-        ui.painter().galley(
-            Pos2::new(row.left(), row.center().y - galley.size().y * 0.5),
-            galley,
-            colour,
-        );
+        let galley = wrapped(ui, &line, font, colour, text_width, 1);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = theme::SPACE_M;
+            let (row, _) =
+                ui.allocate_exact_size(Vec2::new(galley.size().x, STRIP_DB_H), Sense::hover());
+            ui.painter().galley(
+                Pos2::new(row.left(), row.center().y - galley.size().y * 0.5),
+                galley,
+                colour,
+            );
+            let chip = loudness_chip(
+                ui,
+                &chip_label,
+                &format!("Loudness target: {chip_label}"),
+                theme::accent(),
+                "Loudness target. Click to cycle Streaming -14, Broadcast -23 and Custom. Choose Custom to type a number.",
+            );
+            if chip.clicked() {
+                target.cycle();
+            }
+            if target.preset() == LoudnessPreset::Custom {
+                let mut custom = target.custom();
+                let edit = ui.add(
+                    egui::DragValue::new(&mut custom)
+                        .range(LOUDNESS_TARGET_MIN..=LOUDNESS_TARGET_MAX)
+                        .speed(0.25)
+                        .suffix(" LUFS"),
+                );
+                if edit.changed() {
+                    target.set_custom(custom);
+                }
+            }
+        });
 
         if clipping {
             // Right-aligned to the block's edge, like the target chip above it.

@@ -295,16 +295,36 @@ impl Layout {
     /// Test-only: replace the whole tree with exactly `docks` (empty = no dock at all). This is
     /// the `FERROUS_DOCK_SCRUB` startup affordance; no user-facing path calls it. It deliberately
     /// bypasses the one-canvas guarantee so a probe can measure the true empty floor.
+    ///
+    /// Narrow docks share **one** leaf as tabs (so the strip genuinely has several tabs and its
+    /// labels are laid out by the tab bar), and each wide dock gets a row of its own below it.
+    /// Splitting the same node repeatedly used to leave the narrow leaves' tab bars overlapping,
+    /// which is what made the all-open capture read `Ce` / `Audio Mix`: the next leaf's plate
+    /// covered the title, not a narrow tab.
     pub fn replace_with(&mut self, docks: &[Dock]) {
-        let mut state = DockState::new(docks.iter().take(1).copied().collect());
-        if docks.len() > 1 {
+        let mut narrow = Vec::new();
+        let mut wide = Vec::new();
+        for d in docks {
+            if d.wide() {
+                wide.push(*d);
+            } else {
+                narrow.push(*d);
+            }
+        }
+        // The root leaf must hold at least one dock; when the list starts with wide docks, the
+        // first one takes that place and the rest stack below it.
+        if narrow.is_empty() && !wide.is_empty() {
+            narrow.push(wide.remove(0));
+        }
+        let mut state = DockState::new(narrow);
+        if !wide.is_empty() {
             let t = state.main_surface_mut();
-            for d in &docks[1..] {
-                if d.wide() {
-                    t.split_below(NodeIndex::root(), 0.5, vec![*d]);
-                } else {
-                    t.split_right(NodeIndex::root(), 0.5, vec![*d]);
-                }
+            let mut target = NodeIndex::root();
+            for d in wide {
+                // Split the last row, not the root: splitting a node that is already a linear
+                // reallocates shares and can leave the previous children overlapping.
+                let [_, below] = t.split_below(target, 0.5, vec![d]);
+                target = below;
             }
         }
         self.tree = state;
@@ -627,18 +647,54 @@ pub fn style(egui_style: &egui::Style) -> Style {
 /// replacements. This overrides exactly the tab; the bar, body, drag ghosts, separators, sections
 /// and tool rows keep the crate's default painting.
 ///
-/// Owed: one line in `FerrousApp::dock_area` (`app.rs`) —
-/// `egui_stack::DockArea::new(&mut tree)…style(style).painter(&crate::layout::TAB_PAINTER)…`.
-/// Until it is there, `style()` alone still gives the header its equal-share tabs, token hover and
-/// active fills, and no double separator under the active tab.
-#[allow(dead_code)] // wired by the line above; see docs/UI-POLISH-DOCKS.md §6.
-pub struct TabPainter;
+/// A canvas dock's header carries the output-mode switch centred over the bar. The painter cannot
+/// draw an interactive control, so it only **reserves** its width: the title's room ends before the
+/// centred gap, which is what makes the title ellipsise first while the control keeps its full
+/// width and position.
+pub struct TabPainter {
+    /// Width of the centred control a canvas dock's header draws (0 = none). Passed by
+    /// `FerrousApp::dock_area`; it matches `settings_ui::segmented_width` for the same labels.
+    pub center_reserve_w: f32,
+}
 
-/// The one [`TabPainter`]; hand `&TAB_PAINTER` to `DockArea::painter`.
-#[allow(dead_code)] // see `TabPainter`.
-pub static TAB_PAINTER: TabPainter = TabPainter;
+/// Whether `title` belongs to a canvas dock, whose header carries the output-mode switch. The
+/// titles come from `DockViewer::title` (`Preview`, `Preview · Vertical`, `Preview · Program`,
+/// `Vertical Canvas · 1080×1920`); matching the stable prefix keeps the painter free of the tab
+/// type.
+fn is_canvas_header(title: &str) -> bool {
+    title.starts_with("Preview") || title.starts_with("Vertical Canvas")
+}
+
+/// The tab's title, elided with `…` when it does not fit its share of the bar. The galley's own
+/// job is reused (same face, colour and text), so only the wrap changes; a title that fits is
+/// returned untouched. `elided` is what turns the full name into the hover text.
+fn fit_tab_title(
+    painter: &egui::Painter,
+    title: &std::sync::Arc<egui::Galley>,
+    available: f32,
+) -> (std::sync::Arc<egui::Galley>, bool) {
+    if title.size().x <= available {
+        return (title.clone(), false);
+    }
+    let mut job = (*title.job).clone();
+    job.wrap.max_width = available.max(1.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('\u{2026}');
+    let galley = painter.layout_job(job);
+    let elided = galley.elided;
+    (galley, elided)
+}
 
 impl DockPainter for TabPainter {
+    fn tab_width(&self, tab: &egui_stack::TabMeasure<'_>) -> f32 {
+        // The bar shares its width equally (`fill_tab_bar`), so a tab's floor is the style's
+        // minimum, not its title's measured width: a long title ellipsises inside its share
+        // (see `tab`) instead of widening its tab and squeezing its neighbours. One tab in a
+        // bar still fills the bar, because the crate takes the equal share when it is larger.
+        tab.tab_style.minimum_width.unwrap_or(0.0)
+    }
+
     fn tab(&self, painter: &egui::Painter, tab: &TabPaint<'_>) {
         let state = tab.state;
         let selected = state.contains(PartState::SELECTED) || state.contains(PartState::DRAGGED);
@@ -703,19 +759,47 @@ impl DockPainter for TabPainter {
             );
         }
 
-        // The title on the 12 pt inset, one line, clipped before the action column rather than
-        // over it (a title longer than its tab cuts off; it never pushes the icon).
-        let text_right = action.map_or(rect.right() - theme::SPACE_M, |a| {
-            a.left() - theme::SPACE_XS
-        });
+        // The title on the 12 pt inset, one line. It ellipsises (never clips mid-glyph) inside the
+        // room left by the action column and, on a canvas dock, by the centred mode switch, and
+        // the full name is the hover text when it had to.
+        let reserve = (self.center_reserve_w > 0.0 && is_canvas_header(tab.title.text()))
+            .then_some(self.center_reserve_w);
+        let text_right = match (reserve, action) {
+            // The centred control's left edge, one gap before it.
+            (Some(width), _) => tab.bar.center().x - width / 2.0 - theme::SPACE_S,
+            (None, Some(a)) => a.left() - theme::SPACE_XS,
+            (None, None) => rect.right() - theme::SPACE_M,
+        };
         let title = egui::Rect::from_min_max(
             egui::pos2(rect.left() + theme::SPACE_M, rect.top()),
             egui::pos2(text_right.max(rect.left() + theme::SPACE_M), rect.bottom()),
         );
-        let title_pos = egui::pos2(title.left(), rect.center().y - tab.title.size().y / 2.0);
+        let available = title.width().max(0.0);
+        let (galley, elided) = fit_tab_title(painter, tab.title, available);
+        let title_pos = egui::pos2(title.left(), rect.center().y - galley.size().y / 2.0);
         painter
             .with_clip_rect(title.intersect(painter.clip_rect()))
-            .galley(title_pos, tab.title.clone(), look.text_color);
+            .galley(title_pos, galley, look.text_color);
+        // The elided title says its full name on hover. The tab itself is painted, not a widget,
+        // so it has no `Response` to hang a tooltip on: an always-open tooltip gated on the tab's
+        // hover state is the equivalent, and only exists while the pointer is on the tab.
+        if elided && state.contains(PartState::HOVERED) && !dragged {
+            let id = egui::Id::new((
+                "ferrous-tab-tooltip",
+                rect.left().round() as i32,
+                rect.top().round() as i32,
+                tab.title.text(),
+            ));
+            egui::Tooltip::always_open(
+                painter.ctx().clone(),
+                painter.layer_id(),
+                id,
+                egui::PopupAnchor::Pointer,
+            )
+            .show(|ui| {
+                ui.label(tab.title.text());
+            });
+        }
 
         if let (Some(action), Some(_)) = (action, tab.close) {
             let color = if lit {
@@ -796,6 +880,27 @@ mod tests {
     /// The tab strip's one geometry, so a later restyle cannot quietly give the header a second
     /// height, pad the title off the 12 pt inset, or reintroduce the crate's double separator.
     #[test]
+    fn a_tab_title_that_does_not_fit_is_elided_not_clipped() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut got = None;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let title = ui.painter().layout_no_wrap(
+                "Performance Monitor".into(),
+                egui::FontId::proportional(12.0),
+                egui::Color32::WHITE,
+            );
+            let (galley, elided) = fit_tab_title(ui.painter(), &title, 60.0);
+            got = Some((galley.elided, galley.size().x, elided));
+        });
+        out.textures_delta.clear();
+        let (laid_out_elided, width, elided) = got.expect("a painter pass");
+        assert!(elided, "a 60 pt tab cannot hold the full title");
+        assert!(laid_out_elided, "the galley carries the overflow character");
+        assert!(width <= 61.0, "{width}");
+    }
+
+    #[test]
     fn the_tab_strip_keeps_its_one_geometry() {
         let s = style(&egui::Style::default());
         assert_eq!(s.tab_bar.height, theme::tab_height());
@@ -841,6 +946,33 @@ mod tests {
         }
         assert!(docks(&Layout::from_preset(Preset::Analytics)).contains(&Dock::Performance));
         assert!(docks(&Layout::from_preset(Preset::Vertical)).contains(&Dock::Vertical));
+    }
+
+    #[test]
+    fn the_scrub_layout_keeps_narrow_docks_in_one_tab_strip() {
+        let mut l = Layout::from_preset(Preset::Ferrous);
+        l.replace_with(&[
+            Dock::Scenes,
+            Dock::Sources,
+            Dock::Controls,
+            Dock::Stats,
+            Dock::Performance,
+        ]);
+        let scenes = l.find(Dock::Scenes).unwrap();
+        let sources = l.find(Dock::Sources).unwrap();
+        let controls = l.find(Dock::Controls).unwrap();
+        assert_eq!(
+            (scenes.surface, scenes.node),
+            (sources.surface, sources.node)
+        );
+        assert_eq!(
+            (scenes.surface, scenes.node),
+            (controls.surface, controls.node)
+        );
+        let stats = l.find(Dock::Stats).unwrap();
+        let perf = l.find(Dock::Performance).unwrap();
+        assert_ne!(scenes.node, stats.node);
+        assert_ne!(stats.node, perf.node);
     }
 
     #[test]

@@ -890,6 +890,12 @@ pub fn apply(ctx: &egui::Context) {
         s.spacing.slider_width = 130.0;
         s.spacing.menu_margin = egui::Margin::same(SPACE_M as i8);
         s.spacing.window_margin = egui::Margin::same(SPACE_M as i8);
+        // A scroll region keeps its thumb visible while the content overflows. egui's floating
+        // default hides it until the pointer enters (dormant opacity 0), which reads as "nothing
+        // below" when a dock's last row is cut at its edge. VisibleWhenNeeded still means no bar
+        // when everything fits.
+        s.spacing.scroll.dormant_background_opacity = 0.10;
+        s.spacing.scroll.dormant_handle_opacity = 1.0;
         s.animation_time = if calm() { 0.0 } else { 0.12 };
 
         // One type ramp for the whole app: 11 / 12 / 13 / 15, integers only.
@@ -1012,13 +1018,14 @@ impl Card {
     ) -> egui::InnerResponse<R> {
         let r = self.0.show(ui, f);
         if full_glass() {
-            // Inside a dock the tab body already supplies the film; adding a
-            // second one would wash the content. The sheen still draws, which
-            // is what ties the cards to the glass shell.
+            // Inside a dock the tab body already supplies the film: a second glass wash on the
+            // card would paint a full-surface gradient over a dock whose content is one row,
+            // which reads as a panel with content. The dock background is the one surface
+            // there; the card's sheen belongs to the non-dock (floating) form.
             if !is_in_dock() {
                 glass_body(ui.painter(), r.response.rect, radius());
+                sheen(ui.painter(), r.response.rect, radius());
             }
-            sheen(ui.painter(), r.response.rect, radius());
         }
         r
     }

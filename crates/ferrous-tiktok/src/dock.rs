@@ -437,9 +437,10 @@ impl TikTokDock {
                     ui.label(egui::RichText::new("Use TikTok for next stream").strong());
                     hint(ui, "Creates the room and fills in the key");
                 });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    toggle(ui, &mut settings.enabled)
-                });
+                // The toggle is the switch for the label beside it, so it sits a readable gap
+                // away rather than at the card's far edge where the pair reads as unrelated.
+                ui.add_space(12.0);
+                toggle(ui, &mut settings.enabled);
             });
         });
     }
@@ -499,9 +500,9 @@ impl TikTokDock {
         ui.horizontal(|ui| {
             ui.label("Mature content");
             hint(ui, "· 18+ viewers only");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                toggle(ui, &mut settings.mature)
-            });
+            // Grouped with its label, not pinned to the far edge of a wide card.
+            ui.add_space(12.0);
+            toggle(ui, &mut settings.mature);
         });
     }
 
@@ -634,6 +635,17 @@ fn big_button(
     fill: egui::Color32,
     ink: egui::Color32,
 ) -> egui::Response {
+    // A disabled primary action is unavailable, not "live": it takes the neutral control fill
+    // and weak ink, and egui's 40 % disabled alpha does the rest. Painting the red/tone fill
+    // under that fade still reads as an active accent.
+    let (fill, ink) = if ui.is_enabled() {
+        (fill, ink)
+    } else {
+        (
+            ui.visuals().widgets.inactive.bg_fill,
+            ui.visuals().weak_text_color(),
+        )
+    };
     ui.add_sized(
         [ui.available_width(), 40.0],
         egui::Button::new(egui::RichText::new(text).strong().color(ink).size(14.0))

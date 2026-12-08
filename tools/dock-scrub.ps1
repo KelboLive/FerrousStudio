@@ -63,6 +63,7 @@ public static class DockScrubNative
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
     [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hWnd, int x, int y, int w, int h, bool repaint);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr hWnd);
@@ -92,6 +93,10 @@ function Get-ClientRect($Window) {
 }
 function Focus-App($Window, [int]$ProcessId) {
     if ([DockScrubNative]::IsIconic($Window.Handle)) { [void][DockScrubNative]::ShowWindow($Window.Handle, 9) }
+    # The capture is a screen copy, so a covered window captures whatever is over it. Put the
+    # app above other windows first: SetForegroundWindow is refused while another app owns the
+    # foreground (the editor window in a shared desktop does), but a topmost placement is not.
+    [void][DockScrubNative]::SetWindowPos($Window.Handle, [IntPtr](-1), 0, 0, 0, 0, 0x0003)
     $x = [int](($Window.WindowLeft + $Window.WindowRight) / 2)
     $y = [int]($Window.WindowTop + 12)
     [void][DockScrubNative]::SetCursorPos($x, $y)
