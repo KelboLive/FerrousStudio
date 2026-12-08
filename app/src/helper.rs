@@ -1161,7 +1161,11 @@ pub fn eric_panel_with(
             robot_rect = rect;
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Eric").strong().size(15.0));
+                    // The card floats and can be dragged anywhere; the header is the obvious place
+                    // to grab, so it carries the grab cursor and says so on hover.
+                    ui.label(RichText::new("Eric").strong().size(15.0))
+                        .on_hover_text("Drag to move this card")
+                        .on_hover_cursor(egui::CursorIcon::Grab);
                     widgets::pill(ui, &summary, tone);
                 });
                 ui.label(

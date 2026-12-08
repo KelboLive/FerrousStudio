@@ -907,8 +907,15 @@ impl FerrousApp {
         let continue_label = self.eric_gate.then_some("Go live anyway");
         let sleepy = self.eric_sleepy.then_some(crate::eric::Mood::Sleepy);
         let mut reply = None;
+        // Draggable: the first frame puts the card where the anchor used to (bottom-right, above the
+        // status bar), and after that the person's own position wins and is remembered by the Area.
+        let screen = ctx.content_rect();
+        let home = egui::pos2(screen.right() - 16.0, screen.bottom() - 190.0);
         egui::Area::new(egui::Id::new("eric"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -190.0])
+            .movable(true)
+            .pivot(egui::Align2::RIGHT_BOTTOM)
+            .default_pos(home)
+            .constrain(true)
             .order(egui::Order::Middle)
             .show(ctx, |ui| {
                 reply = crate::helper::eric_panel_with(
