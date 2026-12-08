@@ -19,6 +19,10 @@ const ENCODE_EMA: f32 = 0.1;
 pub enum FailureClass {
     /// The encoder/GPU device is gone, busy or unavailable.
     Device,
+    /// The GPU's **concurrent encode-session limit** is in the way (the driver reports it as
+    /// out-of-memory). Distinct from [`Self::Device`] because nothing is broken and a retry can
+    /// only make it worse: the fix is to run fewer outputs at once.
+    SessionLimit,
     /// The ingest endpoint, socket or connection failed.
     Network,
     /// The recording/replay path cannot be written (space, permissions, missing directory).
@@ -33,6 +37,7 @@ impl FailureClass {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Device => "device",
+            Self::SessionLimit => "session-limit",
             Self::Network => "network",
             Self::Disk => "disk",
             Self::Encoder => "encoder",
@@ -73,6 +78,25 @@ pub struct OutputStats {
     /// Sample frames (per channel) of the first audio track actually written to FFmpeg. 48 kHz, so
     /// this is also the muxed audio position in 1/48000 s.
     audio_frames: AtomicU64,
+    /// Wall-clock span of the video the muxer received, in microseconds: the time from the first
+    /// frame written to the last. Raw frames carry no timestamp of their own (FFmpeg dates them by
+    /// wall clock), so the span *is* the video timeline, and a gap is part of it; `frames / fps`
+    /// would report a stalled output as short instead. 0 until the second frame.
+    video_span_us: AtomicU64,
+    /// When the first video frame was written, in microseconds since the output started. The audio
+    /// writer uses it to start its own timeline at the picture's first frame (FFmpeg opens the
+    /// audio input only after it has probed the video, so the sound would otherwise start late).
+    first_video_offset_us: AtomicU64,
+    /// True while the video writer is inside a blocking `write` to FFmpeg. The stall watchdog reads
+    /// it together with `last_write_us` to tell "idle" from "stuck": a live stream whose write has
+    /// not completed for [`crate::STALL_BOUND`] is a dead connection, not a slow one.
+    pub(crate) write_in_flight: AtomicBool,
+    /// Microseconds since the output started at the last successful video write.
+    pub(crate) last_write_us: AtomicU64,
+    /// Chunks the mixer discarded for this output because its subscriber queue was full (see
+    /// [`crate::AudioFeed`]). Non-zero means the output could not consume audio fast enough; the
+    /// file keeps time (the gap becomes silence), so this counter is the only evidence of it.
+    pub audio_chunks_dropped: AtomicU64,
     bitrate_kbps_bits: AtomicU32,
     speed_bits: AtomicU32,
     error: Mutex<Option<String>>,
@@ -110,6 +134,11 @@ impl Default for OutputStats {
             first_video_pts: AtomicU64::new(u64::MAX),
             last_video_pts: AtomicU64::new(0),
             audio_frames: AtomicU64::new(0),
+            video_span_us: AtomicU64::new(0),
+            first_video_offset_us: AtomicU64::new(0),
+            write_in_flight: AtomicBool::new(false),
+            last_write_us: AtomicU64::new(0),
+            audio_chunks_dropped: AtomicU64::new(0),
             bitrate_kbps_bits: AtomicU32::new(0),
             speed_bits: AtomicU32::new(0),
             error: Mutex::new(None),
@@ -166,6 +195,31 @@ impl OutputStats {
         self.last_video_pts.fetch_max(pts, Ordering::Relaxed);
     }
 
+    /// Records how long ago the video timeline started, at the point a frame was written. The
+    /// writer calls this with the same `Instant` base for every frame, so the last stored value is
+    /// the wall-clock span the muxer received (a stalled stretch is included, as it should be).
+    pub(crate) fn record_video_span(&self, span: Duration) {
+        let us = span.as_micros().min(u128::from(u64::MAX)) as u64;
+        self.video_span_us.fetch_max(us, Ordering::Relaxed);
+    }
+
+    /// Records when the first frame was written, measured from the output's start. Zero means the
+    /// first frame is still to come (the audio writer then starts its own timeline unmoved).
+    pub(crate) fn record_first_video_offset(&self, offset: Duration) {
+        let us = offset.as_micros().min(u128::from(u64::MAX)) as u64;
+        let _ = self.first_video_offset_us.compare_exchange(
+            0,
+            us.max(1),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Microseconds from the output's start to its first written video frame, or 0.
+    pub fn first_video_offset_us(&self) -> u64 {
+        self.first_video_offset_us.load(Ordering::Relaxed)
+    }
+
     /// Records `frames` stereo sample frames handed to FFmpeg's audio input. Called by the first
     /// audio track only (every track carries the same mixer timeline).
     pub(crate) fn record_audio_frames(&self, frames: u64) {
@@ -174,10 +228,12 @@ impl OutputStats {
 
     /// A/V drift at this instant, in milliseconds: video timeline minus audio timeline.
     ///
-    /// * Video is the last-frame display position: `(last_pts - first_pts) / fps` for compressed
-    ///   packets, or `frames_written / fps` for raw frames (which have no PTS of their own; FFmpeg
-    ///   timestamps them from the frame count).
-    /// * Audio is `audio_frames / 48_000`: the 48 kHz f32 input FFmpeg reads.
+    /// * Video is the wall-clock span of the frames/packets written (first to last), which is the
+    ///   timeline FFmpeg builds under `-use_wallclock_as_timestamps` and the one the zero-copy
+    ///   path's gap compensation produces. A stalled stretch is part of the span, so a stalled
+    ///   output does not report itself as short.
+    /// * Audio is `audio_frames / 48_000`: the 48 kHz f32 input FFmpeg reads, including the
+    ///   silence written for spans the mixer had to drop.
     ///
     /// Positive means video is ahead of audio. `None` until both a video frame and an audio sample
     /// have reached FFmpeg, so a video-only output does not report its duration as "drift". Read at
@@ -185,12 +241,18 @@ impl OutputStats {
     pub fn av_drift_ms(&self, fps: u32) -> Option<f32> {
         let fps = f64::from(fps.max(1));
         let audio = self.audio_frames.load(Ordering::Relaxed) as f64 / 48_000.0;
-        let first = self.first_video_pts.load(Ordering::Relaxed);
-        let video = if first == u64::MAX {
-            self.frames_written.load(Ordering::Relaxed) as f64 / fps
+        let span = self.video_span_us.load(Ordering::Relaxed);
+        let video = if span > 0 {
+            span as f64 / 1_000_000.0
         } else {
-            let last = self.last_video_pts.load(Ordering::Relaxed);
-            last.saturating_sub(first) as f64 / fps
+            // Before the writer has seen two frames (a very short output): fall back to the count.
+            let first = self.first_video_pts.load(Ordering::Relaxed);
+            if first == u64::MAX {
+                self.frames_written.load(Ordering::Relaxed) as f64 / fps
+            } else {
+                let last = self.last_video_pts.load(Ordering::Relaxed);
+                last.saturating_sub(first) as f64 / fps
+            }
         };
         if audio <= 0.0 || video <= 0.0 {
             return None;
@@ -567,7 +629,12 @@ pub fn classify_failure(message: &str) -> FailureClass {
     ];
     let m = message.to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|n| m.contains(*n));
-    if has(DEVICE) {
+    // Before the device arm on purpose: the driver reports a full session table as out-of-memory
+    // ("OpenEncodeSessionEx failed: out of memory (10)"), which would otherwise read as a lost
+    // device and be retried five times. The matcher is the encoder crate's, so the two never drift.
+    if ferrous_nvenc::is_session_limit_message(message) {
+        FailureClass::SessionLimit
+    } else if has(DEVICE) {
         FailureClass::Device
     } else if has(NETWORK) {
         FailureClass::Network
@@ -779,6 +846,57 @@ mod tests {
             FailureClass::Encoder
         );
         assert_eq!(classify_failure("something odd"), FailureClass::Unknown);
+    }
+
+    /// The GPU's concurrent-session limit arrives as a driver out-of-memory, not as a lost device:
+    /// misclassifying it as `Device` made the engine retry a limit five times. The marker is the
+    /// encoder crate's, so FFmpeg's shape and this crate's shape cannot drift apart.
+    #[test]
+    fn a_session_limit_is_its_own_class_and_never_a_device_loss() {
+        for message in [
+            // FFmpeg's shape (what `last_stop.error` used to carry verbatim).
+            "OpenEncodeSessionEx failed: out of memory (10)",
+            "NVENC open session failed (status 10, NV_ENC_ERR_OUT_OF_MEMORY): out of memory (10)",
+            // This crate's shape (the shared marker).
+            ferrous_nvenc::SESSION_LIMIT_MARKER,
+            "NVENC session limit reached: close another recording",
+            "out of sessions",
+            "too many concurrent encode sessions",
+        ] {
+            assert_eq!(
+                classify_failure(message),
+                FailureClass::SessionLimit,
+                "{message}"
+            );
+        }
+        // The neighbours the new arm must not swallow.
+        assert_eq!(
+            classify_failure("DXGI_ERROR_DEVICE_REMOVED: device lost during present"),
+            FailureClass::Device
+        );
+        assert_eq!(
+            classify_failure("NVENC: DEVICE_NOT_EXIST"),
+            FailureClass::Device
+        );
+        // A generic out-of-memory is still the device family, as it was before this class existed.
+        assert_eq!(classify_failure("out of memory"), FailureClass::Device);
+        assert_eq!(
+            classify_failure("No space left on device"),
+            FailureClass::Disk
+        );
+        assert_eq!(
+            classify_failure("[rtmp @ 0x1] Connection reset by peer"),
+            FailureClass::Network
+        );
+        assert_eq!(
+            classify_failure("Unknown encoder 'h264_nvenc'"),
+            FailureClass::Encoder
+        );
+        assert_eq!(
+            FailureClass::SessionLimit.as_str(),
+            "session-limit",
+            "the report/event text is part of the contract"
+        );
     }
 
     /// The call-site hint (a stalled file pipe means "disk") must not mask a precise cause in

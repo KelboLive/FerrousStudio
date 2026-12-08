@@ -140,6 +140,11 @@ pub struct StopReport {
     /// by 48 kHz. Positive means video runs ahead of audio. `None` when there was no audio (or no
     /// video), so a video-only output cannot report a meaningless drift.
     pub drift_ms: Option<f32>,
+    /// Audio chunks the mixer had to discard for this output because it could not consume them in
+    /// time (a subscriber queue more than ~2 s behind). The file's timeline stays correct — the
+    /// missing span is silence (`aresample=async=1`) — so this is the only signal that the output
+    /// fell behind; a healthy recording reports 0.
+    pub audio_chunks_dropped: u64,
     /// The finalise error, or the first failure that took the output down.
     pub error: Option<String>,
 }
@@ -205,6 +210,8 @@ pub struct OutputState {
     pub frames_written: u64,
     pub bitrate_kbps: f32,
     pub speed: f32,
+    /// Audio chunks the mixer discarded for this output (see [`StopReport::audio_chunks_dropped`]).
+    pub audio_chunks_dropped: u64,
     /// The replay ring's contents, for a replay output.
     pub replay: Option<ReplayBuffer>,
     /// The first failure, while it is known.
@@ -373,6 +380,7 @@ impl OutputHandle {
             frames_written: self.stats.frames_written.load(Ordering::Relaxed),
             bitrate_kbps: self.stats.bitrate_kbps(),
             speed: self.stats.speed(),
+            audio_chunks_dropped: self.stats.audio_chunks_dropped.load(Ordering::Relaxed),
             replay: self.replay(),
             error,
             stop,

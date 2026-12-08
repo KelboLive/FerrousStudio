@@ -58,7 +58,7 @@ mod resample;
 pub mod soundboard;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -255,7 +255,12 @@ impl LevelTap {
             .fetch_add((interleaved.len() / 2) as u32, Ordering::Relaxed);
     }
 
-    /// Levels since the last call; `None` if no audio arrived in between.
+    /// Levels since the last call; `None` if **no mixer tick ran** between the two calls.
+    ///
+    /// A tick with no audio still feeds silence, so a silent channel returns `Some` with zero
+    /// peaks: the meter falls to zero instead of freezing on the last value. That is a fresh
+    /// reading, not a replay of an earlier one; the pushed signal itself is returned to exactly
+    /// one `take`.
     pub fn take(&self) -> Option<Levels> {
         let n = self.count.swap(0, Ordering::Relaxed);
         if n == 0 {
@@ -463,6 +468,30 @@ fn push_capped(buf: &Buffer, samples: &[f32]) {
 pub enum DeviceKind {
     Input,
     Output,
+    /// The monitoring output (what the user hears), switchable live like the other two
+    /// (AUDIT-LINK-FULL §14.15).
+    Monitor,
+}
+
+impl DeviceKind {
+    /// Every slot, in the order the state array uses.
+    pub(crate) const ALL: [Self; 3] = [Self::Input, Self::Output, Self::Monitor];
+
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Input => 0,
+            Self::Output => 1,
+            Self::Monitor => 2,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Input => "microphone",
+            Self::Output => "desktop audio device",
+            Self::Monitor => "monitoring device",
+        }
+    }
 }
 
 /// Why a device switch was refused. On every variant the previous device, if any, is still open.
@@ -496,6 +525,195 @@ pub struct SelectedDevices {
     pub desktop: Option<String>,
     pub mic: Option<String>,
     pub monitor: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Device hot-plug (AUDIT-LINK-FULL §14.15)
+//
+// The audio device thread owns the cpal streams and cannot be joined by every UI change, so it also
+// becomes the thing that watches the OS: once a second it enumerates the devices it cares about, and
+// a pure state machine decides whether to follow a changed system default, fall back when the chosen
+// device disappears, or return to it when it comes back. Keeping the decision pure means every rule
+// below is tested without a sound card.
+
+/// One poll's view of the OS: device labels in enumeration order, and which one is the default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceEnumeration {
+    pub labels: Vec<String>,
+    pub default: Option<String>,
+}
+
+/// How often the device thread re-enumerates. One second: a user plugging a headset does not need the
+/// switch in under a second, and three enumerations a second (desktop, mic, monitor) would be three
+/// times the COM work for no audible gain. A *stream error* is handled separately and faster (the
+/// device thread's 50 ms tick), which is the case where latency matters.
+pub const DEVICE_POLL: Duration = Duration::from_secs(1);
+
+/// Backoff before an open of the *same* target is retried after it failed (§14.15). The fallback to
+/// another target is never delayed by it.
+const DEVICE_RETRY: Duration = Duration::from_secs(5);
+
+/// The live state of one device slot, as published for the UI and the counters.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceSlotState {
+    /// What the user selected; `None` = "Default" (follow the system default).
+    pub selected: Option<String>,
+    /// The device actually open (its OS label), `None` when nothing is.
+    pub open: Option<String>,
+    /// The system default seen at the last poll.
+    pub default_seen: Option<String>,
+    /// Bumped on every successful (re)open; a UI can tell a re-open from a stale name.
+    pub generation: u64,
+    /// The system default changed and the selection was "Default", so it was followed.
+    pub followed: u64,
+    /// The open device disappeared or its stream failed.
+    pub lost: u64,
+    /// A device we fell back from came back and was reopened.
+    pub returned: u64,
+    /// The last open error (cleared on success).
+    pub error: Option<String>,
+}
+
+/// What the watchdog decides to do for one slot on one poll.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DeviceStep {
+    Nothing,
+    /// The system default changed (and the selection is "Default"): open this.
+    Follow(Option<String>),
+    /// The open device vanished: open the system default and say which device was lost.
+    FallBack {
+        lost: String,
+    },
+    /// A device we fell back from is back: reopen it.
+    Return {
+        device: String,
+    },
+    /// The stream reported an error (a driver/format change): reopen the current target.
+    Reopen,
+}
+
+/// One user-visible device event (AUDIT-LINK-FULL §14.15): what happened, on which slot, and whether
+/// it is an error. The engine turns these into notifications; the log carries the same text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceNotice {
+    pub kind: DeviceKind,
+    pub message: String,
+    pub error: bool,
+    /// Monotonic count of notices since start, so a UI can drop the ones it has shown.
+    pub serial: u64,
+}
+
+/// A device slot as the engine publishes it (kind + live state).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioDeviceState {
+    pub kind: DeviceKind,
+    pub state: DeviceSlotState,
+}
+
+/// The rule, pure: given a slot's state, the OS's current view and whether the open stream reported
+/// an error, what should the device thread do?
+///
+/// The policy, and why:
+/// * the **system default is followed only when the user's selection is "Default"** — an explicit
+///   choice is a deliberate routing decision (a stream PC's interface, a specific headset) and
+///   silently moving it when Windows picks another default would hijack it;
+/// * a **selected device that disappears falls back to the default** rather than leaving a dead
+///   track, and the state remembers the selection so the device is returned to when it comes back;
+/// * an **empty enumeration is not evidence** that every device vanished (a COM hiccup), so nothing
+///   is torn down on it.
+pub(crate) fn device_step(
+    state: &DeviceSlotState,
+    seen: &DeviceEnumeration,
+    stream_failed: bool,
+) -> DeviceStep {
+    if stream_failed {
+        return DeviceStep::Reopen;
+    }
+    if seen.labels.is_empty() {
+        return DeviceStep::Nothing;
+    }
+    match &state.selected {
+        None => {
+            // "Default": follow the OS default whenever we are not already on it (nothing open
+            // yet, the default moved, a fallback that failed, or a label the OS renamed).
+            if state.open != seen.default {
+                DeviceStep::Follow(seen.default.clone())
+            } else {
+                DeviceStep::Nothing
+            }
+        }
+        Some(name) => {
+            let present = seen.labels.iter().any(|l| l == name);
+            match state.open.as_deref() {
+                Some(open) if open == name => {
+                    if present {
+                        DeviceStep::Nothing
+                    } else {
+                        DeviceStep::FallBack { lost: name.clone() }
+                    }
+                }
+                // Open on the fallback: return to the selection the moment it is back.
+                Some(_) => {
+                    if present {
+                        DeviceStep::Return {
+                            device: name.clone(),
+                        }
+                    } else {
+                        DeviceStep::Nothing
+                    }
+                }
+                // Nothing open (a failed fallback): retry the selection, else the default.
+                None => {
+                    if present {
+                        DeviceStep::Return {
+                            device: name.clone(),
+                        }
+                    } else {
+                        DeviceStep::FallBack { lost: name.clone() }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The per-slot state plus the notice ring, shared between the device thread and the UI.
+#[derive(Default)]
+struct DeviceWatch {
+    slots: [DeviceSlotState; 3],
+    notices: VecDeque<DeviceNotice>,
+    next_serial: u64,
+}
+
+/// Notices kept for the UI; older ones are dropped (a flapping device cannot grow memory).
+const DEVICE_NOTICE_CAP: usize = 32;
+
+/// Appends a notice to `watch` (bounded), logging it once. A run of identical messages from one slot
+/// is collapsed: a device that is plugged and unplugged ten times must not fill the UI with noise.
+fn push_notice(watch: &mut DeviceWatch, kind: DeviceKind, message: String, error: bool) {
+    let repeated = watch
+        .notices
+        .back()
+        .is_some_and(|n| n.kind == kind && n.message == message);
+    if repeated {
+        return;
+    }
+    if error {
+        log::warn!("audio {}: {message}", kind.label());
+    } else {
+        log::info!("audio {}: {message}", kind.label());
+    }
+    watch.next_serial += 1;
+    let serial = watch.next_serial;
+    watch.notices.push_back(DeviceNotice {
+        kind,
+        message,
+        error,
+        serial,
+    });
+    while watch.notices.len() > DEVICE_NOTICE_CAP {
+        watch.notices.pop_front();
+    }
 }
 
 /// One switch request, handled on the thread that owns the cpal streams.
@@ -532,6 +750,8 @@ pub struct Mixer {
     devices: Mutex<SelectedDevices>,
     /// Commands for the thread that owns the cpal streams; `None` until an engine starts.
     device_tx: Mutex<Option<Sender<DeviceCommand>>>,
+    /// Per-slot generations/counters and the user-visible device notices (§14.15).
+    watch: Mutex<DeviceWatch>,
     /// EBU R 128 metering of every track and the master (see [`loudness`]).
     loudness: LoudnessTap,
 }
@@ -548,6 +768,7 @@ impl Default for Mixer {
             limiter_reduction: AtomicF32::default(),
             devices: Mutex::default(),
             device_tx: Mutex::default(),
+            watch: Mutex::default(),
             loudness: LoudnessTap::default(),
         }
     }
@@ -681,7 +902,12 @@ impl Mixer {
 
     /// The master reading: track 1 after the master fader. See [`Mixer::loudness`].
     pub fn master_loudness(&self) -> LoudnessSnapshot {
-        self.loudness.snapshot(MASTER_SLOT)
+        let mut snapshot = self.loudness.snapshot(MASTER_SLOT);
+        // The limiter atomics are live (100 Hz), unlike the 2 Hz loudness publish; read them now so
+        // the reduction bar animates at the UI's frame rate.
+        snapshot.limiter_reduction_db = self.limiter_reduction_db();
+        snapshot.limiter_threshold_db = self.master_limiter_threshold_db();
+        snapshot
     }
 
     /// Clears the integrated, short-term, peak and loudness-range windows of every track and the
@@ -741,6 +967,7 @@ impl Mixer {
         match kind {
             DeviceKind::Input => devices.mic.clone(),
             DeviceKind::Output => devices.desktop.clone(),
+            DeviceKind::Monitor => devices.monitor.clone(),
         }
     }
     /// Records the live selection (device thread only).
@@ -749,10 +976,192 @@ impl Mixer {
         match kind {
             DeviceKind::Input => devices.mic = device,
             DeviceKind::Output => devices.desktop = device,
+            DeviceKind::Monitor => devices.monitor = device,
         }
     }
 
-    /// Switches the input (Mic/Aux) or output (Desktop Audio loopback) capture device.
+    /// Every device slot's live state (§14.15), for the engine's status snapshot: which label is
+    /// open (`None` = system default or nothing), its generation, and the follow/lost/returned
+    /// counters.
+    pub fn device_states(&self) -> Vec<AudioDeviceState> {
+        let watch = self.watch.lock();
+        [DeviceKind::Input, DeviceKind::Output, DeviceKind::Monitor]
+            .into_iter()
+            .map(|kind| AudioDeviceState {
+                kind,
+                state: watch.slots[kind.index()].clone(),
+            })
+            .collect()
+    }
+
+    /// One slot's live state (device thread).
+    pub(crate) fn device_state(&self, kind: DeviceKind) -> DeviceSlotState {
+        self.watch.lock().slots[kind.index()].clone()
+    }
+
+    /// Replaces one slot's state (device thread).
+    pub(crate) fn set_device_state(&self, kind: DeviceKind, state: DeviceSlotState) {
+        self.watch.lock().slots[kind.index()] = state;
+    }
+
+    /// User-visible device notices since the last take (§14.15), oldest first.
+    pub fn take_device_notices(&self) -> Vec<DeviceNotice> {
+        self.watch.lock().notices.drain(..).collect()
+    }
+
+    /// Records a notice: logged once (the same message twice in a row is not repeated) and kept for
+    /// the UI, bounded at [`DEVICE_NOTICE_CAP`]. The device thread is the only caller.
+    pub(crate) fn push_device_notice(&self, kind: DeviceKind, message: String, error: bool) {
+        push_notice(&mut self.watch.lock(), kind, message, error);
+    }
+
+    /// Applies one [`DeviceStep`] together with the result of the open attempt it asked for:
+    /// updates the published state, the counters, and (for automatic changes and failures) the
+    /// user-visible notice. Split from the device thread so a fake device source can drive it.
+    pub(crate) fn apply_device_step(
+        &self,
+        kind: DeviceKind,
+        step: &DeviceStep,
+        opened: Result<String, String>,
+    ) {
+        let mut watch = self.watch.lock();
+        let mut notice: Option<(String, bool)> = None;
+        {
+            let state = &mut watch.slots[kind.index()];
+            match step {
+                DeviceStep::Nothing => {}
+                DeviceStep::Follow(_) => match opened {
+                    Ok(label) => {
+                        let recovered = state.error.take().is_some();
+                        state.open = Some(label.clone());
+                        state.generation += 1;
+                        // The first ever open is an adoption of the default, not a change the user
+                        // needs told; only a later move is announced and counted.
+                        if state.generation > 1 {
+                            state.followed += 1;
+                            notice = Some((
+                                if recovered {
+                                    format!("the system default \"{label}\" is available again")
+                                } else {
+                                    format!("the system default moved to \"{label}\"")
+                                },
+                                false,
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        // The old stream is still open (a new default could not be opened), so
+                        // the slot keeps reporting it; only the error is new.
+                        state.error = Some(e.clone());
+                        notice =
+                            Some((format!("could not open the new system default: {e}"), true));
+                    }
+                },
+                DeviceStep::FallBack { lost } => match opened {
+                    Ok(label) => {
+                        let first = state.generation == 0;
+                        state.open = Some(label.clone());
+                        state.generation += 1;
+                        state.lost += 1;
+                        state.error = None;
+                        notice = Some((
+                            if first {
+                                format!(
+                                    "selected device \"{lost}\" was not found; using the system \
+                                     default \"{label}\""
+                                )
+                            } else {
+                                format!(
+                                    "\"{lost}\" was disconnected; using the system default \
+                                     \"{label}\" until it comes back"
+                                )
+                            },
+                            true,
+                        ));
+                    }
+                    Err(e) => {
+                        let first = state.generation == 0;
+                        state.open = None;
+                        state.lost += 1;
+                        state.error = Some(e.clone());
+                        notice = Some((
+                            format!(
+                                "{} and no default could be opened: {e}",
+                                if first {
+                                    format!("selected device \"{lost}\" is not available")
+                                } else {
+                                    format!("\"{lost}\" was disconnected")
+                                }
+                            ),
+                            true,
+                        ));
+                    }
+                },
+                DeviceStep::Return { device } => match opened {
+                    Ok(label) => {
+                        state.open = Some(label.clone());
+                        state.generation += 1;
+                        state.error = None;
+                        if state.generation > 1 {
+                            state.returned += 1;
+                            notice = Some((format!("\"{label}\" is back; returned to it"), false));
+                        }
+                    }
+                    Err(e) => {
+                        // The fallback is still open; the selected device's return failed.
+                        state.error = Some(e.clone());
+                        notice = Some((
+                            format!("\"{device}\" is back but could not be opened: {e}"),
+                            true,
+                        ));
+                    }
+                },
+                DeviceStep::Reopen => match opened {
+                    Ok(label) => {
+                        state.open = Some(label.clone());
+                        state.generation += 1;
+                        state.error = None;
+                        notice = Some((
+                            format!("\"{label}\" was reopened after a stream error"),
+                            true,
+                        ));
+                    }
+                    Err(e) => {
+                        state.open = None;
+                        state.error = Some(e.clone());
+                        notice = Some((format!("could not reopen the device: {e}"), true));
+                    }
+                },
+            }
+        }
+        if let Some((message, error)) = notice {
+            push_notice(&mut watch, kind, message, error);
+        }
+    }
+
+    /// Records a user-requested switch that succeeded (device thread).
+    pub(crate) fn note_device_switch(
+        &self,
+        kind: DeviceKind,
+        selected: Option<String>,
+        label: String,
+    ) {
+        self.set_selected_device(kind, selected.clone());
+        let mut watch = self.watch.lock();
+        let state = &mut watch.slots[kind.index()];
+        state.selected = selected;
+        state.open = Some(label);
+        state.generation += 1;
+        state.error = None;
+    }
+
+    /// Records a refused user switch: the previous device is still open (§14.15).
+    pub(crate) fn note_device_error(&self, kind: DeviceKind, message: String) {
+        self.watch.lock().slots[kind.index()].error = Some(message.clone());
+        self.push_device_notice(kind, message, true);
+    }
+
+    /// Switches the input (Mic/Aux), output (Desktop Audio loopback) or monitoring device.
     ///
     /// `device` is a label from [`list_input_devices`] / [`list_output_devices`]; `None` selects
     /// the system default. The new stream is opened and started before the previous one is
@@ -793,6 +1202,10 @@ type Buffer = Arc<Mutex<VecDeque<f32>>>;
 struct Subscriber {
     track: usize,
     tx: Sender<Chunk>,
+    /// Chunks this subscriber's queue could not take (a consumer more than ~2 s behind). Counted
+    /// here, where they are lost, and read by the output so a stop report can say the sound lost
+    /// time even though the file's timeline stays correct (`aresample=async=1` fills the gap).
+    dropped: Arc<AtomicU64>,
 }
 
 pub struct AudioEngine {
@@ -835,6 +1248,27 @@ impl AudioEngine {
             mic: non_empty(settings.mic_device.as_deref()),
             monitor: non_empty(settings.monitor_device.as_deref()),
         };
+        // Publish the *selections* before any device opens, so the watchdog's first poll already
+        // knows whether each slot follows the system default or a named device.
+        for (kind, selected) in [
+            (DeviceKind::Input, non_empty(settings.mic_device.as_deref())),
+            (
+                DeviceKind::Output,
+                non_empty(settings.desktop_device.as_deref()),
+            ),
+            (
+                DeviceKind::Monitor,
+                non_empty(settings.monitor_device.as_deref()),
+            ),
+        ] {
+            mixer.set_device_state(
+                kind,
+                DeviceSlotState {
+                    selected,
+                    ..DeviceSlotState::default()
+                },
+            );
+        }
         // cpal streams live on their own thread for their whole life.
         let device_thread = {
             let stop = stop.clone();
@@ -846,39 +1280,90 @@ impl AudioEngine {
                 .spawn(move || {
                     let host = cpal::default_host();
                     let mut streams = DeviceStreams::default();
-                    if settings.desktop_enabled {
-                        match open_desktop(
+                    // One flag per slot, set by the stream's error callback. It is the fast path
+                    // for a device that was invalidated (unplugged, driver or format change): the
+                    // loop sees it on its next 50 ms tick instead of waiting for the one-second
+                    // enumeration.
+                    let failed: [Arc<AtomicBool>; 3] =
+                        std::array::from_fn(|_| Arc::new(AtomicBool::new(false)));
+                    let opened = |kind: DeviceKind, target: Option<&str>| {
+                        open_slot(
                             &host,
-                            settings.desktop_device.as_deref(),
-                            desktop.buffer.clone(),
-                        ) {
-                            Ok(s) => {
-                                desktop.active.store(true, Ordering::Relaxed);
-                                streams.desktop = Some(s)
+                            kind,
+                            target,
+                            &desktop,
+                            &mic,
+                            &monitor,
+                            &failed[kind.index()],
+                        )
+                    };
+                    if settings.desktop_enabled {
+                        match opened(DeviceKind::Output, settings.desktop_device.as_deref()) {
+                            Ok((stream, label)) => {
+                                store_stream(
+                                    &mut streams,
+                                    DeviceKind::Output,
+                                    &desktop,
+                                    &mic,
+                                    stream,
+                                );
+                                mixer.note_device_switch(
+                                    DeviceKind::Output,
+                                    non_empty(settings.desktop_device.as_deref()),
+                                    label,
+                                );
                             }
-                            Err(e) => log::warn!("desktop audio unavailable: {e}"),
+                            Err(e) => {
+                                log::warn!("desktop audio unavailable: {e}");
+                                mixer.note_device_error(
+                                    DeviceKind::Output,
+                                    format!("desktop audio unavailable: {e:#}"),
+                                );
+                            }
                         }
                     }
                     if settings.mic_enabled {
-                        match open_mic(&host, settings.mic_device.as_deref(), mic.buffer.clone()) {
-                            Ok(s) => {
-                                mic.active.store(true, Ordering::Relaxed);
-                                streams.mic = Some(s)
+                        match opened(DeviceKind::Input, settings.mic_device.as_deref()) {
+                            Ok((stream, label)) => {
+                                store_stream(
+                                    &mut streams,
+                                    DeviceKind::Input,
+                                    &desktop,
+                                    &mic,
+                                    stream,
+                                );
+                                mixer.note_device_switch(
+                                    DeviceKind::Input,
+                                    non_empty(settings.mic_device.as_deref()),
+                                    label,
+                                );
                             }
-                            Err(e) => log::warn!("microphone unavailable: {e}"),
+                            Err(e) => {
+                                log::warn!("microphone unavailable: {e}");
+                                mixer.note_device_error(
+                                    DeviceKind::Input,
+                                    format!("microphone unavailable: {e:#}"),
+                                );
+                            }
                         }
                     }
                     let extras_opened: Vec<(Arc<AudioChannel>, cpal::Stream)> = extras
                         .iter()
                         .filter(|(_, e)| e.enabled && !e.device.trim().is_empty())
                         .filter_map(|(ch, e)| {
+                            let ignore = Arc::new(AtomicBool::new(false));
                             let opened = if e.loopback {
-                                open_desktop(&host, Some(e.device.as_str()), ch.buffer.clone())
+                                open_desktop(
+                                    &host,
+                                    Some(e.device.as_str()),
+                                    ch.buffer.clone(),
+                                    &ignore,
+                                )
                             } else {
-                                open_mic(&host, Some(e.device.as_str()), ch.buffer.clone())
+                                open_mic(&host, Some(e.device.as_str()), ch.buffer.clone(), &ignore)
                             };
                             match opened {
-                                Ok(s) => {
+                                Ok((s, _)) => {
                                     ch.active.store(true, Ordering::Relaxed);
                                     Some((ch.clone(), s))
                                 }
@@ -889,22 +1374,41 @@ impl AudioEngine {
                             }
                         })
                         .collect();
-                    // Monitoring output: plays the mix of channels set to monitor. Opened once at
-                    // startup and kept open even when nothing is being monitored (the mixer then
-                    // sends no chunks at all, so the callback just writes silence): tearing a
-                    // WASAPI stream down and reopening it per monitoring toggle would open the
-                    // device from the mixer thread, which can block for hundreds of ms and glitch
-                    // every other output.
-                    let (mon_tx, mon_rx) = crossbeam_channel::bounded::<Chunk>(50);
-                    match open_monitor(&host, settings.monitor_device.as_deref(), mon_rx) {
-                        Ok(s) => {
-                            *monitor.lock() = Some(mon_tx);
-                            streams.monitor = Some(s);
+                    // Monitoring output: plays the mix of channels set to monitor. Kept open even
+                    // when nothing is being monitored (the mixer then sends no chunks at all, so
+                    // the callback just writes silence): tearing a WASAPI stream down and reopening
+                    // it per monitoring toggle would open the device from the mixer thread, which
+                    // can block for hundreds of ms and glitch every other output.
+                    match opened(DeviceKind::Monitor, settings.monitor_device.as_deref()) {
+                        Ok((stream, label)) => {
+                            streams.monitor = Some(stream);
+                            mixer.note_device_switch(
+                                DeviceKind::Monitor,
+                                non_empty(settings.monitor_device.as_deref()),
+                                label,
+                            );
                         }
-                        Err(e) => log::info!("audio monitoring unavailable: {e}"),
+                        Err(e) => {
+                            log::info!("audio monitoring unavailable: {e}");
+                            mixer.note_device_error(
+                                DeviceKind::Monitor,
+                                format!("audio monitoring unavailable: {e:#}"),
+                            );
+                        }
                     }
+                    // The watchdog (§14.15). A command is answered immediately; the OS is
+                    // re-enumerated once a second; a stream error is handled on the next 50 ms
+                    // tick. A failed open is retried on a five-second backoff, keyed by the target,
+                    // so a user who leaves a device unplugged does not cost an open attempt a
+                    // second (and a *different* target — the fallback — is still tried at once).
+                    const TICK: Duration = Duration::from_millis(50);
+                    let mut last_poll = Instant::now();
+                    let mut retry: [Option<(String, Instant)>; 3] = Default::default();
+                    // A capture channel the settings turned off is not watched: it has no stream to
+                    // lose, and the watchdog must never open a device the user disabled.
+                    let watched = [settings.mic_enabled, settings.desktop_enabled, true];
                     while !stop.load(Ordering::Relaxed) {
-                        match device_rx.recv_timeout(Duration::from_millis(50)) {
+                        match device_rx.recv_timeout(TICK) {
                             Ok(command) => {
                                 let result = apply_device_command(
                                     &host,
@@ -912,13 +1416,72 @@ impl AudioEngine {
                                     &mixer,
                                     &desktop,
                                     &mic,
+                                    &monitor,
                                     &mut streams,
+                                    &failed,
                                 );
                                 // The caller may have stopped waiting (timeout); that is fine.
                                 let _ = command.reply.send(result);
                             }
                             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                        }
+                        for kind in DeviceKind::ALL {
+                            let flag = &failed[kind.index()];
+                            if !watched[kind.index()] {
+                                flag.store(false, Ordering::Relaxed);
+                                continue;
+                            }
+                            if flag.swap(false, Ordering::Relaxed) {
+                                watch_device(
+                                    &host,
+                                    kind,
+                                    DeviceStep::Reopen,
+                                    &mixer,
+                                    &desktop,
+                                    &mic,
+                                    &monitor,
+                                    &mut streams,
+                                    &failed,
+                                    &mut retry,
+                                );
+                            }
+                        }
+                        if last_poll.elapsed() >= DEVICE_POLL {
+                            last_poll = Instant::now();
+                            let outputs = enumerate_devices(&host, DeviceKind::Output);
+                            let inputs = enumerate_devices(&host, DeviceKind::Input);
+                            for kind in DeviceKind::ALL {
+                                if !watched[kind.index()] {
+                                    continue;
+                                }
+                                let seen = if kind == DeviceKind::Input {
+                                    &inputs
+                                } else {
+                                    &outputs
+                                };
+                                // An empty list is a COM hiccup, not evidence that the device went
+                                // away: keep the stream and the last published default.
+                                if seen.labels.is_empty() {
+                                    continue;
+                                }
+                                let mut state = mixer.device_state(kind);
+                                state.default_seen = seen.default.clone();
+                                mixer.set_device_state(kind, state.clone());
+                                let step = device_step(&state, seen, false);
+                                watch_device(
+                                    &host,
+                                    kind,
+                                    step,
+                                    &mixer,
+                                    &desktop,
+                                    &mic,
+                                    &monitor,
+                                    &mut streams,
+                                    &failed,
+                                    &mut retry,
+                                );
+                            }
                         }
                     }
                     drop((streams, extras_opened));
@@ -951,14 +1514,30 @@ impl AudioEngine {
     }
 
     /// Mixed 10 ms chunks for one track (0-based). Drop the receiver to unsubscribe.
+    ///
+    /// The count of chunks the mixer discarded because this subscriber's queue was full is
+    /// available through [`Self::subscribe_track_counted`]; this form is for callers that only
+    /// play the audio (the monitor, a Link sender) and never report it.
     pub fn subscribe_track(&self, track: usize) -> Receiver<Chunk> {
+        self.subscribe_track_counted(track).0
+    }
+
+    /// [`Self::subscribe_track`] plus the live counter of chunks this subscriber lost.
+    ///
+    /// An output hands the counter to its writer, which copies it into the output's stats; the
+    /// stop report then carries `audio_chunks_dropped`. The file itself does not lose the time:
+    /// with wall-clock input timestamps and `aresample=async=1` the missing span becomes silence,
+    /// so the counter measures "the output could not keep up", not "the recording is short".
+    pub fn subscribe_track_counted(&self, track: usize) -> (Receiver<Chunk>, Arc<AtomicU64>) {
         // ~2 s of slack before an output that stalls starts losing audio.
         let (tx, rx) = crossbeam_channel::bounded(200);
+        let dropped = Arc::new(AtomicU64::new(0));
         self.subscribers.lock().push(Subscriber {
             track: track.min(MAX_TRACKS - 1),
             tx,
+            dropped: dropped.clone(),
         });
-        rx
+        (rx, dropped)
     }
 }
 
@@ -971,6 +1550,20 @@ impl Drop for AudioEngine {
         // The mixer may outlive the engine (it is shared with the output side), so stop the
         // analysis thread explicitly instead of waiting for the last `Arc` to drop.
         self.mixer.stop_loudness();
+    }
+}
+
+/// Hand one mixed chunk to a subscriber. A full queue means the consumer is more than ~2 s
+/// behind: the chunk is counted on that subscriber (so its output can report it) and dropped, and
+/// the subscription is kept. Returns false when the receiver is gone, so the caller unsubscribes.
+fn deliver(sub: &Subscriber, chunk: Chunk) -> bool {
+    match sub.tx.try_send(chunk) {
+        Ok(()) => true,
+        Err(crossbeam_channel::TrySendError::Full(_)) => {
+            sub.dropped.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        Err(crossbeam_channel::TrySendError::Disconnected(_)) => false,
     }
 }
 
@@ -1004,6 +1597,7 @@ fn mix_loop(
     let mut resync_ticks: u64 = 0;
     let mut resync_over_cap: u64 = 0;
     let mut dropped_full: u64 = 0;
+    let mut dropped_tick: u64 = 0;
     let mut last_report = Instant::now();
     // This thread lives for the whole session, so the per-tick mix buffers are reused instead of
     // allocated fresh every 10 ms (that was up to 6 track buffers plus the monitor buffer, 7
@@ -1029,13 +1623,11 @@ fn mix_loop(
             if padded > 0 {
                 let mut guard = subs.lock();
                 for _ in 0..padded {
-                    guard.retain(|sub| match sub.tx.try_send(silence.clone()) {
-                        Ok(()) => true,
-                        Err(crossbeam_channel::TrySendError::Full(_)) => {
-                            dropped_full += 1;
-                            true
-                        }
-                        Err(crossbeam_channel::TrySendError::Disconnected(_)) => false,
+                    guard.retain(|sub| {
+                        let before = sub.dropped.load(Ordering::Relaxed);
+                        let keep = deliver(sub, silence.clone());
+                        dropped_full += sub.dropped.load(Ordering::Relaxed) - before;
+                        keep
                     });
                 }
             }
@@ -1058,12 +1650,14 @@ fn mix_loop(
         let monitor_open = monitor.lock().is_some();
         let any_monitor = pass.tick(&mixer, &channels, wanted, monitor_open);
 
-        subs.lock().retain(
-            |sub| match sub.tx.try_send(pass.chunks[sub.track].clone()) {
-                Ok(()) | Err(crossbeam_channel::TrySendError::Full(_)) => true,
-                Err(crossbeam_channel::TrySendError::Disconnected(_)) => false,
-            },
-        );
+        let mut dropped_now: u64 = 0;
+        subs.lock().retain(|sub| {
+            let before = sub.dropped.load(Ordering::Relaxed);
+            let keep = deliver(sub, pass.chunks[sub.track].clone());
+            dropped_now += sub.dropped.load(Ordering::Relaxed) - before;
+            keep
+        });
+        dropped_tick += dropped_now;
         let mut m = monitor.lock();
         if let Some(tx) = m.as_ref() {
             // Only ship audio while something is being monitored. Sending silence every tick
@@ -1081,18 +1675,22 @@ fn mix_loop(
 
         // Surface audio-timeline damage in the engine log: padded silence keeps the clock, a
         // full subscriber queue loses audio. Rate-limited to one line per 10 s when it happens.
+        // `dropped_tick` is the per-subscriber loss on the normal path (an output's own stop
+        // report carries the same counter for that output).
         if last_report.elapsed() >= Duration::from_secs(10)
-            && (resync_ticks > 0 || resync_over_cap > 0 || dropped_full > 0)
+            && (resync_ticks > 0 || resync_over_cap > 0 || dropped_full > 0 || dropped_tick > 0)
         {
             log::warn!(
-                "audio mixer: {} tick(s) padded as silence, {} tick(s) beyond the 2 s catch-up cap, {} chunk(s) dropped on a full queue",
+                "audio mixer: {} tick(s) padded as silence, {} tick(s) beyond the 2 s catch-up cap, {} chunk(s) dropped on a full queue, {} this window",
                 resync_ticks,
                 resync_over_cap,
-                dropped_full
+                dropped_full,
+                dropped_tick
             );
             resync_ticks = 0;
             resync_over_cap = 0;
             dropped_full = 0;
+            dropped_tick = 0;
             last_report = Instant::now();
         }
     }
@@ -1403,7 +2001,8 @@ fn open_desktop(
     host: &cpal::Host,
     name: Option<&str>,
     buf: Buffer,
-) -> anyhow::Result<cpal::Stream> {
+    failed: &Arc<AtomicBool>,
+) -> anyhow::Result<(cpal::Stream, String)> {
     let device = match name {
         Some(n) => host.output_devices()?.find(|d| device_label(d) == n),
         None => host.default_output_device(),
@@ -1411,19 +2010,28 @@ fn open_desktop(
     .ok_or_else(|| anyhow::anyhow!("output device not found"))?;
     // On WASAPI, an input stream on an output device is a loopback capture.
     let config = device.default_output_config()?;
-    log::info!("desktop audio: {} ({config:?})", device_label(&device));
-    build_stream(&device, config, buf)
+    let label = device_label(&device);
+    log::info!("desktop audio: {label} ({config:?})");
+    let stream = build_stream(&device, config, buf, failed)?;
+    Ok((stream, label))
 }
 
-fn open_mic(host: &cpal::Host, name: Option<&str>, buf: Buffer) -> anyhow::Result<cpal::Stream> {
+fn open_mic(
+    host: &cpal::Host,
+    name: Option<&str>,
+    buf: Buffer,
+    failed: &Arc<AtomicBool>,
+) -> anyhow::Result<(cpal::Stream, String)> {
     let device = match name {
         Some(n) => host.input_devices()?.find(|d| device_label(d) == n),
         None => host.default_input_device(),
     }
     .ok_or_else(|| anyhow::anyhow!("input device not found"))?;
     let config = device.default_input_config()?;
-    log::info!("microphone: {} ({config:?})", device_label(&device));
-    build_stream(&device, config, buf)
+    let label = device_label(&device);
+    log::info!("microphone: {label} ({config:?})");
+    let stream = build_stream(&device, config, buf, failed)?;
+    Ok((stream, label))
 }
 
 /// An empty device name means "system default", the same rule the extra channels use.
@@ -1441,41 +2049,187 @@ struct DeviceStreams {
 
 /// Handles one [`DeviceCommand`] on the device thread. Returns a message only on failure; the
 /// previous stream (if any) is still running in that case.
+#[allow(clippy::too_many_arguments)]
 fn apply_device_command(
     host: &cpal::Host,
     command: &DeviceCommand,
     mixer: &Mixer,
     desktop: &AudioChannel,
     mic: &AudioChannel,
+    monitor: &Arc<Mutex<Option<Sender<Chunk>>>>,
     streams: &mut DeviceStreams,
+    failed: &[Arc<AtomicBool>; 3],
 ) -> Result<(), String> {
-    let (channel, slot) = match command.kind {
-        DeviceKind::Output => (desktop, &mut streams.desktop),
-        DeviceKind::Input => (mic, &mut streams.mic),
-    };
+    let kind = command.kind;
     let name = command.device.as_deref();
-    let opened = match command.kind {
-        DeviceKind::Output => open_desktop(host, name, channel.buffer.clone()),
-        DeviceKind::Input => open_mic(host, name, channel.buffer.clone()),
-    };
-    match opened {
-        Ok(stream) => {
+    match open_slot(
+        host,
+        kind,
+        name,
+        desktop,
+        mic,
+        monitor,
+        &failed[kind.index()],
+    ) {
+        Ok((stream, label)) => {
             // The new stream is playing before the old one is dropped, so the channel never
             // goes silent on a successful switch. The two can feed the queue for the instant
             // between the two statements (a handful of samples at most).
-            *slot = Some(stream);
-            channel.active.store(true, Ordering::Relaxed);
-            mixer.set_selected_device(command.kind, command.device.clone());
+            store_stream(streams, kind, desktop, mic, stream);
+            mixer.note_device_switch(kind, command.device.clone(), label);
             Ok(())
         }
         Err(e) => {
             let label = name.unwrap_or("the system default device");
-            let still = match mixer.selected_device(command.kind) {
+            let still = match mixer.selected_device(kind) {
                 Some(previous) => format!("still using \"{previous}\""),
                 None => "no device was open, so this channel is silent".to_string(),
             };
-            Err(format!("could not open {label}: {e:#} ({still})"))
+            let message = format!("could not open {label}: {e:#} ({still})");
+            mixer.note_device_error(kind, message.clone());
+            Err(message)
         }
+    }
+}
+
+/// Opens one slot's stream (moving the monitor's chunk sender on success), returning the stream and
+/// the label the OS actually opened.
+fn open_slot(
+    host: &cpal::Host,
+    kind: DeviceKind,
+    target: Option<&str>,
+    desktop: &AudioChannel,
+    mic: &AudioChannel,
+    monitor: &Arc<Mutex<Option<Sender<Chunk>>>>,
+    failed: &Arc<AtomicBool>,
+) -> anyhow::Result<(cpal::Stream, String)> {
+    match kind {
+        DeviceKind::Output => open_desktop(host, target, desktop.buffer.clone(), failed),
+        DeviceKind::Input => open_mic(host, target, mic.buffer.clone(), failed),
+        DeviceKind::Monitor => {
+            let (tx, rx) = crossbeam_channel::bounded::<Chunk>(50);
+            let (stream, label) = open_monitor(host, target, rx, failed)?;
+            // Published only after the new device is playing; until then the old one keeps the
+            // (now silent) new stream from being heard.
+            *monitor.lock() = Some(tx);
+            Ok((stream, label))
+        }
+    }
+}
+
+/// Stores a freshly opened stream in its slot, replacing (and dropping) the previous one, and marks
+/// the capture channel active.
+fn store_stream(
+    streams: &mut DeviceStreams,
+    kind: DeviceKind,
+    desktop: &AudioChannel,
+    mic: &AudioChannel,
+    stream: cpal::Stream,
+) {
+    match kind {
+        DeviceKind::Output => {
+            desktop.active.store(true, Ordering::Relaxed);
+            streams.desktop = Some(stream);
+        }
+        DeviceKind::Input => {
+            mic.active.store(true, Ordering::Relaxed);
+            streams.mic = Some(stream);
+        }
+        DeviceKind::Monitor => streams.monitor = Some(stream),
+    }
+}
+
+/// Carries out one watchdog decision: maybe open a stream, store it on success, and publish the
+/// result (state, counters, notice). `retry` holds the five-second backoff per slot, keyed by the
+/// target, so a failed open of one target does not block a different one (the fallback).
+#[allow(clippy::too_many_arguments)]
+fn watch_device(
+    host: &cpal::Host,
+    kind: DeviceKind,
+    step: DeviceStep,
+    mixer: &Mixer,
+    desktop: &AudioChannel,
+    mic: &AudioChannel,
+    monitor: &Arc<Mutex<Option<Sender<Chunk>>>>,
+    streams: &mut DeviceStreams,
+    failed: &[Arc<AtomicBool>; 3],
+    retry: &mut [Option<(String, Instant)>; 3],
+) {
+    if matches!(step, DeviceStep::Nothing) {
+        return;
+    }
+    let state = mixer.device_state(kind);
+    // Follow and FallBack go to the system default; Return goes to the named device; Reopen retries
+    // what is open, or the selection when nothing is (a failed fallback).
+    let target = step_target(&step, &state);
+    let key = target.clone().unwrap_or_default();
+    let now = Instant::now();
+    if let Some((last_key, at)) = &retry[kind.index()] {
+        if *last_key == key && now < *at {
+            return;
+        }
+    }
+    let opened = open_slot(
+        host,
+        kind,
+        target.as_deref(),
+        desktop,
+        mic,
+        monitor,
+        &failed[kind.index()],
+    )
+    .map(|(stream, label)| {
+        store_stream(streams, kind, desktop, mic, stream);
+        label
+    })
+    .map_err(|e| format!("{e:#}"));
+    match &opened {
+        Ok(_) => retry[kind.index()] = None,
+        Err(_) => {
+            retry[kind.index()] = Some((key, now + DEVICE_RETRY));
+            // A fallback or a reopen means the stream we had is gone (the device was unplugged or
+            // invalidated), so the channel is honestly inactive until an open succeeds. A failed
+            // follow/return leaves the previous stream playing, so it stays active.
+            if matches!(step, DeviceStep::FallBack { .. } | DeviceStep::Reopen) {
+                match kind {
+                    DeviceKind::Output => desktop.active.store(false, Ordering::Relaxed),
+                    DeviceKind::Input => mic.active.store(false, Ordering::Relaxed),
+                    DeviceKind::Monitor => {}
+                }
+            }
+        }
+    }
+    mixer.apply_device_step(kind, &step, opened);
+}
+
+/// The device a step opens: `None` means the system default. Pure, so the watchdog's target choice
+/// is tested with the decision itself (the fake-device tests below).
+fn step_target(step: &DeviceStep, state: &DeviceSlotState) -> Option<String> {
+    match step {
+        DeviceStep::Return { device } => Some(device.clone()),
+        DeviceStep::Reopen => state.open.clone().or_else(|| state.selected.clone()),
+        _ => None,
+    }
+}
+
+/// The device labels the OS reports for one kind, and its current default. Enumerating with COM is
+/// cheap (a few ms) but not free, so the watchdog does it once a second, not per tick.
+fn enumerate_devices(host: &cpal::Host, kind: DeviceKind) -> DeviceEnumeration {
+    match kind {
+        DeviceKind::Input => DeviceEnumeration {
+            labels: host
+                .input_devices()
+                .map(|it| it.map(|d| device_label(&d)).collect())
+                .unwrap_or_default(),
+            default: host.default_input_device().map(|d| device_label(&d)),
+        },
+        DeviceKind::Output | DeviceKind::Monitor => DeviceEnumeration {
+            labels: host
+                .output_devices()
+                .map(|it| it.map(|d| device_label(&d)).collect())
+                .unwrap_or_default(),
+            default: host.default_output_device().map(|d| device_label(&d)),
+        },
     }
 }
 
@@ -1483,7 +2237,8 @@ fn open_monitor(
     host: &cpal::Host,
     name: Option<&str>,
     rx: Receiver<Chunk>,
-) -> anyhow::Result<cpal::Stream> {
+    failed: &Arc<AtomicBool>,
+) -> anyhow::Result<(cpal::Stream, String)> {
     let device = match name {
         Some(n) => host.output_devices()?.find(|d| device_label(d) == n),
         None => host.default_output_device(),
@@ -1496,12 +2251,14 @@ fn open_monitor(
             config.sample_format()
         );
     }
+    let label = device_label(&device);
     let channels = config.channels() as usize;
     let mut resampler = LinearResampler::new(SAMPLE_RATE, config.sample_rate());
     // Sized up front so the realtime callback doesn't allocate (~100 ms cap plus one block of headroom).
     let mut queue: VecDeque<f32> =
         VecDeque::with_capacity((SAMPLE_RATE as usize / 10) * CHANNELS * 2);
     let mut tmp: Vec<f32> = Vec::with_capacity(16 * 1024);
+    let stream_failed = failed.clone();
     let stream = device.build_output_stream(
         config.config(),
         move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
@@ -1528,24 +2285,28 @@ fn open_monitor(
                 }
             }
         },
-        |e| log::warn!("monitor stream error: {e}"),
+        move |e| {
+            log::warn!("monitor stream error: {e}");
+            stream_failed.store(true, Ordering::Relaxed);
+        },
         None,
     )?;
     stream.play()?;
-    Ok(stream)
+    Ok((stream, label))
 }
 
 fn build_stream(
     device: &cpal::Device,
     config: cpal::SupportedStreamConfig,
     buf: Buffer,
+    failed: &Arc<AtomicBool>,
 ) -> anyhow::Result<cpal::Stream> {
     let stream = match config.sample_format() {
-        SampleFormat::F32 => typed::<f32>(device, &config, buf)?,
-        SampleFormat::I16 => typed::<i16>(device, &config, buf)?,
-        SampleFormat::I32 => typed::<i32>(device, &config, buf)?,
-        SampleFormat::U16 => typed::<u16>(device, &config, buf)?,
-        SampleFormat::U8 => typed::<u8>(device, &config, buf)?,
+        SampleFormat::F32 => typed::<f32>(device, &config, buf, failed)?,
+        SampleFormat::I16 => typed::<i16>(device, &config, buf, failed)?,
+        SampleFormat::I32 => typed::<i32>(device, &config, buf, failed)?,
+        SampleFormat::U16 => typed::<u16>(device, &config, buf, failed)?,
+        SampleFormat::U8 => typed::<u8>(device, &config, buf, failed)?,
         other => anyhow::bail!("unsupported sample format {other}"),
     };
     stream.play()?;
@@ -1556,15 +2317,19 @@ fn typed<T>(
     device: &cpal::Device,
     config: &cpal::SupportedStreamConfig,
     buf: Buffer,
+    failed: &Arc<AtomicBool>,
 ) -> anyhow::Result<cpal::Stream>
 where
     T: SizedSample + Send + 'static,
     f32: FromSample<T>,
 {
     let channels = config.channels() as usize;
-    let mut resampler = LinearResampler::new(config.sample_rate(), SAMPLE_RATE);
+    // Every buffer the mixer sees is 48 kHz (§14.15): a device that re-enumerated at another rate
+    // gets a fresh resampler for *its* rate, never a pass-through of mismatched samples.
+    let mut resampler = capture_resampler(config.sample_rate());
     let mut stereo: Vec<f32> = Vec::with_capacity(16 * 1024);
     let mut resampled: Vec<f32> = Vec::with_capacity(16 * 1024);
+    let stream_failed = failed.clone();
     let stream = device.build_input_stream(
         config.config(),
         move |data: &[T], _: &cpal::InputCallbackInfo| {
@@ -1583,10 +2348,20 @@ where
             resampler.process(&stereo, &mut resampled);
             push_capped(&buf, &resampled);
         },
-        |e| log::warn!("audio stream error: {e}"),
+        move |e| {
+            log::warn!("audio stream error: {e}");
+            stream_failed.store(true, Ordering::Relaxed);
+        },
         None,
     )?;
     Ok(stream)
+}
+
+/// The capture-side resampler for a device running at `device_hz`. Split out so the 48 kHz
+/// invariant (§14.15) can be tested without a sound card: a 44.1 kHz device converts, a 48 kHz one
+/// passes through, and the mixer never receives the device's rate.
+fn capture_resampler(device_hz: u32) -> LinearResampler {
+    LinearResampler::new(device_hz, SAMPLE_RATE)
 }
 
 #[cfg(test)]
@@ -1609,6 +2384,26 @@ mod level_tap_tests {
         assert!((l.rms[0] - 0.5).abs() < 1e-4);
         assert!((l.rms[1] - (0.5f32).sqrt()).abs() < 1e-3, "{}", l.rms[1]);
         assert!(t.take().is_none(), "take resets");
+    }
+
+    /// The single-consumer contract at its root: one accumulation, eight racing readers, exactly
+    /// one gets it. (The FFI snapshot's "read twice" was not this: a *tick* between two takes is a
+    /// new, valid zero reading. See `mix_tests::a_silent_tick_reads_zero_not_the_peak_again`.)
+    #[test]
+    fn one_accumulation_is_taken_by_exactly_one_reader() {
+        let t = LevelTap::default();
+        t.feed(&vec![0.5f32; 960]);
+        let taken = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    if t.take().is_some() {
+                        taken.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(taken.load(Ordering::Relaxed), 1);
     }
 }
 
@@ -1649,6 +2444,56 @@ mod delay_tests {
         let mut io = vec![3.0; 4];
         d.process(&mut io, 0);
         assert_eq!(io, vec![3.0; 4]);
+    }
+}
+
+#[cfg(test)]
+mod subscriber_drop_tests {
+    use super::*;
+
+    fn subscriber(capacity: usize) -> (Subscriber, Receiver<Chunk>, Arc<AtomicU64>) {
+        let (tx, rx) = crossbeam_channel::bounded(capacity);
+        let dropped = Arc::new(AtomicU64::new(0));
+        (
+            Subscriber {
+                track: 0,
+                tx,
+                dropped: dropped.clone(),
+            },
+            rx,
+            dropped,
+        )
+    }
+
+    /// A full queue drops the chunk, keeps the subscription and counts the loss. That count is
+    /// what an output's stop report carries: the file itself keeps the time (the gap becomes
+    /// silence), so the counter is the only evidence that the output could not keep up.
+    #[test]
+    fn a_full_subscriber_queue_is_counted_and_the_subscription_kept() {
+        let (sub, rx, dropped) = subscriber(1);
+        let chunk: Chunk = Arc::new(vec![0.5; CHUNK_FRAMES * CHANNELS]);
+        assert!(deliver(&sub, chunk.clone()), "the queue was empty");
+        assert!(
+            deliver(&sub, chunk.clone()),
+            "full: counted, not unsubscribed"
+        );
+        assert!(deliver(&sub, chunk.clone()));
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
+        assert_eq!(rx.len(), 1, "the first chunk is still queued");
+
+        // Draining frees the queue again: no further loss.
+        let _ = rx.recv().unwrap();
+        assert!(deliver(&sub, chunk));
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
+    }
+
+    /// Dropping the receiver unsubscribes; it is not a drop.
+    #[test]
+    fn a_closed_subscriber_is_not_counted_as_a_drop() {
+        let (sub, rx, dropped) = subscriber(1);
+        drop(rx);
+        assert!(!deliver(&sub, Arc::new(vec![0.0; 4])));
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
     }
 }
 
@@ -1698,6 +2543,32 @@ mod mix_tests {
     /// The left and right samples of the first frame of a tick.
     fn sides(samples: &[f32]) -> (f32, f32) {
         (samples[0], samples[1])
+    }
+
+    /// The FFI snapshot test's *"meters were read twice"* is a 10 ms tick, not a second read of the
+    /// old peak: a tick with no audio feeds silence, so `take` returns `Some(0)` (the meter falls)
+    /// and only a take with **no tick between** is `None`. What must never happen is the pushed
+    /// 0.5 being reported again.
+    #[test]
+    fn a_silent_tick_reads_zero_not_the_peak_again() {
+        let mixer = Mixer::default();
+        let a = channel(&mixer, "a");
+        let channels = [a.clone()];
+        let mut pass = MixPass::new();
+        a.levels.take();
+        feed(&a, 0.5);
+        pass.tick(&mixer, &channels, 0b1, false);
+        let first = a.levels.take().expect("the pushed 0.5");
+        assert_eq!(first.peak, [0.5, 0.5]);
+
+        // No audio, but the mixer ticked: a valid zero reading (the bar must fall), never 0.5.
+        pass.tick(&mixer, &channels, 0b1, false);
+        let second = a.levels.take().expect("a silent tick is still a reading");
+        assert_eq!(second.peak, [0.0, 0.0], "the old peak is not replayed");
+        assert_eq!(second.rms, [0.0, 0.0]);
+
+        // And a take with no tick between is None: one accumulation, one reader.
+        assert!(a.levels.take().is_none());
     }
 
     /// Balance is a post-fader pan: it only attenuates the side it moves away from, never boosts,
@@ -2341,5 +3212,424 @@ mod mix_tests {
             per_tick / 10_000.0 * 100.0
         );
         assert!(per_tick < 10_000.0, "a tick must fit in the 10 ms period");
+    }
+}
+
+#[cfg(test)]
+mod device_watch_tests {
+    use super::*;
+
+    /// A mixer with the three slots' *selections* set, as `AudioEngine::start` publishes them before
+    /// any stream opens.
+    fn mixer_with(selected: [Option<&str>; 3]) -> Mixer {
+        let mixer = Mixer::default();
+        for (kind, sel) in DeviceKind::ALL.into_iter().zip(selected) {
+            let sel = sel.map(str::to_string);
+            mixer.set_selected_device(kind, sel.clone());
+            mixer.set_device_state(
+                kind,
+                DeviceSlotState {
+                    selected: sel,
+                    ..DeviceSlotState::default()
+                },
+            );
+        }
+        mixer
+    }
+
+    /// A fake OS: labels exist, one of them is the default, and "opening" a label that is not in the
+    /// list fails exactly like cpal's `device not found`. It is the same shape `watch_device` uses,
+    /// so the test drives the production decision function and state machine, only the sound card is
+    /// fake.
+    #[derive(Clone)]
+    struct FakeOs {
+        labels: Vec<&'static str>,
+        default: Option<&'static str>,
+    }
+
+    impl FakeOs {
+        fn seen(&self) -> DeviceEnumeration {
+            DeviceEnumeration {
+                labels: self.labels.iter().map(|l| l.to_string()).collect(),
+                default: self.default.map(str::to_string),
+            }
+        }
+
+        fn open(&self, target: Option<&str>) -> Result<String, String> {
+            let label = target
+                .map(str::to_string)
+                .or_else(|| self.default.map(str::to_string))
+                .ok_or_else(|| "no default device".to_string())?;
+            if self.labels.contains(&label.as_str()) {
+                Ok(label)
+            } else {
+                Err(format!("\"{label}\" not found"))
+            }
+        }
+    }
+
+    /// One watchdog poll for one slot, exactly as the device thread performs it: publish the default
+    /// seen, decide, open the step's target, publish the result.
+    fn poll_kind(mixer: &Mixer, os: &FakeOs, kind: DeviceKind) {
+        let seen = os.seen();
+        let mut state = mixer.device_state(kind);
+        state.default_seen = seen.default.clone();
+        mixer.set_device_state(kind, state.clone());
+        let step = device_step(&state, &seen, false);
+        if matches!(step, DeviceStep::Nothing) {
+            return;
+        }
+        let target = step_target(&step, &state);
+        mixer.apply_device_step(kind, &step, os.open(target.as_deref()));
+    }
+
+    /// The watchdog observes device *availability*; it must never touch a meter. This is the
+    /// regression guard for the parallel workspace failure in `ferrous-ffi`'s
+    /// `snapshot_reads_a_source_channels_meters_exactly_once`: with no mixer tick, 10 000 meter
+    /// reads stay empty while every mixer method the watchdog calls is hammered from another
+    /// thread.
+    #[test]
+    fn the_device_watchdog_never_touches_a_meter() {
+        let mixer = Mixer::default();
+        let ch = mixer.source_channel("watch-guard", "Watch guard");
+        ch.levels.feed(&vec![0.5f32; 960]);
+        assert_eq!(ch.levels.take().expect("the seeded burst").peak, [0.5, 0.5]);
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut n = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    for kind in DeviceKind::ALL {
+                        let state = DeviceSlotState {
+                            selected: Some("watch-device".into()),
+                            open: Some("watch-device".into()),
+                            generation: n,
+                            ..DeviceSlotState::default()
+                        };
+                        mixer.set_device_state(kind, state);
+                        let _ = mixer.device_states();
+                        mixer.note_device_switch(
+                            kind,
+                            Some("watch-device".into()),
+                            format!("watch-device-{n}"),
+                        );
+                        let _ = mixer.device_state(kind);
+                    }
+                    n += 1;
+                    std::thread::yield_now();
+                }
+            });
+            for _ in 0..10_000 {
+                assert!(
+                    ch.levels.take().is_none(),
+                    "the watchdog produced or consumed a meter reading"
+                );
+                assert!(mixer.master_levels.take().is_none());
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+    }
+
+    #[test]
+    fn a_default_change_is_followed_only_when_the_selection_is_default() {
+        // Selection "Default": Windows moving the default is followed.
+        let mixer = mixer_with([None, None, None]);
+        let mut os = FakeOs {
+            labels: vec!["Speakers", "Headset"],
+            default: Some("Speakers"),
+        };
+        poll_kind(&mixer, &os, DeviceKind::Output);
+        let st = mixer.device_state(DeviceKind::Output);
+        assert_eq!(st.open.as_deref(), Some("Speakers"));
+        assert_eq!(st.generation, 1, "the first open is generation 1");
+        assert_eq!(st.followed, 0, "the initial open is not a follow");
+
+        os.default = Some("Headset"); // the user plugs in a headset
+        poll_kind(&mixer, &os, DeviceKind::Output);
+        let st = mixer.device_state(DeviceKind::Output);
+        assert_eq!(
+            st.open.as_deref(),
+            Some("Headset"),
+            "default selection follows"
+        );
+        assert_eq!(st.generation, 2);
+        assert_eq!(st.followed, 1);
+        let notices = mixer.take_device_notices();
+        let follow = notices
+            .iter()
+            .find(|n| n.message.contains("Headset"))
+            .expect("a follow is announced");
+        assert!(!follow.error, "following the default is not an error");
+        assert_eq!(follow.kind, DeviceKind::Output);
+
+        // Selection explicit: the same OS change must not move the user's routing.
+        let mixer = mixer_with([None, Some("Speakers"), None]);
+        let mut os = FakeOs {
+            labels: vec!["Speakers", "Headset"],
+            default: Some("Speakers"),
+        };
+        poll_kind(&mixer, &os, DeviceKind::Output);
+        os.default = Some("Headset");
+        poll_kind(&mixer, &os, DeviceKind::Output);
+        let st = mixer.device_state(DeviceKind::Output);
+        assert_eq!(
+            st.open.as_deref(),
+            Some("Speakers"),
+            "explicit selection is kept"
+        );
+        assert_eq!(st.followed, 0);
+        assert_eq!(st.generation, 1, "nothing was reopened");
+        assert!(
+            mixer.take_device_notices().is_empty(),
+            "a deliberate selection changing nothing is not a notification"
+        );
+    }
+
+    #[test]
+    fn an_unplugged_selection_falls_back_notifies_and_returns() {
+        let mixer = mixer_with([Some("USB Mic"), None, None]);
+        let mut os = FakeOs {
+            labels: vec!["USB Mic", "Mic (Realtek)"],
+            default: Some("Mic (Realtek)"),
+        };
+        poll_kind(&mixer, &os, DeviceKind::Input);
+        let st = mixer.device_state(DeviceKind::Input);
+        assert_eq!(st.open.as_deref(), Some("USB Mic"));
+        assert_eq!(st.generation, 1);
+
+        // Pulled mid-stream: the label disappears (the stream error path is tested separately).
+        os.labels.remove(0);
+        poll_kind(&mixer, &os, DeviceKind::Input);
+        let st = mixer.device_state(DeviceKind::Input);
+        assert_eq!(
+            st.open.as_deref(),
+            Some("Mic (Realtek)"),
+            "the stream falls back to the default rather than going dead"
+        );
+        assert_eq!(
+            st.selected.as_deref(),
+            Some("USB Mic"),
+            "the choice is remembered"
+        );
+        assert_eq!(st.lost, 1);
+        assert_eq!(st.generation, 2);
+        let notices = mixer.take_device_notices();
+        let lost = notices
+            .iter()
+            .find(|n| n.message.contains("USB Mic") && n.message.contains("disconnected"))
+            .expect("the unplug is named");
+        assert!(
+            lost.error,
+            "an unplug is a visible error, not a silent dead track"
+        );
+        assert_eq!(lost.kind, DeviceKind::Input);
+
+        // Plugged back in: recovered without the user touching anything.
+        os.labels.insert(0, "USB Mic");
+        poll_kind(&mixer, &os, DeviceKind::Input);
+        let st = mixer.device_state(DeviceKind::Input);
+        assert_eq!(st.open.as_deref(), Some("USB Mic"), "the selection returns");
+        assert_eq!(st.returned, 1);
+        assert_eq!(st.lost, 1, "the loss happened once");
+        assert_eq!(st.generation, 3);
+        let notices = mixer.take_device_notices();
+        let back = notices
+            .iter()
+            .find(|n| n.message.contains("is back"))
+            .expect("the return is announced");
+        assert!(!back.error);
+    }
+
+    #[test]
+    fn a_stream_error_reopens_in_place_without_losing_the_selection() {
+        let mixer = mixer_with([Some("USB Mic"), Some("Speakers"), None]);
+        let os = FakeOs {
+            labels: vec!["USB Mic", "Speakers"],
+            default: Some("Speakers"),
+        };
+        poll_kind(&mixer, &os, DeviceKind::Input);
+        let before = mixer.device_state(DeviceKind::Input);
+        assert_eq!(before.open.as_deref(), Some("USB Mic"));
+
+        // A driver/format change invalidates the open stream: the error callback raises the flag,
+        // and the watchdog's fast path decides Reopen.
+        let mut failed = before.clone();
+        failed.default_seen = os.seen().default;
+        assert_eq!(
+            device_step(&failed, &os.seen(), true),
+            DeviceStep::Reopen,
+            "a stream error reopens the current target"
+        );
+        let target = step_target(&DeviceStep::Reopen, &failed);
+        assert_eq!(
+            target.as_deref(),
+            Some("USB Mic"),
+            "reopened in place, not on the default"
+        );
+        // Simulate the re-enumerated device coming back under the same label (a new default format
+        // is resampled, see the 48 kHz test): the reopen keeps the slot's identity.
+        mixer.apply_device_step(
+            DeviceKind::Input,
+            &DeviceStep::Reopen,
+            os.open(target.as_deref()),
+        );
+        let after = mixer.device_state(DeviceKind::Input);
+        assert_eq!(after.selected.as_deref(), Some("USB Mic"));
+        assert_eq!(after.open.as_deref(), Some("USB Mic"));
+        assert_eq!(
+            after.generation,
+            before.generation + 1,
+            "the reopen is a new generation"
+        );
+        assert_eq!(after.followed, 0, "a reopen is not a default follow");
+        assert_eq!(after.lost, 0, "a reopen is not a loss");
+        let notices = mixer.take_device_notices();
+        assert!(
+            notices.iter().any(|n| n.message.contains("reopened")),
+            "the reopen is reported: {notices:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_enumeration_is_not_a_mass_unplug() {
+        let mixer = mixer_with([Some("USB Mic"), None, None]);
+        let os = FakeOs {
+            labels: vec!["USB Mic"],
+            default: Some("USB Mic"),
+        };
+        poll_kind(&mixer, &os, DeviceKind::Input);
+        let before = mixer.device_state(DeviceKind::Input);
+
+        // A COM hiccup: no devices reported at all. The stream and the selection stay.
+        let empty = DeviceEnumeration::default();
+        assert_eq!(
+            device_step(&before, &empty, false),
+            DeviceStep::Nothing,
+            "an empty list must not tear anything down"
+        );
+        let opened = mixer.device_state(DeviceKind::Input);
+        assert_eq!(opened.open, before.open);
+        assert_eq!(opened.generation, before.generation);
+        assert_eq!(mixer.take_device_notices().len(), 0);
+    }
+
+    #[test]
+    fn a_failed_fallback_is_retried_and_reported_once_per_target() {
+        let mixer = mixer_with([Some("USB Mic"), None, None]);
+        let os = FakeOs {
+            labels: vec!["Speakers"],
+            default: None, // no usable default either
+        };
+        poll_kind(&mixer, &os, DeviceKind::Input);
+        assert_eq!(
+            mixer.device_state(DeviceKind::Input).open,
+            None,
+            "nothing could be opened, and the slot says so"
+        );
+        let st = mixer.device_state(DeviceKind::Input);
+        assert!(st.error.is_some(), "the reason is published");
+        assert_eq!(st.selected.as_deref(), Some("USB Mic"));
+        // Repeating the same failed target does not repeat the notice (the UI must not spam).
+        poll_kind(&mixer, &os, DeviceKind::Input);
+        poll_kind(&mixer, &os, DeviceKind::Input);
+        let notices = mixer.take_device_notices();
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|n| n.message.contains("no default"))
+                .count(),
+            1,
+            "one message per outcome: {notices:?}"
+        );
+    }
+
+    #[test]
+    fn a_device_at_another_rate_is_resampled_and_never_enters_the_mix_at_its_own_rate() {
+        assert_eq!(SAMPLE_RATE, 48_000, "the mixer's clock is the contract");
+        // Capture: a 44.1 kHz device is converted to the 48 kHz mix (`typed`).
+        let block = vec![0.5f32; 441 * 2];
+        let mut capture = capture_resampler(44_100);
+        let mut out = Vec::new();
+        for _ in 0..100 {
+            capture.process(&block, &mut out);
+        }
+        let cap_frames = out.len() / 2;
+        assert!(
+            (cap_frames as i64 - 48_000).abs() <= 2,
+            "one second of 44.1 kHz became {cap_frames} frames, not 48 000"
+        );
+        // Monitor: the 48 kHz mix is converted down to the device's rate (`open_monitor`).
+        let block = vec![0.5f32; 480 * 2];
+        let mut monitor = LinearResampler::new(SAMPLE_RATE, 44_100);
+        let mut out = Vec::new();
+        for _ in 0..100 {
+            monitor.process(&block, &mut out);
+        }
+        let mon_frames = out.len() / 2;
+        assert!(
+            (mon_frames as i64 - 44_100).abs() <= 2,
+            "one second of the mix became {mon_frames} frames, not 44 100"
+        );
+        // And a 48 kHz device passes through untouched: no double conversion.
+        let mut pass = capture_resampler(48_000);
+        let mut out = Vec::new();
+        pass.process(&block, &mut out);
+        assert_eq!(out, block, "a matching rate is a pass-through");
+    }
+}
+
+#[cfg(test)]
+mod device_step_failure_tests {
+    use super::*;
+
+    fn state(selected: Option<&str>, open: Option<&str>) -> DeviceSlotState {
+        DeviceSlotState {
+            selected: selected.map(str::to_string),
+            open: open.map(str::to_string),
+            generation: 3,
+            ..DeviceSlotState::default()
+        }
+    }
+
+    #[test]
+    fn a_failed_return_keeps_the_fallback_reported_open() {
+        let mixer = Mixer::default();
+        let before = state(Some("USB Mic"), Some("Mic (Realtek)"));
+        mixer.set_device_state(DeviceKind::Input, before.clone());
+        mixer.apply_device_step(
+            DeviceKind::Input,
+            &DeviceStep::Return {
+                device: "USB Mic".into(),
+            },
+            Err("\"USB Mic\" not found".into()),
+        );
+        let after = mixer.device_state(DeviceKind::Input);
+        assert_eq!(
+            after.open.as_deref(),
+            Some("Mic (Realtek)"),
+            "the fallback stream is still playing, so it is still what is open"
+        );
+        assert_eq!(after.generation, before.generation, "nothing was reopened");
+        assert!(after.error.is_some());
+    }
+
+    #[test]
+    fn a_failed_reopen_reports_the_slot_silent() {
+        let mixer = Mixer::default();
+        let before = state(Some("USB Mic"), Some("USB Mic"));
+        mixer.set_device_state(DeviceKind::Input, before.clone());
+        mixer.apply_device_step(
+            DeviceKind::Input,
+            &DeviceStep::Reopen,
+            Err("device invalidated".into()),
+        );
+        let after = mixer.device_state(DeviceKind::Input);
+        assert_eq!(after.open, None, "the dead stream is not reported as open");
+        assert_eq!(
+            after.selected.as_deref(),
+            Some("USB Mic"),
+            "the choice is kept"
+        );
+        assert!(after.error.is_some());
     }
 }

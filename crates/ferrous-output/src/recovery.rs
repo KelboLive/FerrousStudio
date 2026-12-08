@@ -70,12 +70,19 @@ pub fn recovered_recording_path(base: &Path) -> PathBuf {
 ///
 /// * Device loss/reset, network drops, transient I/O errors, encoder re-initialisation failures and
 ///   unexplained exits are retryable (the engine bounds the attempts).
-/// * A missing/permission-denied path, a full disk, an unsupported codec or an encoder that does
-///   not exist is a configuration problem: retrying cannot fix it, so it stops once.
+/// * A missing/permission-denied path, a full disk, an unsupported codec, an encoder that does not
+///   exist, and the GPU's concurrent-session limit is a configuration/state problem: retrying
+///   cannot fix it (and for the session limit it can only make it worse), so it stops once.
 ///
 /// The decision is made from the existing [`FailureClass`] plus the message that produced it, so
 /// it agrees with the class reported in the event.
 pub fn is_recoverable(failure: &OutputFailure) -> bool {
+    // The GPU's concurrent-session limit is not a fault: restarting would hit the same limit and
+    // count down the bounded retries for nothing. The fix is to run fewer outputs, which the hint
+    // in the stop report says.
+    if failure.class == FailureClass::SessionLimit {
+        return false;
+    }
     // Messages that mean "this configuration can never work", matched case-insensitively in the
     // same spirit as `stats::classify_failure`. The class alone cannot separate a full disk
     // (permanent) from an input/output error (transient), or an unsupported codec from an encoder
@@ -254,6 +261,25 @@ mod tests {
             let f = failure(class, message);
             assert!(!is_recoverable(&f), "{message} must not be retried");
         }
+    }
+
+    #[test]
+    fn a_session_limit_is_never_retried() {
+        // The limit is still there on the next attempt: retrying would burn the bounded attempts
+        // and delay the only fix (run fewer outputs).
+        let limit = failure(
+            FailureClass::SessionLimit,
+            ferrous_nvenc::SESSION_LIMIT_MARKER,
+        );
+        assert_eq!(
+            classify_failure(&limit.message),
+            FailureClass::SessionLimit,
+            "the class the classifier gives the marker"
+        );
+        assert!(!is_recoverable(&limit));
+        // The device family is still retryable, which is what made the old classification wrong.
+        let device = failure(FailureClass::Device, "dxgi_error_device_removed");
+        assert!(is_recoverable(&device));
     }
 
     #[test]

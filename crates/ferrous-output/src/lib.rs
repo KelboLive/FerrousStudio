@@ -12,7 +12,7 @@ mod lifecycle;
 pub mod recovery;
 mod stats;
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -29,7 +29,8 @@ use ferrous_encode::{args, ffmpeg};
 use parking_lot::Mutex;
 
 pub use join::{
-    join_recording_segments, joined_recording_path, recording_segments, JoinError, JoinOutcome,
+    join_recording_segments, join_vertical_segments, joined_recording_path, joined_vertical_path,
+    recording_segments, vertical_segments, JoinError, JoinOutcome,
 };
 pub use keyframe::{KeyframeControl, KeyframeOutcome};
 pub use lifecycle::{
@@ -43,6 +44,34 @@ pub use recovery::{
 pub use stats::{classify_failure, FailureClass, OutputFailure, OutputStats};
 
 pub type AudioChunk = Arc<Vec<f32>>;
+
+/// One audio track handed to an output: the mixer's chunks plus the mixer's count of chunks it
+/// had to discard for this output because its ~2 s subscriber queue was full.
+///
+/// The counter is what makes a stall visible after the fact. It does **not** shorten the file:
+/// the inputs are wall-clock timestamped and `aresample=async=1` fills the missing span with
+/// silence, so the recording keeps time and the loss is audible as a gap. A stop report carries
+/// the total as [`StopReport::audio_chunks_dropped`].
+pub struct AudioFeed {
+    pub rx: Receiver<AudioChunk>,
+    /// `None` for a caller that has no counter (a test, or a mixer that does not track drops).
+    pub dropped: Option<Arc<AtomicU64>>,
+}
+
+impl AudioFeed {
+    pub fn new(rx: Receiver<AudioChunk>, dropped: Arc<AtomicU64>) -> Self {
+        Self {
+            rx,
+            dropped: Some(dropped),
+        }
+    }
+}
+
+impl From<Receiver<AudioChunk>> for AudioFeed {
+    fn from(rx: Receiver<AudioChunk>) -> Self {
+        Self { rx, dropped: None }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub enum Target {
@@ -269,6 +298,17 @@ pub fn gpu_nv12_applies(v: &VideoSettings, es: &ferrous_core::EncoderSettings) -
         && target.1 <= base.1
 }
 
+/// Keyframe interval (seconds) a replay encoder may use: the configured interval, **capped at the
+/// segment length**, so every segment starts on a keyframe and a saved clip always opens on one.
+///
+/// The in-process encoder applies the same rule through `ferrous_nvenc`'s replay profile. Keeping it
+/// in one function here (and cross-checked against that profile in the tests) is what stopped the
+/// two paths drifting: the FFmpeg path used to emit `-g 600` for a 5 s segment, and `-keyint_min`
+/// then forbade the keyframes forced at the segment boundaries.
+pub fn replay_keyframe_secs(configured_secs: u32, segment_secs: u32) -> u32 {
+    configured_secs.max(1).min(segment_secs.max(1))
+}
+
 /// Whether scaling one of these sizes to the other keeps the picture (no stretch): the fused NV12
 /// pass samples the canvas by its target's own grid, so only a proportional target carries the
 /// canvas picture to the encoder.
@@ -288,11 +328,44 @@ pub fn encoder_input_size(v: &VideoSettings) -> (u32, u32) {
 /// 0 = not probed (assume supported), 1 = FFmpeg accepts `-thread_queue_size` on inputs, 2 = it doesn't.
 static INPUT_QUEUE_OPT: AtomicU8 = AtomicU8::new(0);
 
+/// The FFmpeg the probe below ran against, and its answer.
+///
+/// The capability is a property of the binary, so a different FFmpeg gets its own probe; a repeat
+/// of the same one is free. The mutex doubles as the single-flight lock: a caller that loses the
+/// race waits for the first caller's answer instead of starting a second probe process.
+static INPUT_QUEUE_PROBE: Mutex<Option<(PathBuf, u8)>> = Mutex::new(None);
+
+/// Probe processes spawned in this process (tests assert the single-flight; nothing else reads it).
+#[cfg(test)]
+static PROBE_RUNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Runs the one-off `-thread_queue_size` probe for `ffmpeg` ahead of the first output.
+///
+/// `Output::start` would otherwise run it inline, so the first start after launch paid one extra
+/// FFmpeg process (measured on this box: 23 ms cold, 16 ms warm). Call this once from
+/// `Engine::start`:
+///
+/// ```ignore
+/// ferrous_output::prewarm_ffmpeg(&ffmpeg);
+/// ```
+///
+/// It is single-flight and cached, the same shape as `ferrous_encode::cached_probe`: a second call,
+/// or several threads calling it at once, costs one lock and spawns nothing. It never fails a
+/// start: an FFmpeg that cannot be probed keeps the old "assume supported" behaviour, and the
+/// output's own launch reports the real problem.
+pub fn prewarm_ffmpeg(ffmpeg: &Path) {
+    probe_input_queue_option(ffmpeg);
+}
+
 /// Newer FFmpeg builds made `-thread_queue_size` a muxer (output) option and refuse it in front of an
 /// input ("Error opening input files: Invalid argument"). Asks the given FFmpeg once and remembers.
 fn probe_input_queue_option(ffmpeg: &std::path::Path) {
-    if INPUT_QUEUE_OPT.load(Ordering::Relaxed) != 0 {
-        return;
+    let mut probed = INPUT_QUEUE_PROBE.lock();
+    if let Some((path, value)) = probed.as_ref() {
+        if path == ffmpeg {
+            INPUT_QUEUE_OPT.store(*value, Ordering::Relaxed);
+            return;
+        }
     }
     let ok = ffmpeg::command(ffmpeg)
         .args([
@@ -317,7 +390,12 @@ fn probe_input_queue_option(ffmpeg: &std::path::Path) {
         .map(|s| s.success())
         // If FFmpeg can't even be probed, keep the old behaviour; launching it reports the real problem.
         .unwrap_or(true);
-    INPUT_QUEUE_OPT.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+    #[cfg(test)]
+    PROBE_RUNS.fetch_add(1, Ordering::Relaxed);
+    let value = if ok { 1 } else { 2 };
+    INPUT_QUEUE_OPT.store(value, Ordering::Relaxed);
+    *probed = Some((ffmpeg.to_path_buf(), value));
+    drop(probed);
     if !ok {
         log::info!("this FFmpeg does not accept -thread_queue_size on inputs; leaving it out");
     }
@@ -371,9 +449,18 @@ pub fn build_args_for(
     // YUV at the output size.
     let fps = v.fps.to_string();
     let converted = effective_conversion(v, &cfg.encoder) == ConversionMode::Ferrous;
+    // The timeline comes from *when* a frame/block reached FFmpeg, not from how many did. A raw
+    // input carries no timestamps, so FFmpeg numbers the packets by count, and every frame the
+    // render loop or the writer drops silently shortens the file (and the A/V sync with it). With
+    // wall-clock timestamps a dropped frame leaves a hole in the timeline instead. `-fps_mode`
+    // then decides what the hole looks like: `cfr` duplicating the last picture (live targets,
+    // and the replay ring, which must hold wall-clock seconds) or `vfr` leaving it as a gap
+    // (files, where a player holds the last frame and the timestamps stay honest).
+    let file_target = matches!(cfg.target, Target::File { .. });
     if let Some(fmt) = encoded {
         // The frames arrive wrapped in a small container that carries their exact timestamps
         // (see `es_mux`); a bare stream has none, and newer FFmpeg then starves the audio input.
+        // No wall-clock override here: it would replace the encoder's own B-frame-ordered PTS.
         let container =
             es_mux::EsKind::from_format(fmt).map_or("mpegts", es_mux::EsKind::ffmpeg_format);
         push(&[tqs(), &["-f", container, "-i", "pipe:0"]].concat());
@@ -384,6 +471,8 @@ pub fn build_args_for(
             &[
                 tqs(),
                 &[
+                    "-use_wallclock_as_timestamps",
+                    "1",
                     "-f",
                     "rawvideo",
                     "-pix_fmt",
@@ -405,10 +494,27 @@ pub fn build_args_for(
         push(&["-video_size", &size, "-framerate", &fps, "-i", "pipe:0"]);
     } else {
         let size = format!("{}x{}", v.base_width, v.base_height);
-        push(&[tqs(), &["-f", "rawvideo", "-pix_fmt", "bgra"]].concat());
+        push(
+            &[
+                tqs(),
+                &[
+                    "-use_wallclock_as_timestamps",
+                    "1",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "bgra",
+                ],
+            ]
+            .concat(),
+        );
         push(&["-video_size", &size, "-framerate", &fps, "-i", "pipe:0"]);
     }
-    // Inputs 1..: one mixed audio track each.
+    // Inputs 1..: one mixed audio track each. No wall-clock timestamps here: the audio's own
+    // contract is "N samples of sound", so the writer keeps the timeline by writing silence for
+    // any span the mixer had to drop (see `AudioFeed`). With timestamps from a raw demuxer whose
+    // start time FFmpeg cannot know, FFmpeg leaves the track on an absolute clock that does not
+    // line up with the video's shifted one; sample counting cannot have that failure.
     for port in audio_ports {
         let audio_url = format!("tcp://127.0.0.1:{port}?listen=1");
         push(
@@ -422,6 +528,13 @@ pub fn build_args_for(
     push(&["-map", "0:v"]);
     for i in 0..audio_ports.len() {
         push(&["-map", &format!("{}:a", i + 1)]);
+    }
+    if !audio_ports.is_empty() {
+        // A gap in the audio (a chunk the mixer had to drop because this output was more than
+        // ~2 s behind) must stay a gap: `async=1` pads short discontinuities with silence instead
+        // of letting the whole track collapse and run ahead of the picture. Without `first_pts`
+        // on purpose: the wall-clock origin is what keeps audio and video aligned to each other.
+        push(&["-af", "aresample=async=1:min_hard_comp=0.100"]);
     }
 
     let upload = hw.as_ref().map(|(_, f)| *f);
@@ -447,9 +560,22 @@ pub fn build_args_for(
         push(&["-vf", &vf]);
     }
     if encoded.is_none() {
-        push(&["-fps_mode", "cfr"]);
+        // A hole in the wall-clock timeline is duplicated for a live target (services want CFR)
+        // and for the replay ring (it holds wall-clock seconds), and left as a gap for a file.
+        push(&["-fps_mode", if file_target { "vfr" } else { "cfr" }]);
         let live = matches!(cfg.target, Target::Stream { .. });
-        a.extend(args::video_args(&cfg.encoder, v.fps, live));
+        // A replay ring is cut at `segment_secs`, so the GOP must fit inside a segment; otherwise a
+        // piece can start mid-GOP and a saved clip opens on a non-keyframe. The in-process encoder
+        // already caps its replay GOP at the segment (`Config::replay_defaults_for_segment`); this
+        // is the same cap for the FFmpeg-encode path, applied from the one function so the two
+        // paths cannot drift again. `-keyint_min` follows it in `args::video_args`, which also
+        // lets the `force_key_frames` boundaries below be honoured.
+        let mut encoder = cfg.encoder.clone();
+        if let Target::Replay { segment_secs, .. } = &cfg.target {
+            encoder.keyframe_interval_secs =
+                replay_keyframe_secs(encoder.keyframe_interval_secs, *segment_secs);
+        }
+        a.extend(args::video_args(&encoder, v.fps, live));
     }
 
     match &cfg.target {
@@ -462,8 +588,17 @@ pub fn build_args_for(
             push(&["-flush_packets", "1"]);
             push(&["-max_muxing_queue_size", "4096"]);
             match format {
-                RecordingFormat::Mp4 | RecordingFormat::Mov => push(&["-movflags", "+faststart"]),
-                RecordingFormat::FragmentedMp4 => {
+                // A recording must be readable however it ends. `+faststart` writes the moov only
+                // when the muxer closes and then relocates the whole mdat, so a kill during that
+                // (the 15 s stop grace is exceeded, the disk stalls, the process is stopped) leaves
+                // `moov atom not found` — measured on this box: 3 GB / 10 min at 40 Mbit/s needs
+                // ~0.8 s of relocation, and a killed faststart MP4 has no index at all while the
+                // same file written fragmented plays to the moment it stopped. The fragmented
+                // layout writes the moov up front and a self-contained fragment at every keyframe,
+                // so the index cost at stop is constant and a killed file is playable.
+                // (`save_replay` keeps `+faststart`: a clip is a separate short muxer run with no
+                // stop grace, and an upload-ready index is worth it there.)
+                RecordingFormat::Mp4 | RecordingFormat::Mov | RecordingFormat::FragmentedMp4 => {
                     push(&["-movflags", "+frag_keyframe+empty_moov+default_base_moof"])
                 }
                 _ => {}
@@ -512,6 +647,11 @@ pub fn build_args_for(
             };
             a.extend(args::audio_args(codec, cfg.audio_bitrate_kbps));
             let mut push = |items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
+            // A dead socket must fail, not hang: FFmpeg's own I/O timeout (3 s, microseconds)
+            // makes a blocked write return an error, so FFmpeg exits and the supervisor
+            // reconnects. The writer's `STALL_BOUND` watchdog is the backstop for a muxer that
+            // does not honour it.
+            push(&["-rw_timeout", "3000000"]);
             push(&["-max_muxing_queue_size", "4096"]);
             if mux == "flv" {
                 push(&["-flvflags", "no_duration_filesize"]);
@@ -523,6 +663,14 @@ pub fn build_args_for(
 }
 
 /// How long Stop waits for FFmpeg to finish writing before killing it.
+///
+/// It has to cover the muxer's trailer, and that is why the recording formats are fragmented (see
+/// `build_args_for`): a `+faststart` MP4's trailer relocates the whole mdat, so its cost grows with
+/// the file — measured on this box at 0.79 s for a 10-minute 1080p60 40 Mbit/s file (3.0 GB,
+/// ≈0.26 s/GB on NVMe), which stays inside this grace here but would not on a 500 MB/s disk for a
+/// long recording. Fragmented MP4/MOV write the index up front, so the trailer is a last fragment
+/// and this 15 s is a margin rather than a size-dependent threshold; even if it is exceeded and
+/// FFmpeg is killed, the file that is left plays up to the moment it stopped.
 #[cfg(not(test))]
 const STOP_GRACE: Duration = Duration::from_secs(15);
 #[cfg(test)]
@@ -540,6 +688,18 @@ const STOP_JOIN_GRACE: Duration = Duration::from_millis(500);
 /// once releases it, so the muxer can see EOF and finalise instead of waiting for a client that
 /// will never come. Bounded so a muxer that never listens cannot delay the stop.
 const CONNECT_ON_STOP: Duration = Duration::from_millis(1000);
+
+/// How long a **live** output's video write may stay in flight before the output is treated as
+/// disconnected. FFmpeg reads raw frames from a pipe and blocks writing its socket; when the
+/// socket dies silently (no RST) both sides wait forever and `write_all` never returns, so the
+/// output used to sit "live" with nothing leaving the machine. FFmpeg's own `-rw_timeout`
+/// (`build_args_for`, 3 s) normally fails the write first and names the network error; this is the
+/// backstop for a muxer that is stuck without honouring it. On expiry the child is killed (which
+/// unblocks the pipe), the failure is recorded as `Network`, and the supervisor reconnects.
+pub const STALL_BOUND: Duration = Duration::from_secs(5);
+
+/// How often the stall watchdog looks at the writer's progress.
+const STALL_POLL: Duration = Duration::from_millis(250);
 
 /// The worst case a stop can take: FFmpeg's flush grace plus the thread join grace. A caller that
 /// needs a hard deadline (a UI progress dialog, an ABI worker) may block slightly longer for the
@@ -617,6 +777,138 @@ impl PacketSink {
     }
 }
 
+/// Frames to add to a compressed packet's timestamp after the previous one arrived `gap` ago.
+///
+/// The zero-copy encoder numbers packets by frame, so a stall in the encoder/muxer would compress
+/// the timeline instead of leaving a hole. A packet covers one frame interval by itself; anything
+/// longer than that was a stall, and the frames it would have carried are added to the timeline of
+/// this and every later packet (the same rule the raw path gets from
+/// `-use_wallclock_as_timestamps`). A burst (gap ≈ 0) adds nothing, and the first packet never
+/// shifts, so a healthy output is unchanged.
+fn gap_frames(gap: Option<Duration>, fps: u32) -> u64 {
+    let Some(gap) = gap else {
+        return 0;
+    };
+    let fps = f64::from(fps.max(1));
+    let frames = (gap.as_secs_f64() * fps).round() as i64;
+    frames.saturating_sub(1).max(0) as u64
+}
+
+/// Writes `chunks` × 10 ms of stereo silence to an output's audio input, in bounded batches. The
+/// sample count is the audio timeline: silence written here advances it exactly as real chunks do,
+/// which is what keeps a gap from shortening the track. False on a socket error.
+fn write_silence(sock: &mut TcpStream, chunks: u64, silence: &[u8]) -> bool {
+    let mut left = chunks;
+    while left > 0 {
+        let batch = left.min(200);
+        for _ in 0..batch {
+            if sock.write_all(silence).is_err() {
+                return false;
+            }
+        }
+        left -= batch;
+        thread::yield_now();
+    }
+    true
+}
+
+/// Free bytes on the volume holding `path` (a file that does not exist yet falls back to its
+/// nearest parent). `None` when it cannot be read: a message then omits the figure instead of
+/// inventing one.
+#[cfg(windows)]
+fn free_bytes_on(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory: *const u16,
+            free_for_caller: *mut u64,
+            total: *mut u64,
+            total_free: *mut u64,
+        ) -> i32;
+    }
+    let mut dir = path;
+    while !dir.is_dir() {
+        dir = dir.parent()?;
+    }
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free = 0u64;
+    // SAFETY: `wide` is NUL-terminated and outlives the call; the three out-pointers point at
+    // initialised locals. Passing a directory path is the documented contract.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free)
+}
+
+#[cfg(not(windows))]
+fn free_bytes_on(_path: &Path) -> Option<u64> {
+    None
+}
+
+/// `1.2 GB`, `812 MB`, `0 B`: a figure the user can act on, not a byte count.
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [(&str, u64); 4] = [
+        ("TB", 1_000_000_000_000),
+        ("GB", 1_000_000_000),
+        ("MB", 1_000_000),
+        ("kB", 1_000),
+    ];
+    for (unit, size) in UNITS {
+        if bytes >= size {
+            return format!("{:.1} {unit}", bytes as f64 / size as f64);
+        }
+    }
+    format!("{bytes} B")
+}
+
+/// How often the disk guard looks at the recording volume.
+const LOW_SPACE_POLL: Duration = Duration::from_secs(2);
+
+/// How much room a recording must leave before it is stopped so FFmpeg can still write its
+/// trailer. Without this a full volume loses the trailer and leaves a file with no duration/index;
+/// stopping 16 MB early (a second or two of a 40 Mbit/s stream) lets the muxer finalise properly.
+const LOW_SPACE_FLOOR: u64 = 16 * 1024 * 1024;
+
+/// The user-facing stop message: FFmpeg's own text plus what the user can act on.
+///
+/// A full volume's message names the target and the free space (FFmpeg only says "No space left on
+/// device"), and a session-limit stop carries the hint to run fewer outputs. Device, network,
+/// encoder and unknown failures are passed through unchanged.
+fn describe_failure(message: &str, class: Option<FailureClass>, target: &Target) -> String {
+    match class {
+        Some(FailureClass::Disk) => {
+            let path = match target {
+                Target::File { path, .. } => Some(path.clone()),
+                Target::Replay { dir, .. } => Some(dir.clone()),
+                Target::Stream { .. } => None,
+            };
+            let Some(path) = path else {
+                return message.to_string();
+            };
+            let free = free_bytes_on(&path)
+                .map(format_bytes)
+                .unwrap_or_else(|| "unknown".into());
+            let shown = path.display().to_string();
+            if message.contains(&shown) {
+                format!("{message} — {free} free")
+            } else {
+                format!("{message} — {shown} ({free} free)")
+            }
+        }
+        Some(FailureClass::SessionLimit) => format!(
+            "{message} — NVENC session limit reached: {}",
+            ferrous_nvenc::SESSION_LIMIT_HINT
+        ),
+        _ => message.to_string(),
+    }
+}
+
 /// A running output. Dropping it stops it cleanly.
 pub struct Output {
     video_tx: Option<Sender<VideoIn>>,
@@ -632,9 +924,8 @@ pub struct Output {
     /// The FFmpeg input is still `video.base_*` (FFmpeg conversion/custom arguments), so the
     /// compositor may not shrink this output below base.
     needs_base_frames: bool,
-    owed_frames: Arc<AtomicU64>,
     pub stats: Arc<OutputStats>,
-    /// Frame rate the video input is timestamped at (A/V drift uses it for raw frames).
+    /// Frame rate the video input is timestamped at (the A/V drift fallback for a one-frame output).
     fps: u32,
     /// Phase, event channel and the terminal stop report. Cheap to clone; survives a stop.
     handle: OutputHandle,
@@ -646,13 +937,17 @@ pub struct Output {
     keyframes: Arc<keyframe::KeyframeSlot>,
     child: Arc<Mutex<Child>>,
     audio_stop: Arc<AtomicBool>,
+    /// Stops the live-output stall watchdog (it also exits when the output stops running).
+    watch_stop: Arc<AtomicBool>,
+    /// Stops the low-disk guard (files only).
+    disk_stop: Arc<AtomicBool>,
     pub target: Target,
     started: Instant,
 }
 
 impl Output {
-    /// `audio` holds one receiver per entry in `cfg.tracks()`.
-    pub fn start(cfg: OutputConfig, audio: Vec<Receiver<AudioChunk>>) -> anyhow::Result<Self> {
+    /// `audio` holds one feed per entry in `cfg.tracks()` (see [`AudioFeed`]).
+    pub fn start(cfg: OutputConfig, audio: Vec<AudioFeed>) -> anyhow::Result<Self> {
         Self::start_with(cfg, audio, None, None)
     }
 
@@ -663,7 +958,7 @@ impl Output {
     /// recording, so the caller can treat `Err` as "nothing was left behind".
     pub fn start_cancellable(
         cfg: OutputConfig,
-        audio: Vec<Receiver<AudioChunk>>,
+        audio: Vec<AudioFeed>,
         cancel: &StartCancel,
     ) -> anyhow::Result<Self> {
         Self::start_with(cfg, audio, None, Some(cancel))
@@ -673,7 +968,7 @@ impl Output {
     /// feed it through the returned sink. FFmpeg only muxes and sends.
     pub fn start_encoded(
         cfg: OutputConfig,
-        audio: Vec<Receiver<AudioChunk>>,
+        audio: Vec<AudioFeed>,
         format: &str,
     ) -> anyhow::Result<(Self, PacketSink)> {
         Self::start_encoded_with_keyframe(cfg, audio, format, None)
@@ -690,7 +985,7 @@ impl Output {
     /// [`set_keyframe_control`](Self::set_keyframe_control).
     pub fn start_encoded_with_keyframe(
         cfg: OutputConfig,
-        audio: Vec<Receiver<AudioChunk>>,
+        audio: Vec<AudioFeed>,
         format: &str,
         keyframe: Option<Arc<dyn KeyframeControl>>,
     ) -> anyhow::Result<(Self, PacketSink)> {
@@ -700,7 +995,7 @@ impl Output {
     /// [`start_encoded_with_keyframe`](Self::start_encoded_with_keyframe) with a start token.
     pub fn start_encoded_with_keyframe_cancellable(
         cfg: OutputConfig,
-        audio: Vec<Receiver<AudioChunk>>,
+        audio: Vec<AudioFeed>,
         format: &str,
         keyframe: Option<Arc<dyn KeyframeControl>>,
         cancel: Option<&StartCancel>,
@@ -739,7 +1034,7 @@ impl Output {
 
     fn start_with(
         cfg: OutputConfig,
-        audio: Vec<Receiver<AudioChunk>>,
+        audio: Vec<AudioFeed>,
         encoded: Option<&str>,
         cancel: Option<&StartCancel>,
     ) -> anyhow::Result<Self> {
@@ -758,7 +1053,21 @@ impl Output {
         }
         let argv = build_args_for(&cfg, &ports, encoded);
         log::info!("ffmpeg {}", redact(&argv).join(" "));
+        Self::start_child(cfg, audio, encoded, cancel, argv, ports)
+    }
 
+    /// Spawns FFmpeg with `argv` and starts the writer threads. Split from [`Self::start_with`] so a
+    /// test can give the output a muxer command of its own (a process that never reads its input)
+    /// and watch the stall path act on it.
+    fn start_child(
+        cfg: OutputConfig,
+        audio: Vec<AudioFeed>,
+        encoded: Option<&str>,
+        cancel: Option<&StartCancel>,
+        argv: Vec<String>,
+        ports: Vec<u16>,
+    ) -> anyhow::Result<Self> {
+        let cancelled = |cancel: Option<&StartCancel>| cancel.is_some_and(|c| c.is_cancelled());
         // Only what this call creates may be removed on cancellation: `-y` overwrites an existing
         // path, and a cancelled start must not delete a file or a replay segment it did not write.
         let file_existed = match &cfg.target {
@@ -812,7 +1121,6 @@ impl Output {
             stats.clone(),
             encoded.is_some(),
         ));
-        let owed = Arc::new(AtomicU64::new(0));
         let audio_stop = Arc::new(AtomicBool::new(false));
         // Conversion is decided from the configuration, but the source size is taken from each
         // frame: P0-6 composes below the base (at the encoder output size), so the converter's
@@ -851,16 +1159,27 @@ impl Output {
         let mut es_buf = Vec::new();
         let video_closed = Arc::new(AtomicBool::new(false));
         let closed = video_closed.clone();
+        let fps = cfg.video.fps.max(1);
 
         let video_thread = {
-            let (stats, owed) = (stats.clone(), owed.clone());
+            let stats = stats.clone();
             let life = handle.clone();
+            let started_at = started;
             thread::Builder::new().name("output-video".into()).spawn(move || {
                 let mut yuv = Vec::new();
                 let mut converted: Option<Arc<Vec<u8>>> = None;
                 // Built from the first frame's size (the compose size); rebuilt if it changes.
                 let mut converter: Option<((u32, u32), convert::Converter)> = None;
                 let mut last_perf = Instant::now();
+                // When the first frame went into FFmpeg: the video timeline's origin for the A/V
+                // drift, so a stalled stretch counts as time instead of shortening the picture.
+                let mut first_write: Option<Instant> = None;
+                // Compressed packets (the zero-copy path) carry the encoder's own frame counter as
+                // PTS, so a stall would compress the timeline exactly as a raw pipe does. Shift the
+                // timeline after a gap by the frames the gap would have carried: same rule as the
+                // raw path's `-use_wallclock_as_timestamps`, without touching B-frame order.
+                let mut frame_shift: u64 = 0;
+                let mut last_ready: Option<Instant> = None;
                 loop {
                     // Ends when every sender is gone, or when the output is stopping and nothing is
                     // queued (a GPU encoder's sink may still hold a sender at that point).
@@ -877,12 +1196,24 @@ impl Output {
                     let frame = match input {
                         VideoIn::Packet(q) => {
                             let QueuedPacket { packet: p, ready } = q;
+                            frame_shift = frame_shift.saturating_add(gap_frames(
+                                last_ready.map(|t| ready.saturating_duration_since(t)),
+                                fps,
+                            ));
+                            last_ready = Some(ready);
+                            let pts = p.pts.saturating_add(frame_shift);
+                            let dts = p
+                                .dts
+                                .saturating_add(i64::try_from(frame_shift).unwrap_or(i64::MAX));
                             es_buf.clear();
                             match es.as_mut() {
-                                Some(m) => m.frame(&p.data, p.pts, p.dts, p.keyframe, &mut es_buf),
+                                Some(m) => m.frame(&p.data, pts, dts, p.keyframe, &mut es_buf),
                                 None => es_buf.extend_from_slice(&p.data),
                             }
-                            if stdin.write_all(&es_buf).is_err() {
+                            stats.write_in_flight.store(true, Ordering::Relaxed);
+                            let written = stdin.write_all(&es_buf);
+                            stats.write_in_flight.store(false, Ordering::Relaxed);
+                            if written.is_err() {
                                 stats.fail_classified(
                                     stalled,
                                     "FFmpeg stopped accepting video",
@@ -890,10 +1221,23 @@ impl Output {
                                 life.failed();
                                 break;
                             }
+                            stats
+                                .last_write_us
+                                .store(started_at.elapsed().as_micros() as u64, Ordering::Relaxed);
                             stats.record_mux_wait(ready.elapsed());
-                            stats.record_video_pts(p.pts);
+                            stats.record_video_pts(pts);
                             stats.frames_written.fetch_add(1, Ordering::Relaxed);
                             stats.bytes_piped.fetch_add(p.data.len() as u64, Ordering::Relaxed);
+                            match first_write {
+                                Some(t) => stats.record_video_span(t.elapsed()),
+                                None => {
+                                    let now = Instant::now();
+                                    first_write = Some(now);
+                                    stats.record_first_video_offset(
+                                        now.saturating_duration_since(started_at),
+                                    );
+                                }
+                            }
                             life.started();
                             if perf_log && last_perf.elapsed() >= Duration::from_secs(5) {
                                 last_perf = Instant::now();
@@ -967,24 +1311,30 @@ impl Output {
                     // FFmpeg's own scale/encode/mux, are not part of it (see
                     // `OutputStats::record_encode_submit`).
                     let submitting = Instant::now();
+                    stats.write_in_flight.store(true, Ordering::Relaxed);
                     let written = stdin.write_all(bytes);
+                    stats.write_in_flight.store(false, Ordering::Relaxed);
                     stats.record_encode_submit(submitting.elapsed());
                     if written.is_err() {
                         stats.fail_classified(stalled, "FFmpeg stopped accepting video");
                         life.failed();
                         break;
                     }
+                    stats
+                        .last_write_us
+                        .store(started_at.elapsed().as_micros() as u64, Ordering::Relaxed);
                     stats.frames_written.fetch_add(1, Ordering::Relaxed);
                     stats.bytes_piped.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                    life.started();
-                    // Repay frames skipped while the encoder was backed up, so
-                    // video duration keeps tracking wall-clock (and audio).
-                    while video_rx.is_empty() && owed.load(Ordering::Relaxed) > 0 {
-                        owed.fetch_sub(1, Ordering::Relaxed);
-                        if stdin.write_all(bytes).is_err() {
-                            break;
-                        }
+                    match first_write {
+                        Some(t) => stats.record_video_span(t.elapsed()),
+                        None => first_write = Some(Instant::now()),
                     }
+                    life.started();
+                    // No `owed` repayment here any more: the timeline comes from when a frame
+                    // arrived (`-use_wallclock_as_timestamps`), so writing the same picture again
+                    // back-to-back cannot make the recording longer - it only stamps duplicate
+                    // timestamps that vfr/cfr then drop. A stall is already a gap, and FFmpeg
+                    // holds the last picture across it.
                 }
                 drop(stdin); // EOF -> FFmpeg finalises the file
             })?
@@ -993,14 +1343,25 @@ impl Output {
         // One writer per track: FFmpeg probes input N (reading data) before it
         // listens on input N+1, so tracks must connect and send independently.
         let mut audio_threads = Vec::new();
-        for (index, (port, rx)) in ports.iter().copied().zip(audio).enumerate() {
+        for (index, (port, feed)) in ports.iter().copied().zip(audio).enumerate() {
+            let AudioFeed { rx, dropped } = feed;
             let (stop, stats) = (audio_stop.clone(), stats.clone());
             let life = handle.clone();
             let child = child.clone();
+            let started_at = started;
             // Every track carries the same mixer timeline; one of them is enough for A/V drift.
             let drift_track = index == 0;
             audio_threads.push(thread::Builder::new().name("output-audio".into()).spawn(
                 move || {
+                    // Copy the mixer's count of chunks it had to discard for this output into the
+                    // stats, so the stop report can carry it. One relaxed load per write.
+                    let sync_drops = || {
+                        if let Some(d) = &dropped {
+                            stats
+                                .audio_chunks_dropped
+                                .store(d.load(Ordering::Relaxed), Ordering::Relaxed);
+                        }
+                    };
                     let deadline = Instant::now() + Duration::from_secs(15);
                     // FFmpeg opens this input only after it has read the start of the video, which can take
                     // seconds. Keep the audio from that wait (instead of letting the mixer drop it) so the
@@ -1037,6 +1398,7 @@ impl Output {
                                     stats.fail(&format!("FFmpeg audio input never opened: {e}"));
                                     life.failed();
                                 }
+                                sync_drops();
                                 return;
                             }
                         }
@@ -1049,6 +1411,56 @@ impl Output {
                     }
                     let _ = sock.set_nodelay(true);
                     let mut bytes = Vec::with_capacity(480 * 2 * 4);
+                    let silence = vec![0u8; 480 * 2 * 4];
+                    // The audio's timeline starts where the picture's does. FFmpeg opens this input
+                    // only after it has probed the video, and under load the subscription can start
+                    // after the first frame; the sound would then begin that much later, and the
+                    // recording would be right for its length but shifted against the picture. The
+                    // writer knows the picture's first frame (`first_video_offset_us`) and how much
+                    // backlog it is about to write, so it prepends the difference as silence.
+                    let backlog = Duration::from_millis(10 * early.len() as u64);
+                    let video_at = stats.first_video_offset_us();
+                    let mut lead_chunks = 0u64;
+                    if video_at > 0 {
+                        let audio_at = started_at.elapsed().saturating_sub(backlog);
+                        let lead = audio_at.saturating_sub(Duration::from_micros(video_at));
+                        lead_chunks = (lead.as_secs_f64() * 100.0).round() as u64;
+                        lead_chunks = lead_chunks.min(1_000); // at most 10 s of leading silence
+                    }
+                    if lead_chunks > 0 {
+                        if !write_silence(&mut sock, lead_chunks, &silence) {
+                            return;
+                        }
+                        if drift_track {
+                            stats.record_audio_frames(lead_chunks * 480);
+                        }
+                    }
+                    // Chunks of silence written for spans the mixer had to drop, and the mixer's
+                    // count of them (read through `dropped`). A stall of the muxer fills this
+                    // output's subscriber queue; the mixer discards what does not fit and counts
+                    // it. Once this writer has caught up with the live edge (`rx` empty), the lost
+                    // span belongs exactly here in the timeline, so it is written as silence
+                    // instead of the track silently getting shorter.
+                    let mut filled: u64 = 0;
+                    let fill_gap = |sock: &mut TcpStream, filled: &mut u64| -> bool {
+                        let Some(d) = &dropped else {
+                            return true;
+                        };
+                        let lost = d.load(Ordering::Relaxed);
+                        if lost <= *filled {
+                            return true;
+                        }
+                        let add = lost - *filled;
+                        *filled = lost;
+                        sync_drops();
+                        if !write_silence(sock, add, &silence) {
+                            return false;
+                        }
+                        if drift_track {
+                            stats.record_audio_frames(add * 480);
+                        }
+                        true
+                    };
                     for chunk in early.drain(..) {
                         bytes.clear();
                         for s in chunk.iter() {
@@ -1060,9 +1472,18 @@ impl Output {
                         if drift_track {
                             stats.record_audio_frames((chunk.len() / 2) as u64);
                         }
+                        sync_drops();
+                    }
+                    if !fill_gap(&mut sock, &mut filled) {
+                        return;
                     }
                     while !stop.load(Ordering::Relaxed) {
                         let Ok(chunk) = rx.recv_timeout(Duration::from_millis(100)) else {
+                            // Nothing arrived: if the mixer dropped while this writer was blocked,
+                            // the writer has caught up with the live edge and the hole is here.
+                            if !fill_gap(&mut sock, &mut filled) {
+                                break;
+                            }
                             continue;
                         };
                         bytes.clear();
@@ -1075,11 +1496,134 @@ impl Output {
                         if drift_track {
                             stats.record_audio_frames((chunk.len() / 2) as u64);
                         }
+                        sync_drops();
+                        // Caught up with the live edge: a loss recorded by the mixer belongs right
+                        // here, before the next chunk, so the track keeps its length.
+                        if rx.is_empty() && !fill_gap(&mut sock, &mut filled) {
+                            break;
+                        }
                     }
+                    // Stop: whatever is already queued belongs inside the recording, so write it,
+                    // then the silence for chunks the mixer dropped. Without this a stop that
+                    // arrives while the output is behind leaves the track short by the queue.
+                    while let Ok(chunk) = rx.try_recv() {
+                        bytes.clear();
+                        for s in chunk.iter() {
+                            bytes.extend_from_slice(&s.to_le_bytes());
+                        }
+                        if sock.write_all(&bytes).is_err() {
+                            break;
+                        }
+                        if drift_track {
+                            stats.record_audio_frames((chunk.len() / 2) as u64);
+                        }
+                        sync_drops();
+                    }
+                    let _ = fill_gap(&mut sock, &mut filled);
+                    sync_drops();
                     let _ = sock.shutdown(Shutdown::Both);
                 },
             )?);
         }
+
+        // The stall watchdog: only a live output needs it (a file's writer is bounded by Stop and a
+        // dead disk surfaces as an error). It watches the writer's in-flight write, not the render
+        // loop, and turns "blocked forever" into a failure the supervisor can act on.
+        let watch_stop = Arc::new(AtomicBool::new(false));
+        let watcher = if matches!(cfg.target, Target::Stream { .. }) {
+            let (stats, child, life) = (stats.clone(), child.clone(), handle.clone());
+            let stop = watch_stop.clone();
+            let started_at = started;
+            Some(
+                thread::Builder::new()
+                    .name("output-watchdog".into())
+                    .spawn(move || {
+                        loop {
+                            thread::sleep(STALL_POLL);
+                            if stop.load(Ordering::Relaxed)
+                                || !stats.running.load(Ordering::Relaxed)
+                            {
+                                break;
+                            }
+                            if !stats.write_in_flight.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            let idle = (started_at.elapsed().as_micros() as u64)
+                                .saturating_sub(stats.last_write_us.load(Ordering::Relaxed));
+                            if Duration::from_micros(idle) < STALL_BOUND {
+                                continue;
+                            }
+                            log::warn!(
+                                "output stalled: FFmpeg has taken no video for {:.0} s; treating the connection as dead",
+                                STALL_BOUND.as_secs_f64()
+                            );
+                            stats.fail_classified(
+                                FailureClass::Network,
+                                &format!(
+                                    "the stream stopped accepting data for {} s (connection lost)",
+                                    STALL_BOUND.as_secs()
+                                ),
+                            );
+                            life.failed();
+                            // The pipe write only returns once the reader is gone.
+                            let _ = child.lock().kill();
+                            break;
+                        }
+                    })?,
+            )
+        } else {
+            None
+        };
+
+        // A recording that fills its volume must stop *before* the volume is full, so FFmpeg can
+        // still write the trailer/index; otherwise the file keeps its data but loses its duration
+        // and duration/index (measured: a 53 MB matroska on a full VHD reported `duration=0`).
+        // Files only: a stream has no volume and a replay ring is disposable.
+        let disk_stop = Arc::new(AtomicBool::new(false));
+        let disk_guard = match &cfg.target {
+            Target::File { path, .. } => {
+                let (stats, life) = (stats.clone(), handle.clone());
+                let (closed, audio, stop) =
+                    (video_closed.clone(), audio_stop.clone(), disk_stop.clone());
+                let path = path.clone();
+                Some(thread::Builder::new().name("output-disk-guard".into()).spawn(
+                    move || 'monitor: loop {
+                        // Poll free space every LOW_SPACE_POLL, but wake every 100 ms so a Stop does
+                        // not wait for the next poll before the thread can be joined.
+                        for _ in 0..(LOW_SPACE_POLL.as_millis() / 100) {
+                            thread::sleep(Duration::from_millis(100));
+                            if stop.load(Ordering::Relaxed)
+                                || !stats.running.load(Ordering::Relaxed)
+                            {
+                                break 'monitor;
+                            }
+                        }
+                        let Some(free) = free_bytes_on(&path) else {
+                            continue;
+                        };
+                        if free >= LOW_SPACE_FLOOR {
+                            continue;
+                        }
+                        log::warn!(
+                            "output: {} free on the recording volume; stopping so the file can be finalised",
+                            format_bytes(free)
+                        );
+                        stats.fail_classified(
+                            FailureClass::Disk,
+                            &format!(
+                                "not enough space on the recording volume ({} free)",
+                                format_bytes(free)
+                            ),
+                        );
+                        life.failed();
+                        closed.store(true, Ordering::Relaxed);
+                        audio.store(true, Ordering::Relaxed);
+                        break;
+                    },
+                )?)
+            }
+            _ => None,
+        };
 
         let log_thread = {
             let stats = stats.clone();
@@ -1122,7 +1666,6 @@ impl Output {
                 && (effective_conversion(&cfg.video, &cfg.encoder) == ConversionMode::Ffmpeg
                     || !cfg.encoder.custom_args.trim().is_empty()),
             video_closed,
-            owed_frames: owed,
             stats,
             fps: cfg.video.fps.max(1),
             handle,
@@ -1130,9 +1673,13 @@ impl Output {
             keyframes,
             child,
             audio_stop,
+            watch_stop,
+            disk_stop,
             threads: Mutex::new(Some({
                 let mut t = vec![video_thread, log_thread];
                 t.extend(audio_threads);
+                t.extend(watcher);
+                t.extend(disk_guard);
                 t
             })),
             target: cfg.target,
@@ -1149,30 +1696,28 @@ impl Output {
         match tx.try_send(VideoIn::Frame(frame.clone())) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
+                // The timeline is wall-clock, so a dropped frame is a gap in the picture, not a
+                // shorter recording; the counter is what tells a soak the output fell behind.
                 self.stats.frames_skipped.fetch_add(1, Ordering::Relaxed);
-                self.owed_frames.fetch_add(1, Ordering::Relaxed);
             }
             Err(TrySendError::Disconnected(_)) => {}
         }
     }
 
-    /// Fills a gap in the picture with `count` copies of `frame` (the last one published), for a
-    /// stretch where the compositor could not produce any (a GPU device rebuild, M2 stage 3).
+    /// Fills a gap in the picture with `frame` (the last one published), for a stretch where the
+    /// compositor could not produce any (a GPU device rebuild, M2 stage 3).
     ///
-    /// One picture goes through the normal queue and the other `count - 1` are owed: the video
-    /// thread repays them by writing the same bytes again once the queue is empty (the mechanism
-    /// that repays frames skipped under back-pressure), so nothing here allocates, blocks or copies
-    /// a frame. No effect on an output fed compressed packets (a GPU encoder restarts instead) or
-    /// when the queue is full (the next real frame follows at once).
+    /// The frame goes through the normal queue once; `count` is kept for the caller's API but no
+    /// longer means "write this many copies". With wall-clock input timestamps FFmpeg holds the
+    /// last picture for as long as the next frame takes to arrive, so duplicating it would only
+    /// stamp the same instant again. No effect on an output fed compressed packets (a GPU encoder
+    /// restarts instead) or when the queue is full (the next real frame follows at once).
     pub fn repeat_frame(&self, frame: &VideoFrame, count: u32) {
         if self.encoded || count == 0 {
             return;
         }
         let Some(tx) = &self.video_tx else { return };
-        if tx.try_send(VideoIn::Frame(frame.clone())).is_ok() {
-            self.owed_frames
-                .fetch_add(u64::from(count - 1), Ordering::Relaxed);
-        }
+        let _ = tx.try_send(VideoIn::Frame(frame.clone()));
     }
 
     /// False once FFmpeg has exited or failed.
@@ -1333,6 +1878,8 @@ impl Output {
         self.handle.stopping();
         self.video_closed.store(true, Ordering::Relaxed);
         self.audio_stop.store(true, Ordering::Relaxed);
+        self.watch_stop.store(true, Ordering::Relaxed);
+        self.disk_stop.store(true, Ordering::Relaxed);
         let threads = self.threads.lock().take().unwrap_or_default();
         let deadline = Instant::now() + STOP_GRACE;
         let hard_deadline = deadline + STOP_JOIN_GRACE;
@@ -1371,10 +1918,19 @@ impl Output {
                 match child.try_wait() {
                     Ok(Some(status)) => {
                         if !status.success() {
-                            error = Some(format!(
-                                "FFmpeg exited with {status}: {}",
-                                self.stats.last_error()
-                            ));
+                            // A writer thread usually knows *why* (a broken pipe, a stalled
+                            // connection); its message already carries FFmpeg's own last line.
+                            // Lead with that and keep the exit status, instead of replacing the
+                            // cause with "FFmpeg exited with …".
+                            error = Some(match self.stats.failure() {
+                                Some(failure) => {
+                                    format!("{} (FFmpeg exited with {status})", failure.message)
+                                }
+                                None => format!(
+                                    "FFmpeg exited with {status}: {}",
+                                    self.stats.last_error()
+                                ),
+                            });
                         }
                         break;
                     }
@@ -1400,6 +1956,13 @@ impl Output {
         if error.is_none() {
             error = self.stats.failure().map(|failure| failure.message);
         }
+        // Make the two "nothing to retry" failures name the thing the user can act on. FFmpeg's
+        // own line says `No space left on device` without saying which volume, and the driver
+        // reports the session limit as out-of-memory. Both are already classes (see
+        // `classify_failure`); this only adds the actionable half of the sentence.
+        if let Some(message) = error.as_mut() {
+            *message = describe_failure(message, self.stats.failure_class(), &self.target);
+        }
         let frames_written = self.stats.frames_written.load(Ordering::Relaxed);
         let status = if error.is_some() {
             StopStatus::StoppedWithError
@@ -1417,8 +1980,26 @@ impl Output {
             frames_written,
             elapsed: self.started.elapsed(),
             drift_ms: self.stats.av_drift_ms(self.fps),
+            audio_chunks_dropped: self.stats.audio_chunks_dropped.load(Ordering::Relaxed),
             error,
         };
+        // One line per finished output: the numbers a soak (or a support log) needs to tell "the
+        // file is right" from "the file is right but the output could not keep up". The label is
+        // the target (`file <path>` / `stream` / `replay <dir>`), never a URL, so no key leaks.
+        log::info!(
+            "output stop: {} status={} bytes={} frames={} skipped={} elapsed={:.2}s drift={} audio_drops={}",
+            output_label(&self.target),
+            report.status.as_str(),
+            report.bytes_written,
+            report.frames_written,
+            self.stats.frames_skipped.load(Ordering::Relaxed),
+            report.elapsed.as_secs_f64(),
+            report
+                .drift_ms
+                .map(|ms| format!("{ms:.1}ms"))
+                .unwrap_or_else(|| "n/a".into()),
+            report.audio_chunks_dropped,
+        );
         self.handle.finished(&report);
         report
     }
@@ -1434,15 +2015,13 @@ impl Drop for Output {
     }
 }
 
-/// Concatenates the newest replay segments covering `seconds` into `out`.
-pub fn save_replay(
-    ffmpeg_path: &Path,
-    dir: &Path,
-    seconds: u32,
-    segment_secs: u32,
-    out: &Path,
-    format: RecordingFormat,
-) -> anyhow::Result<()> {
+/// The segments a save will use: the newest `want` `.ts` files in `dir`, oldest first.
+///
+/// Sorted by modification time because the ring reuses names (`-segment_wrap`), so the file name
+/// says nothing about age. The newest entry is included: it is the segment the muxer is writing
+/// right now, and the save reads it (and packet-aligns it) rather than skipping the most recent
+/// seconds of the clip.
+fn replay_segments(dir: &Path, seconds: u32, segment_secs: u32) -> anyhow::Result<Vec<PathBuf>> {
     let mut segs: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
@@ -1454,7 +2033,206 @@ pub fn save_replay(
     }
     segs.sort();
     let want = (seconds.div_ceil(segment_secs.max(1)) + 1) as usize;
-    let chosen = &segs[segs.len().saturating_sub(want)..];
+    Ok(segs[segs.len().saturating_sub(want)..]
+        .iter()
+        .map(|(_, p)| p.clone())
+        .collect())
+}
+
+/// How much of the **oldest** part of a replay selection is copied to `%TEMP%` before the save.
+///
+/// The ring keeps recording during a save, and a full ring overwrites its oldest segment next —
+/// exactly where a chronological read starts. Copying that head removes the race. Everything after
+/// it is read straight from the ring, which cannot reach it first: overwriting the segment `i`
+/// places past the head needs `i * segment_secs` of recording, while the save consumes a segment in
+/// about `segment_bytes / throughput` — and the same volume was just writing that segment at the
+/// recording rate. Ten seconds of head is ~25 MB at 20 Mbit/s (a few ms here) instead of the whole
+/// selection (measured: 229 ms / 770 MB for a full 5-minute ring).
+const REPLAY_STAGE_SECS: u32 = 10;
+
+/// How many leading segments a selection stages: at least one, never more than the selection.
+fn replay_stage_head(segment_secs: u32, total: usize) -> usize {
+    let head = REPLAY_STAGE_SECS.div_ceil(segment_secs.max(1)) as usize;
+    head.clamp(1, total.max(1))
+}
+
+/// One input of a save: the file to read, exactly how many bytes of it, and when it was planned.
+struct SaveInput {
+    path: PathBuf,
+    len: u64,
+    /// When the file was last written at planning time. A closed segment the ring has not reached
+    /// still has it; the newest one may change (it is being appended to); `None` marks the
+    /// snapshot's own copy, which nothing else writes.
+    modified: Option<std::time::SystemTime>,
+}
+
+/// Whether a segment still holds what the save planned to read.
+///
+/// The newest segment may only have grown since planning; anything else that changed length or
+/// modification time was replaced under the save (the ring wrapped sooner than its recording rate
+/// predicts), and reading it would splice a different part of the recording into the clip.
+fn still_planned(input: &SaveInput, meta: &std::fs::Metadata, newest: bool) -> bool {
+    if meta.len() < input.len {
+        return false;
+    }
+    if newest || input.modified.is_none() {
+        return true;
+    }
+    meta.len() == input.len && meta.modified().ok() == input.modified
+}
+
+/// A private copy of the head of a replay selection, so the save never reads a file the still-
+/// recording ring can overwrite before it gets there. Removed when dropped.
+struct SegmentSnapshot {
+    dir: PathBuf,
+}
+
+impl SegmentSnapshot {
+    fn new() -> anyhow::Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!(
+                "ferrous-replay-save-{}-{}-{n}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            ));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self { dir }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Describes every input of the save, in order: the first `head` segments copied into the
+    /// snapshot, the rest read from the ring as the muxer consumes them.
+    ///
+    /// Each length is a whole number of 188-byte MPEG-TS packets: the newest segment is being
+    /// appended to while it is read, and a half-written packet at the end would make the demuxer
+    /// drop more than the tail. Closed segments are already packet-aligned, so this is a no-op for
+    /// them.
+    fn inputs(&self, segments: &[PathBuf], head: usize) -> anyhow::Result<Vec<SaveInput>> {
+        const TS: u64 = 188;
+        let mut out = Vec::with_capacity(segments.len());
+        for (i, src) in segments.iter().enumerate() {
+            if i < head {
+                let name = format!("part{i:03}.ts");
+                let dst = self.dir.join(name);
+                let mut input = match std::fs::File::open(src) {
+                    Ok(f) => f,
+                    // A segment the ring has already replaced: it contributed nothing to the save.
+                    Err(_) => continue,
+                };
+                let mut output = std::fs::File::create(&dst).map_err(|e| {
+                    anyhow::anyhow!(
+                        "couldn't stage {} for the replay save in {}: {e}",
+                        src.display(),
+                        self.dir.display()
+                    )
+                })?;
+                std::io::copy(&mut input, &mut output).map_err(|e| {
+                    anyhow::anyhow!("couldn't copy {} for the replay save: {e}", src.display())
+                })?;
+                output.sync_all()?;
+                let len = output.metadata()?.len();
+                let whole = len - len % TS;
+                if whole != len {
+                    output.set_len(whole)?;
+                }
+                out.push(SaveInput {
+                    path: dst,
+                    len: whole,
+                    modified: None,
+                });
+            } else {
+                // Read straight from the ring: capture the length now, so the feeder reads exactly
+                // the bytes that existed when the save was planned (the newest segment keeps
+                // growing while it is read).
+                let Ok(meta) = std::fs::metadata(src) else {
+                    continue;
+                };
+                let len = meta.len() - meta.len() % TS;
+                if len == 0 {
+                    continue;
+                }
+                out.push(SaveInput {
+                    path: src.clone(),
+                    len,
+                    modified: meta.modified().ok(),
+                });
+            }
+        }
+        if out.is_empty() {
+            anyhow::bail!("the replay buffer is empty");
+        }
+        Ok(out)
+    }
+}
+
+impl Drop for SegmentSnapshot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Where a replay save writes: `Replay <unix seconds>.<ext>`, then ` (2)`, ` (3)` … in `folder`.
+///
+/// Two saves in the same second therefore get two names, and an existing clip is never replaced:
+/// the name is checked against the disk *and* against every name this process has already handed
+/// out (two saves can be prepared at the same instant, before either file exists). Returns the
+/// vertical companion's path too, named the way the shell already presents it.
+pub fn replay_clip_paths(folder: &Path, format: RecordingFormat) -> (PathBuf, PathBuf) {
+    use std::sync::Mutex;
+    static CLAIMED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    let stem = format!("Replay {}", chrono::Local::now().timestamp());
+    let ext = format.extension();
+    let mut claimed = CLAIMED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for n in 1.. {
+        let main = folder.join(if n == 1 {
+            format!("{stem}.{ext}")
+        } else {
+            format!("{stem} ({n}).{ext}")
+        });
+        let vertical = folder.join(if n == 1 {
+            format!("{stem} (vertical).{ext}")
+        } else {
+            format!("{stem} ({n}) (vertical).{ext}")
+        });
+        if main.exists() || vertical.exists() || claimed.contains(&main) {
+            continue;
+        }
+        claimed.push(main.clone());
+        claimed.push(vertical.clone());
+        return (main, vertical);
+    }
+    unreachable!("the name space is unbounded")
+}
+
+/// Concatenates the newest replay segments covering `seconds` into `out`.
+pub fn save_replay(
+    ffmpeg_path: &Path,
+    dir: &Path,
+    seconds: u32,
+    segment_secs: u32,
+    out: &Path,
+    format: RecordingFormat,
+) -> anyhow::Result<()> {
+    let chosen = replay_segments(dir, seconds, segment_secs)?;
+    // Copy the head, stream the rest: the ring keeps recording while the save runs and its next
+    // write replaces the oldest segment (see `REPLAY_STAGE_SECS`), so only that head needs to be a
+    // private copy. A 5-minute save used to stage the whole ring (~770 MB); now it stages about
+    // 25 MB and reads the rest from the ring in order.
+    let snapshot = SegmentSnapshot::new()?;
+    let head = replay_stage_head(segment_secs, chosen.len());
+    let inputs = snapshot.inputs(&chosen, head)?;
     // MPEG-TS segments with continuous timestamps join byte for byte; FFmpeg's concat demuxer instead
     // spaced them by an estimated duration and left a gap of a few frames at every boundary.
     let mut cmd = ffmpeg::command(ffmpeg_path);
@@ -1480,25 +2258,73 @@ pub fn save_replay(
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn()
+        .map_err(|e| {
+            anyhow::anyhow!("couldn't start the replay muxer for {}: {e}", out.display())
+        })?;
     let mut stdin = child.stdin.take().expect("piped stdin");
-    let files: Vec<PathBuf> = chosen.iter().map(|(_, p)| p.clone()).collect();
-    let feeder = std::thread::spawn(move || {
-        for f in files {
-            // The segment being written now may be cut short mid-packet; FFmpeg resyncs on the next one.
-            if let Ok(mut r) = std::fs::File::open(&f) {
-                if std::io::copy(&mut r, &mut stdin).is_err() {
-                    break;
-                }
+    let feeder = std::thread::spawn(move || -> anyhow::Result<()> {
+        let last = inputs.len().saturating_sub(1);
+        for (i, input) in inputs.into_iter().enumerate() {
+            let src = match std::fs::File::open(&input.path) {
+                Ok(f) => f,
+                // A segment the ring has already replaced: it contributed nothing to the save.
+                Err(_) => continue,
+            };
+            let replaced = match src.metadata() {
+                Ok(meta) => !still_planned(&input, &meta, i == last),
+                Err(_) => false,
+            };
+            if replaced {
+                anyhow::bail!(
+                    "the replay ring replaced {} while the save was running",
+                    input.path.display()
+                );
+            }
+            let copied = std::io::copy(&mut src.take(input.len), &mut stdin).map_err(|e| {
+                anyhow::anyhow!(
+                    "couldn't feed {} to the replay muxer: {e}",
+                    input.path.display()
+                )
+            })?;
+            if copied < input.len {
+                // The ring overwrote a segment sooner than its recording rate predicts. Fail the
+                // save rather than hand the muxer a clip with a silent hole in the middle.
+                anyhow::bail!(
+                    "the replay ring replaced {} while it was being read ({copied} of {} bytes)",
+                    input.path.display(),
+                    input.len
+                );
             }
         }
+        Ok(())
     });
     let o = child.wait_with_output()?;
-    let _ = feeder.join();
-    if !o.status.success() {
+    let fed = feeder
+        .join()
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("the replay feeder thread panicked")));
+    // Prefer the muxer's own message when it failed; a broken pipe from the feeder is the
+    // consequence of that, not the cause.
+    let failure = if !o.status.success() {
+        Some(String::from_utf8_lossy(&o.stderr).trim().to_string())
+    } else {
+        fed.err().map(|e| e.to_string())
+    };
+    if let Some(why) = failure {
+        // The name was freshly claimed by `replay_clip_paths`, so anything at `out` is this save's
+        // own corpse: remove it rather than leave a 0-byte/unplayable clip beside a working ring.
+        let removed = std::fs::remove_file(out).is_ok();
+        let free = free_bytes_on(out)
+            .map(format_bytes)
+            .unwrap_or_else(|| "unknown".into());
         anyhow::bail!(
-            "saving replay failed: {}",
-            String::from_utf8_lossy(&o.stderr).trim()
+            "saving replay failed for {}: {why} — {free} free on that volume{}",
+            out.display(),
+            if removed {
+                "; the partial clip was removed, the replay buffer is untouched"
+            } else {
+                "; the replay buffer is untouched"
+            }
         );
     }
     Ok(())
@@ -1615,7 +2441,7 @@ mod tests {
                 "-i",
                 "sine",
                 "-t",
-                "9",
+                "13",
             ])
             .args([
                 "-c:v",
@@ -1643,7 +2469,9 @@ mod tests {
             .success();
         assert!(ok);
         let out = dir.join("out.mkv");
-        save_replay(ff, &dir, 6, 2, &out, RecordingFormat::Mkv).unwrap();
+        // 10 s from a 13 s ring: six 2 s segments, five staged and the last one streamed from the
+        // ring, so the end-to-end path exercises both halves of the selection.
+        save_replay(ff, &dir, 10, 2, &out, RecordingFormat::Mkv).unwrap();
         for stream in ["v", "a"] {
             let o = std::process::Command::new("ffprobe")
                 .args([
@@ -1664,11 +2492,574 @@ mod tests {
                 .filter_map(|l| l.trim().trim_end_matches(',').parse().ok())
                 .collect();
             t.sort_by(f64::total_cmp);
-            assert!(t.len() > 100, "{stream}: {} packets", t.len());
+            assert!(t.len() > 400, "{stream}: {} packets", t.len());
+            let span = t.last().copied().unwrap_or(0.0) - t.first().copied().unwrap_or(0.0);
+            assert!(
+                span > 9.0,
+                "{stream}: the whole selection is in the clip ({span:.1} s)"
+            );
             let worst = t.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
             assert!(worst < 0.03, "{stream}: a {:.0} ms hole", worst * 1000.0);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The save writes its own snapshot: a segment the muxer is still appending to is copied and
+    /// truncated to whole 188-byte TS packets, and a segment that disappears between the listing
+    /// and the copy contributes nothing. Neither can tear the clip.
+    #[test]
+    fn a_save_snapshots_closed_and_live_segments_without_reading_a_torn_tail() {
+        let dir = std::env::temp_dir().join(format!("ferrous-snapshot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // One closed segment (a whole number of TS packets) and one "live" one with a half-written
+        // packet at the end, as an append in progress leaves it.
+        let packet: Vec<u8> = (0..188).map(|i| (i % 251) as u8).collect();
+        let mut closed = Vec::new();
+        for _ in 0..10 {
+            closed.extend_from_slice(&packet);
+        }
+        let mut live = closed.clone();
+        live.extend_from_slice(&packet[..100]);
+        std::fs::write(dir.join("seg000.ts"), &closed).unwrap();
+        std::fs::write(dir.join("seg001.ts"), &live).unwrap();
+
+        let snapshot = SegmentSnapshot::new().unwrap();
+        let inputs = snapshot
+            .inputs(&[dir.join("seg000.ts"), dir.join("seg001.ts")], 2)
+            .unwrap();
+        assert_eq!(inputs.len(), 2);
+        let a = std::fs::read(&inputs[0].path).unwrap();
+        let b = std::fs::read(&inputs[1].path).unwrap();
+        assert_eq!(a, closed, "a closed segment is copied byte for byte");
+        assert_eq!(b.len(), closed.len(), "the partial packet is dropped");
+        assert_eq!(
+            inputs[1].len as usize,
+            closed.len(),
+            "the copy reads exactly the whole packets"
+        );
+        assert_eq!(b.len() % 188, 0, "every copy is packet aligned");
+
+        // The snapshot is independent of the source: appending to the live segment afterwards
+        // cannot change what the save reads.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("seg001.ts"))
+            .unwrap();
+        use std::io::Write as _;
+        f.write_all(&packet).unwrap();
+        drop(f);
+        assert_eq!(std::fs::read(&inputs[1].path).unwrap().len(), closed.len());
+
+        // A segment the ring replaced is skipped, not fatal; one past the staged head is read
+        // straight from the ring, with its length captured (and packet-aligned) up front.
+        let inputs = snapshot
+            .inputs(&[dir.join("gone.ts"), dir.join("seg000.ts")], 1)
+            .unwrap();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].path, dir.join("seg000.ts"));
+        assert_eq!(
+            inputs[0].len as usize,
+            closed.len(),
+            "a streamed segment is read for exactly the packets it had"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A long save copies only the head of the selection: the ring overwrites its oldest segment
+    /// next, so the head is the part the copy has to protect. The rest is read straight from the
+    /// ring (measured: a 5-minute / 770 MB ring staged in 229 ms before, ~25 MB now).
+    #[test]
+    fn a_long_replay_save_stages_only_the_head_of_the_selection() {
+        let dir = std::env::temp_dir().join(format!("ferrous-stage-head-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut bytes = vec![0x47u8; 188 * 5];
+        bytes.extend_from_slice(&[0u8; 77]); // a torn tail, as an append in progress leaves it
+        let chosen: Vec<PathBuf> = (0..12)
+            .map(|i| {
+                let path = dir.join(format!("seg{i:03}.ts"));
+                std::fs::write(&path, &bytes).unwrap();
+                path
+            })
+            .collect();
+        let snapshot = SegmentSnapshot::new().unwrap();
+        assert_eq!(
+            replay_stage_head(2, 12),
+            5,
+            "10 s of a 2 s ring is five segments"
+        );
+        let inputs = snapshot.inputs(&chosen, 5).unwrap();
+        assert_eq!(inputs.len(), 12);
+        for (i, input) in inputs.iter().enumerate() {
+            assert_eq!(input.len, 188 * 5, "packet aligned, torn tail dropped");
+            if i < 5 {
+                assert!(
+                    input.path.starts_with(&snapshot.dir),
+                    "{i} is staged: {:?}",
+                    input.path
+                );
+            } else {
+                assert_eq!(input.path, chosen[i], "{i} streams straight from the ring");
+            }
+        }
+        // A short save stages the whole selection (the copy is small); a segment longer than the
+        // head window still stages one.
+        assert_eq!(replay_stage_head(2, 3), 3);
+        assert_eq!(replay_stage_head(30, 4), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The guard that turns "the ring wrapped under the save" into a loud failure instead of a clip
+    /// with someone else's seconds spliced in: growth is fine only for the newest segment.
+    #[test]
+    fn a_replaced_ring_segment_is_not_mistaken_for_the_planned_one() {
+        let dir = std::env::temp_dir().join(format!("ferrous-planned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seg = dir.join("seg000.ts");
+        std::fs::write(&seg, vec![0x47u8; 188 * 5]).unwrap();
+        let snapshot = SegmentSnapshot::new().unwrap();
+        // head = 0: the segment is described as a streamed one, as a long save's tail is.
+        let inputs = snapshot.inputs(std::slice::from_ref(&seg), 0).unwrap();
+        let input = &inputs[0];
+        let meta = || std::fs::metadata(&seg).unwrap();
+        assert!(still_planned(input, &meta(), true));
+        assert!(still_planned(input, &meta(), false));
+
+        // The muxer appends to the newest segment while it is read: growth is expected there.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&seg).unwrap();
+        use std::io::Write as _;
+        f.write_all(&[0x47u8; 188]).unwrap();
+        drop(f);
+        assert!(still_planned(input, &meta(), true), "the live tail grows");
+        assert!(
+            !still_planned(input, &meta(), false),
+            "a closed segment that grew was replaced"
+        );
+
+        // The ring wrapping truncates an old segment: neither case may read it.
+        std::fs::write(&seg, vec![0x47u8; 188 * 3]).unwrap();
+        assert!(!still_planned(input, &meta(), false));
+        assert!(!still_planned(input, &meta(), true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two saves in one second are two clips: the name is claimed in memory (before either file
+    /// exists) as well as checked on disk, so the second can never overwrite the first.
+    #[test]
+    fn two_saves_in_the_same_second_get_two_names_and_never_replace_a_clip() {
+        let dir = std::env::temp_dir().join(format!("ferrous-clip-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (first, first_vertical) = replay_clip_paths(&dir, RecordingFormat::Mp4);
+        let (second, second_vertical) = replay_clip_paths(&dir, RecordingFormat::Mp4);
+        assert_ne!(first, second);
+        assert_ne!(first_vertical, second_vertical);
+        assert_ne!(first, first_vertical);
+        assert!(
+            !first.exists() && !second.exists(),
+            "claiming a name must not leave a 0-byte clip behind"
+        );
+        assert_eq!(first.extension().unwrap(), "mp4");
+
+        // A clip already on disk with that name is never chosen again.
+        std::fs::write(&first, b"previous clip").unwrap();
+        let (third, _) = replay_clip_paths(&dir, RecordingFormat::Mp4);
+        assert_ne!(third, first);
+        assert_ne!(std::fs::read(&first).unwrap(), b"");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dead connection must become a state change, not an invisible hang. The fake muxer here
+    /// never reads its input, exactly like a dead RTMP socket on the other side of FFmpeg: the
+    /// writer's `write_all` blocks forever, the queue fills (bounded: 8 frames, everything after is
+    /// dropped and counted), and the watchdog must fail the output as `Network` inside
+    /// `STALL_BOUND`, which is what makes the engine say "reconnecting" and try again.
+    #[test]
+    fn a_dead_muxer_surfaces_as_a_network_failure_instead_of_hanging() {
+        let (program, args) = blocking_muxer();
+        if std::process::Command::new(&program)
+            .arg("-version")
+            .output()
+            .is_err()
+            && !cfg!(windows)
+        {
+            eprintln!("no blocking muxer; skipping");
+            return;
+        }
+        let mut c = cfg("libx264", ConversionMode::Ferrous);
+        c.ffmpeg = program;
+        c.target = Target::Stream {
+            url: "rtmp://host/app/key".into(),
+        };
+        c.video = VideoSettings {
+            base_width: 320,
+            base_height: 180,
+            output_width: 320,
+            output_height: 180,
+            fps: 30,
+            conversion: ConversionMode::Ferrous,
+            ..Default::default()
+        };
+        let out = Output::start_child(c, vec![], None, None, args, vec![]).unwrap();
+        let frame = VideoFrame::solid(320, 180, [1, 2, 3, 255]);
+        let started = Instant::now();
+        // Push at a realistic cadence; the render loop must never block (try_send), so this loop
+        // keeps running while the writer is stuck.
+        while started.elapsed() < STALL_BOUND + Duration::from_secs(4) {
+            out.push_frame(&frame);
+            if !out.is_running() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let took = started.elapsed();
+        assert!(
+            !out.is_running(),
+            "a muxer that never reads was still reported live after {took:?}"
+        );
+        assert_eq!(
+            out.failure_class(),
+            Some(FailureClass::Network),
+            "a stalled live output is a network failure, not a disk or unknown one"
+        );
+        assert!(
+            took < STALL_BOUND + Duration::from_secs(3),
+            "the stall surfaced after {took:?}, bound is {STALL_BOUND:?}"
+        );
+        assert!(
+            out.stats.frames_skipped.load(Ordering::Relaxed) > 0,
+            "the queue is bounded: later frames are dropped, not buffered"
+        );
+        assert!(
+            out.stats.frames_skipped.load(Ordering::Relaxed) <= 400,
+            "the buffer did not grow without bound"
+        );
+        let report = out.stop_report();
+        assert!(!report.is_ok());
+        assert!(
+            report
+                .error
+                .unwrap_or_default()
+                .contains("stopped accepting"),
+            "the report names the stall"
+        );
+    }
+
+    /// A real executable that ignores its stdin and stays alive: the muxer of a dead connection.
+    fn blocking_muxer() -> (PathBuf, Vec<String>) {
+        #[cfg(windows)]
+        {
+            let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+            let ping = PathBuf::from(root).join("System32").join("ping.exe");
+            (ping, vec!["-n".into(), "60".into(), "127.0.0.1".into()])
+        }
+        #[cfg(not(windows))]
+        {
+            (PathBuf::from("/bin/sleep"), vec!["60".into()])
+        }
+    }
+
+    /// A save that starts while the ring is **wrapping** (the segment muxer reuses `seg000.ts` …)
+    /// must still produce an intact clip: the save copies its own snapshot first, packet-aligning
+    /// the live segment, so names being rewritten underneath it cannot tear the file. Two saves in
+    /// the same session get two distinct clips.
+    #[test]
+    fn a_save_during_a_ring_wrap_produces_intact_clips() {
+        let ff = Path::new("ffmpeg");
+        if ffmpeg::command(ff).arg("-version").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ferrous-wrap-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A ring of 3 x 1 s: it wraps every 3 s, so a save 3.5 s in is copying names the muxer is
+        // about to reuse. `-re` keeps it real time; the process is killed at the end.
+        let mut muxer = ffmpeg::command(ff)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-re",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=30",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine",
+                "-t",
+                "20",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "30",
+                "-force_key_frames",
+                "expr:gte(t,n_forced*1)",
+                "-c:a",
+                "aac",
+                "-f",
+                "segment",
+                "-segment_time",
+                "1",
+                "-segment_wrap",
+                "3",
+                "-segment_format",
+                "mpegts",
+            ])
+            .arg(dir.join("seg%03d.ts"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // Let it fill past the wrap point.
+        std::thread::sleep(Duration::from_millis(4000));
+        let (first, _) = replay_clip_paths(&dir, RecordingFormat::Mkv);
+        let (second, _) = replay_clip_paths(&dir, RecordingFormat::Mkv);
+        assert_ne!(first, second);
+        save_replay(ff, &dir, 3, 1, &first, RecordingFormat::Mkv).unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+        save_replay(ff, &dir, 3, 1, &second, RecordingFormat::Mkv).unwrap();
+        let _ = muxer.kill();
+        let _ = muxer.wait();
+        for clip in [&first, &second] {
+            let duration = probe_text(
+                &["-show_entries", "format=duration", "-of", "csv=p=0"],
+                clip,
+            );
+            let duration: f64 = duration.trim().trim_end_matches(',').parse().unwrap_or(0.0);
+            assert!(
+                duration > 1.5,
+                "{} is {duration:.2} s: the wrap tore the clip",
+                clip.display()
+            );
+            assert!(
+                last_pts(clip, "v") > 1.0,
+                "{} has no decodable video",
+                clip.display()
+            );
+        }
+        assert!(first.exists() && second.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&first);
+        let _ = std::fs::remove_file(&second);
+    }
+
+    /// A recording must survive its own finalise being interrupted: the stop grace can be exceeded
+    /// (a stalled disk, a long relocation, a stopped process). Fragmented MP4 writes the moov up
+    /// front and a self-contained fragment per keyframe, so a killed file still opens and keeps the
+    /// duration it recorded; `+faststart` (the old layout) writes no index until close and a killed
+    /// file is unusable (`moov atom not found`, measured on this box).
+    #[test]
+    fn a_killed_fragmented_mp4_recording_is_still_playable() {
+        let ff = Path::new("ffmpeg");
+        if ffmpeg::command(ff).arg("-version").output().is_err() {
+            eprintln!("no ffmpeg; skipping");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ferrous-killed-mp4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("killed.mp4");
+        let (w, h, fps) = (320u32, 180u32, 30u32);
+        let mut c = cfg("libx264", ConversionMode::Ferrous);
+        c.ffmpeg = ff.to_path_buf();
+        c.target = Target::File {
+            path: path.clone(),
+            format: RecordingFormat::Mp4,
+        };
+        c.video = VideoSettings {
+            base_width: w,
+            base_height: h,
+            output_width: w,
+            output_height: h,
+            fps,
+            conversion: ConversionMode::Ferrous,
+            ..Default::default()
+        };
+        c.encoder.keyframe_interval_secs = 1; // a self-contained fragment every second
+        c.encoder.preset = "ultrafast".into();
+        let args = build_args(&c, &[]);
+        assert!(
+            args.join(" ")
+                .contains("+frag_keyframe+empty_moov+default_base_moof"),
+            "an MP4 recording must be fragmented: {}",
+            args.join(" ")
+        );
+        assert!(!args.join(" ").contains("faststart"), "{}", args.join(" "));
+        let mut child = ffmpeg::command(ff)
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let frame = VideoFrame::solid(w, h, [10, 20, 30, 255]);
+        use std::io::Write as _;
+        for _ in 0..(fps * 3) {
+            if stdin.write_all(&frame.data).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1000 / u64::from(fps)));
+        }
+        // What the grace expiring does: the muxer never gets to write its trailer.
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(stdin);
+
+        let duration = probe_text(
+            &["-show_entries", "format=duration", "-of", "csv=p=0"],
+            &path,
+        );
+        let duration: f64 = duration.trim().trim_end_matches(',').parse().unwrap_or(0.0);
+        assert!(
+            duration >= 2.0,
+            "a killed fragmented MP4 must keep its recorded duration, got {duration:.2} s"
+        );
+        assert!(
+            last_pts(&path, "v") >= 1.5,
+            "the killed file must still decode video"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A full volume's stop message says *which* volume and how much room is left; a session-limit
+    /// stop carries the hint; every other class is passed through untouched.
+    #[test]
+    fn a_stop_message_names_the_path_and_free_space_or_the_hint() {
+        let dir = std::env::temp_dir().join(format!("ferrous-describe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("rec.mkv");
+        let target = Target::File {
+            path: file.clone(),
+            format: RecordingFormat::Mkv,
+        };
+        let disk = describe_failure(
+            "FFmpeg stopped accepting video: No space left on device",
+            Some(FailureClass::Disk),
+            &target,
+        );
+        assert!(
+            disk.contains(&file.display().to_string()),
+            "the volume/path is named: {disk}"
+        );
+        assert!(disk.contains("free"), "the free space is named: {disk}");
+        let limit = describe_failure(
+            "OpenEncodeSessionEx failed: out of memory (10)",
+            Some(FailureClass::SessionLimit),
+            &target,
+        );
+        assert!(
+            limit.contains(ferrous_nvenc::SESSION_LIMIT_HINT),
+            "the actionable hint is there: {limit}"
+        );
+        for class in [
+            Some(FailureClass::Device),
+            Some(FailureClass::Network),
+            Some(FailureClass::Encoder),
+            Some(FailureClass::Unknown),
+            None,
+        ] {
+            assert_eq!(
+                describe_failure("the cause", class, &target),
+                "the cause",
+                "{class:?} must be passed through"
+            );
+        }
+        // A stream has no volume to name.
+        let stream = Target::Stream {
+            url: "rtmp://host/app/key".into(),
+        };
+        assert_eq!(
+            describe_failure("the cause", Some(FailureClass::Disk), &stream),
+            "the cause"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A save that cannot write its clip fails loudly, names the path, leaves no clip, and does not
+    /// touch the ring. (`out` in a missing folder makes the muxer fail at open; the full-volume twin
+    /// is `tests/full_volume.rs`.)
+    #[test]
+    fn a_failed_replay_save_names_the_path_and_leaves_the_ring_alone() {
+        let ff = Path::new("ffmpeg");
+        if ffmpeg::command(ff).arg("-version").output().is_err() {
+            eprintln!("no ffmpeg; skipping");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ferrous-save-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ring = dir.join("ring");
+        std::fs::create_dir_all(&ring).unwrap();
+        let ok = ffmpeg::command(ff)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=30",
+                "-t",
+                "2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "30",
+                "-f",
+                "segment",
+                "-segment_time",
+                "2",
+                "-segment_format",
+                "mpegts",
+            ])
+            .arg(ring.join("seg%03d.ts"))
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let ring_before = ring_contents(&ring);
+        assert!(!ring_before.is_empty(), "the ring has a segment to save");
+        let missing = dir.join("no-such-folder").join("clip.mkv");
+        let error = save_replay(ff, &ring, 2, 2, &missing, RecordingFormat::Mkv)
+            .expect_err("a save into a missing folder must fail");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains(&missing.display().to_string()),
+            "the error names the destination: {text}"
+        );
+        assert!(!missing.exists(), "no clip was left behind");
+        assert_eq!(
+            ring_contents(&ring),
+            ring_before,
+            "the replay ring must be untouched"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn ring_contents(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut out: Vec<(PathBuf, Vec<u8>)> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "ts"))
+            .map(|p| {
+                let bytes = std::fs::read(&p).unwrap_or_default();
+                (p, bytes)
+            })
+            .collect();
+        out.sort();
+        out
     }
 
     #[test]
@@ -1745,6 +3136,339 @@ mod tests {
         };
         let j = build_args(&c, &[5000]).join(" ");
         assert!(!j.contains("-flush_packets"), "{j}");
+    }
+
+    /// The timeline comes from *when* the video arrived, never from how many frames did: the raw
+    /// video input is wall-clock timestamped (`-use_wallclock_as_timestamps 1`) and the frame-sync
+    /// mode follows the target (vfr for files so a hole stays a hole, cfr for live so a hole is
+    /// held at the frame rate — see `docs/wip/perf/AUDIT-STREAM-RECORD-REPLAY.md` R-1). Audio is
+    /// *not* wall-clock timestamped: a raw demuxer has no start time, so FFmpeg leaves it on an
+    /// absolute clock that does not line up with the video's shifted one; the writer instead keeps
+    /// the audio timeline by writing silence for the chunks the mixer had to drop, and
+    /// `aresample=async=1` keeps a discontinuity from collapsing the track.
+    #[test]
+    fn timestamps_are_wall_clock_and_fps_mode_follows_the_target() {
+        let j = build_args(&cfg("libx264", ConversionMode::Ferrous), &[5000]).join(" ");
+        assert_eq!(
+            j.matches("-use_wallclock_as_timestamps 1").count(),
+            1,
+            "the video input, and only the video input: {j}"
+        );
+        assert!(
+            j.find("-use_wallclock_as_timestamps").unwrap() < j.find("-i pipe:0").unwrap(),
+            "it is an input option: {j}"
+        );
+        assert!(j.contains("-fps_mode vfr"), "a file keeps the gap: {j}");
+        assert!(
+            j.contains("-af aresample=async=1:min_hard_comp=0.100"),
+            "a dropped chunk is silence, not a shorter track: {j}"
+        );
+        assert!(
+            !j.contains("-fps_mode cfr"),
+            "a file must not duplicate into a CFR timeline: {j}"
+        );
+
+        // Live: the same timestamping, but CFR, because a service wants a constant frame rate
+        // and a viewer should see a held picture rather than a timestamp jump.
+        let mut live = cfg("libx264", ConversionMode::Ferrous);
+        live.target = Target::Stream {
+            url: "rtmp://host/app/key".into(),
+        };
+        let j = build_args(&live, &[5000]).join(" ");
+        assert!(j.contains("-fps_mode cfr"), "{j}");
+        assert!(
+            j.contains("-rw_timeout 3000000"),
+            "a dead socket must fail inside FFmpeg, not hang the writer: {j}"
+        );
+        assert_eq!(
+            j.matches("-use_wallclock_as_timestamps 1").count(),
+            1,
+            "{j}"
+        );
+        // A file has no socket to time out.
+        let j = build_args(&cfg("libx264", ConversionMode::Ferrous), &[5000]).join(" ");
+        assert!(!j.contains("-rw_timeout"), "{j}");
+
+        // The replay ring holds wall-clock seconds, so it uses CFR too.
+        let mut replay = cfg("libx264", ConversionMode::Ferrous);
+        replay.target = Target::Replay {
+            dir: "ring".into(),
+            segment_secs: 2,
+            count: 33,
+        };
+        let j = build_args(&replay, &[5000]).join(" ");
+        assert!(j.contains("-fps_mode cfr"), "{j}");
+
+        // The vertical companion is a file at its own size: same flags, its own frame size.
+        let mut vertical = cfg("libx264", ConversionMode::Ferrous);
+        vertical.video.base_width = 1080;
+        vertical.video.base_height = 1920;
+        vertical.video.output_width = 1080;
+        vertical.video.output_height = 1920;
+        let j = build_args(&vertical, &[5000]).join(" ");
+        assert!(j.contains("-fps_mode vfr"), "{j}");
+        assert!(j.contains("-video_size 1080x1920"), "{j}");
+        assert_eq!(
+            j.matches("-use_wallclock_as_timestamps 1").count(),
+            1,
+            "{j}"
+        );
+
+        // The compressed (zero-copy) path carries its own timestamps: no wall-clock override, and
+        // no frame-rate filter, because FFmpeg only copies those packets.
+        let j = build_args_for(
+            &cfg("h264_nvenc", ConversionMode::Ferrous),
+            &[5000],
+            Some("h264"),
+        )
+        .join(" ");
+        assert!(!j.contains("-use_wallclock_as_timestamps"), "{j}");
+        assert!(!j.contains("-fps_mode"), "{j}");
+    }
+
+    /// A replay ring is cut at `segment_secs`, so its GOP must fit inside a segment; a normal
+    /// recording keeps the configured interval. The in-process encoder caps its replay GOP at the
+    /// segment too; both go through `replay_keyframe_secs`, so the two paths cannot drift.
+    #[test]
+    fn a_replay_gop_is_capped_at_the_segment_and_a_recording_is_not() {
+        // The settings the encode lane flagged: 60 fps, the UI's 10 s interval, a 5 s segment.
+        // `-g 600` would run past two segments, so a piece could start mid-GOP.
+        let mut replay = cfg("libx264", ConversionMode::Ferrous);
+        replay.video.fps = 60;
+        replay.encoder.keyframe_interval_secs = 10;
+        replay.target = Target::Replay {
+            dir: "ring".into(),
+            segment_secs: 5,
+            count: 13,
+        };
+        let j = build_args(&replay, &[5000]).join(" ");
+        assert!(
+            j.contains("-g 300 -keyint_min 300"),
+            "the GOP is capped at the 5 s segment: {j}"
+        );
+        assert!(!j.contains("-g 600"), "{j}");
+        // A configured interval shorter than the segment is kept, never lengthened.
+        replay.encoder.keyframe_interval_secs = 2;
+        let j = build_args(&replay, &[5000]).join(" ");
+        assert!(j.contains("-g 120 -keyint_min 120"), "{j}");
+        // A recording has no segment to fit: it uses the interval as asked.
+        replay.target = Target::File {
+            path: "out.mkv".into(),
+            format: RecordingFormat::Mkv,
+        };
+        replay.encoder.keyframe_interval_secs = 10;
+        let j = build_args(&replay, &[5000]).join(" ");
+        assert!(j.contains("-g 600"), "the recording keeps the GOP: {j}");
+        // The cap itself, as the one rule both paths call.
+        assert_eq!(replay_keyframe_secs(10, 5), 5);
+        assert_eq!(replay_keyframe_secs(2, 5), 2);
+        assert_eq!(replay_keyframe_secs(5, 5), 5);
+        assert_eq!(replay_keyframe_secs(10, 0), 1);
+        assert_eq!(replay_keyframe_secs(0, 5), 1);
+    }
+
+    /// The `-thread_queue_size` probe is one process for the life of the process: `prewarm_ffmpeg`
+    /// runs it, and a crowd of callers racing it afterwards spawns nothing. That is what keeps the
+    /// first output start the same shape as the second (see `tests/prewarm.rs` for the timings).
+    #[test]
+    fn prewarm_runs_the_input_queue_probe_once() {
+        if ffmpeg::command(Path::new("ffmpeg"))
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            eprintln!("no ffmpeg; skipping");
+            return;
+        }
+        prewarm_ffmpeg(Path::new("ffmpeg"));
+        assert_ne!(
+            INPUT_QUEUE_OPT.load(Ordering::Relaxed),
+            0,
+            "a prewarmed process has an answer, so `tqs()` no longer guesses"
+        );
+        let runs = PROBE_RUNS.load(Ordering::Relaxed);
+        assert!(runs >= 1, "the first prewarm probes");
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..25 {
+                        prewarm_ffmpeg(Path::new("ffmpeg"));
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            PROBE_RUNS.load(Ordering::Relaxed),
+            runs,
+            "200 cached prewarms must not spawn another probe"
+        );
+    }
+
+    /// The compressed (zero-copy) path builds its own timestamps, so a stall there is compensated
+    /// in the sink: a packet covers one frame interval, anything longer adds the missing frames to
+    /// this and every later packet. A burst adds nothing, so a healthy output is unchanged.
+    #[test]
+    fn a_gap_in_compressed_packets_moves_the_timeline() {
+        let fps = 60;
+        let frame = Duration::from_secs_f64(1.0 / 60.0);
+        assert_eq!(gap_frames(None, fps), 0, "the first packet never shifts");
+        assert_eq!(gap_frames(Some(frame), fps), 0, "on time");
+        assert_eq!(gap_frames(Some(Duration::ZERO), fps), 0, "a burst");
+        assert_eq!(gap_frames(Some(frame * 2), fps), 1, "one frame missing");
+        assert_eq!(gap_frames(Some(Duration::from_millis(500)), fps), 29);
+        assert_eq!(gap_frames(Some(Duration::from_secs(2)), fps), 119);
+        // A different rate scales with it.
+        assert_eq!(gap_frames(Some(Duration::from_secs(1)), 30), 29);
+    }
+
+    /// The 20 s -> 9.7 s class of failure (E1/E4 in the audit), end to end through real FFmpeg:
+    /// one second of video is dropped mid-recording. Before the fix the file was short by that
+    /// second (the frames after the stall were renumbered); now the picture holds and the file
+    /// keeps time, with the audio drops still reported.
+    #[test]
+    fn a_dropped_second_is_a_gap_not_a_shorter_recording() {
+        let ffmpeg = std::path::PathBuf::from("ffmpeg");
+        if std::process::Command::new(&ffmpeg)
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            eprintln!("no ffmpeg; skipping");
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("ferrous-gap-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gap.mkv");
+        let (w, h, fps) = (320u32, 180u32, 30u32);
+        let seconds = 4u32;
+        let mut c = cfg("libx264", ConversionMode::Ferrous);
+        c.ffmpeg = ffmpeg.clone();
+        c.video = VideoSettings {
+            base_width: w,
+            base_height: h,
+            output_width: w,
+            output_height: h,
+            fps,
+            conversion: ConversionMode::Ferrous,
+            ..Default::default()
+        };
+        c.encoder.rate_control = ferrous_core::RateControl::Quality;
+        c.encoder.quality = 30;
+        c.target = Target::File {
+            path: path.clone(),
+            format: RecordingFormat::Mkv,
+        };
+        // 48 kHz stereo, one 10 ms chunk per tick, in real time.
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let dropped = Arc::new(AtomicU64::new(0));
+        let out = Output::start(c, vec![AudioFeed::new(rx, dropped.clone())]).unwrap();
+        let audio = {
+            let tx = tx.clone();
+            let dropped = dropped.clone();
+            std::thread::spawn(move || {
+                let start = Instant::now();
+                for i in 0..(seconds * 100) {
+                    let due = start + Duration::from_millis(10 * u64::from(i));
+                    let now = Instant::now();
+                    if due > now {
+                        std::thread::sleep(due - now);
+                    }
+                    // The mixer would have counted a loss here; the output must copy it through.
+                    if i == 100 {
+                        dropped.store(3, Ordering::Relaxed);
+                    }
+                    let _ = tx.send(Arc::new(vec![0.0f32; 480 * 2]));
+                }
+            })
+        };
+        drop(tx);
+        let start = Instant::now();
+        let frame = VideoFrame::solid(w, h, [30, 90, 200, 255]);
+        for i in 0..(fps * seconds) {
+            let due = start + Duration::from_secs_f64(f64::from(i) / f64::from(fps));
+            let now = Instant::now();
+            if due > now {
+                std::thread::sleep(due - now);
+            }
+            // One second of no frames (a stalled compositor or encoder).
+            if (fps..2 * fps).contains(&i) {
+                continue;
+            }
+            out.push_frame(&frame);
+        }
+        audio.join().unwrap();
+        let report = out.stop_report();
+        assert!(report.is_ok(), "{:?}", report.error);
+        eprintln!(
+            "DEBUG drift={:?} frames={} bytes={} last_error={:?}",
+            report.drift_ms,
+            report.frames_written,
+            report.bytes_written,
+            out.stats.last_error()
+        );
+        assert_eq!(
+            report.audio_chunks_dropped, 3,
+            "the mixer's loss count must reach the stop report"
+        );
+
+        let duration = probe_text(
+            &["-show_entries", "format=duration", "-of", "csv=p=0"],
+            &path,
+        );
+        let duration: f64 = duration.trim().trim_end_matches(',').parse().unwrap();
+        let video = last_pts(&path, "v");
+        assert!(
+            duration >= f64::from(seconds) * 0.9,
+            "the recording is {duration:.2} s for {seconds} s of wall clock: the dropped second \
+             shortened the file"
+        );
+        assert!(
+            video >= f64::from(seconds) - 0.2,
+            "the video timeline ends at {video:.2} s: the gap was renumbered away"
+        );
+        if let Some(drift) = report.drift_ms {
+            assert!(
+                drift.abs() <= 150.0,
+                "video and audio disagree by {drift:.0} ms (file: video {video:.2} s, duration {duration:.2} s)"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Last displayed video packet PTS, or 0 when the file has none.
+    fn last_pts(path: &Path, stream: &str) -> f64 {
+        let out = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                &format!("{stream}:0"),
+                "-show_entries",
+                "packet=pts_time",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(path)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.trim().trim_end_matches(',').parse::<f64>().ok())
+            .fold(0.0, f64::max)
+    }
+
+    fn probe_text(args: &[&str], path: &Path) -> String {
+        let out = std::process::Command::new("ffprobe")
+            .args(args)
+            .arg(path)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
     #[test]
@@ -1933,7 +3657,7 @@ mod tests {
             };
             // FFmpeg waits for audio before reading video, so feed silence.
             let (tx, rx) = crossbeam_channel::unbounded();
-            let out = Output::start(c, vec![rx]).unwrap();
+            let out = Output::start(c, vec![rx.into()]).unwrap();
             for _ in 0..15 {
                 for _ in 0..4 {
                     let _ = tx.send(Arc::new(vec![0f32; 480 * 2]));
@@ -2080,7 +3804,7 @@ mod tests {
         let dir = test_dir("stop-report");
         let path = dir.join("clip.mkv");
         let (tx, rx) = crossbeam_channel::unbounded();
-        let out = Output::start(small_config(path.clone()), vec![rx]).unwrap();
+        let out = Output::start(small_config(path.clone()), vec![rx.into()]).unwrap();
         let events = out.handle().events();
         feed(&out, &tx, 8);
         let report = out.stop_report();
@@ -2158,7 +3882,7 @@ mod tests {
             count: 8,
         };
         let (tx, rx) = crossbeam_channel::unbounded();
-        let out = Output::start(c, vec![rx]).unwrap();
+        let out = Output::start(c, vec![rx.into()]).unwrap();
         feed(&out, &tx, 45);
         std::thread::sleep(Duration::from_millis(400));
         let held = out.handle().replay().expect("a replay output has a ring");
@@ -2209,7 +3933,7 @@ mod tests {
         let mut c = small_config(dir.join("clip.mkv"));
         c.ffmpeg = fake;
         let (tx, rx) = crossbeam_channel::unbounded();
-        let out = match Output::start(c, vec![rx]) {
+        let out = match Output::start(c, vec![rx.into()]) {
             Ok(out) => out,
             Err(error) => {
                 eprintln!("skipping: cannot spawn the fake muxer: {error}");
@@ -2250,7 +3974,7 @@ mod tests {
         let dir = test_dir("write-failure");
         let path = dir.join("first.mkv");
         let (tx, rx) = crossbeam_channel::unbounded();
-        let out = Output::start(small_config(path.clone()), vec![rx]).unwrap();
+        let out = Output::start(small_config(path.clone()), vec![rx.into()]).unwrap();
         feed(&out, &tx, 12);
         // The engine's device-loss/rebuild seam: an external component names the failure. The
         // writer must not hang and the report must carry it.
@@ -2282,7 +4006,7 @@ mod tests {
         // Startable again: a new output records normally after the failure.
         let second = dir.join("second.mkv");
         let (tx, rx) = crossbeam_channel::unbounded();
-        let again = Output::start(small_config(second.clone()), vec![rx]).unwrap();
+        let again = Output::start(small_config(second.clone()), vec![rx.into()]).unwrap();
         feed(&again, &tx, 6);
         let clean = again.stop_report();
         assert_eq!(clean.status, StopStatus::Stopped, "{clean:?}");
@@ -2308,7 +4032,7 @@ mod tests {
         let dir = test_dir("av-drift");
         let path = dir.join("drift.mkv");
         let (tx, rx) = crossbeam_channel::unbounded();
-        let out = Output::start(small_config(path), vec![rx]).unwrap();
+        let out = Output::start(small_config(path), vec![rx.into()]).unwrap();
         let frames = 90;
         for _ in 0..frames {
             // 1600 stereo sample frames is exactly 1/30 s at 48 kHz.
@@ -2316,8 +4040,8 @@ mod tests {
             out.push_frame(&VideoFrame::solid(320, 180, [1, 2, 3, 255]));
             std::thread::sleep(Duration::from_millis(33));
         }
-        // A full queue repays skipped frames; wait for the video timeline to catch up before stop
-        // so the test measures drift, not a queue backlog.
+        // A full queue no longer owes frames (the timeline is wall-clock), but the writer may still
+        // be draining: wait for it so the test measures drift, not a queue backlog.
         let deadline = Instant::now() + Duration::from_secs(5);
         while out.stats.frames_written.load(Ordering::Relaxed) < frames && Instant::now() < deadline
         {
@@ -2326,8 +4050,13 @@ mod tests {
         let report = out.stop_report();
         let drift = report.drift_ms.expect("audio and video both ran");
         println!("A/V drift over 3 s at 30 fps: {drift:.1} ms");
-        assert!(drift.abs() < 100.0, "A/V drift {drift:.1} ms");
+        // The measurement is now wall-clock span minus audio samples, so one or two frames of
+        // scheduling jitter show up where `frames / fps` used to hide them. The product gate is
+        // 150 ms (`tools/soak-app.ps1 -MaxRecordDriftMs`); the failure this test guards against is
+        // the multi-second kind (the 20 s -> 9.7 s recording).
+        assert!(drift.abs() <= 150.0, "A/V drift {drift:.1} ms");
         assert!(report.frames_written >= frames);
+        assert_eq!(report.audio_chunks_dropped, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

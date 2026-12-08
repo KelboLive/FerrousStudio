@@ -99,6 +99,67 @@ pub struct JoinOutcome {
     pub duration_secs: f64,
 }
 
+/// The vertical companion segments for a recording's segments: each main segment's `-vertical` twin
+/// (`X.mkv` -> `X-vertical.mkv`, `X (recovered).mkv` -> `X (recovered)-vertical.mkv`, …), in the
+/// same order, with the ones that exist.
+///
+/// This is what makes a recovered pair joinable: `recording_segments` matches the ` (recovered)`
+/// suffix *before* the extension, and the vertical twin carries `-vertical` there, so the vertical
+/// files must be derived from the main list rather than looked up by their own stem.
+pub fn vertical_segments(main_base: &Path) -> Vec<PathBuf> {
+    recording_segments(main_base)
+        .into_iter()
+        .map(|segment| crate::vertical_recording_path(&segment))
+        .filter(|segment| segment.is_file())
+        .collect()
+}
+
+/// The name for the joined vertical companion: the joined main's name with `-vertical` before the
+/// extension (`X (joined)-vertical.mkv`), never an existing file.
+pub fn joined_vertical_path(main_base: &Path) -> PathBuf {
+    let dir = main_base.parent().unwrap_or_else(|| Path::new("."));
+    let stem = main_base
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ext = main_base
+        .extension()
+        .map(|e| e.to_string_lossy().into_owned());
+    let mut n = 1u32;
+    loop {
+        let suffix = if n == 1 {
+            " (joined)".to_string()
+        } else {
+            format!(" (joined {n})")
+        };
+        let name = match &ext {
+            Some(ext) => format!("{stem}{suffix}-vertical.{ext}"),
+            None => format!("{stem}{suffix}-vertical"),
+        };
+        let candidate = dir.join(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Joins the vertical companion's segments (see [`vertical_segments`]) into
+/// `X (joined)-vertical.ext`. Same contract as [`join_recording_segments`]: fewer than two segments
+/// is `Ok(None)`, the originals are never touched, and a failure produces nothing.
+pub fn join_vertical_segments(
+    ffmpeg_path: &Path,
+    main_base: &Path,
+    progress: &mut dyn FnMut(u8),
+) -> Result<Option<JoinOutcome>, JoinError> {
+    let segments = vertical_segments(main_base);
+    if segments.len() < 2 {
+        return Ok(None);
+    }
+    let output = joined_vertical_path(main_base);
+    join_files(ffmpeg_path, &segments, &output, progress)
+}
+
 /// The segments of the recording configured as `base`: the base file itself (the original segment)
 /// followed by every `… (recovered).mkv`, `… (recovered 2).mkv`, … in numeric order.
 ///
@@ -212,6 +273,21 @@ pub fn join_recording_segments(
     if segments.len() < 2 {
         return Ok(None);
     }
+    let output = joined_recording_path(base);
+    join_files(ffmpeg_path, &segments, &output, progress)
+}
+
+/// [`join_recording_segments`] over an explicit segment list and output: the shared work (probe,
+/// compatibility, concat list, mux). Used by the main and the vertical companion joins.
+fn join_files(
+    ffmpeg_path: &Path,
+    segments: &[PathBuf],
+    output: &Path,
+    progress: &mut dyn FnMut(u8),
+) -> Result<Option<JoinOutcome>, JoinError> {
+    if segments.len() < 2 {
+        return Ok(None);
+    }
     let ffprobe = ffprobe_beside(ffmpeg_path);
     let first = probe_segment(&ffprobe, &segments[0])?;
     let mut probes = Vec::with_capacity(segments.len());
@@ -229,8 +305,7 @@ pub fn join_recording_segments(
         probes.push(probe);
     }
 
-    let output = joined_recording_path(base);
-    let list = TempList::new(base);
+    let list = TempList::new(output);
     let mut text = String::from("ffconcat version 1.0\n");
     for (segment, probe) in segments.iter().zip(&probes) {
         // Forward slashes keep Windows paths out of the concat parser's escape rules. The list
@@ -254,17 +329,10 @@ pub fn join_recording_segments(
         error,
     })?;
 
-    run_concat(
-        ffmpeg_path,
-        &list.0,
-        &output,
-        &segments,
-        total_secs,
-        progress,
-    )?;
+    run_concat(ffmpeg_path, &list.0, output, segments, total_secs, progress)?;
     Ok(Some(JoinOutcome {
-        output,
-        segments,
+        output: output.to_path_buf(),
+        segments: segments.to_vec(),
         duration_secs: total_secs,
     }))
 }

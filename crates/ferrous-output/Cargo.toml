@@ -8,6 +8,9 @@ license.workspace = true
 [dependencies]
 ferrous-core.workspace = true
 ferrous-encode.workspace = true
+# Only for the shared session-limit marker/hint: the GPU's concurrent-session limit is reported by
+# the driver as out-of-memory, and the classifier must not call it a device loss.
+ferrous-nvenc = { path = "../ferrous-nvenc" }
 anyhow.workspace = true
 log.workspace = true
 parking_lot.workspace = true

@@ -98,6 +98,13 @@ pub struct LoudnessSnapshot {
     pub lra_lu: Option<f32>,
     /// When these numbers were computed, ms on the mixer's loudness clock; 0 = never published.
     pub updated_ms: u64,
+    /// The master limiter's measured gain reduction in dB (>= 0). Filled live by
+    /// [`Mixer::master_loudness`], not by the loudness analysis thread (which publishes at 2 Hz);
+    /// track snapshots leave it 0.
+    pub limiter_reduction_db: f32,
+    /// The master limiter ceiling in dBFS (fixed at `MASTER_LIMITER_THRESHOLD_DB`). Filled live by
+    /// [`Mixer::master_loudness`]; track snapshots leave it 0.
+    pub limiter_threshold_db: f32,
 }
 
 /// Every slot: the six tracks and the master.
@@ -196,6 +203,8 @@ impl Slot {
                 true_peak_dbtp: unpack(self.true_peak.load(Ordering::Relaxed)),
                 lra_lu: unpack(self.lra.load(Ordering::Relaxed)),
                 updated_ms: self.updated_ms.load(Ordering::Relaxed),
+                limiter_reduction_db: 0.0,
+                limiter_threshold_db: 0.0,
             };
             if self.seq.load(Ordering::SeqCst) == before {
                 return s;
@@ -552,6 +561,8 @@ impl Meter {
             true_peak_dbtp: above_gate(m.true_peak_dbtp),
             lra_lu: above_gate(m.lra_lu),
             updated_ms: now_ms,
+            limiter_reduction_db: 0.0,
+            limiter_threshold_db: 0.0,
         });
     }
 
