@@ -1793,7 +1793,7 @@ function Start-StreamListener([string]$FfmpegPath, [int]$Port, [string]$File, [s
     $arguments = @("-hide_banner", "-loglevel", "warning", "-listen", "1", "-i", $url,
         "-c", "copy", "-y", $File)
     $argumentLine = ($arguments | ForEach-Object { Quote-Arg $_ }) -join " "
-    $process = Start-Process -FilePath $FfmpegPath -ArgumentList $argumentLine -PassThru `
+    $process = Start-Process -FilePath $FfmpegPath -ArgumentList $argumentLine -PassThru -WindowStyle Hidden `
         -RedirectStandardOutput $OutLog -RedirectStandardError $ErrLog
     $deadline = (Get-Date).AddSeconds(15)
     while ((Get-Date) -lt $deadline) {

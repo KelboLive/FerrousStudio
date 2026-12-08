@@ -4,10 +4,10 @@
     One command that produces the Ferrous Studio release evidence.
 
 .DESCRIPTION
-    Runs the release evidence in order (gate -> bench -> budget -> probe -> soak -> summary),
-    refuses up front if the machine is not quiet or the tree/build is stale, pins every stage to
-    one git revision and one set of binaries, and writes EVIDENCE.md + evidence.json with every raw
-    artefact path.
+    Runs the release evidence in order (gate -> bench -> budget -> probe -> link -> soak ->
+    summary), refuses up front if the machine is not quiet or the tree/build is stale, pins every
+    stage to one git revision and one set of binaries, and writes EVIDENCE.md + evidence.json with
+    every raw artefact path.
 
     The probes/soaks bring the app up themselves. Do not launch ferrous.exe or ferrous_qt.exe
     while this runs.
@@ -17,15 +17,27 @@
     status and invalidate the run). Default: D:\perf\evidence\<yyyyMMdd-HHmmss>.
 
 .PARAMETER Stages
-    Subset of gate,bench,budget,probe,soak,summary. Default: all. summary, when selected, must be
-    last. A list may be passed as one comma-separated token with -File.
+    Subset of gate,bench,budget,probe,link,soak,summary. Default: all. summary, when selected, must
+    be last. A list may be passed as one comma-separated token with -File.
 
 .PARAMETER BenchSeconds
     Measured seconds per render_bench row (warm-up is 3 s on top). The pipeline-budget tool keeps
     its own default (10 s, 3 runs) so it compares with its committed baseline.
 
 .PARAMETER SoakMinutes
-    Minutes for tools/soak-app.ps1 and tools/soak-link.ps1. 10 for a normal run, 30 for a release.
+    Minutes for tools/soak-app.ps1 and tools/soak-link.ps1 in the long `soak` stage. 10 for a
+    normal run, 30 for a release.
+
+.PARAMETER LinkMinutes
+    Minutes for the `link` stage's loopback soak (default 1, about 1-1.5 minutes wall clock
+    including the build). This is the Link check a merge can afford; the `soak` stage's link row is
+    the long sample. A run that cannot build or start the soak is SKIPPED with the reason, never
+    PASS.
+
+.PARAMETER LinkSmokeExe
+    The `link` stage's binary (default `target\debug\examples\link_soak.exe`). The workspace's dev
+    profile is `[optimized + debuginfo]`, so a loopback smoke does not need a release build; the
+    long `soak` stage still uses `-LinkSoakExe` (release).
 
 .PARAMETER TwoMachineLink
     Optional report from the two-PC Ferrous Link checklist. Without it the Link two-machine row is
@@ -52,7 +64,7 @@
 param(
     [string]$OutDir = "",
 
-    [string[]]$Stages = @('gate', 'bench', 'budget', 'probe', 'soak', 'summary'),
+    [string[]]$Stages = @('gate', 'bench', 'budget', 'probe', 'link', 'soak', 'summary'),
 
     [ValidateRange(1, 600)]
     [int]$BenchSeconds = 10,
@@ -60,10 +72,16 @@ param(
     [ValidateRange(0.5, 10080)]
     [double]$SoakMinutes = 10,
 
+    [ValidateRange(0.5, 60)]
+    [double]$LinkMinutes = 1,
+
     [string]$ClassicExe = "target\release\ferrous.exe",
     [string]$QtExe = "ui-qt\build\ferrous_qt.exe",
     [string]$BenchExe = "target\release\examples\render_bench.exe",
     [string]$LinkSoakExe = "target\release\examples\link_soak.exe",
+    # The `link` stage's binary: the dev profile is [optimized + debuginfo], so a loopback smoke does
+    # not need release. The long `soak` stage keeps the release binary above.
+    [string]$LinkSmokeExe = "target\debug\examples\link_soak.exe",
     [string]$BaselinePath = "tools\pipeline-budget-baseline.json",
 
     # Attach the two-PC Link report; without it the two-machine row is SKIPPED.
@@ -78,7 +96,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:KnownStages = @('gate', 'bench', 'budget', 'probe', 'soak', 'summary')
+$script:KnownStages = @('gate', 'bench', 'budget', 'probe', 'link', 'soak', 'summary')
 $script:RepoRoot = Split-Path -Parent $PSScriptRoot
 # GPU cross-check helpers: whole-GPU nvidia-smi plus the process list, and the per-engine sampler
 # the probes use. See the header of tools/lib/gpu.ps1.
@@ -145,12 +163,17 @@ function Invoke-Native {
         $saved[$key] = [Environment]::GetEnvironmentVariable($key)
         [Environment]::SetEnvironmentVariable($key, [string]$Environment[$key])
     }
+    $outPath = if ($LogFile) { $LogFile } else { Join-Path ([IO.Path]::GetTempPath()) ("evidence-" + [guid]::NewGuid().ToString('N') + ".txt") }
+    $errPath = "$outPath.err"
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $lines = @()
     $code = 127
     try {
-        $lines = @(& $Command @Arguments 2>&1 | ForEach-Object { $_.ToString() })
-        $code = $LASTEXITCODE
+        # No `&`: an in-process child of a console-less parent allocates its own console window.
+        $p = Start-HiddenChild -FilePath $Command -Arguments $Arguments -OutPath $outPath -ErrPath $errPath -WorkingDirectory $script:RepoRoot
+        $done = Wait-HiddenChild -Process $p -OutPath $outPath -ErrPath $errPath
+        $code = $done.Exit
+        $lines = @(@([string]$done.Out, [string]$done.Err) -join "`n" -split "`n")
     }
     catch {
         $lines = @("$($_.Exception.Message)")
@@ -174,10 +197,123 @@ function Invoke-Native {
     }
 }
 
+# Every child these stages start is a console program (pwsh, link_soak), and this repo's proven
+# windowless pattern is the one `encode-probe.ps1` already uses: ProcessStartInfo with
+# UseShellExecute=$false and CreateNoWindow=$true, stdio pumped asynchronously. `Start-Process
+# -WindowStyle Hidden` is NOT a guarantee (with redirected stdio the window style is not applied).
+#
+# Limit of this layer: CreateNoWindow gives the child *no console*, so a grandchild started by a tool
+# that does not itself pass CreateNoWindow allocates its own console. The launch sites that do that are
+# audit items for their owners (tools/soak-link.ps1:Start-Child, tools/link-idle-check.ps1); until they
+# are fixed, the stages that call them are not run here (see docs/EVIDENCE.md, "Windowless launches").
+function Start-HiddenChild {
+    param(
+        [string]$FilePath,
+        [string[]]$Arguments = @(),
+        [string]$OutPath = "",
+        [string]$ErrPath = "",
+        [string]$WorkingDirectory = ""
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FilePath
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    if ($WorkingDirectory) { $psi.WorkingDirectory = $WorkingDirectory }
+    if ($OutPath) { $psi.RedirectStandardOutput = $true }
+    if ($ErrPath) { $psi.RedirectStandardError = $true }
+    foreach ($value in $Arguments) { [void]$psi.ArgumentList.Add([string]$value) }
+    $p = New-Object System.Diagnostics.Process
+    $p.StartInfo = $psi
+    [void]$p.Start()
+    $p | Add-Member -NotePropertyName OutTask -NotePropertyValue $(if ($OutPath) { $p.StandardOutput.ReadToEndAsync() } else { $null }) -Force
+    $p | Add-Member -NotePropertyName ErrTask -NotePropertyValue $(if ($ErrPath) { $p.StandardError.ReadToEndAsync() } else { $null }) -Force
+    return $p
+}
+
+# Reads a Start-HiddenChild stdio task, but never blocks forever: after the child exits, a grandchild
+# may still hold the inherited pipe. Returns "" when the task had not completed in the bound.
+function Read-ChildStream {
+    param($Task, [int]$TimeoutMs = 5000)
+    if (-not $Task) { return "" }
+    try {
+        if ($Task.Wait($TimeoutMs)) { return [string]$Task.GetAwaiter().GetResult() }
+    }
+    catch { }
+    return ""
+}
+
+# Waits for a Start-HiddenChild process, kills its tree on timeout, and writes its stdio to the paths
+# it was started with. Exit 124 and TimedOut=$true mean the budget expired.
+function Wait-HiddenChild {
+    param($Process, [string]$OutPath = "", [string]$ErrPath = "", [int]$TimeoutSec = 0)
+    $timedOut = $false
+    if ($TimeoutSec -gt 0) { $timedOut = -not $Process.WaitForExit($TimeoutSec * 1000) }
+    else { $Process.WaitForExit() }
+    if ($timedOut) {
+        try { $Process.Kill($true) } catch { }
+        try { [void]$Process.WaitForExit(10000) } catch { }
+    }
+    # Bounded read: the parent is gone, but a grandchild that inherited the pipe can still hold it
+    # open, and an unbounded Wait would hang the stage (and skip the caller's stray sweep). Five
+    # seconds is enough for the OS to flush; anything held longer belongs to a process the caller is
+    # about to kill.
+    $out = Read-ChildStream $Process.OutTask
+    $err = Read-ChildStream $Process.ErrTask
+    if ($OutPath) { Write-Utf8 $OutPath ($out + "`n") }
+    if ($ErrPath) { Write-Utf8 $ErrPath ($err + "`n") }
+    $exit = 124
+    if (-not $timedOut) { try { $exit = $Process.ExitCode } catch { $exit = 127 } }
+    [pscustomobject]@{ TimedOut = $timedOut; Exit = $exit; Out = $out; Err = $err }
+}
+
+# Same result shape as Invoke-Native, with a wall-clock bound: a stage that must not hang (the Link
+# soak) passes TimeoutSec and gets exit 124 plus TimedOut=$true when the child had to be killed.
+# TimeoutSec 0 is exactly Invoke-Native, so callers opt in.
+function Invoke-NativeTimed {
+    param(
+        [string]$Command,
+        [string[]]$Arguments = @(),
+        [string]$LogFile = "",
+        [int]$TimeoutSec = 0
+    )
+    if ($TimeoutSec -le 0) {
+        $plain = Invoke-Native $Command $Arguments $LogFile
+        $plain | Add-Member -NotePropertyName TimedOut -NotePropertyValue $false -Force
+        return $plain
+    }
+    $display = Format-Command $Command $Arguments
+    $outPath = if ($LogFile) { $LogFile } else { Join-Path ([IO.Path]::GetTempPath()) ("evidence-" + [guid]::NewGuid().ToString('N') + ".txt") }
+    $errPath = "$outPath.err"
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $p = Start-HiddenChild -FilePath $Command -Arguments $Arguments -OutPath $outPath -ErrPath $errPath -WorkingDirectory $script:RepoRoot
+    $done = Wait-HiddenChild -Process $p -OutPath $outPath -ErrPath $errPath -TimeoutSec $TimeoutSec
+    $timedOut = [bool]$done.TimedOut
+    $sw.Stop()
+    $exit = $done.Exit
+    $lines = @()
+    if (Test-Path -LiteralPath $outPath) { $lines += @(Get-Content -LiteralPath $outPath) }
+    if (Test-Path -LiteralPath $errPath) { $lines += @(Get-Content -LiteralPath $errPath) }
+    $text = Strip-Ansi (($lines -join "`n"))
+    if ($LogFile) { Write-Utf8 $LogFile ($text + "`n") }
+    if (Test-Path -LiteralPath $errPath) { Remove-Item -LiteralPath $errPath -Force -ErrorAction SilentlyContinue }
+    [pscustomobject]@{
+        Command  = $display
+        Exit     = $exit
+        Seconds  = [Math]::Round($sw.Elapsed.TotalSeconds, 1)
+        Lines    = @($text -split "`n")
+        Output   = $text
+        Log      = $outPath
+        TimedOut = $timedOut
+    }
+}
+
 function Get-GitState {
-    $head = (& git -C $script:RepoRoot rev-parse HEAD 2>$null)
-    if ($LASTEXITCODE -ne 0) { throw "git is not usable in $($script:RepoRoot)" }
-    $statusLines = @(& git -C $script:RepoRoot status --porcelain 2>$null)
+    # Hidden child, not `&`: a console-less parent would give git its own console window.
+    $headRun = Invoke-Native 'git' @('-C', $script:RepoRoot, 'rev-parse', 'HEAD')
+    $head = $headRun.Lines
+    if ($headRun.Exit -ne 0) { throw "git is not usable in $($script:RepoRoot)" }
+    $statusRun = Invoke-Native 'git' @('-C', $script:RepoRoot, 'status', '--porcelain')
+    $statusLines = @($statusRun.Lines)
     $status = ($statusLines -join "`n")
     $hash = [BitConverter]::ToString(
         [Security.Cryptography.SHA256]::Create().ComputeHash(
@@ -382,22 +518,19 @@ function Invoke-ProbeProcess {
     $stderr = Join-Path $StageDir "$Name.stderr.txt"
     $shotPath = Join-Path $StageDir "$Name-shot.png"
     $pwsh = (Get-Command pwsh).Source
-    $argLine = (@('-NoProfile', '-File', (Quote-Arg $Script)) +
-        @($Arguments | ForEach-Object { Quote-Arg $_ })) -join ' '
-    $display = "pwsh $argLine"
+    $childArgs = @('-NoProfile', '-File', $Script) + @($Arguments)
+    $display = Format-Command $pwsh $childArgs
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $p = Start-Process -FilePath $pwsh -ArgumentList $argLine -WorkingDirectory $script:RepoRoot `
-        -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru -WindowStyle Hidden
+    $p = Start-HiddenChild -FilePath $pwsh -Arguments $childArgs -OutPath $stdout -ErrPath $stderr -WorkingDirectory $script:RepoRoot
     $shot = Wait-AppShot -Path $shotPath -Child $p -TimeoutSec 90
-    if (-not $p.WaitForExit($TimeoutSec * 1000)) {
-        try { $p.Kill($true) } catch { }
-        $sw.Stop()
+    $done = Wait-HiddenChild -Process $p -OutPath $stdout -ErrPath $stderr -TimeoutSec $TimeoutSec
+    $sw.Stop()
+    if ($done.TimedOut) {
         return [pscustomobject]@{
             Command = $display; Exit = 124; Seconds = [Math]::Round($sw.Elapsed.TotalSeconds, 1)
             Output = "probe exceeded $TimeoutSec s"; Log = $stdout; Shot = $shot; Result = "TIMEOUT"
         }
     }
-    $sw.Stop()
     $text = @()
     if (Test-Path -LiteralPath $stdout) { $text += Get-Content -LiteralPath $stdout -Raw }
     if (Test-Path -LiteralPath $stderr) { $text += Get-Content -LiteralPath $stderr -Raw }
@@ -406,7 +539,7 @@ function Invoke-ProbeProcess {
     $m = [regex]::Match($text, 'RESULT=([^\r\n]+)')
     if ($m.Success) { $result = $m.Groups[1].Value.Trim() }
     [pscustomobject]@{
-        Command = $display; Exit = $p.ExitCode; Seconds = [Math]::Round($sw.Elapsed.TotalSeconds, 1)
+        Command = $display; Exit = $done.Exit; Seconds = [Math]::Round($sw.Elapsed.TotalSeconds, 1)
         Output = $text; Log = $stdout; Shot = $shot; Result = $result
     }
 }
@@ -622,9 +755,9 @@ function Invoke-BudgetStage {
     }
     $scenes = @()
     if ($baseline -and $baseline.scenes) {
-        $scenes += @($baseline.scenes.PSObject.Properties.Name)
+        $scenes += @($baseline.scenes.PSObject.Properties.Name | Where-Object { $_ })
     }
-    foreach ($name in $measured.Keys) { if ($name -notin $scenes) { $scenes += $name } }
+    foreach ($name in $measured.Keys) { if ($name -and $name -notin $scenes) { $scenes += $name } }
     if ($scenes.Count -eq 0) {
         Add-Row $stage @('(none)', '-', '-', '-', '-', 'NO RUN')
     }
@@ -685,6 +818,12 @@ function Invoke-BudgetStage {
             $verdict
         )
     }
+    # A run that measured nothing is a gap, not a pass: the tool's exit 0 only says "no unaccepted
+    # regressions among the scenes it compared".
+    if ($stage.Status -ne 'FAIL' -and $measured.Count -eq 0) {
+        $stage.Status = 'SKIPPED'
+        $stage.Note = 'pipeline-budget measured no scene (see budget.txt); a run that measured nothing is a gap, not a pass'
+    }
     Complete-Artifacts $stage
     return $stage
 }
@@ -724,17 +863,7 @@ function Invoke-ProbeStage {
         Write-Log ("  probe: {0}" -f $probe.Name)
         $r = Invoke-ProbeProcess -Name $probe.Name -Script $probe.Script -Arguments $probe.Args -StageDir $dir
         Add-Command $stage ([pscustomobject]@{ Command = $r.Command; Exit = $r.Exit; Seconds = $r.Seconds }) $probe.Gate $r.Log
-        $verdict = $null
-        if ($probe.Codes.ContainsKey($r.Exit)) { $verdict = $probe.Codes[$r.Exit] }
-        elseif ($probe.Codes.ContainsKey('default')) { $verdict = $probe.Codes['default'] }
-        else { $verdict = 'FAIL' }
-        # A probe that cannot run because the setup is not there (no DXGI source, no encoder) is
-        # SKIPPED with the reason, never FAIL - and never PASS.
-        if ($r.Result -match '\(setup\)') { $verdict = 'SKIPPED' }
-        # A probe that cannot run because the setup is not there (no DXGI source, no encoder) is
-        # SKIPPED with the reason - never PASS, and not a FAIL of the app.
-        if ($r.Result -match '\(setup\)') { $verdict = 'SKIPPED' }
-        if ($probe.Name -eq 'encode' -and $r.Exit -ne 0 -and $r.Result -match 'REFUSED') { $verdict = 'SKIPPED' }
+        $verdict = Get-ProbeVerdict -Name $probe.Name -Exit $r.Exit -Result $r.Result -Codes $probe.Codes
         $measured = ''
         $out = $r.Output
         switch ($probe.Name) {
@@ -772,6 +901,229 @@ function Invoke-ProbeStage {
     return $stage
 }
 
+# A probe's verdict. The exit code is the probe's own category map; the RESULT= line can only
+# *downgrade*: a tool that says FAIL is FAIL even if it exited 0, and a tool that declares a setup
+# skip (SKIPPED/SETUP/REFUSED prefix) is SKIPPED. The old "(setup)" substring test is gone: it would
+# turn a real `RESULT=FAIL (setup: ...)` into a gap. Only an exit code that maps to SKIPPED (3/4 on
+# these tools) can be a gap when the result says FAIL.
+function Get-ProbeVerdict {
+    param([string]$Name, [int]$Exit, [string]$Result, [hashtable]$Codes)
+    $verdict = if ($Codes.ContainsKey($Exit)) { [string]$Codes[$Exit] }
+        elseif ($Codes.ContainsKey('default')) { [string]$Codes['default'] }
+        else { 'FAIL' }
+    if ($Result -match '^(SKIPPED|SETUP|REFUSED)\b') { return 'SKIPPED' }
+    if ($Result -match '^FAIL\b' -and $verdict -ne 'SKIPPED') { return 'FAIL' }
+    $verdict
+}
+
+# soak-app.ps1's report is the verdict (it writes soak.json with PASS/FAIL before it exits); the exit
+# code is only a category when no report exists. Exit 3 is its pre-launch refusal (a live shell or the
+# lock), but a failing check whose code is 3 also exits 3 - which is why the report must win.
+function Get-SoakAppVerdict {
+    param([int]$Exit, [string]$ReportPath)
+    $verdict = $null
+    if ($ReportPath -and (Test-Path -LiteralPath $ReportPath)) {
+        try {
+            $doc = Get-Content -LiteralPath $ReportPath -Raw | ConvertFrom-Json
+            if ($doc.verdict) { $verdict = [string]$doc.verdict }
+        }
+        catch { }
+    }
+    if ($verdict) {
+        switch ($verdict) {
+            'PASS' {
+                if ($Exit -eq 0) { return @{ Status = 'PASS'; Detail = 'soak.json verdict PASS' } }
+                return @{ Status = 'FAIL'; Detail = "soak.json says PASS but soak-app exited $Exit (inconsistent; read soak.md)" }
+            }
+            'FAIL' { return @{ Status = 'FAIL'; Detail = 'soak.json verdict FAIL' } }
+            'UNMEASURED' { return @{ Status = 'SKIPPED'; Detail = 'soak.json verdict UNMEASURED' } }
+            'SETUP' { return @{ Status = 'SKIPPED'; Detail = 'soak.json verdict SETUP' } }
+            default { return @{ Status = 'FAIL'; Detail = "soak.json verdict '$verdict' is not one soak-app writes" } }
+        }
+    }
+    if ($Exit -eq 3) { return @{ Status = 'SKIPPED'; Detail = 'soak-app refused to start (live shell or lock held): exit 3, no report' } }
+    if ($Exit -eq 0) { return @{ Status = 'FAIL'; Detail = 'soak-app exited 0 without writing soak.json (a missing report is not a pass)' } }
+    return @{ Status = 'FAIL'; Detail = "soak-app exited $Exit without soak.json (crash or setup error; read the log)" }
+}
+
+# The attached two-PC report passes only on an anchored token: a sentence that merely mentions
+# "RESULT=PASS" is not evidence of one, and a JSON snippet quoted inside prose is not a machine report.
+function Test-TwoMachineReport {
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) {
+        return @{ Pass = $false; Reason = "attached report not found: $Path" }
+    }
+    $text = ""
+    try { $text = Get-Content -LiteralPath $Path -Raw } catch { }
+    if ($text -match '(?m)^\s*RESULT\s*=\s*PASS\b') { return @{ Pass = $true; Reason = 'RESULT=PASS' } }
+    if ($text -match '^\s*[\{\[]') {
+        try {
+            $doc = $text | ConvertFrom-Json
+            $verdict = $null
+            if ($doc.PSObject.Properties['result']) { $verdict = [string]$doc.result }
+            elseif ($doc.PSObject.Properties['verdict']) { $verdict = [string]$doc.verdict }
+            if ($verdict -eq 'PASS') { return @{ Pass = $true; Reason = 'JSON result/verdict PASS' } }
+        }
+        catch { }
+    }
+    return @{ Pass = $false; Reason = "attached report does not say RESULT=PASS: $Path" }
+}
+
+# One mapping for both Link runs: the verdict is soak-link.ps1's own report.json, never the exit code
+# alone (exit 1 is FAIL in that script; only a run that never started has no report). The Link stage
+# and the soak stage both call this, so they cannot disagree.
+function Get-SoakLinkVerdict {
+    param([int]$Exit, [string]$Output, [string]$ReportPath)
+    $verdict = $null
+    $doc = $null
+    if ($ReportPath -and (Test-Path -LiteralPath $ReportPath)) {
+        try {
+            $doc = Get-Content -LiteralPath $ReportPath -Raw | ConvertFrom-Json
+            if ($doc.verdict) { $verdict = [string]$doc.verdict }
+        }
+        catch { $doc = $null }
+    }
+    if ($verdict) {
+        switch ($verdict) {
+            'PASS' {
+                if ($Exit -eq 0) { return @{ Status = 'PASS'; Detail = 'report.json verdict PASS' } }
+                return @{ Status = 'FAIL'; Detail = "report.json says PASS but soak-link exited $Exit (inconsistent; read report.txt)" }
+            }
+            'FAIL' {
+                $names = @()
+                try { $names = @($doc.checks | Where-Object { $_.status -eq 'FAIL' } | ForEach-Object { $_.name }) } catch { }
+                $tail = if ($names.Count -gt 0) { ($names | Select-Object -First 4) -join ', ' } else { 'see report.txt' }
+                return @{ Status = 'FAIL'; Detail = "report.json verdict FAIL: $tail" }
+            }
+            'UNMEASURED' { return @{ Status = 'SKIPPED'; Detail = 'report.json verdict UNMEASURED' } }
+            default { return @{ Status = 'FAIL'; Detail = "report.json verdict '$verdict' is not one soak-link writes" } }
+        }
+    }
+    if ($Exit -eq 124) { return @{ Status = 'FAIL'; Detail = 'soak-link exceeded its time budget and was killed' } }
+    if ($Exit -eq 1 -and $Output -match 'not built|Build it with') {
+        return @{ Status = 'SKIPPED'; Detail = 'soak-link.ps1 did not find link_soak.exe (build it: cargo build -p ferrous-link --example link_soak)' }
+    }
+    return @{ Status = 'FAIL'; Detail = "soak-link.ps1 exited $Exit without report.json (crash or setup error; read the log)" }
+}
+
+# Safety interlock for the two stages that invoke soak-link.ps1. That script starts the two link_soak
+# processes itself; if its Start-Child uses Start-Process with no window style, each child gets a
+# visible console (measured; the two-console incident). The harness cannot hide those from above, so it
+# refuses to start a tool in that shape rather than put consoles on someone's desktop.
+function Get-SoakLinkWindowRisk {
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return '' }
+    $tokens = $null; $errors = $null
+    try { $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors) }
+    catch { return '' }
+    $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Start-Child' }, $true)
+    if (-not $fn) { return '' }
+    $body = $fn.Extent.Text
+    if ($body -notmatch 'Start-Process') { return '' }
+    if ($body -match 'CreateNoWindow' -or $body -match '-WindowStyle\s+Hidden') { return '' }
+    return 'soak-link.ps1 Start-Child launches link_soak with Start-Process and no window style, which puts two visible consoles on the desktop; refusing to run it (docs/EVIDENCE.md section 8)'
+}
+
+
+# The link stage starts soak-link, which starts two link_soak processes. If that chain crashes or the
+# stage's budget kills it, the children must not outlive the run (a leftover console is worse than a
+# failed run). Only processes that appeared during the stage are touched, never a foreign one.
+function Get-LinkSoakIds {
+    @(Get-Process -Name link_soak -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+}
+
+function Stop-NewLinkSoaks {
+    param([int[]]$Before = @())
+    $new = @(Get-LinkSoakIds | Where-Object { $_ -notin $Before })
+    if ($new.Count -gt 0) {
+        Write-Log ("  killing {0} leftover link_soak process(es): {1}" -f $new.Count, ($new -join ', ')) 'Yellow'
+        foreach ($soakId in $new) { try { Stop-Process -Id $soakId -Force -ErrorAction SilentlyContinue } catch { } }
+    }
+    $new
+}
+
+function Invoke-LinkStage {
+    $dir = Join-Path $OutDir 'link'
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $stage = New-Stage 'link' $dir
+    $stage.Headers = @('Run', 'Minutes', 'Verdict', 'Artefact / detail')
+    # Refuse before spending a build: soak-link.ps1 owns the link_soak launch, and an unpatched
+    # Start-Child puts two consoles on the desktop. SKIPPED with the reason, never a silent PASS/FAIL.
+    $risk = Get-SoakLinkWindowRisk (Join-Path $script:RepoRoot 'tools\soak-link.ps1')
+    if ($risk) {
+        $stage.Status = 'SKIPPED'
+        $stage.Note = $risk
+        Add-Row $stage @('soak-link (loopback)', "$LinkMinutes", 'SKIPPED', $risk)
+        Complete-Artifacts $stage
+        return $stage
+    }
+    # Dev, not release: the workspace's dev profile is [optimized + debuginfo], so this loopback
+    # smoke measures the same code without a release build. Gates are counts/ratios/percentiles and do
+    # not depend on the profile. Only a real throughput measurement needs the release binary.
+    $build = Invoke-Native 'cargo' @('build', '-p', 'ferrous-link', '--example', 'link_soak') (Join-Path $dir 'build.txt')
+    Add-Command $stage $build 'the loopback soak must run this tree''s link_soak; a build failure is SKIPPED with the reason, never a silent pass' (Join-Path $dir 'build.txt')
+    if ($build.Exit -ne 0) {
+        $stage.Status = 'SKIPPED'
+        $stage.Note = "link_soak could not be built (exit $($build.Exit); see build.txt)"
+        Add-Row $stage @('soak-link (loopback)', "$LinkMinutes", 'SKIPPED', "build failed (exit $($build.Exit)); see build.txt")
+        Complete-Artifacts $stage
+        return $stage
+    }
+    if (-not (Test-Path -LiteralPath $script:LinkSmokeFull -PathType Leaf)) {
+        $stage.Status = 'SKIPPED'
+        $stage.Note = "cargo reported success but $($script:LinkSmokeFull) is missing"
+        Add-Row $stage @('soak-link (loopback)', "$LinkMinutes", 'SKIPPED', 'link_soak.exe missing after the build')
+        Complete-Artifacts $stage
+        return $stage
+    }
+    $soakOut = Join-Path $dir 'soak'
+    # The soak's own run is LinkMinutes * 60 s plus its restart; 3 minutes of slack covers process
+    # start, the analysis and teardown. Exceeding it is FAIL (it ran and did not finish), not SKIP.
+    $budget = [int][Math]::Ceiling($LinkMinutes * 60.0) + 180
+    Write-Log ("  link: soak-link {0} min (budget {1} s)" -f $LinkMinutes, $budget)
+    $before = Get-LinkSoakIds
+    try {
+        $run = Invoke-NativeTimed (Get-Command pwsh).Source @(
+            '-NoProfile', '-File', (Join-Path $script:RepoRoot 'tools\soak-link.ps1'),
+            '-Exe', $script:LinkSmokeFull, '-Minutes', "$LinkMinutes", '-Codec', 'jpeg85',
+            '-Output', $soakOut, '-Keep'
+        ) (Join-Path $dir 'soak-link.txt') $budget
+    }
+    finally {
+        $left = @(Stop-NewLinkSoaks -Before $before)
+    }
+    $report = Join-Path $soakOut 'report.json'
+    Add-Command $stage $run 'soak-link.ps1 own gates (docs/wip/link-soak/REPORT.md); this stage reads report.json and re-implements none of them' $report
+    $v = Get-SoakLinkVerdict -Exit $run.Exit -Output $run.Output -ReportPath $report
+    if ($left.Count -gt 0) {
+        # The harness leaked a child; that is a failure of the run even when every gate passed.
+        $v = @{ Status = 'FAIL'; Detail = ("{0}; the run left {1} link_soak process(es) running (killed: {2})" -f $v.Detail, $left.Count, ($left -join ', ')) }
+    }
+    Add-Row $stage @('soak-link (loopback)', "$LinkMinutes", $v.Status, ("{0}; {1}" -f $v.Detail, $report))
+    $stage.Status = $v.Status
+    if ($v.Status -ne 'PASS') { $stage.Note = $v.Detail }
+    Complete-Artifacts $stage
+    return $stage
+}
+
+# The two-machine row is one row in two places (the normal path and the early return after a failed
+# link build), so it is written once.
+function Add-TwoMachineRow {
+    param($Stage)
+    if ($TwoMachineLink) {
+        $two = Test-TwoMachineReport -Path $TwoMachineLink
+        if ($two.Pass) {
+            Add-Row $Stage @('Link two-machine', '-', 'PASS', (Resolve-Path -LiteralPath $TwoMachineLink).Path)
+        }
+        else {
+            Add-Row $Stage @('Link two-machine', '-', 'SKIPPED', $two.Reason)
+        }
+    }
+    else {
+        Add-Row $Stage @('Link two-machine', '-', 'SKIPPED', 'needs a second PC; pass -TwoMachineLink <report> to attach it')
+    }
+}
+
 function Invoke-SoakStage {
     $dir = Join-Path $OutDir 'soak'
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -783,72 +1135,47 @@ function Invoke-SoakStage {
         '-NoProfile', '-File', (Join-Path $script:RepoRoot 'tools\soak-app.ps1'),
         '-Exe', $script:ClassicFull, '-Minutes', "$SoakMinutes", '-OutDir', $appOut, '-Keep'
     ) (Join-Path $dir 'app.txt')
-    Add-Command $stage $app 'soak-app.ps1 own gates (docs/wip/perf/SOAK-APP.md)' (Join-Path $appOut 'soak.json')
-    $appVerdict = if ($app.Exit -eq 0) { 'PASS' } elseif ($app.Exit -eq 3) { 'SKIPPED' } else { 'FAIL' }
-    if (Test-Path -LiteralPath (Join-Path $appOut 'soak.json')) {
-        try {
-            $doc = Get-Content -LiteralPath (Join-Path $appOut 'soak.json') -Raw | ConvertFrom-Json
-            if ($doc.verdict) {
-                $appVerdict = switch ([string]$doc.verdict) {
-                    'PASS' { 'PASS' } 'WARN' { 'WARN' } 'FAIL' { 'FAIL' }
-                    'UNMEASURED' { 'SKIPPED' } 'SETUP' { 'SKIPPED' } default { $appVerdict }
-                }
-            }
-        }
-        catch { }
-    }
-    Add-Row $stage @('soak-app (classic)', "$SoakMinutes", $appVerdict, (Join-Path $appOut 'soak.json'))
+    $appReport = Join-Path $appOut 'soak.json'
+    Add-Command $stage $app 'soak-app.ps1 own gates (docs/wip/perf/SOAK-APP.md)' $appReport
+    $appVerdict = Get-SoakAppVerdict -Exit $app.Exit -ReportPath $appReport
+    Add-Row $stage @('soak-app (classic)', "$SoakMinutes", $appVerdict.Status, ("{0}; {1}" -f $appVerdict.Detail, $appReport))
+    if ($appVerdict.Status -ne 'PASS') { $stage.Note = "soak-app: $($appVerdict.Detail)" }
 
     $linkExe = $script:LinkSoakFull
+    $risk = Get-SoakLinkWindowRisk (Join-Path $script:RepoRoot 'tools\soak-link.ps1')
+    if ($risk) {
+        Add-Row $stage @('soak-link (loopback)', "$SoakMinutes", 'SKIPPED', $risk)
+        Add-TwoMachineRow $stage
+        $stage.Status = Status-Worst @($stage.Rows | ForEach-Object { $_[2] })
+        Complete-Artifacts $stage
+        return $stage
+    }
     $build = Invoke-Native 'cargo' @('build', '--release', '-p', 'ferrous-link', '--example', 'link_soak') (Join-Path $dir 'link-build.txt')
     Add-Command $stage $build 'soak-link needs the release link_soak example from this tree' (Join-Path $dir 'link-build.txt')
     if ($build.Exit -ne 0) {
-        Add-Row $stage @('soak-link (loopback)', "$SoakMinutes", 'SKIPPED', 'link_soak.exe could not be built')
-        Add-Row $stage @('Link two-machine', '-', 'SKIPPED', 'needs a second PC; pass -TwoMachineLink <report> to attach it')
-        $stage.Status = 'SKIPPED'
+        Add-Row $stage @('soak-link (loopback)', "$SoakMinutes", 'SKIPPED', "link_soak.exe could not be built (exit $($build.Exit))")
+        Add-TwoMachineRow $stage
+        # The worst row wins: a failed soak-app above must not be masked by this SKIPPED link row.
+        $stage.Status = Status-Worst @($stage.Rows | ForEach-Object { $_[2] })
         Complete-Artifacts $stage
         return $stage
     }
     $linkOut = Join-Path $dir 'link'
-    Write-Log ("  soak: link {0} min" -f $SoakMinutes)
-    $link = Invoke-Native (Get-Command pwsh).Source @(
+    $linkBudget = [int][Math]::Ceiling($SoakMinutes * 60.0) + 300
+    Write-Log ("  soak: link {0} min (budget {1} s)" -f $SoakMinutes, $linkBudget)
+    $link = Invoke-NativeTimed (Get-Command pwsh).Source @(
         '-NoProfile', '-File', (Join-Path $script:RepoRoot 'tools\soak-link.ps1'),
         '-Exe', $script:LinkSoakFull, '-Minutes', "$SoakMinutes", '-Output', $linkOut, '-Keep'
-    ) (Join-Path $dir 'link.txt')
-    Add-Command $stage $link 'soak-link.ps1 own gates (docs/wip/link-soak/REPORT.md)' (Join-Path $linkOut 'report.json')
-    $linkVerdict = if ($link.Exit -eq 0) { 'PASS' } elseif ($link.Exit -eq 1) { 'SKIPPED' } else { 'FAIL' }
-    if (Test-Path -LiteralPath (Join-Path $linkOut 'report.json')) {
-        try {
-            $doc = Get-Content -LiteralPath (Join-Path $linkOut 'report.json') -Raw | ConvertFrom-Json
-            if ($doc.verdict) {
-                $linkVerdict = switch ([string]$doc.verdict) {
-                    'PASS' { 'PASS' } 'FAIL' { 'FAIL' } 'UNMEASURED' { 'SKIPPED' } default { $linkVerdict }
-                }
-            }
-        }
-        catch { }
-    }
-    Add-Row $stage @('soak-link (loopback)', "$SoakMinutes", $linkVerdict, (Join-Path $linkOut 'report.json'))
+    ) (Join-Path $dir 'link.txt') $linkBudget
+    $linkReport = Join-Path $linkOut 'report.json'
+    Add-Command $stage $link 'soak-link.ps1 own gates (docs/wip/link-soak/REPORT.md)' $linkReport
+    # The verdict is the tool's report (PASS/FAIL); the exit code alone is not enough because
+    # soak-link.ps1 exits 1 for both a failed check and a setup refusal.
+    $linkVerdict = Get-SoakLinkVerdict -Exit $link.Exit -Output $link.Output -ReportPath $linkReport
+    Add-Row $stage @('soak-link (loopback)', "$SoakMinutes", $linkVerdict.Status, ("{0}; {1}" -f $linkVerdict.Detail, $linkReport))
+    if ($linkVerdict.Status -ne 'PASS') { $stage.Note = "loopback Link: $($linkVerdict.Detail)" }
 
-    if ($TwoMachineLink) {
-        if (Test-Path -LiteralPath $TwoMachineLink) {
-            $twoText = ""
-            try { $twoText = Get-Content -LiteralPath $TwoMachineLink -Raw } catch { }
-            $twoPass = ($twoText -match 'RESULT\s*=\s*PASS' -or $twoText -match '"result"\s*:\s*"PASS"')
-            if ($twoPass) {
-                Add-Row $stage @('Link two-machine', '-', 'PASS', (Resolve-Path -LiteralPath $TwoMachineLink).Path)
-            }
-            else {
-                Add-Row $stage @('Link two-machine', '-', 'SKIPPED', "attached report does not say RESULT=PASS: $TwoMachineLink")
-            }
-        }
-        else {
-            Add-Row $stage @('Link two-machine', '-', 'SKIPPED', "attached report not found: $TwoMachineLink")
-        }
-    }
-    else {
-        Add-Row $stage @('Link two-machine', '-', 'SKIPPED', 'needs a second PC; pass -TwoMachineLink <report> to attach it')
-    }
+    Add-TwoMachineRow $stage
     $stage.Status = Status-Worst @($stage.Rows | ForEach-Object { $_[2] })
     Complete-Artifacts $stage
     return $stage
@@ -1082,7 +1409,7 @@ function Write-SummaryStage {
         [void]$md.AppendLine("| $name | ``$($fact.Path)``, $($fact.Length) bytes, $($fact.LastWrite), SHA-256 ``$($fact.Sha256)`` |")
     }
     $toolExes = [ordered]@{}
-    foreach ($pair in @(@('render_bench', $script:BenchFull), @('link_soak', $script:LinkSoakFull))) {
+    foreach ($pair in @(@('render_bench', $script:BenchFull), @('link_soak', $script:LinkSoakFull), @('link_soak (dev)', $script:LinkSmokeFull))) {
         $fact = Get-ExeFacts $pair[1]
         if (-not $fact) { continue }
         $toolExes[$pair[0]] = $fact
@@ -1155,6 +1482,7 @@ function Write-SummaryStage {
     $params['outDir'] = $OutDir
     $params['stages'] = $Stages
     $params['benchSeconds'] = $BenchSeconds
+    $params['linkMinutes'] = $LinkMinutes
     $params['soakMinutes'] = $SoakMinutes
     $params['classicExe'] = $script:ClassicFull
     $params['qtExe'] = $script:QtFull
@@ -1202,6 +1530,7 @@ function Show-Plan {
     $lines.Add("out     : $OutDir")
     $lines.Add("stages  : $($Stages -join ', ')")
     $lines.Add("bench   : $BenchSeconds s x 7 rows (warm-up 3 s)")
+    $lines.Add("link    : $LinkMinutes min loopback (soak-link.ps1; ~1-1.5 min with the build)")
     $lines.Add("soak    : $SoakMinutes min (soak-app + soak-link)")
     $lines.Add("baseline: $($script:BaselineFull)")
     if ($script:Note) { $lines.Add("note    : $script:Note") }
@@ -1280,6 +1609,19 @@ function Show-Plan {
                 $lines.Add("    artefact: $(Join-Path $OutDir 'probe\encode\encode.json') + encode.md + encode-shot.png")
                 $lines.Add('    a setup/refused probe is SKIPPED (reason), never PASS')
             }
+            'link' {
+                $lines.Add("[$n] link")
+                $lines.Add('    gate source: soak-link.ps1 own gates (docs/wip/link-soak/REPORT.md); the stage reads its report.json')
+                $lines.Add("    cmd: cargo build -p ferrous-link --example link_soak   (dev profile: optimized + debuginfo)")
+                $lines.Add("    artefact: $(Join-Path $OutDir 'link\build.txt')")
+                $lines.Add(("    cmd: pwsh -NoProfile -File tools\soak-link.ps1 -Exe {0} -Minutes {1} -Codec jpeg85 -Output {2} -Keep" -f $script:LinkSmokeFull, $LinkMinutes, (Join-Path $OutDir 'link\soak')))
+                $lines.Add("    budget: {0:N0} s; exceeding it is FAIL" -f ([Math]::Ceiling($LinkMinutes * 60.0) + 180))
+                $lines.Add("    artefact: $(Join-Path $OutDir 'link\soak\report.json') + report.txt + build.txt")
+                $lines.Add('    PASS only when report.json says PASS; a build failure or a run that cannot start is SKIPPED with the reason')
+                $lines.Add('    needs no GPU, no app and no desktop: this is the Link check a merge can afford')
+                $lines.Add('    evidence.ps1 starts every child with CreateNoWindow; soak-link.ps1 starts its own two link_soak processes')
+                $lines.Add('    those two still need soak-link.ps1 Start-Child fixed (docs/EVIDENCE.md section 8); any link_soak left behind is killed and fails the stage')
+            }
             'soak' {
                 $lines.Add("[$n] soak")
                 $lines.Add('    gate source: soak-app.ps1 and soak-link.ps1 own gates')
@@ -1313,7 +1655,7 @@ function Show-Plan {
 # Main
 # ---------------------------------------------------------------------------------------------
 $Stages = @($Stages | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-if ($Stages.Count -eq 0) { $Stages = @('gate', 'bench', 'budget', 'probe', 'soak', 'summary') }
+if ($Stages.Count -eq 0) { $Stages = @('gate', 'bench', 'budget', 'probe', 'link', 'soak', 'summary') }
 $unknown = @($Stages | Where-Object { $_ -notin $script:KnownStages })
 if ($unknown.Count -gt 0) {
     throw "unknown stage(s): $($unknown -join ', '); known: $($script:KnownStages -join ', ')"
@@ -1336,6 +1678,7 @@ $script:ClassicFull = Resolve-RepoPath $ClassicExe
 $script:QtFull = Resolve-RepoPath $QtExe
 $script:BenchFull = Resolve-RepoPath $BenchExe
 $script:LinkSoakFull = Resolve-RepoPath $LinkSoakExe
+$script:LinkSmokeFull = Resolve-RepoPath $LinkSmokeExe
 $script:BaselineFull = Resolve-RepoPath $BaselinePath
 
 if ($DryRun) {
@@ -1393,6 +1736,7 @@ try {
                 'bench' { Invoke-BenchStage }
                 'budget' { Invoke-BudgetStage }
                 'probe' { Invoke-ProbeStage }
+                'link' { Invoke-LinkStage }
                 'soak' { Invoke-SoakStage }
                 default { throw "unknown stage $stageName" }
             }

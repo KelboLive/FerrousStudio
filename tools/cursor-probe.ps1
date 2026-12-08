@@ -98,7 +98,9 @@ function Add-Check([string]$Name, [string]$Status, [string]$Detail) {
 function Exit-Setup([string]$Message) {
     Add-Check "setup" "FAIL" $Message
     Write-Host ""
-    Write-Host "RESULT=FAIL (setup)" -ForegroundColor Red
+    # SETUP, not FAIL: the wrapper treats this as SKIPPED (the app could not be exercised), and a
+    # RESULT= line that says FAIL for a gap is exactly what let a real FAIL be downgraded once.
+    Write-Host ("RESULT=SETUP ({0})" -f $Message) -ForegroundColor Yellow
     exit 3
 }
 

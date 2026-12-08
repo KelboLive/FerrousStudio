@@ -676,27 +676,44 @@ function Get-EncoderOpenLine([string]$Text) {
     return $matches[$matches.Count - 1].Value
 }
 
-# The muxer's stop report (ferrous-output):
-#   output stop: file <path> status=stopped bytes=N frames=N skipped=N elapsed=X.XXs drift=Y.Yms audio_drops=N
+# The muxer's stop report (ferrous-output), copied from `stop_log_line`
+# (`crates/ferrous-output/src/lib.rs:987-1026`):
+#   output stop: file <path> status=<status> outcome=<outcome> ended=<ended> bytes=N frames=N \
+#     skipped=N elapsed=X.XXs drift=Y.Yms audio_drops=N packets_dropped=N[ — <sentence>]
+# `outcome`/`ended` arrived on 2026-12-08 (E4/E7) between `status` and `bytes`; `skipped`,
+# `audio_drops` and `packets_dropped` are optional so a pre-E4 line (e.g. the 2026-12-07 app soaks)
+# still parses. A missing counter comes back as $null, never 0: the caller reports UNMEASURED and says
+# which field was absent.
 function Get-StopReport([string]$Text) {
     $matches = [regex]::Matches($Text,
-        'output stop: file (?<path>.*?) status=(?<status>\S+) bytes=(?<bytes>\d+) frames=(?<frames>\d+) skipped=(?<skipped>\d+) elapsed=\S+ drift=(?<drift>\S+) audio_drops=(?<audio>\d+)(?: packets_dropped=(?<packets>\d+))?')
+        'output stop: file (?<path>.*?) status=(?<status>\S+)(?: outcome=(?<outcome>\S+))?(?: ended=(?<ended>\S+))? bytes=(?<bytes>\d+) frames=(?<frames>\d+)(?: skipped=(?<skipped>\d+))? elapsed=\S+ drift=(?<drift>\S+)(?: audio_drops=(?<audio>\d+))?(?: packets_dropped=(?<packets>\d+))?')
     if ($matches.Count -eq 0) { return $null }
     $m = $matches[$matches.Count - 1]
     $drift = $null
     if ($m.Groups["drift"].Value -ne "n/a") {
         $drift = [double]($m.Groups["drift"].Value.TrimEnd('m', 's'))
     }
+    $skipped = $null
+    if ($m.Groups["skipped"].Success) { $skipped = [long]$m.Groups["skipped"].Value }
+    $audio = $null
+    if ($m.Groups["audio"].Success) { $audio = [long]$m.Groups["audio"].Value }
     $packets = $null
-    if ($m.Groups["packets"].Success) { $packets = [int]$m.Groups["packets"].Value }
+    if ($m.Groups["packets"].Success) { $packets = [long]$m.Groups["packets"].Value }
+    $outcome = $null
+    if ($m.Groups["outcome"].Success) { $outcome = $m.Groups["outcome"].Value }
+    $ended = $null
+    if ($m.Groups["ended"].Success) { $ended = $m.Groups["ended"].Value }
     return [pscustomobject]@{
+        Found         = $true
         Path          = $m.Groups["path"].Value.Trim()
         Status        = $m.Groups["status"].Value
+        Outcome       = $outcome
+        Ended         = $ended
         Bytes         = [long]$m.Groups["bytes"].Value
         MuxedFrames   = [long]$m.Groups["frames"].Value
-        Skipped       = [long]$m.Groups["skipped"].Value
+        Skipped       = $skipped
         DriftMs       = $drift
-        AudioDrops    = [int]$m.Groups["audio"].Value
+        AudioDrops    = $audio
         PacketsDropped = $packets
     }
 }
@@ -972,10 +989,53 @@ if ($SelfTest) {
             @("E1 first video pts", "PASS", "0.000000 s", "|pts| <= 0.000001 s", "synthetic"),
             @("E1 first audio pts", "PASS", "-0.021000 s", "|pts| <= 0.021333 s", "synthetic"),
             @("E3 encoder - muxer frames", "PASS", "0 (encoder 1207, muxed 1207)", "0 frames", "synthetic"),
-            @("drops packets_dropped", "UNMEASURED", "n/a", "n/a", "E4 not landed"),
+            @("drops packets_dropped", "PASS", "0 packet(s)", "0", "synthetic: E4 stop line"),
             @("4K compose", "PASS", "3840x2160", "3840x2160 (pre-E2) or 1920x1080 (post-E2)", "synthetic")
         )) {
         Add-Check $gate[0] $gate[1] $gate[2] $gate[3] $gate[4] 0
+    }
+
+    # The stop-line parser, against lines the engine actually wrote (copied verbatim from engine logs):
+    #  * post-E4 (2026-12-08, the ferrous-ffi harness): outcome/ended/packets_dropped present;
+    #  * pre-E4 (2026-12-07 app soak): no outcome/ended/packets_dropped;
+    #  * a short line with skipped/audio_drops absent too.
+    # Each must parse, and a missing counter must be $null (the caller reports UNMEASURED), never 0.
+    $stopCases = @(
+        @{ name = 'post-E4'
+            line = 'output stop: file C:\Users\ADMINI~1\AppData\Local\Temp\ferrous-ffi-record-4908-0\2026-12-08 17-24-16.mkv status=cancelled outcome=cancelled ended=exited bytes=769 frames=0 skipped=0 elapsed=0.29s drift=n/a audio_drops=0 packets_dropped=0'
+            status = 'cancelled'; outcome = 'cancelled'; ended = 'exited'; bytes = 769; frames = 0; skipped = 0; drift = $null; audio = 0; packets = 0 },
+        @{ name = 'pre-E4'
+            line = 'output stop: file D:/soak/phase1-6m-b/recordings\2026-12-07 23-50-45.mkv status=stopped bytes=232326 frames=1233 skipped=5 elapsed=20.75s drift=-73.9ms audio_drops=0'
+            status = 'stopped'; outcome = $null; ended = $null; bytes = 232326; frames = 1233; skipped = 5; drift = -73.9; audio = 0; packets = $null },
+        @{ name = 'fields-absent'
+            line = 'output stop: file C:\t\x.mkv status=stopped bytes=1 frames=1 elapsed=0.10s drift=0.0ms'
+            status = 'stopped'; outcome = $null; ended = $null; bytes = 1; frames = 1; skipped = $null; drift = 0.0; audio = $null; packets = $null }
+    )
+    $parserBad = 0
+    foreach ($case in $stopCases) {
+        $parsed = Get-StopReport $case.line
+        if (-not $parsed) {
+            Write-Host ("  stop-line parser {0}: NO MATCH" -f $case.name) -ForegroundColor Red
+            $parserBad++
+            continue
+        }
+        $want = [ordered]@{ status = $case.status; outcome = $case.outcome; ended = $case.ended
+            bytes = $case.bytes; frames = $case.frames; skipped = $case.skipped
+            drift = $case.drift; audio = $case.audio; packets = $case.packets }
+        $got = [ordered]@{ status = $parsed.Status; outcome = $parsed.Outcome; ended = $parsed.Ended
+            bytes = $parsed.Bytes; frames = $parsed.MuxedFrames; skipped = $parsed.Skipped
+            drift = $parsed.DriftMs; audio = $parsed.AudioDrops; packets = $parsed.PacketsDropped }
+        foreach ($k in $want.Keys) {
+            $a = $want[$k]; $b = $got[$k]
+            $same = if ($null -eq $a -or $null -eq $b) { ($null -eq $a) -and ($null -eq $b) } else { "$a" -eq "$b" }
+            if (-not $same) {
+                Write-Host ("  stop-line parser {0}.{1}: got '{2}', want '{3}'" -f $case.name, $k, $b, $a) -ForegroundColor Red
+                $parserBad++
+            }
+        }
+    }
+    if ($parserBad -eq 0) {
+        Write-Host "  stop-line parser: post-E4, pre-E4 and field-absent lines all parse" -ForegroundColor Green
     }
     $script:File = [ordered]@{
         path = "C:\temp\selftest.mkv"; bytes = 668187; format = "matroska,webm"; durationSec = 21.221
@@ -1006,7 +1066,7 @@ if ($SelfTest) {
         if (-not $md.Contains($needle)) { $missing += $needle }
     }
     $json = (Get-Content -LiteralPath $paths.Json -Raw | ConvertFrom-Json)
-    $ok = ($missing.Count -eq 0) -and ($json.schema -eq "ferrous.encode-probe") -and
+    $ok = ($missing.Count -eq 0) -and ($parserBad -eq 0) -and ($json.schema -eq "ferrous.encode-probe") -and
     ($json.file.videoPackets -eq 1260) -and ($json.report.encoderFrames -eq 1260) -and
     ($json.bench4k.composeWidth -eq 3840)
     Write-Host ("  sections present: {0}" -f $(if ($missing.Count -eq 0) { "yes" } else { "MISSING " + ($missing -join ", ") }))
@@ -1053,7 +1113,7 @@ if ($DryRun) {
         @("E3b video duration vs requested", "+-$MaxDurationDeviationPct %", "soak-app gate on the video timeline"),
         @("E3b stop-report drift", "|drift| <= $MaxDriftMs ms", "soak-app gate"),
         @("drops audio_drops", "0", "§5: a dropped chunk is audible"),
-        @("drops packets_dropped", "0 (UNMEASURED until E4)", "§E4"),
+        @("drops packets_dropped", "0 (from the stop line's packets_dropped)", "§E4"),
         @("4K compose", "3840x2160 (pre-E2) or 1920x1080 (post-E2)", "§E2"),
         @("4K sessions / slot copies", "1 / 1.000", "one session, one copy per group"),
         @("4K vram encoder", "94.95 MiB (4K) or 23.73 MiB (1080p), +-$VramTolerancePct %", "3 canvas slots")
@@ -1233,10 +1293,12 @@ try {
         # The `output stop:` line is newer than some builds (it carries the muxer's frames, drift and
         # drop counters). Without it the file is still evidence: degrade the report-based gates to
         # UNMEASURED instead of failing a run whose file may be perfect.
-        Add-Note ("no 'output stop:' line within 30 s: this build may predate the stop report; " +
-            "the muxer's own counters (frames/drift/audio_drops) are UNMEASURED and the file is probed directly")
+        Add-Note ("no 'output stop: file …' line matched within 30 s: this build may predate the stop " +
+            "report, or the output ended under a different label; the muxer's own counters " +
+            "(frames/drift/audio_drops/packets_dropped) are UNMEASURED and the file is probed directly")
         $stop = [pscustomobject]@{
-            Path = ""; Status = "unknown"; Bytes = [long]0; MuxedFrames = $null; Skipped = $null
+            Found = $false; Path = ""; Status = "unknown"; Outcome = $null; Ended = $null
+            Bytes = [long]0; MuxedFrames = $null; Skipped = $null
             DriftMs = $null; AudioDrops = $null; PacketsDropped = $null
         }
     }
@@ -1341,6 +1403,8 @@ try {
     }
     $script:Report = [ordered]@{
         status = $stop.Status
+        outcome = $stop.Outcome
+        ended = $stop.Ended
         muxerFrames = $stop.MuxedFrames
         muxerBytes = $stop.Bytes
         muxerSkipped = $stop.Skipped
@@ -1449,13 +1513,21 @@ try {
 
     # 10. Dropped work.
     if ($null -eq $stop.AudioDrops) {
-        Unmeasured "drops audio_drops" "no stop report: the audio drop counter is unavailable"
+        Unmeasured "drops audio_drops" $(if ($stop.Found) {
+                "the stop line carries no audio_drops field (this build's line predates it)"
+            } else {
+                "no 'output stop:' line matched, so the audio drop counter is unavailable"
+            })
     } else {
         Add-Check "drops audio_drops" $(if ($stop.AudioDrops -eq 0) { "PASS" } else { "FAIL" }) `
             ("{0} chunk(s)" -f $stop.AudioDrops) "0" "a dropped chunk is audible silence (or a hole)" 6
     }
     if ($null -eq $stop.PacketsDropped) {
-        Unmeasured "drops packets_dropped" "the stop report has no packets_dropped field yet (E4 not landed)"
+        Unmeasured "drops packets_dropped" $(if ($stop.Found) {
+                "the stop line carries no packets_dropped field (a pre-E4 build; the file is probed directly)"
+            } else {
+                "no 'output stop:' line matched, so the encoded-packet drop counter is unavailable"
+            })
     } else {
         Add-Check "drops packets_dropped" $(if ($stop.PacketsDropped -eq 0) { "PASS" } else { "FAIL" }) `
             ("{0} packet(s)" -f $stop.PacketsDropped) "0" "a dropped encoded packet is a hole in the file" 6
