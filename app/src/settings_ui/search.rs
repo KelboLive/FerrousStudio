@@ -149,3 +149,32 @@ pub(super) fn search_results_ui(
         }
     }
 }
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    #[test]
+    fn search_finds_settings_by_name_or_by_what_people_type() {
+        let names = |q: &str| {
+            search_hits(q)
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect::<Vec<_>>()
+        };
+        assert!(names("key").contains(&"Stream key"));
+        assert!(names("fps").contains(&"Frame rate"));
+        assert!(names("tiktok").contains(&"Vertical canvas"));
+        // Every word has to match.
+        assert_eq!(names("stream key"), vec!["Stream key"]);
+        assert!(names("zzzz").is_empty() && names("   ").is_empty());
+        // The tab name counts too.
+    }
+
+    #[test]
+    fn every_index_entry_points_at_a_real_tab() {
+        for (name, tab, _) in INDEX {
+            assert!(!tab_name(*tab).is_empty(), "{name}");
+        }
+    }
+}
