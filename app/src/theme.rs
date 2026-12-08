@@ -819,6 +819,18 @@ pub fn panel_fill() -> Color32 {
     }
 }
 
+/// A card that is not inside a dock floats over arbitrary content, so it cannot use the docked
+/// card's translucent glass fill: at alpha 10 whatever is behind it shows through and the two
+/// texts interleave. This is the near-opaque fill egui gives its own windows (0.92), so a floating
+/// card reads like a dialog. Docked cards keep [`panel_fill`] and the blob backdrop.
+fn floating_fill() -> Color32 {
+    if glassy() {
+        glass_alpha(panel(), 0.92)
+    } else {
+        panel()
+    }
+}
+
 /// `c` made see-through on glass themes (opaque on flat ones).
 pub fn tint(c: Color32, a: f32) -> Color32 {
     glass_alpha(c, a)
@@ -1025,7 +1037,7 @@ pub fn card() -> Card {
     }
     Card(
         egui::Frame::new()
-            .fill(panel_fill())
+            .fill(floating_fill())
             .stroke(Stroke::new(1.0, line_soft()))
             .corner_radius(CornerRadius::same(radius() as u8))
             .inner_margin(egui::Margin::same(pad() as i8)),
