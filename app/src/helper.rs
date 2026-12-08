@@ -239,6 +239,7 @@ pub const RULE_IDS: &[&str] = &[
     "vertical-off",
     "record-same",
     "replay-headroom",
+    "no-hotkeys",
 ];
 
 /// The pre-stream check. Honours "Don't show this again": blockers always survive, warnings and
@@ -304,6 +305,9 @@ fn collect(settings: &Settings, status: &EngineStatus) -> Vec<Advice> {
     }
 
     // Tips: worth knowing, never a reason to wait.
+    if let Some(a) = hotkeys_advice(settings) {
+        out.push(a);
+    }
     if let Some(a) = record_same_advice(settings) {
         out.push(a);
     }
@@ -998,6 +1002,23 @@ fn vertical_advice(s: &Settings) -> Option<Advice> {
 // ---------------------------------------------------------------------------------------------
 // Tips
 
+/// A fresh profile ships with no keys bound: F9–F12 do nothing until the Controls page has one.
+/// This is a Tip on purpose — the buttons and the tray work without a single chord, so it must
+/// never hold a stream.
+fn hotkeys_advice(s: &Settings) -> Option<Advice> {
+    if s.hotkeys.iter().any(|h| !h.keys.trim().is_empty()) {
+        return None;
+    }
+    Some(advice(
+        "no-hotkeys",
+        Severity::Tip,
+        "No hotkeys bound".into(),
+        "Nothing is assigned to the keyboard yet, so F9, F10, F11, F12 and the usual chords do nothing. That is normal for a fresh profile: the Controls buttons and the tray still start, stop and record everything. Bind keys in Settings → Hotkeys whenever you want them; nothing is waiting on this."
+            .into(),
+        settings_fix(SettingsTab::Hotkeys, None, "Bind a hotkey"),
+    ))
+}
+
 fn record_same_advice(s: &Settings) -> Option<Advice> {
     if !s.record.same_as_stream {
         return None;
@@ -1291,12 +1312,17 @@ fn summary(advice: &[Advice]) -> (String, egui::Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferrous_core::StreamDestination;
+    use ferrous_core::{Hotkey, HotkeyAction, StreamDestination};
 
     fn healthy() -> (Settings, EngineStatus) {
         let mut s = Settings::default();
         s.stream.key = "live_ABC123".into();
         s.stream.encoder.encoder = "h264_nvenc".into();
+        // A real profile has at least one chord, so the "no hotkeys" tip stays quiet.
+        s.hotkeys = vec![Hotkey {
+            keys: "F9".into(),
+            action: HotkeyAction::ToggleStreaming,
+        }];
         let st = EngineStatus {
             scene: "Main".into(),
             sources: vec![SourceState {
@@ -1615,6 +1641,72 @@ mod tests {
         s.stream.encoder.encoder = "libx264".into();
         st.working_encoders = Some(vec!["libx264".into()]);
         assert!(one(&s, &st, "replay-headroom").is_some());
+    }
+
+    #[test]
+    fn unbound_hotkeys_are_a_tip_and_clear() {
+        let (mut s, st) = healthy();
+        // A fresh profile: `Settings::default()` ships `hotkeys: Vec::new()`.
+        s.hotkeys.clear();
+        let a = one(&s, &st, "no-hotkeys").expect("no bindings is worth a tip");
+        assert_eq!(a.severity, Severity::Tip);
+        assert_eq!(a.title, "No hotkeys bound");
+        assert!(a.detail.contains("Controls buttons"));
+        assert!(a.detail.contains("tray"));
+        assert!(a.detail.contains("Settings → Hotkeys"));
+        match &a.fix {
+            Fix::Settings { tab, field, .. } => {
+                assert_eq!(*tab, SettingsTab::Hotkeys);
+                assert_eq!(tab.key(), "hotkeys");
+                assert!(field.is_none(), "the page itself is the destination");
+            }
+            other => panic!("unexpected fix {other:?}"),
+        }
+        // The fix's tab is a real Settings tab, not an invented id.
+        assert!(crate::settings_ui::index()
+            .into_iter()
+            .any(|(_, key, _)| key == "hotkeys"));
+
+        // A row with no chord is not a binding.
+        s.hotkeys = vec![Hotkey {
+            keys: "   ".into(),
+            action: HotkeyAction::ToggleRecording,
+        }];
+        assert!(one(&s, &st, "no-hotkeys").is_some());
+
+        // Any bound action, with any chord, clears it.
+        for action in [HotkeyAction::ToggleStreaming, HotkeyAction::SaveReplay] {
+            s.hotkeys = vec![Hotkey {
+                keys: "F9".into(),
+                action,
+            }];
+            assert!(one(&s, &st, "no-hotkeys").is_none());
+        }
+    }
+
+    #[test]
+    fn no_hotkeys_tip_is_dismissable_and_never_blocks() {
+        let (mut s, st) = healthy();
+        s.hotkeys.clear();
+        let shown = pre_stream_advice(&s, &st);
+        assert_eq!(ids(&shown), vec!["no-hotkeys"]);
+        assert!(shown.iter().all(|a| a.severity == Severity::Tip));
+
+        s.ui.eric_dismissed = true;
+        assert!(
+            pre_stream_advice(&s, &st).is_empty(),
+            "a dismissed tip stays hidden"
+        );
+        // The on-demand check ignores the flag, like every other tip.
+        assert!(has(&check_my_setup(&s, &st), "no-hotkeys"));
+    }
+
+    #[test]
+    fn no_hotkeys_quip_is_stable_and_short() {
+        let q = crate::eric::quip("no-hotkeys").expect("the rule has a quip");
+        assert_eq!(Some(q), crate::eric::quip("no-hotkeys"));
+        assert_eq!(Some(q), crate::eric::quip("no-hotkeys"));
+        assert!(q.chars().count() <= 90, "{} chars: {q}", q.chars().count());
     }
 
     #[test]

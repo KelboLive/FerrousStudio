@@ -1268,6 +1268,10 @@ pub const QUIPS: &[(&str, &[&str])] = &[
             "Two encoders, one GPU. I hope they like sharing.",
         ],
     ),
+    (
+        "no-hotkeys",
+        &["F9 through F12 land in an empty room. Nothing is bound to answer."],
+    ),
 ];
 
 fn stable_hash(s: &str) -> u64 {
