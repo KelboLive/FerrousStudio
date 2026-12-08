@@ -22,6 +22,12 @@ use crate::widgets::{self, fmt_duration, Tone};
 /// GoXLR detection backs off to a slow probe after this many misses in a row (a minute).
 const GOXLR_MISSES_BEFORE_BACKOFF: u32 = 20;
 
+/// The shortest a vertical mixer strip card may be. `mixer::strip` shrinks its
+/// rack to whatever height it is given; below this the name, the readout and the
+/// M/S row start to collide. A card must never be *taller* than the dock body it
+/// is drawn in, or the dock clips its bottom (the `0.0 dB` readout) first.
+const MIXER_STRIP_MIN_H: f32 = 108.0;
+
 /// The window's frame cap, shared with the threads that wake the UI (the engine's preview
 /// frames).
 ///
@@ -1895,7 +1901,7 @@ impl FerrousApp {
             ui: theme::font_ui(theme::TYPE_MICRO),
             mono: theme::font_mono(theme::TYPE_MICRO),
         };
-        let baseline = theme::baseline_in(ui, bar, &fonts.ui);
+        let baseline = theme::ink_baseline_in(ui, bar, &fonts.ui);
         let mid = bar.center().y;
 
         // Grouped by meaning: GPU · fps · render · lagged · stream/rec ·
@@ -5092,7 +5098,12 @@ impl FerrousApp {
             if vertical {
                 egui::ScrollArea::horizontal().show(ui, |ui| {
                     ui.horizontal_top(|ui| {
-                        let h = ui.available_height().max(240.0);
+                        // The strip card takes the dock body's height and lets the
+                        // strip shrink its rack into it. The old 240 floor made the
+                        // card taller than a short dock, so the dock clipped its
+                        // bottom - the `0.0 dB` readout went first. 108 is the
+                        // shortest height `mixer::strip` lays out cleanly.
+                        let h = ui.available_height().max(MIXER_STRIP_MIN_H);
                         for (group, members) in &rows {
                             if let Some(name) = group {
                                 let collapsed = collapsed_groups.iter().any(|g| g == name);
@@ -6185,7 +6196,12 @@ impl FerrousApp {
     /// Every card is a dock: drag a tab to snap it beside, above, below or
     /// into another dock, or out of the window to float it.
     fn dock_area(&mut self, ui: &mut egui::Ui) {
-        let style = crate::layout::style(ui.style().as_ref());
+        let mut style = crate::layout::style(ui.style().as_ref());
+        // The dock tile's left edge shares the chrome's 12 pt gutter, so the
+        // status bar's first token lines up with the dock above it
+        // (docs/UI-POLISH.md §6.4). `layout::style` defaults the area to a tighter
+        // 4; the docks lane owns that default, the call site is here.
+        style.dock_area_padding = Some(egui::Margin::same(theme::SPACE_M as i8));
         let locked = self.settings.ui.lock_layout || self.settings.ui.simple_mode;
         let mates = self.layout.mates();
         let mut tree = std::mem::replace(
@@ -9457,13 +9473,14 @@ impl StatusCell {
     }
 }
 
-/// The gap before cell `i` of a run: 4 pt inside a group (label ↔ value) and 8 pt
-/// between groups, with the faint dot centred *inside* that 8. One function so
-/// the measurement and the painting cannot disagree about the rhythm.
+/// The gap before cell `i` of a run: 4 pt inside a group (label ↔ value) and
+/// 12 pt between groups — the 4 pt dot sits centred in that gap, 4 pt of air on
+/// each side. One function so the measurement and the painting cannot disagree
+/// about the rhythm.
 fn status_gap_before(cells: &[StatusCell], i: usize, leading_dot: bool) -> f32 {
     let grouped = cells[i].group_start && (i > 0 || leading_dot);
     if grouped {
-        theme::SPACE_S
+        theme::SPACE_S + theme::SPACE_XS
     } else if i > 0 {
         theme::SPACE_XS
     } else {
@@ -10365,8 +10382,8 @@ mod tests {
     }
 
     /// The status bar's rhythm is one function for measuring and painting: 4 pt
-    /// between a label and its value, 8 + dot + 8 between groups, nothing before
-    /// the first group of a run.
+    /// between a label and its value, 12 pt between groups with the 4 pt dot
+    /// centred in it (4 pt of air either side), nothing before the first group.
     #[test]
     fn status_groups_keep_one_rhythm() {
         let cells = vec![
@@ -10377,9 +10394,22 @@ mod tests {
         ];
         assert_eq!(status_gap_before(&cells, 0, false), 0.0);
         assert_eq!(status_gap_before(&cells, 1, false), crate::theme::SPACE_XS);
-        assert_eq!(status_gap_before(&cells, 2, false), crate::theme::SPACE_S);
+        assert_eq!(
+            status_gap_before(&cells, 2, false),
+            crate::theme::SPACE_S + crate::theme::SPACE_XS
+        );
         // A run that follows another opens with the separator.
-        assert_eq!(status_gap_before(&cells, 0, true), crate::theme::SPACE_S);
+        assert_eq!(
+            status_gap_before(&cells, 0, true),
+            crate::theme::SPACE_S + crate::theme::SPACE_XS
+        );
+        // The dot (SPACE_XS wide) sits in the middle, so each side keeps
+        // (12 - 4) / 2 = 4 pt of clearance.
+        let between = status_gap_before(&cells, 2, false);
+        assert_eq!(
+            (between - crate::theme::SPACE_XS) / 2.0,
+            crate::theme::SPACE_XS
+        );
         // Every token is one size (micro) and only the face changes.
         let fonts = StatusFonts {
             ui: crate::theme::font_ui(crate::theme::TYPE_MICRO),

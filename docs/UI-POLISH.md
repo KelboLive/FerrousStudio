@@ -171,14 +171,21 @@ network · encoder**. The per-output encoder health (`stream`, `rec`) stays as i
   face changes (UI for words, mono for figures so columns do not jitter). A status bar is one line to
   scan, not a type hierarchy: emphasis is **colour** — `muted` for labels, `text` for values, `warn`
   for a non-zero `lagged`/`dropped`, `faint` for `offline`, the loudness verdict's own tone.
-- **One baseline.** egui lays widgets out by box, so centring a 12 pt number next to an 11 pt unit
-  aligns their middles, not their baselines — that is what made `60.0` float against `fps`. The bar is
-  painted instead: one `baseline` from `theme::baseline_in(ui, bar, font)` and every token drawn with
-  `Align2::LEFT_BOTTOM` at that y (`status_token`). The helper returns the next x, so a group is a
-  chain of tokens, never a row of widgets.
+- **One baseline, on the ink.** egui lays widgets out by box, so centring a 12 pt number next to an
+  11 pt unit aligns their middles, not their baselines — that is what made `60.0` float against `fps`.
+  The bar is painted instead: one y from `theme::ink_baseline_in(ui, bar, font)` and every token drawn
+  with `Align2::LEFT_BOTTOM` at it (`status_token`), which returns the next x, so a group is a chain of
+  tokens, never a row of widgets. `ink_baseline_in` centres the *glyph band* (cap top to descender
+  bottom) rather than the line box: a font's ascent carries headroom above the capitals, so box
+  centring leaves the text visibly low in a tall row. Measured at 100 %: ink 10 px above / 9 px below
+  in the 30 px bar (it was 14 / 6 before).
 - **One rhythm**, in one function used by both the measurement and the paint (`status_gap_before`):
-  4 pt between a label and its value, **8 pt between groups with the faint 4 pt dot centred inside
-  that gap** (the dot adds no width). Its vertical middle is the tokens' middle.
+  4 pt between a label and its value, **12 pt between groups with the 4 pt dot centred in it — 4 pt of
+  clearance on each side** (the dot adds no width beyond that gap). Its vertical middle is the tokens'
+  middle.
+- **One gutter.** The bar's first token sits on the chrome's 12 pt inset, and `dock_area` sets the
+  dock area's padding to the same 12 pt at the call site (`layout::style` defaults it to 4), so the
+  first dock tile's left edge lines up with the token below it. Measured: token 12 pt, tile edge 12 pt.
 - The encoder group is right-aligned to the bar's right inset, with `network` just left of it.
 - The narrow-window collapse is unchanged in two measured steps (`status_detail`), now computed from
   the measured head width instead of a widget row's leftover space.
@@ -232,7 +239,15 @@ The scene tile decorations (`●` live, `⇄` transition) stay inside the row te
 colours. The empty-sources chooser keeps its six affordance tiles (removing it would remove the
 add-source path); only its fills and type move to the tokens.
 
-### 6.8 Simple mode
+### 6.8 Mixer strip height (`app.rs`)
+
+The vertical mixer's strip card takes the dock body's height and lets `mixer::strip` shrink the rack into
+it; the only floor is `MIXER_STRIP_MIN_H` (108 pt), below which the name, readout and M/S row would
+collide. It used to have a 240 pt *minimum*, which made the card taller than a short dock, so the dock
+clipped the card's bottom and the `0.0 dB` readout went first. The horizontal strip row sizes by width
+and is unaffected.
+
+### 6.9 Simple mode
 
 Simple mode is not "Advanced with things removed": it has the same chrome and the same dock tree
 (`Preset::Simple` is the Ferrous tree with a wider Controls column), one Controls card with two big
@@ -280,22 +295,23 @@ integer type ramp, disabled alpha) and `app::tests::the_status_bar_collapses_in_
 
 Needs a screenshot to confirm, because it is a matter of reading, not of arithmetic. The status bar
 and the chrome around it have been captured and iterated on (crops in `docs/screenshots/`, all at
-3× the point size: the *before* capture is 1.0× DPI, the *after* 1.5×, so the strips are the same
-scale):
+3× the point size; both captures are 100 % DPI, so 3× the pixels too):
 
 | Crop | What it shows |
 |---|---|
-| `status-bar-before.png` / `status-bar-after.png` | the bar before this baseline pass (`app-now.png`) and after it: one size, one baseline, dot separators, the encoder flush right |
-| `status-bar-after-right.png` | the right end: `network` + `encoder`, the encoder's last glyph on the bar's right inset |
+| `status-bar-before.png` / `status-bar-after.png` | the bar before this baseline pass (`app-now.png`) and after it: one size, one ink-centred baseline, 12 pt group gaps with 4 pt around each dot, the encoder flush right |
+| `status-bar-after-right.png` | the right end: the leading dot has air, `network` + `encoder`, the encoder's last glyph on the bar's right inset |
 | `top-bar-after.png` | the 13 pt title, the 11 pt version chip and the 12 pt menus on one baseline, and the frameless menu labels |
-| `tab-strip-after.png` | the 34 pt tab bar, the 12 pt title inset, the close column and the 2 pt accent underline under the selected tab |
+| `tab-strip-after.png` | the tab bar on the 12 pt gutter, its title inset, the close column and the accent underline under the selected tab |
+| `mixer-short-after.png` | a vertical mixer strip in a short dock (client 741 pt tall): the card fills the body and the `0.0 dB` readout is still inside it |
 
 Still to confirm by eye:
 
 1. **Status bar with a live stream and a dropped frame.** Warn colour the only colour, the dot a
    separator rather than a bullet, and `stream`/`rec`'s extra figures still readable on one line.
-2. **Status bar at 100 % DPI.** The capture above is 150 %; at 100 % 11 pt is at its smallest. If it
-   is genuinely too small, the answer is one new step for the *whole* bar (12), not two sizes.
+2. **Status bar at other zooms.** The captures are 100 % (DPI 96, no UI zoom). At 125/150 % the ink
+   centring and the dot clearance are the same points, scaled; check the mixed mono/UI faces still
+   share the line at 150 %.
 3. **Segmented control in the three shells.** Graphite, Studio Glass, Broadcast: is the selected half
    distinct from the hovered half at a glance, and does the rail read as an indicator rather than a
    divider at the mid-point?

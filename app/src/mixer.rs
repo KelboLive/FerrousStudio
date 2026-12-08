@@ -16,10 +16,11 @@
 //!   `theme::hover_fill`/`pressed_fill`/`focus_ring`/`disabled` - see
 //!   `docs/UI-POLISH.md`);
 //! - [`strip`] draws the design's vertical channel card on one fixed grid: a
-//!   one-line name row, one 20 pt mute/solo/monitor row, a fixed-width fader
-//!   column, a fixed dB scale column beside the meter, two 7 pt gradient meters
-//!   and one right-aligned dB readout. Fixed rows and columns are what line every
-//!   strip's fader up and keep the scale from reflowing while a meter moves;
+//!   one-line name row (whole name at body, then at micro, before any ellipsis),
+//!   one 20 pt mute/solo/monitor row, a fixed-width fader column, a fixed dB scale
+//!   column beside the meter, two 7 pt gradient meters and one right-aligned dB
+//!   readout. Fixed rows and columns are what line every strip's fader up and keep
+//!   the scale from reflowing while a meter moves;
 //! - [`master_loudness`] draws the master's plain-language loudness verdict
 //!   (`Loudness: on target`, `… too quiet`, `… too loud`, `no reading yet`),
 //!   the ±1 LU target band with its notch, the target chip, the peaks warning
@@ -1764,11 +1765,12 @@ pub const TOGGLE: f32 = 20.0;
 
 /// Card padding: 8 on every side (the design's `.strip` padding).
 const STRIP_PAD: f32 = theme::SPACE_S;
-/// The name row: one 13 pt line with an ellipsis, never two. A second line would
-/// push this strip's controls and fader out of line with its neighbours.
+/// The name row: one line, whole name at body or micro before it ellipsises, never
+/// two. A second line would push this strip's controls and fader out of line with
+/// its neighbours.
 pub const STRIP_NAME_H: f32 = 20.0;
 /// The mute/solo/monitor row: the design's 20 pt key. Not `control_height()`
-/// (28/24): a strip has to fit three keys, a fader and a scale in 84 pt.
+/// (28/24): a strip has to fit three keys, a fader and a scale in 85 pt.
 pub const STRIP_CONTROL_H: f32 = 20.0;
 /// The dB readout under the fader.
 pub const STRIP_DB_H: f32 = 16.0;
@@ -2925,8 +2927,7 @@ mod tests {
         assert_eq!(inner.left(), STRIP_PAD);
         assert!(inner.width() >= 3.0 * TOGGLE + 2.0 * GAP_XS);
         assert!(
-            inner.width()
-                >= FADER_COL_W + FADER_SCALE_GAP + SCALE_COL_W + SCALE_GAP + METER_COL_W
+            inner.width() >= FADER_COL_W + FADER_SCALE_GAP + SCALE_COL_W + SCALE_GAP + METER_COL_W
         );
         // The scale still fits beside the fader and the meter at the app's width.
         assert!(g.scale.is_some());

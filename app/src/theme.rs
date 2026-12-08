@@ -531,6 +531,40 @@ pub fn baseline_in(ui: &egui::Ui, row: egui::Rect, font: &egui::FontId) -> f32 {
     row.center().y + line / 2.0
 }
 
+/// The y that centres the **ink** of `font` in `row` (cap top to descender
+/// bottom), for painting with `egui::Align2::LEFT_BOTTOM`.
+///
+/// Centring the line box — what a widget does, and what [`baseline_in`] gives —
+/// leaves the glyphs low in a tall row, because a font's ascent carries headroom
+/// above the capitals. The status bar has ~9.5 pt above and below 11 pt type, so
+/// that bias is visible; this centres what the eye reads as the text. (A row of
+/// widgets should use [`baseline_in`] instead, or the painted text will sit high
+/// against them.)
+pub fn ink_baseline_in(ui: &egui::Ui, row: egui::Rect, font: &egui::FontId) -> f32 {
+    // "Hg" carries a capital and a descender, so its ink band is the line's.
+    let galley = ui
+        .ctx()
+        .fonts_mut(|f| f.layout_no_wrap("Hg".into(), font.clone(), Color32::WHITE));
+    let mut top = f32::INFINITY;
+    let mut bottom = f32::NEG_INFINITY;
+    for placed in &galley.rows {
+        for glyph in &placed.row.glyphs {
+            if glyph.uv_rect.is_nothing() {
+                continue;
+            }
+            let y = placed.pos.y + glyph.pos.y + glyph.uv_rect.offset.y;
+            top = top.min(y);
+            bottom = bottom.max(y + glyph.uv_rect.size.y);
+        }
+    }
+    if !top.is_finite() || !bottom.is_finite() || bottom <= top {
+        return baseline_in(ui, row, font);
+    }
+    let centre = (top + bottom) / 2.0;
+    // LEFT_BOTTOM puts the galley's bottom at y, so its top is at y - height.
+    row.center().y + (galley.size().y - centre)
+}
+
 /// Numerals that update (fps, ms, dB, counts) use this so columns stop jittering.
 pub fn font_mono(size: f32) -> egui::FontId {
     crate::fonts::font(size, crate::fonts::MONO)

@@ -63,7 +63,7 @@ The scale used to be six labels placed on the **fader's cubic gain taper**, besi
 before the meter, in 8 pt type on an 18 pt column. It now describes the **meter**, which is what the
 numbers mean:
 
-- labels `0, -10, -20, -30, -40, -60`, mono `TYPE_MICRO`, right-aligned in the fixed 24 pt column;
+- labels `0, -10, -20, -30, -40, -60`, mono `TYPE_MICRO`, right-aligned in the fixed 20 pt column;
 - a consistent `SPACE_XS` (4 pt) gap from the label's right edge to the meter column, with 3 pt ticks
   drawn in that gap;
 - positioned by `db_to_meter`, so `0` is at the top of the bars and `-60` at the bottom;
@@ -159,9 +159,8 @@ app's `.max(240.0)` makes the card taller than the viewport and the dock clips i
 readout is the first thing lost. That is a one-line shell-lane change (`max` → the available height,
 letting the rack shrink), not a mixer one.
 
-At the strip floor (84 pt) the same row is still exact (68 of 68). If someone hands `strip()` a card
-under `STRIP_MIN_W`, `strip_layout` returns `None`, `strip()` draws only the card and returns no
-controls — it never draws through itself.
+If someone hands `strip()` a card under `STRIP_MIN_W`, `strip_layout` returns `None`, `strip()` draws
+only the card and returns no controls — it never draws through itself.
 
 The horizontal (list) layout gets the width the dock gives it (~236 pt at the narrowest). Its meter
 row is 26 pt tall in `app.rs`; to put 11 pt labels at a 4 pt gap inside it the two bars are now 4 pt
@@ -173,16 +172,17 @@ thick instead of 6, which is the only visual trade in this change. If the owner 
 Used, all existing in `theme.rs`:
 
 `theme::SPACE_XS`, `theme::SPACE_S` (spacing); `theme::radius_control()`, `theme::radius_card()`;
-`theme::TYPE_MICRO`, `TYPE_BODY`, `TYPE_TITLE`; `theme::hover_fill()`, `theme::pressed_fill()`,
+`theme::TYPE_MICRO`, `TYPE_BODY`; `theme::hover_fill()`, `theme::pressed_fill()`,
 `theme::focus_ring()`, `theme::disabled()`; `theme::patterns()`, `theme::line_soft()`,
 `theme::border()`, `theme::muted()`, `theme::faint()`, `theme::on()`, the meter colours and
 `theme::peak_hold_tick()`.
 
 Local fixed metrics deliberately not on the spacing scale (they are component sizes, not gaps):
 `METER_W` 7, `METER_GAP` 3, `METER_COL_W` 17, `FADER_COL_W` 20, `SCALE_COL_W` 20,
-`STRIP_NAME_H`/`STRIP_CONTROL_H` 20, `STRIP_DB_H` 16, `METER_READOUT_W` 32, the 3 pt clip lamp and
-the 4 pt limiter well. If the language wants a `strip_key()` (20) or `meter_bar()` token shared with
-the Qt shell, those are the numbers to lift into `theme.rs`; the mixer does not ask for a new colour.
+`FADER_SCALE_GAP` 8, `STRIP_NAME_H`/`STRIP_CONTROL_H` 20, `STRIP_DB_H` 16, `METER_READOUT_W` 32, the
+3 pt clip lamp and the 4 pt limiter well. If the language wants a `strip_key()` (20) or `meter_bar()`
+token shared with the Qt shell, those are the numbers to lift into `theme.rs`; the mixer does not ask
+for a new colour.
 
 ## Verification
 
@@ -216,8 +216,8 @@ Nothing here launches the app (four lanes share the single-instance lock). Read 
    `0.0 dB` readout inside the card, nothing clipped mid-glyph or overlapping. Then a single-strip
    dock and the horizontal (list) layout at the same width — its 11 pt scale labels must not be cut by
    the 26 pt row.
-2. **Fader alignment.** Four channels, one with a long name: one-line ellipsis, and every mute row,
-   fader top and meter top on the same line.
+2. **Fader alignment.** Four channels, one with a long name: whole name at body, whole name at micro
+   for the long one, and every mute row, fader top and meter top on the same line.
 3. **States.** Mute on/off, solo on/off, monitor on/off: does the fill + ink read as on without
    relying on hue? In `patterns` mode, does the hatch read on the active key and on a lit clip lamp?
    Fader rest/hover/pressed/focus (2 pt accent).
