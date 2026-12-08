@@ -115,7 +115,7 @@ impl Palette {
                 if r.changed() {
                     self.selected = 0;
                 }
-                ui.add_space(4.0);
+                ui.add_space(theme::SPACE_XS);
                 if hits.is_empty() {
                     ui.label(
                         RichText::new(
@@ -129,10 +129,25 @@ impl Palette {
                     let row = ui.horizontal(|ui| {
                         let sel = n == self.selected;
                         let r = ui.add_sized(
-                            [ui.available_width() - 110.0, 24.0],
+                            [ui.available_width() - 110.0, theme::control_height()],
                             egui::Button::selectable(sel, &it.label),
                         );
-                        ui.label(RichText::new(it.group).small().color(theme::muted()));
+                        if sel {
+                            // Selected is a tint plus the left rail, everywhere.
+                            theme::selection_rail(
+                                ui.painter(),
+                                r.rect,
+                                theme::radius_control(),
+                                theme::accent(),
+                            );
+                        }
+                        // Same size as the row's label: at 11 pt beside 12 pt the
+                        // boxes centre and the baselines disagree (§6.4's defect).
+                        ui.label(
+                            RichText::new(it.group)
+                                .font(theme::font_ui(theme::TYPE_BODY))
+                                .color(theme::muted()),
+                        );
                         r
                     });
                     if row.inner.clicked() {
@@ -142,7 +157,6 @@ impl Palette {
                         self.selected = n;
                     }
                 }
-                ui.add_space(2.0);
                 ui.label(
                     RichText::new("↑↓ choose · Enter run · Esc close")
                         .small()

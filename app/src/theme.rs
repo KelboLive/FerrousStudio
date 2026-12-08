@@ -12,15 +12,15 @@ const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied_const(r, g, b, a)
 }
 
-/// The three interface styles. Every dock shares one shell; only the palette,
-/// corner radii and header weight change.
+/// The three interface styles. Every dock shares one shell; only the palette and
+/// the header weight change (the geometry is one language, see `docs/UI-POLISH.md`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Shell {
     /// Neutral greys, crisp hairlines, blue accent (default).
     Graphite,
     /// Translucent panels over a static violet/teal glow.
     Glass,
-    /// Near-black console with a red tally light and tighter corners.
+    /// Near-black console with a red tally light.
     Broadcast,
 }
 
@@ -47,7 +47,9 @@ pub struct Palette {
     pub on_accent: Color32,
     /// Glows drawn behind translucent panels (Glass only).
     pub blobs: &'static [Blob],
-    /// Dock and control geometry, in points.
+    /// Dock and control geometry, in points. One value in every shell: the radius
+    /// scale in `docs/UI-POLISH.md` §2 (card / control). Kept per-shell so the
+    /// Settings style preview can draw a palette without a global lookup.
     pub radius: f32,
     pub radius_sm: f32,
     /// Dock header height, in points.
@@ -74,8 +76,8 @@ pub static PALETTES: &[Palette] = &[
         accent2: rgb(0xa78bfa),
         on_accent: rgb(0x07101f),
         blobs: &[],
-        radius: 12.0,
-        radius_sm: 8.0,
+        radius: 10.0,
+        radius_sm: 6.0,
         tab: 34.0,
         pad: 12.0,
     },
@@ -101,10 +103,10 @@ pub static PALETTES: &[Palette] = &[
             Blob(0.95, 0.05, 0.42, 0x2dd4bf, 41),
             Blob(0.70, 1.10, 0.56, 0xec4899, 36),
         ],
-        radius: 16.0,
-        radius_sm: 11.0,
-        tab: 36.0,
-        pad: 9.0,
+        radius: 10.0,
+        radius_sm: 6.0,
+        tab: 34.0,
+        pad: 12.0,
     },
     Palette {
         id: "broadcast",
@@ -123,10 +125,10 @@ pub static PALETTES: &[Palette] = &[
         accent2: rgb(0xff8a3d),
         on_accent: rgb(0xffffff),
         blobs: &[],
-        radius: 6.0,
-        radius_sm: 4.0,
+        radius: 10.0,
+        radius_sm: 6.0,
         tab: 34.0,
-        pad: 10.0,
+        pad: 12.0,
     },
 ];
 
@@ -295,19 +297,98 @@ fn shade(c: Color32, f: f32) -> Color32 {
 
 // ------------------------------------------------------------------ tokens
 //
-// One set of geometry and type tokens shared by every dock. Widgets and docks
-// ask for these instead of hardcoding radii and sizes, which is what keeps the
-// three shells consistent (and lets Broadcast be tighter than Glass).
+// The visual language of `docs/UI-POLISH.md`, in one place. Widgets and docks
+// ask for these instead of hardcoding radii, gaps, sizes and state colours,
+// which is what keeps the three shells consistent. A literal hex colour or a
+// bare geometry number in a call site is a bug: come back here instead.
 
-/// Outer corner radius for docks, cards and panels.
-pub fn radius() -> f32 {
+/// Spacing scale, in points: 4 / 8 / 12 / 16 / 24 and nothing else.
+pub const SPACE_XS: f32 = 4.0;
+/// Inline gap: between peer controls on one row, and label ↔ value.
+pub const SPACE_S: f32 = 8.0;
+/// Dock/card/popup body padding; menu-item padding.
+pub const SPACE_M: f32 = 12.0;
+/// Section gap: between groups of a different kind.
+pub const SPACE_L: f32 = 16.0;
+/// Separation of major blocks (page header ↔ body).
+pub const SPACE_XL: f32 = 24.0;
+
+/// Every clickable row/button at normal density.
+pub const CONTROL_HEIGHT: f32 = 28.0;
+
+/// The same row when a dock is short (Controls' `controls_compact`).
+pub const CONTROL_HEIGHT_COMPACT: f32 = 24.0;
+
+/// The gap between stacked rows inside one group: the one rhythm step below the
+/// scale (two 28 pt rows plus 6 read as one block where 8 would not).
+pub const ROW_GAP: f32 = 6.0;
+
+/// Every clickable row/button at normal density.
+pub fn control_height() -> f32 {
+    CONTROL_HEIGHT
+}
+
+/// The same row when a dock is short (Controls' `controls_compact`).
+pub fn control_height_compact() -> f32 {
+    CONTROL_HEIGHT_COMPACT
+}
+
+/// Gap between stacked rows inside one group. The one rhythm step below the
+/// scale: two 28 pt rows plus 6 read as one block where 8 would not.
+pub fn row_gap() -> f32 {
+    ROW_GAP
+}
+
+/// The left gutter an action's icon lives in; its label starts 8 pt after it.
+pub fn icon_column() -> f32 {
+    20.0
+}
+
+/// The top chrome bar's height, in points.
+pub fn top_bar_height() -> f32 {
+    46.0
+}
+
+/// The status bar's height, in points.
+pub fn status_bar_height() -> f32 {
+    30.0
+}
+
+/// Dock bodies, cards, tab bodies: the 10 pt step.
+pub fn radius_card() -> f32 {
     p().radius
 }
 
-/// Inner radius for rows, buttons and chips.
+/// Outer corner radius for docks, cards and panels: the card step.
+pub fn radius() -> f32 {
+    radius_card()
+}
+
+/// Inner radius for rows, buttons and chips: the control step.
 pub fn radius_sm() -> f32 {
     p().radius_sm
 }
+
+/// Controls, rows, chips, inputs: the 6 pt step.
+pub fn radius_control() -> f32 {
+    radius_sm()
+}
+
+/// Menus, popups, palette, toasts, dialogs: the 14 pt step.
+pub fn radius_panel() -> f32 {
+    14.0
+}
+
+// The type ramp, in points. Integers only: a fractional size silently renders
+// nothing on some backends, so the shared language does not use one.
+/// Units, ids, timestamps, captions, section labels.
+pub const TYPE_MICRO: f32 = 11.0;
+/// Body text, buttons, menu items.
+pub const TYPE_BODY: f32 = 12.0;
+/// Section titles, the app title, card titles.
+pub const TYPE_TITLE: f32 = 13.0;
+/// Dialog and page titles.
+pub const TYPE_DIALOG: f32 = 15.0;
 
 /// Dock tab header height.
 pub fn tab_height() -> f32 {
@@ -321,16 +402,133 @@ pub fn pad() -> f32 {
 
 /// Gap between cards, rows and controls.
 pub fn gap() -> f32 {
-    if p().shell == Shell::Glass {
-        9.0
-    } else {
-        8.0
-    }
+    SPACE_S
 }
 
 /// Header labels are SHOUTED only in the Broadcast style.
 pub fn uppercase_headers() -> bool {
     p().shell == Shell::Broadcast
+}
+
+// ------------------------------------------------------------------- states
+//
+// One set of four shapes for every interactive element, so a lane cannot
+// invent a fifth: hover = surface lifted 6 %, pressed = 2 % below hover,
+// focus = 2 pt accent at 60 %, disabled = 40 % alpha with no response,
+// selected = accent-tinted fill plus a 2 pt left rail.
+
+/// How much alpha a disabled control keeps.
+pub const DISABLED_ALPHA: f32 = 0.4;
+
+/// Width of the selected row's left rail, in points.
+pub const SELECTED_RAIL: f32 = 2.0;
+
+/// Alpha of the Glass control film. The Glass shells stack translucent white
+/// over the panel rather than an opaque surface, so "lift" is more film.
+const GLASS_FILM: f32 = 13.0;
+
+/// The fill of a control at rest: the opaque raised surface on the flat shells,
+/// the concept's white film on Glass.
+pub fn control_fill() -> Color32 {
+    if glassy() {
+        Color32::from_rgba_unmultiplied(255, 255, 255, GLASS_FILM as u8)
+    } else {
+        surface()
+    }
+}
+
+/// `pct` of lift above the control fill: more white on the flat shells, more
+/// film on Glass (where the fill is translucent white and "darker" means less
+/// of it).
+fn lift_fill(fill: Color32, pct: f32) -> Color32 {
+    if glassy() {
+        let a = GLASS_FILM + 120.0 * pct;
+        Color32::from_rgba_unmultiplied(255, 255, 255, a.round() as u8)
+    } else {
+        fill.lerp_to_gamma(Color32::WHITE, pct)
+    }
+}
+
+/// Hover: the control fill lifted ~6 %.
+pub fn hover_fill() -> Color32 {
+    lift_fill(control_fill(), if high_contrast() { 0.18 } else { 0.06 })
+}
+
+/// Pressed: 2 % darker than hover (4 % of lift instead of 6 %).
+pub fn pressed_fill() -> Color32 {
+    lift_fill(control_fill(), if high_contrast() { 0.14 } else { 0.04 })
+}
+
+/// Selected: the surface tinted 14 % toward the accent. The accent stays
+/// readable as text on it in all three shells.
+pub fn selected_fill() -> Color32 {
+    if high_contrast() {
+        return accent().lerp_to_gamma(surface(), 0.55);
+    }
+    surface().lerp_to_gamma(accent(), 0.14)
+}
+
+/// The keyboard focus ring: 2 pt accent at 60 %, 3 pt in high contrast (where
+/// a thin translucent ring is not enough to follow).
+pub fn focus_ring() -> Stroke {
+    if high_contrast() {
+        return Stroke::new(3.0, accent());
+    }
+    Stroke::new(2.0, accent().gamma_multiply(0.6))
+}
+
+/// Disabled ink: the colour at 40 % alpha, and no hover/pressed response.
+pub fn disabled(c: Color32) -> Color32 {
+    c.gamma_multiply(DISABLED_ALPHA)
+}
+
+/// The 2 pt accent rail on the left edge of a selected row or button. Painted
+/// inside `rect`, with the row's own left corner radius, so it never changes the
+/// layout.
+pub fn selection_rail(painter: &egui::Painter, rect: egui::Rect, radius: f32, color: Color32) {
+    let rail = egui::Rect::from_min_max(
+        rect.left_top(),
+        egui::pos2(rect.left() + SELECTED_RAIL, rect.bottom()),
+    );
+    painter.rect_filled(
+        rail,
+        CornerRadius {
+            nw: radius as u8,
+            sw: radius as u8,
+            ne: 0,
+            se: 0,
+        },
+        color,
+    );
+}
+
+/// The maximum width of one toast, in points.
+pub fn toast_width() -> f32 {
+    420.0
+}
+
+/// The one elevation style: every floating surface (menu, popup, palette, toast,
+/// dialog) gets this shadow and no border. Docks get none.
+pub fn shadow() -> egui::epaint::Shadow {
+    egui::epaint::Shadow {
+        offset: [0, 10],
+        blur: 24,
+        spread: 0,
+        color: Color32::from_black_alpha(if high_contrast() { 200 } else { 110 }),
+    }
+}
+
+/// The baseline one line of `font` sits on when it is centred in `row`.
+///
+/// egui lays widgets out by box, so a row of differently sized labels lines up
+/// their *middles* — at 11 pt beside 13 pt that reads as text floating off the
+/// line. Painting text at this y with `egui::Align2::LEFT_BOTTOM` puts it on the
+/// baseline instead, which is what the eye reads as "one line". Mixing sizes is
+/// still discouraged; this is the safety net for the places where a title meets
+/// a unit.
+pub fn baseline_in(ui: &egui::Ui, row: egui::Rect, font: &egui::FontId) -> f32 {
+    let line = ui.ctx().fonts_mut(|f| f.row_height(font));
+    row.center().y + line / 2.0
 }
 
 /// Numerals that update (fps, ms, dB, counts) use this so columns stop jittering.
@@ -348,7 +546,7 @@ pub fn font_ui(size: f32) -> egui::FontId {
     crate::fonts::font(size, crate::fonts::UI)
 }
 
-/// Small section label (10 pt, uppercase, faint) used above groups of settings
+/// Small section label (micro, uppercase, faint) used above groups of settings
 /// and rows. Uppercase in every style: it is what separates sections.
 pub fn label(ui: &mut egui::Ui, name: &str) {
     // Broadcast labels read white on near-black; the other styles use the
@@ -356,7 +554,7 @@ pub fn label(ui: &mut egui::Ui, name: &str) {
     let color = if uppercase_headers() { text() } else { faint() };
     ui.label(
         egui::RichText::new(name.to_uppercase())
-            .font(font_ui(10.0))
+            .font(font_ui(TYPE_MICRO))
             .color(color),
     );
 }
@@ -445,37 +643,26 @@ pub fn apply(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
 
     let mut v = Visuals::dark();
-    let r = radius_sm() as u8;
+    let r = radius_control() as u8;
     v.panel_fill = glass_alpha(panel(), 0.5);
     v.window_fill = glass_alpha(panel(), 0.92);
     v.extreme_bg_color = glass_alpha(bg(), 0.7);
     v.faint_bg_color = glass_alpha(surface(), 0.6);
     v.override_text_color = Some(text());
-    v.window_stroke = Stroke::new(
-        1.0,
-        if glassy() {
-            border().lerp_to_gamma(Color32::WHITE, 0.25)
-        } else {
-            border()
-        },
-    );
-    v.window_corner_radius = CornerRadius::same(r + 4);
-    v.menu_corner_radius = CornerRadius::same(r);
+    // One separator per surface (docs/UI-POLISH.md §5): a floating surface has a
+    // fill and the one shadow, never a border as well.
+    v.window_stroke = Stroke::NONE;
+    v.window_corner_radius = CornerRadius::same(radius_panel() as u8);
+    v.menu_corner_radius = CornerRadius::same(radius_panel() as u8);
+    v.window_shadow = shadow();
+    v.popup_shadow = shadow();
+    // Disabled controls keep 40 % of their ink and never respond.
+    v.disabled_alpha = DISABLED_ALPHA;
 
-    // A soft shadow under floating windows and menus: on flat dark surfaces it is
-    // what tells a layer apart from the panel behind it without adding borders.
-    let shadow = |blur: u8| egui::epaint::Shadow {
-        offset: [0, 10],
-        blur,
-        spread: 0,
-        color: Color32::from_black_alpha(if high_contrast() { 200 } else { 110 }),
-    };
-    v.window_shadow = shadow(40);
-    v.popup_shadow = shadow(24);
-
-    v.selection.bg_fill = accent().linear_multiply(if high_contrast() { 0.8 } else { 0.35 });
-    // The keyboard focus ring: thick enough to follow with the eye.
-    v.selection.stroke = Stroke::new(if high_contrast() { 3.0 } else { 2.0 }, accent());
+    v.selection.bg_fill = selected_fill();
+    // The selection accent: opaque, because it is also the text colour of a
+    // selected item. The translucent 60 % ring belongs to `focus_ring()`.
+    v.selection.stroke = Stroke::new(2.0, accent());
     v.hyperlink_color = accent();
     for w in [
         &mut v.widgets.noninteractive,
@@ -492,42 +679,52 @@ pub fn apply(ctx: &egui::Context) {
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, text());
     v.widgets.inactive.bg_stroke = Stroke::new(1.0, line_soft());
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, text());
-    v.widgets.hovered.fg_stroke = Stroke::new(1.0, text().lerp_to_gamma(Color32::WHITE, 0.12));
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0, text());
     v.widgets.active.fg_stroke = Stroke::new(1.0, text());
     v.widgets.open.fg_stroke = Stroke::new(1.0, text());
-    v.widgets.inactive.weak_bg_fill = glass_alpha(surface(), 0.8);
-    v.widgets.inactive.bg_fill = glass_alpha(surface(), 0.8);
-    v.widgets.hovered.weak_bg_fill = surface().lerp_to_gamma(Color32::WHITE, 0.08);
-    // Hover brightens the hairline instead of drawing the accent: accent is
-    // reserved for focus, selection and the primary action.
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, line_soft().lerp_to_gamma(Color32::WHITE, 0.14));
-    v.widgets.active.weak_bg_fill = surface().lerp_to_gamma(Color32::WHITE, 0.14);
-    // egui paints a focused widget with the "active" visuals, so this stroke is the keyboard focus
-    // ring (and a slightly stronger outline while the mouse is held down). Without it, Tab moves
-    // between controls with almost nothing to see.
-    v.widgets.active.bg_stroke = Stroke::new(if high_contrast() { 3.0 } else { 2.0 }, accent());
+    // The four states, in one place: rest = control fill, hover = lifted 6 %,
+    // pressed = 2 % below hover. The hairline never changes, so hover is a fill
+    // change only and accent stays reserved for focus and selection.
+    v.widgets.inactive.weak_bg_fill = control_fill();
+    v.widgets.inactive.bg_fill = control_fill();
+    v.widgets.hovered.weak_bg_fill = hover_fill();
+    v.widgets.hovered.bg_fill = hover_fill();
+    v.widgets.open.weak_bg_fill = hover_fill();
+    v.widgets.open.bg_fill = hover_fill();
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, line_soft());
+    v.widgets.open.bg_stroke = Stroke::new(1.0, line_soft());
+    v.widgets.active.weak_bg_fill = pressed_fill();
+    v.widgets.active.bg_fill = pressed_fill();
+    // egui paints a focused widget with the "active" visuals, so this stroke is
+    // the keyboard focus ring (and the "held down" outline). Without it, Tab
+    // moves between controls with almost nothing to see.
+    v.widgets.active.bg_stroke = focus_ring();
     ctx.set_visuals_of(egui::Theme::Dark, v);
 
     ctx.all_styles_mut(|s| {
-        s.spacing.item_spacing = egui::vec2(gap(), 6.0);
-        s.spacing.button_padding = egui::vec2(10.0, 6.0);
-        s.spacing.interact_size = egui::vec2(28.0, 28.0);
-        s.spacing.indent = 16.0;
+        // Spacing: the 8 pt inline gap and the 6 pt row gap, a 28 pt control, and
+        // the scale's steps for padding.
+        s.spacing.item_spacing = egui::vec2(gap(), row_gap());
+        s.spacing.button_padding = egui::vec2(SPACE_M, SPACE_XS);
+        s.spacing.interact_size = egui::vec2(control_height(), control_height());
+        s.spacing.icon_spacing = SPACE_S;
+        s.spacing.indent = SPACE_L;
         s.spacing.slider_width = 130.0;
+        s.spacing.menu_margin = egui::Margin::same(SPACE_M as i8);
+        s.spacing.window_margin = egui::Margin::same(SPACE_M as i8);
         s.animation_time = if calm() { 0.0 } else { 0.12 };
 
-        // One type scale for the whole app. Text below 10 pt is gone, and the
-        // system face replaces egui's thin default.
+        // One type ramp for the whole app: 11 / 12 / 13 / 15, integers only.
         s.text_styles.clear();
         for (style, font) in [
-            (egui::TextStyle::Small, font_ui(10.5)),
-            (egui::TextStyle::Body, font_ui(12.5)),
-            (egui::TextStyle::Button, font_ui(12.5)),
-            (egui::TextStyle::Heading, font_display(16.0)),
-            (egui::TextStyle::Monospace, font_mono(12.0)),
+            (egui::TextStyle::Small, font_ui(TYPE_MICRO)),
+            (egui::TextStyle::Body, font_ui(TYPE_BODY)),
+            (egui::TextStyle::Button, font_ui(TYPE_BODY)),
+            (egui::TextStyle::Heading, font_display(TYPE_DIALOG)),
+            (egui::TextStyle::Monospace, font_mono(TYPE_BODY)),
             (egui::TextStyle::Name("display".into()), font_display(26.0)),
-            (egui::TextStyle::Name("caption".into()), font_ui(10.5)),
-            (egui::TextStyle::Name("dock".into()), font_ui(10.0)),
+            (egui::TextStyle::Name("caption".into()), font_ui(TYPE_MICRO)),
+            (egui::TextStyle::Name("dock".into()), font_ui(TYPE_MICRO)),
         ] {
             s.text_styles.insert(style, font);
         }
@@ -806,4 +1003,63 @@ pub fn sync(ctx: &egui::Context, id: &str, glass: u8, motion: u8) {
     apply(ctx);
     ctx.request_repaint();
     *last = Some((id.to_string(), glass, motion));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The radius and padding scale is one language: every shell uses the same
+    /// geometry, so a per-shell radius cannot creep back in unnoticed.
+    #[test]
+    fn the_geometry_scale_is_the_same_in_every_shell() {
+        for p in PALETTES {
+            assert_eq!(p.radius, radius_card(), "{} card radius", p.id);
+            assert_eq!(p.radius_sm, radius_control(), "{} control radius", p.id);
+            assert_eq!(p.tab, 34.0, "{} tab height", p.id);
+            assert_eq!(p.pad, 12.0, "{} dock padding", p.id);
+        }
+        assert_eq!(radius_card(), 10.0);
+        assert_eq!(radius_control(), 6.0);
+        assert_eq!(radius_panel(), 14.0);
+    }
+
+    /// The spacing tokens are the documented scale, in order, and the two fixed
+    /// control metrics sit where `docs/UI-POLISH.md` says.
+    #[test]
+    fn the_spacing_scale_is_the_documented_one() {
+        assert_eq!(
+            [SPACE_XS, SPACE_S, SPACE_M, SPACE_L, SPACE_XL],
+            [4.0, 8.0, 12.0, 16.0, 24.0]
+        );
+        assert!(row_gap() > 0.0 && row_gap() < SPACE_S, "the 6 pt row gap");
+        assert_eq!(control_height(), 28.0);
+        assert_eq!(control_height_compact(), 24.0);
+        assert!(control_height_compact() < control_height());
+        assert_eq!(icon_column(), 20.0);
+        assert_eq!(gap(), SPACE_S);
+        assert_eq!(pad(), SPACE_M);
+    }
+
+    /// The type ramp is integers only (a fractional size renders nothing on some
+    /// backends) and strictly ordered.
+    #[test]
+    fn the_type_ramp_is_integers_only() {
+        let ramp = [TYPE_MICRO, TYPE_BODY, TYPE_TITLE, TYPE_DIALOG];
+        assert_eq!(ramp, [11.0, 12.0, 13.0, 15.0]);
+        for size in ramp {
+            assert_eq!(size.fract(), 0.0, "{size} is not an integer size");
+        }
+        assert!(ramp.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    /// Disabled ink keeps 40 % of its alpha, the one disabled treatment.
+    #[test]
+    fn disabled_ink_keeps_forty_percent() {
+        let ink = disabled(Color32::WHITE);
+        let kept = f32::from(ink.a()) / 255.0;
+        assert!((kept - DISABLED_ALPHA).abs() < 0.02, "{kept}");
+        assert_eq!(DISABLED_ALPHA, 0.4);
+        assert_eq!(SELECTED_RAIL, 2.0);
+    }
 }

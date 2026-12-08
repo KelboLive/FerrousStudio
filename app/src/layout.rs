@@ -10,7 +10,9 @@
 use std::collections::HashMap;
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, Stroke};
-use egui_stack::{DockState, NodeIndex, OverlayType, Style, TabPath};
+use egui_stack::{
+    DockPainter, DockState, NodeIndex, OverlayType, PartState, Style, TabPaint, TabPath,
+};
 use ferrous_core::{DockState as LegacyDockState, UiSettings};
 use serde::{Deserialize, Serialize};
 
@@ -494,7 +496,7 @@ pub fn style(egui_style: &egui::Style) -> Style {
     let mut s = Style::from_egui(egui_style);
     let accent = theme::accent();
     // Tight, so tiles use the screen rather than gaps (tabs only where a tile holds several docks).
-    s.dock_area_padding = Some(Margin::same(4));
+    s.dock_area_padding = Some(Margin::same(theme::SPACE_XS as i8));
     s.main_surface_border_stroke = Stroke::NONE;
 
     s.separator.width = 3.0;
@@ -506,48 +508,47 @@ pub fn style(egui_style: &egui::Style) -> Style {
     s.tab_bar.bg_fill = theme::chrome();
     s.tab_bar.height = theme::tab_height();
     s.tab_bar.hline_color = theme::line_soft();
+    // Tabs share the bar equally, so a dock whose title changes length (Properties with a source
+    // kind, the vertical canvas with its size) does not move its neighbours while the title fits its
+    // share; a longer one widens its tab (the crate keeps the measured width) and is clipped.
+    s.tab_bar.fill_tab_bar = true;
     s.tab_bar.corner_radius = CornerRadius {
-        nw: theme::radius_sm() as u8,
-        ne: theme::radius_sm() as u8,
+        nw: theme::radius_control() as u8,
+        ne: theme::radius_control() as u8,
         sw: 0,
         se: 0,
     };
 
-    // On Glass the active/hovered tab is a faint white film, not a violet pill:
-    // the accent underline is what marks the selection.
-    let (active_bg, hover_bg) = if theme::glassy() {
-        (
-            Color32::from_rgba_unmultiplied(255, 255, 255, 8),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 12),
-        )
-    } else {
-        (
-            theme::tint(theme::panel(), 0.35),
-            theme::tint(theme::surface(), 0.55),
-        )
-    };
+    // The active tab is the body's own fill and joins it; `TabPainter` marks it with the 2 pt
+    // accent underline and the shared hover fill is what a pointer over an inactive tab gets.
+    let (active_bg, hover_bg) = (theme::panel_fill(), theme::hover_fill());
 
     let tab = |bg: Color32, text: Color32, outline: Color32| egui_stack::TabInteractionStyle {
         outline_color: outline,
         corner_radius: CornerRadius {
-            nw: theme::radius_sm() as u8,
-            ne: theme::radius_sm() as u8,
+            nw: theme::radius_control() as u8,
+            ne: theme::radius_control() as u8,
             sw: 0,
             se: 0,
         },
         bg_fill: bg,
         text_color: text,
     };
-    // The active tab is a plain label over the bar; the accent underline drawn by
-    // `hline_below_active_tab_name` is what marks it, so no outline and no heavy fill.
+    // The title is set by `TabPainter` (12 pt inset, clipped to its room), so only the inks here
+    // matter. Outlines stay transparent: the painter draws `theme::focus_ring()` instead.
     s.tab.active = tab(active_bg, theme::text(), Color32::TRANSPARENT);
-    s.tab.focused = tab(active_bg, Color32::WHITE, accent.linear_multiply(0.8));
+    s.tab.focused = tab(active_bg, theme::text(), Color32::TRANSPARENT);
     s.tab.hovered = tab(hover_bg, theme::text(), Color32::TRANSPARENT);
     s.tab.inactive = tab(Color32::TRANSPARENT, theme::muted(), Color32::TRANSPARENT);
     s.tab.active_with_kb_focus = s.tab.active.clone();
     s.tab.focused_with_kb_focus = s.tab.focused.clone();
     s.tab.inactive_with_kb_focus = s.tab.inactive.clone();
-    s.tab.hline_below_active_tab_name = true;
+    // The painter replaces the bar's hairline under the active tab with the accent underline, so
+    // the crate's own "line under the active tab's name" would be a second separator.
+    s.tab.hline_below_active_tab_name = false;
+    // Room on each side of a title; the painter puts the title itself at `SPACE_M`.
+    s.tab.padding = theme::SPACE_M;
+    s.tab.minimum_width = Some(theme::SPACE_M * 2.0 + theme::icon_column());
     s.tab.tab_body.inner_margin = Margin::same(theme::pad() as i8);
     // A tile without a tab bar is dragged by the strip holding its corner title.
     s.tab.tab_body.hidden_tab_bar_drag_height = Some(5.0 + crate::app::CORNER_TITLE_H);
@@ -564,9 +565,16 @@ pub fn style(egui_style: &egui::Style) -> Style {
     s.buttons.show_tab_bar_hover_expand = 0.0;
     s.buttons.show_tab_bar_color = Color32::TRANSPARENT;
     s.buttons.show_tab_bar_active_color = Color32::TRANSPARENT;
+    // The header's action icons: muted at rest, text ink when pointed at, on the shared hover fill.
     s.buttons.close_tab_color = theme::muted();
-    s.buttons.close_tab_active_color = theme::live();
-    s.buttons.close_tab_bg_fill = theme::surface();
+    s.buttons.close_tab_active_color = theme::text();
+    s.buttons.close_tab_bg_fill = theme::hover_fill();
+    s.buttons.add_tab_color = theme::muted();
+    s.buttons.add_tab_active_color = theme::text();
+    s.buttons.add_tab_bg_fill = theme::hover_fill();
+    s.buttons.group_grip_color = theme::faint();
+    s.buttons.group_grip_active_color = theme::text();
+    s.buttons.group_grip_bg_fill = theme::hover_fill();
 
     // Snap guides.
     let o = &mut s.overlay;
@@ -589,6 +597,152 @@ pub fn style(egui_style: &egui::Style) -> Style {
     o.feel.zone_edge_coverage = 0.30;
     o.feel.fade_hold_time = 0.15;
     s
+}
+
+// ---------------------------------------------------------------- tab painter
+
+/// `egui_stack`'s default tab centres its title, paints its close button flush at the tab's edge
+/// and has no accent underline, so the dock header of `docs/UI-POLISH.md` §6.6 needs three
+/// replacements. This overrides exactly the tab; the bar, body, drag ghosts, separators, sections
+/// and tool rows keep the crate's default painting.
+///
+/// Owed: one line in `FerrousApp::dock_area` (`app.rs`) —
+/// `egui_stack::DockArea::new(&mut tree)…style(style).painter(&crate::layout::TAB_PAINTER)…`.
+/// Until it is there, `style()` alone still gives the header its equal-share tabs, token hover and
+/// active fills, and no double separator under the active tab.
+#[allow(dead_code)] // wired by the line above; see docs/UI-POLISH-DOCKS.md §6.
+pub struct TabPainter;
+
+/// The one [`TabPainter`]; hand `&TAB_PAINTER` to `DockArea::painter`.
+#[allow(dead_code)] // see `TabPainter`.
+pub static TAB_PAINTER: TabPainter = TabPainter;
+
+impl DockPainter for TabPainter {
+    fn tab(&self, painter: &egui::Painter, tab: &TabPaint<'_>) {
+        let state = tab.state;
+        let selected = state.contains(PartState::SELECTED) || state.contains(PartState::DRAGGED);
+        let dragged = state.contains(PartState::DRAGGED);
+        let kb_focus = state.contains(PartState::FOCUSED);
+        let tab_style = tab.tab_style;
+        // The crate's own state selection, so the palette still lives in `style()`.
+        let look = if (selected && state.contains(PartState::LEAF_FOCUSED)) || dragged {
+            if kb_focus {
+                &tab_style.focused_with_kb_focus
+            } else {
+                &tab_style.focused
+            }
+        } else if selected {
+            if kb_focus {
+                &tab_style.active_with_kb_focus
+            } else {
+                &tab_style.active
+            }
+        } else if state.contains(PartState::HOVERED) {
+            &tab_style.hovered
+        } else if kb_focus {
+            &tab_style.inactive_with_kb_focus
+        } else {
+            &tab_style.inactive
+        };
+
+        let rect = tab.rect;
+        // A tab joins the body below it (square bottom corners); a dragged tab or a folded leaf
+        // has nothing below it and keeps its top corners at the bottom, as the crate does.
+        let radius = if dragged || tab.folded {
+            CornerRadius {
+                sw: look.corner_radius.nw.max(look.corner_radius.sw),
+                se: look.corner_radius.ne.max(look.corner_radius.se),
+                ..look.corner_radius
+            }
+        } else {
+            CornerRadius {
+                sw: 0,
+                se: 0,
+                ..look.corner_radius
+            }
+        };
+        painter.rect_filled(rect, radius, look.bg_fill);
+
+        // The action column: `theme::icon_column()` wide, centred in the crate's 24 pt close hit
+        // square at the tab's right end, so the icon lines up down a bar and stays a real hit area.
+        let action = tab.close.map(|close| {
+            egui::Rect::from_center_size(
+                close.rect.center(),
+                egui::Vec2::splat(theme::icon_column()),
+            )
+        });
+        let lit = tab.close.is_some_and(|close| {
+            close.state.contains(PartState::HOVERED) || close.state.contains(PartState::FOCUSED)
+        });
+        if let (Some(action), true) = (action, lit) {
+            painter.rect_filled(
+                action,
+                CornerRadius::same(theme::radius_control() as u8),
+                tab.style.buttons.close_tab_bg_fill,
+            );
+        }
+
+        // The title on the 12 pt inset, one line, clipped before the action column rather than
+        // over it (a title longer than its tab cuts off; it never pushes the icon).
+        let text_right = action.map_or(rect.right() - theme::SPACE_M, |a| {
+            a.left() - theme::SPACE_XS
+        });
+        let title = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + theme::SPACE_M, rect.top()),
+            egui::pos2(text_right.max(rect.left() + theme::SPACE_M), rect.bottom()),
+        );
+        let title_pos = egui::pos2(title.left(), rect.center().y - tab.title.size().y / 2.0);
+        painter
+            .with_clip_rect(title.intersect(painter.clip_rect()))
+            .galley(title_pos, tab.title.clone(), look.text_color);
+
+        if let (Some(action), Some(_)) = (action, tab.close) {
+            let color = if lit {
+                tab.style.buttons.close_tab_active_color
+            } else {
+                tab.style.buttons.close_tab_color
+            };
+            // The crate's 9 pt cross, proportioned to whatever the action column is.
+            let cross = egui::Rect::from_center_size(
+                action.center(),
+                egui::Vec2::splat(action.width() * 0.45),
+            );
+            painter.line_segment(
+                [cross.left_top(), cross.right_bottom()],
+                Stroke::new(1.0, color),
+            );
+            painter.line_segment(
+                [cross.right_top(), cross.left_bottom()],
+                Stroke::new(1.0, color),
+            );
+        }
+
+        // One separator: the active tab carries the 2 pt accent underline, every other tab the
+        // bar's hairline. The bar never shows both under the same tab.
+        if !dragged && !tab.folded {
+            let line_y = tab.bar.bottom();
+            if selected {
+                let rail = theme::SELECTED_RAIL;
+                let inset = f32::from(radius.nw);
+                painter.hline(
+                    (rect.left() + inset)..=(rect.right() - inset),
+                    line_y - rail / 2.0,
+                    (rail, theme::accent()),
+                );
+            } else {
+                let px = painter.pixels_per_point().recip();
+                painter.hline(
+                    rect.x_range(),
+                    line_y - px,
+                    (px, tab.style.tab_bar.hline_color),
+                );
+            }
+        }
+
+        if kb_focus {
+            painter.rect_stroke(rect, radius, theme::focus_ring(), egui::StrokeKind::Inside);
+        }
+    }
 }
 
 // ------------------------------------------------------------ simple/advanced
@@ -617,6 +771,31 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tab strip's one geometry, so a later restyle cannot quietly give the header a second
+    /// height, pad the title off the 12 pt inset, or reintroduce the crate's double separator.
+    #[test]
+    fn the_tab_strip_keeps_its_one_geometry() {
+        let s = style(&egui::Style::default());
+        assert_eq!(s.tab_bar.height, theme::tab_height());
+        // Equal shares: a title that changes length inside its share moves nothing next to it.
+        assert!(s.tab_bar.fill_tab_bar);
+        assert_eq!(s.tab.padding, theme::SPACE_M);
+        assert_eq!(
+            s.tab.minimum_width,
+            Some(theme::SPACE_M * 2.0 + theme::icon_column())
+        );
+        // One separator: the painter's accent underline under the active tab, the hairline (in
+        // `line_soft`) elsewhere. The crate's own line under the active tab would be the second.
+        assert!(!s.tab.hline_below_active_tab_name);
+        assert_eq!(s.tab_bar.hline_color, theme::line_soft());
+        // Every state's plate is the control radius, never the old per-shell one.
+        assert_eq!(s.tab.active.corner_radius.nw, theme::radius_control() as u8);
+        assert_eq!(
+            s.tab.hovered.corner_radius.nw,
+            theme::radius_control() as u8
+        );
+    }
 
     fn docks(l: &Layout) -> Vec<Dock> {
         let mut v: Vec<Dock> = l.tree.iter_all_tabs().map(|(_, d)| *d).collect();

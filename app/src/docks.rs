@@ -18,9 +18,28 @@ pub use crate::layout::Dock;
 use crate::layout::{self, Layout, Preset, PRESETS};
 use crate::theme;
 
+// ------------------------------------------------------------------ dock metrics
+//
+// Every geometry and type value here is a token from `docs/UI-POLISH.md` (exported by
+// `theme.rs`). The only number that stays local is the readout row: a readout is a compact
+// control, so it asks the theme for that height.
+
+/// The dock's scroll bars: one width, one colour, and only while the pointer is over the dock.
+/// Floating bars sit on the content instead of taking a column, so a scrolling dock never
+/// reflows. The shell-wide default belongs in `theme.rs`; this keeps the Stats surfaces identical
+/// until it moves there.
+fn dock_scroll(ui: &mut egui::Ui) {
+    let scroll = &mut ui.style_mut().spacing.scroll;
+    scroll.bar_width = theme::SPACE_S;
+    scroll.floating_width = theme::SPACE_S;
+    scroll.floating_allocated_width = 0.0;
+    scroll.handle_min_length = theme::control_height_compact();
+    scroll.foreground_color = true;
+}
+
 /// Menus line their items up on a 24 pt rhythm instead of egui's default.
 fn menu_rhythm(ui: &mut egui::Ui) {
-    ui.spacing_mut().interact_size.y = 24.0;
+    ui.spacing_mut().interact_size.y = theme::control_height_compact();
     ui.spacing_mut().item_spacing.y = 2.0;
 }
 
@@ -151,8 +170,8 @@ pub fn view_menu(
         if settings.saved_layouts.is_empty() {
             ui.label(
                 RichText::new("No saved layouts yet")
-                    .size(10.0)
-                    .color(theme::muted()),
+                    .font(theme::font_ui(theme::TYPE_MICRO))
+                    .color(theme::faint()),
             );
         }
         let mut remove = None;
@@ -232,7 +251,7 @@ impl History {
 pub fn sparkline(ui: &mut egui::Ui, h: &History, max: f32, col: Color32, size: Vec2) {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 3, theme::bg());
+    p.rect_filled(rect, theme::radius_control(), theme::bg());
     if h.0.len() < 2 {
         return;
     }
@@ -375,63 +394,109 @@ const STAT_GROUPS: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
-const STAT_ROW_H: f32 = 24.0;
+/// The units a readout may end in. Only these are set one size smaller: a trailing word that is
+/// not a unit (`n/a on this system`) stays body ink instead of turning into a stray caption.
+const UNITS: [&str; 10] = [
+    " ms", " fps", " Mbps", " kbps", " MB", " GB", " KB", " min", " s", "%",
+];
 
-/// A readout's value set in tabular figures when it starts with a number, so the
-/// column of values does not jitter as the digits change.
-fn stat_value(value: RichText) -> RichText {
-    let numeric = value
-        .text()
-        .trim_start()
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_digit() || matches!(c, '~' | '-' | '+'));
-    if numeric {
-        value.font(theme::font_mono(11.5))
-    } else {
-        value.size(11.5)
+/// A value split at its unit, keeping the space in front of it: `"12.4 ms"` is `("12.4", " ms")`.
+fn split_unit(text: &str) -> (&str, Option<&str>) {
+    for unit in UNITS {
+        if let Some(head) = text.strip_suffix(unit) {
+            return (head, Some(unit));
+        }
     }
+    (text, None)
 }
 
-/// A group heading in the Stats dock: 10 pt, uppercase, muted.
+/// Whether a readout starts with a number (or its sign), which is what gets tabular figures.
+fn starts_numeric(text: &str) -> bool {
+    text.trim_start()
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_digit() || matches!(c, '~' | '-' | '+'))
+}
+
+/// A readout's value as one label: the number in body ink (tabular figures when it starts with a
+/// digit, so the column of values stops jittering), any trailing unit at the micro size in `faint`.
+/// One label rather than two so it stays a single right-aligned run and one accessibility node;
+/// the string itself is never rewritten, only split.
+fn value_widget(text: &str, tone: Color32) -> egui::WidgetText {
+    let (number, unit) = split_unit(text);
+    let font = if starts_numeric(number) {
+        theme::font_mono(theme::TYPE_BODY)
+    } else {
+        theme::font_ui(theme::TYPE_BODY)
+    };
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        number,
+        0.0,
+        egui::TextFormat {
+            font_id: font,
+            color: tone,
+            ..Default::default()
+        },
+    );
+    if let Some(unit) = unit {
+        job.append(
+            unit,
+            0.0,
+            egui::TextFormat {
+                font_id: theme::font_ui(theme::TYPE_MICRO),
+                color: theme::faint(),
+                ..Default::default()
+            },
+        );
+    }
+    job.into()
+}
+
+/// A group heading in the Stats dock: micro, uppercase, muted. One per surface, no rule under it.
 fn stat_header(ui: &mut egui::Ui, text: &str) {
     ui.add(
         egui::Label::new(
             RichText::new(text.to_uppercase())
-                .size(10.0)
+                .font(theme::font_ui(theme::TYPE_MICRO))
                 .color(theme::muted()),
         )
         .truncate(),
     );
 }
 
-/// One 24 pt readout row: muted label left, right-hand content right, a hairline
-/// between rows. The label shrinks (with an ellipsis) before it can push the
-/// value out of the dock.
+/// One readout row: muted label left, right-hand content right, one hairline under it. The label
+/// shrinks (with an ellipsis) before it can push the value out of the dock, and the right-hand
+/// block is laid out right-to-left, so every value in a group ends on the same edge.
 fn stat_row_with(
     ui: &mut egui::Ui,
     label: &str,
     right: impl FnOnce(&mut egui::Ui),
 ) -> egui::Response {
     let top = ui.available_rect_before_wrap();
-    let rect = top.with_max_y(top.min.y + STAT_ROW_H);
+    let rect = top.with_max_y(top.min.y + theme::control_height_compact());
     egui::Sides::new()
-        .height(STAT_ROW_H)
+        .height(theme::control_height_compact())
+        .spacing(theme::SPACE_S)
         .shrink_left()
         .truncate()
         .show(
             ui,
             |ui| {
                 ui.add(egui::Label::new(
-                    RichText::new(label).size(11.5).color(theme::muted()),
+                    RichText::new(label)
+                        .font(theme::font_ui(theme::TYPE_BODY))
+                        .color(theme::muted()),
                 ));
             },
             right,
         );
+    // The same hairline every other dock surface uses for a row rule; `border` was a step
+    // brighter than the section rules beside it.
     ui.painter().hline(
         rect.x_range(),
         rect.bottom() - 0.5,
-        Stroke::new(1.0, theme::border()),
+        Stroke::new(1.0, theme::line_soft()),
     );
     let resp = ui.interact(
         rect,
@@ -443,15 +508,16 @@ fn stat_row_with(
 }
 
 fn stat_row(ui: &mut egui::Ui, label: &str, value: RichText, note: Option<&str>) -> egui::Response {
-    stat_row_with(ui, label, |ui| {
-        ui.add(egui::Label::new(stat_value(value)).truncate());
+    let tone = value.color_override().unwrap_or_else(theme::text);
+    let text = value.text().to_owned();
+    stat_row_with(ui, label, move |ui| {
+        ui.add(egui::Label::new(value_widget(&text, tone)).truncate());
         if let Some(n) = note {
-            ui.add_space(6.0);
             ui.add(
                 egui::Label::new(
                     RichText::new(n)
-                        .font(theme::font_mono(10.0))
-                        .color(theme::muted()),
+                        .font(theme::font_mono(theme::TYPE_MICRO))
+                        .color(theme::faint()),
                 )
                 .truncate(),
             );
@@ -469,14 +535,15 @@ fn stat_bar_row(
     frac: f32,
     color: Color32,
 ) -> egui::Response {
-    let resp = stat_row_with(ui, label, |ui| {
-        ui.add(egui::Label::new(stat_value(value)).truncate());
-        ui.add_space(6.0);
+    let tone = value.color_override().unwrap_or_else(theme::text);
+    let text = value.text().to_owned();
+    let resp = stat_row_with(ui, label, move |ui| {
+        ui.add(egui::Label::new(value_widget(&text, tone)).truncate());
         ui.add(
             egui::Label::new(
                 RichText::new(caption)
-                    .font(theme::font_mono(10.0))
-                    .color(theme::muted()),
+                    .font(theme::font_mono(theme::TYPE_MICRO))
+                    .color(theme::faint()),
             )
             .truncate(),
         );
@@ -534,7 +601,7 @@ impl Stat {
                         pill(ui, &n.to_string(), tone);
                     } else {
                         ui.add(egui::Label::new(
-                            RichText::new("0").font(theme::font_mono(11.5)).color(tone),
+                            RichText::new("0").font(theme::font_mono(theme::TYPE_BODY)).color(tone),
                         ));
                     }
                 })
@@ -558,25 +625,31 @@ fn bar_color(v: f32, warn: f32, bad: f32, normal: Color32) -> Color32 {
     }
 }
 
-/// A small rounded status label: tinted fill, text in the same hue.
-fn pill(ui: &mut egui::Ui, text: &str, tone: Color32) {
+/// A status chip: tinted fill, text in the same hue, micro size, the control radius and the 4 pt
+/// vertical inset that puts it on the 24 pt row. One chip for every dock: the Stats health line,
+/// the Link rows and the Multiview status all draw this.
+fn pill(ui: &mut egui::Ui, text: &str, tone: Color32) -> egui::Response {
     let font = if text.chars().all(|c| c.is_ascii_digit()) {
-        theme::font_mono(10.0)
+        theme::font_mono(theme::TYPE_MICRO)
     } else {
-        egui::FontId::proportional(10.0)
+        theme::font_ui(theme::TYPE_MICRO)
     };
     egui::Frame::new()
         .fill(theme::tint(tone, 0.22))
-        .corner_radius(theme::radius_sm())
-        .inner_margin(egui::Margin::symmetric(7, 2))
+        .corner_radius(theme::radius_control())
+        .inner_margin(egui::Margin::symmetric(
+            theme::SPACE_S as i8,
+            theme::SPACE_XS as i8,
+        ))
         .show(ui, |ui| {
-            ui.label(
+            ui.add(egui::Label::new(
                 RichText::new(text)
                     .font(font)
                     .strong()
                     .color(tone.lerp_to_gamma(Color32::WHITE, 0.35)),
-            );
-        });
+            ))
+        })
+        .inner
 }
 
 fn level(v: f32, warn: f32, bad: f32) -> Color32 {
@@ -917,10 +990,46 @@ fn link_state_sentence(health: &LinkHealth) -> String {
     }
 }
 
+/// A run of micro text whose `" · "` separators are drawn as 3 px dots in `faint`: every word and
+/// its order are exactly the string's, only the separator glyph changes. Added right-to-left
+/// because the caller (a `Sides` right side) counts from the right edge, so the segments are
+/// walked in reverse to keep the written order on screen.
+fn dot_separated(ui: &mut egui::Ui, text: &str, tone: Color32) {
+    let parts: Vec<&str> = text.split(" \u{b7} ").collect();
+    if parts.len() <= 1 {
+        ui.add(
+            egui::Label::new(
+                RichText::new(text)
+                    .font(theme::font_mono(theme::TYPE_MICRO))
+                    .color(tone),
+            )
+            .truncate(),
+        );
+        return;
+    }
+    for (i, part) in parts.iter().rev().enumerate() {
+        if i > 0 {
+            let (dot, _) = ui.allocate_exact_size(Vec2::splat(3.0), Sense::hover());
+            ui.painter()
+                .circle_filled(dot.center(), 1.5, theme::faint());
+        }
+        ui.add(
+            egui::Label::new(
+                RichText::new(*part)
+                    .font(theme::font_mono(theme::TYPE_MICRO))
+                    .color(tone),
+            )
+            .truncate(),
+        );
+    }
+}
+
 /// The Link section's health line: the summary the dock always shows, and the response that decides
 /// whether the per-Link detail block below is open (hover, or anything asking for attention).
 fn link_health_row(ui: &mut egui::Ui, health: &LinkHealth) -> egui::Response {
     let resp = stat_row_with(ui, "Link", |ui| {
+        // One 4 pt rhythm inside the right-hand block: chip, retry countdown, numbers.
+        ui.spacing_mut().item_spacing.x = theme::SPACE_XS;
         let tag = ui
             .scope(|ui| pill(ui, health.chip.label, health.chip.tone.color()))
             .response;
@@ -932,25 +1041,16 @@ fn link_health_row(ui: &mut egui::Ui, health: &LinkHealth) -> egui::Response {
         // The retry countdown is part of the chip, not a hover: it is the one number that tells a
         // viewer whether the picture is about to come back.
         if let Some(detail) = &health.chip.detail {
-            ui.add_space(4.0);
             ui.add(
                 egui::Label::new(
                     RichText::new(detail)
-                        .font(theme::font_mono(10.0))
+                        .font(theme::font_mono(theme::TYPE_MICRO))
                         .color(theme::muted()),
                 )
                 .truncate(),
             );
         }
-        ui.add_space(6.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new(&health.text)
-                    .font(theme::font_mono(10.5))
-                    .color(health.tone.color()),
-            )
-            .truncate(),
-        );
+        dot_separated(ui, &health.text, health.tone.color());
     });
     let sentence = link_state_sentence(health);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Status, true, sentence.clone()));
@@ -1077,12 +1177,13 @@ fn link_detail(
     let quality = st.quality.load(Relaxed);
     let codec = st.codec();
     let stalls = st.orderer_stalls.load(Relaxed);
-    ui.add_space(8.0);
+    ui.add_space(theme::SPACE_M);
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = theme::SPACE_S;
         ui.add(
             egui::Label::new(
                 RichText::new(format!("{name} :{port}"))
-                    .size(10.0)
+                    .font(theme::font_ui(theme::TYPE_MICRO))
                     .strong()
                     .color(theme::muted()),
             )
@@ -1102,8 +1203,8 @@ fn link_detail(
         ui.add(
             egui::Label::new(
                 RichText::new(link_codec_line(codec, quality))
-                    .font(theme::font_mono(10.0))
-                    .color(theme::muted()),
+                    .font(theme::font_mono(theme::TYPE_MICRO))
+                    .color(theme::faint()),
             )
             .truncate(),
         )
@@ -1357,12 +1458,13 @@ fn link_receiver_rows(state: &LinkReceiverState) -> Vec<LinkRow> {
 /// One running Link receiver: its source name and sender, its session state, then the rows above.
 fn link_receiver_detail(ui: &mut egui::Ui, r: &LinkReceiverQuality) {
     let st = &r.state;
-    ui.add_space(8.0);
+    ui.add_space(theme::SPACE_S);
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = theme::SPACE_S;
         ui.add(
             egui::Label::new(
                 RichText::new(&r.name)
-                    .size(10.0)
+                    .font(theme::font_ui(theme::TYPE_MICRO))
                     .strong()
                     .color(theme::muted()),
             )
@@ -1371,8 +1473,8 @@ fn link_receiver_detail(ui: &mut egui::Ui, r: &LinkReceiverQuality) {
         ui.add(
             egui::Label::new(
                 RichText::new(format!("from {}", r.sender))
-                    .font(theme::font_mono(10.0))
-                    .color(theme::muted()),
+                    .font(theme::font_mono(theme::TYPE_MICRO))
+                    .color(theme::faint()),
             )
             .truncate(),
         );
@@ -1395,7 +1497,7 @@ fn link_receiver_detail(ui: &mut egui::Ui, r: &LinkReceiverQuality) {
             ui.add(
                 egui::Label::new(
                     RichText::new(detail)
-                        .font(theme::font_mono(10.0))
+                        .font(theme::font_mono(theme::TYPE_MICRO))
                         .color(theme::muted()),
                 )
                 .truncate(),
@@ -1411,6 +1513,51 @@ fn link_receiver_detail(ui: &mut egui::Ui, r: &LinkReceiverQuality) {
         )
         .on_hover_text(row.hint);
     }
+}
+
+/// The one-line hint a dock body shows instead of a void: centred in the body, `faint`, body
+/// micro text, no rule and no buttons. It is a real label, so it reaches the accessibility tree.
+fn empty_state(ui: &mut egui::Ui, text: &str) {
+    let rect = ui.available_rect_before_wrap();
+    let least = theme::control_height();
+    if rect.height() < least || rect.width() < 80.0 {
+        // A dock squeezed below one row has no void to fill; the hint would only clip.
+        return;
+    }
+    let wrap = (rect.width() - 2.0 * theme::pad()).max(80.0);
+    ui.allocate_ui_with_layout(
+        rect.size(),
+        egui::Layout::top_down(egui::Align::Center),
+        |ui| {
+            ui.set_max_width(wrap);
+            ui.add_space(((rect.height() - least) / 2.0).max(0.0));
+            ui.add(
+                egui::Label::new(
+                    RichText::new(text)
+                        .font(theme::font_ui(theme::TYPE_MICRO))
+                        .color(theme::faint()),
+                )
+                .wrap(),
+            );
+        },
+    );
+}
+
+/// The same quiet hint for one section of a dock that has other sections above or below it:
+/// centred across the body, one line high, so nothing below it moves to the middle.
+fn section_hint(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(theme::SPACE_S);
+    ui.vertical_centered(|ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(text)
+                    .font(theme::font_ui(theme::TYPE_MICRO))
+                    .color(theme::faint()),
+            )
+            .wrap(),
+        );
+    });
+    ui.add_space(theme::SPACE_S);
 }
 
 pub fn stats_dock(
@@ -1434,7 +1581,7 @@ pub fn stats_dock(
                     };
                     ui.label(
                         RichText::new(title)
-                            .size(10.0)
+                            .font(theme::font_ui(theme::TYPE_MICRO))
                             .strong()
                             .color(theme::muted()),
                     );
@@ -1462,6 +1609,7 @@ pub fn stats_dock(
     let on = |id: &str| !cfg.hidden_stats.iter().any(|h| h == id);
     let st = s.status;
     let sys = s.sys;
+    dock_scroll(ui);
     egui::ScrollArea::vertical().id_salt("stats_scroll").show(ui, |ui| {
         // Collected first, then laid out in as many columns as the dock's width holds (a wide dock
         // used to show one column with empty space beside it, and needed scrolling).
@@ -1572,12 +1720,25 @@ pub fn stats_dock(
         ui.horizontal(|ui| {
             pill(ui, health, tone);
         });
-        ui.add_space(6.0);
+        ui.add_space(theme::SPACE_S);
+        // Nothing left to show: every readout was switched off under "Choose stats". A quiet hint
+        // instead of a blank body between the health pill and the bottom of the dock. The sections
+        // below the columns count as readouts too, so the hint only appears when all of them are off.
+        let sections_on = on("outputs")
+            || (on("audio_buffers") && !s.channels.is_empty())
+            || on("links")
+            || on("remote");
+        if groups.is_empty() && !sections_on {
+            empty_state(ui, "Nothing selected. Pick what to show in Choose stats.");
+            return;
+        }
 
-        // As many columns of groups as the dock's width holds.
+        // As many columns of groups as the dock's width holds. The 18 pt pitch is the column
+        // gutter, not element spacing: it is part of the column arithmetic below.
+        const COL_PITCH: f32 = 18.0;
         let width = ui.available_width();
-        let cols = ((width + 18.0) / 300.0).floor().clamp(1.0, 4.0) as usize;
-        let col_w = (width - 18.0 * (cols as f32 - 1.0)) / cols as f32;
+        let cols = ((width + COL_PITCH) / 300.0).floor().clamp(1.0, 4.0) as usize;
+        let col_w = (width - COL_PITCH * (cols as f32 - 1.0)) / cols as f32;
         let mut columns: Vec<Vec<&(&str, Vec<Stat>)>> = vec![Vec::new(); cols];
         let mut heights = vec![0usize; cols];
         for gr in &groups {
@@ -1586,17 +1747,17 @@ pub fn stats_dock(
             columns[c].push(gr);
         }
         ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 18.0;
+            ui.spacing_mut().item_spacing.x = COL_PITCH;
             for col in &columns {
                 ui.allocate_ui_with_layout(Vec2::new(col_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.set_width(col_w);
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for (i, &(name, ref stats)) in col.iter().enumerate() {
                         if i > 0 {
-                            ui.add_space(10.0);
+                            ui.add_space(theme::SPACE_M);
                         }
                         stat_header(ui, name);
-                        ui.add_space(4.0);
+                        ui.add_space(theme::SPACE_XS);
                         for st in stats {
                             st.show(ui);
                         }
@@ -1606,22 +1767,23 @@ pub fn stats_dock(
         });
         if on("outputs") && ui.available_width() < 520.0 {
             // Narrow dock: one wrapped line per output instead of a six-column table.
-            ui.add_space(10.0);
+            ui.add_space(theme::SPACE_M);
             stat_header(ui, "Outputs");
-            ui.add_space(4.0);
+            ui.add_space(theme::SPACE_XS);
             let out = |ui: &mut egui::Ui, name: &str, o: &ferrous_engine::OutputStatus| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(name).size(11.5).strong().color(theme::text()));
+                    ui.spacing_mut().item_spacing.x = theme::SPACE_S;
+                    ui.label(RichText::new(name).font(theme::font_ui(theme::TYPE_BODY)).strong().color(theme::text()));
                     let (txt, col) = if o.reconnecting && !o.active { ("Reconnecting", theme::warn()) } else if o.active { ("Live", theme::ok()) } else { ("Off", theme::muted()) };
-                    ui.label(RichText::new(txt).size(11.0).color(col));
+                    ui.label(RichText::new(txt).font(theme::font_ui(theme::TYPE_MICRO)).color(col));
                     if o.active {
                         let total = (o.frames_written + o.frames_skipped).max(1);
                         let pct = o.frames_skipped as f32 * 100.0 / total as f32;
-                        ui.label(RichText::new(crate::widgets::fmt_duration(o.elapsed)).font(theme::font_mono(10.5)).color(theme::muted()));
-                        ui.label(RichText::new(format!("{:.0} kbps", o.bitrate_kbps)).font(theme::font_mono(10.5)).color(theme::muted()));
-                        ui.label(RichText::new(format!("{} skipped ({pct:.1}%)", o.frames_skipped)).font(theme::font_mono(10.5)).color(level(pct, 0.5, 2.0)));
+                        ui.label(RichText::new(crate::widgets::fmt_duration(o.elapsed)).font(theme::font_mono(theme::TYPE_MICRO)).color(theme::muted()));
+                        ui.label(RichText::new(format!("{:.0} kbps", o.bitrate_kbps)).font(theme::font_mono(theme::TYPE_MICRO)).color(theme::muted()));
+                        ui.label(RichText::new(format!("{} skipped ({pct:.1}%)", o.frames_skipped)).font(theme::font_mono(theme::TYPE_MICRO)).color(level(pct, 0.5, 2.0)));
                         if o.speed > 0.0 {
-                            ui.label(RichText::new(format!("{:.2}x", o.speed)).font(theme::font_mono(10.5)).color(if o.speed < 0.97 { theme::warn() } else { theme::muted() }));
+                            ui.label(RichText::new(format!("{:.2}x", o.speed)).font(theme::font_mono(theme::TYPE_MICRO)).color(if o.speed < 0.97 { theme::warn() } else { theme::muted() }));
                         }
                     }
                 });
@@ -1630,49 +1792,51 @@ pub fn stats_dock(
             out(ui, "Recording", &st.recording);
             for (name, live, retry, kbps, skipped) in s.destinations {
                 ui.horizontal_wrapped(|ui| {
-                    ui.add(egui::Label::new(RichText::new(name).size(11.5).strong().color(theme::text())).truncate());
-                    ui.label(RichText::new(if *live { "Live" } else if *retry { "Reconnecting" } else { "Down" }).size(11.0).color(if *live { theme::ok() } else { theme::warn() }));
-                    ui.label(RichText::new(format!("{kbps:.0} kbps · {skipped} skipped")).font(theme::font_mono(10.5)).color(theme::muted()));
+                    ui.spacing_mut().item_spacing.x = theme::SPACE_S;
+                    ui.add(egui::Label::new(RichText::new(name).font(theme::font_ui(theme::TYPE_BODY)).strong().color(theme::text())).truncate());
+                    ui.label(RichText::new(if *live { "Live" } else if *retry { "Reconnecting" } else { "Down" }).font(theme::font_ui(theme::TYPE_MICRO)).color(if *live { theme::ok() } else { theme::warn() }));
+                    ui.label(RichText::new(format!("{kbps:.0} kbps · {skipped} skipped")).font(theme::font_mono(theme::TYPE_MICRO)).color(theme::muted()));
                 });
             }
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Replay buffer").size(11.5).strong().color(theme::text()));
-                ui.label(RichText::new(if s.replay_active { "Buffering" } else { "Off" }).size(11.0).color(if s.replay_active { theme::ok() } else { theme::muted() }));
+                ui.spacing_mut().item_spacing.x = theme::SPACE_S;
+                ui.label(RichText::new("Replay buffer").font(theme::font_ui(theme::TYPE_BODY)).strong().color(theme::text()));
+                ui.label(RichText::new(if s.replay_active { "Buffering" } else { "Off" }).font(theme::font_ui(theme::TYPE_MICRO)).color(if s.replay_active { theme::ok() } else { theme::muted() }));
             });
         } else if on("outputs") {
-            ui.add_space(10.0);
+            ui.add_space(theme::SPACE_M);
             stat_header(ui, "Outputs");
-            ui.add_space(4.0);
-            egui::Grid::new("outputs_grid").num_columns(6).striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
+            ui.add_space(theme::SPACE_XS);
+            egui::Grid::new("outputs_grid").num_columns(6).spacing([theme::SPACE_M, 6.0]).show(ui, |ui| {
                 for h in ["Output", "Status", "Time", "Bitrate", "Skipped (encoder)", "Speed"] {
-                    ui.label(RichText::new(h.to_uppercase()).size(10.0).strong().color(theme::muted()));
+                    ui.label(RichText::new(h.to_uppercase()).font(theme::font_ui(theme::TYPE_MICRO)).strong().color(theme::muted()));
                 }
                 ui.end_row();
                 let mut out = |name: &str, o: &ferrous_engine::OutputStatus| {
-                    ui.label(RichText::new(name).size(11.5).color(theme::text()));
+                    ui.label(RichText::new(name).font(theme::font_ui(theme::TYPE_BODY)).color(theme::text()));
                     let (txt, col) = if o.reconnecting && !o.active { ("Reconnecting", theme::warn()) } else if o.active { ("Live", theme::ok()) } else { ("Off", theme::muted()) };
-                    ui.label(RichText::new(txt).size(11.0).color(col));
-                    ui.label(RichText::new(if o.active { crate::widgets::fmt_duration(o.elapsed) } else { "-".into() }).font(theme::font_mono(10.5)).color(theme::text()));
-                    ui.label(RichText::new(if o.active { format!("{:.0} kbps", o.bitrate_kbps) } else { "-".into() }).font(theme::font_mono(10.5)).color(theme::text()));
+                    ui.label(RichText::new(txt).font(theme::font_ui(theme::TYPE_MICRO)).color(col));
+                    ui.label(RichText::new(if o.active { crate::widgets::fmt_duration(o.elapsed) } else { "-".into() }).font(theme::font_mono(theme::TYPE_MICRO)).color(theme::text()));
+                    ui.label(RichText::new(if o.active { format!("{:.0} kbps", o.bitrate_kbps) } else { "-".into() }).font(theme::font_mono(theme::TYPE_MICRO)).color(theme::text()));
                     let total = (o.frames_written + o.frames_skipped).max(1);
                     let pct = o.frames_skipped as f32 * 100.0 / total as f32;
-                    ui.label(RichText::new(if o.active { format!("{} ({pct:.1}%)", o.frames_skipped) } else { "-".into() }).font(theme::font_mono(10.5)).color(level(pct, 0.5, 2.0)));
-                    ui.label(RichText::new(if o.active && o.speed > 0.0 { format!("{:.2}x", o.speed) } else { "-".into() }).font(theme::font_mono(10.5)).color(if o.active && o.speed > 0.0 && o.speed < 0.97 { theme::warn() } else { theme::text() }));
+                    ui.label(RichText::new(if o.active { format!("{} ({pct:.1}%)", o.frames_skipped) } else { "-".into() }).font(theme::font_mono(theme::TYPE_MICRO)).color(level(pct, 0.5, 2.0)));
+                    ui.label(RichText::new(if o.active && o.speed > 0.0 { format!("{:.2}x", o.speed) } else { "-".into() }).font(theme::font_mono(theme::TYPE_MICRO)).color(if o.active && o.speed > 0.0 && o.speed < 0.97 { theme::warn() } else { theme::text() }));
                     ui.end_row();
                 };
                 out("Stream", &st.streaming);
                 out("Recording", &st.recording);
                 for (name, live, retry, kbps, skipped) in s.destinations {
-                    ui.label(RichText::new(name).size(11.5).color(theme::text()));
-                    ui.label(RichText::new(if *live { "Live" } else if *retry { "Reconnecting" } else { "Down" }).size(11.0).color(if *live { theme::ok() } else { theme::warn() }));
-                    ui.label(RichText::new("-").font(theme::font_mono(10.5)).color(theme::muted()));
-                    ui.label(RichText::new(format!("{kbps:.0} kbps")).font(theme::font_mono(10.5)).color(theme::text()));
-                    ui.label(RichText::new(skipped.to_string()).font(theme::font_mono(10.5)).color(theme::text()));
-                    ui.label(RichText::new("-").font(theme::font_mono(10.5)).color(theme::muted()));
+                    ui.label(RichText::new(name).font(theme::font_ui(theme::TYPE_BODY)).color(theme::text()));
+                    ui.label(RichText::new(if *live { "Live" } else if *retry { "Reconnecting" } else { "Down" }).font(theme::font_ui(theme::TYPE_MICRO)).color(if *live { theme::ok() } else { theme::warn() }));
+                    ui.label(RichText::new("-").font(theme::font_mono(theme::TYPE_MICRO)).color(theme::muted()));
+                    ui.label(RichText::new(format!("{kbps:.0} kbps")).font(theme::font_mono(theme::TYPE_MICRO)).color(theme::text()));
+                    ui.label(RichText::new(skipped.to_string()).font(theme::font_mono(theme::TYPE_MICRO)).color(theme::text()));
+                    ui.label(RichText::new("-").font(theme::font_mono(theme::TYPE_MICRO)).color(theme::muted()));
                     ui.end_row();
                 }
-                ui.label(RichText::new("Replay buffer").size(11.5).color(theme::text()));
-                ui.label(RichText::new(if s.replay_active { "Buffering" } else { "Off" }).size(11.0).color(if s.replay_active { theme::ok() } else { theme::muted() }));
+                ui.label(RichText::new("Replay buffer").font(theme::font_ui(theme::TYPE_BODY)).color(theme::text()));
+                ui.label(RichText::new(if s.replay_active { "Buffering" } else { "Off" }).font(theme::font_ui(theme::TYPE_MICRO)).color(if s.replay_active { theme::ok() } else { theme::muted() }));
                 for _ in 0..4 {
                     ui.label("");
                 }
@@ -1680,18 +1844,17 @@ pub fn stats_dock(
             });
         }
         if on("audio_buffers") && !s.channels.is_empty() {
-            ui.add_space(10.0);
+            ui.add_space(theme::SPACE_M);
             stat_header(ui, "Audio buffers");
-            ui.add_space(4.0);
+            ui.add_space(theme::SPACE_XS);
             ui.scope(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for (name, ms, active) in &s.channels {
                     let value = if *active {
                         RichText::new(format!("{ms:.0} ms queued"))
-                            .font(theme::font_mono(11.5))
                             .color(if *ms > 50.0 { theme::warn() } else { theme::text() })
                     } else {
-                        RichText::new("no input").size(11.5).color(theme::muted())
+                        RichText::new("no input").color(theme::muted())
                     };
                     stat_row(ui, name, value, None);
                 }
@@ -1702,32 +1865,33 @@ pub fn stats_dock(
             // or as soon as anything asks for attention. Nothing here is green unless a session is
             // actually live (C10).
             let health = link_health(&s.links, &s.receivers);
-            ui.add_space(10.0);
+            ui.add_space(theme::SPACE_M);
             let resp = link_health_row(ui, &health);
             let expanded = !health.compact || resp.hovered();
             if expanded {
                 if !s.links.is_empty() {
-                    ui.add_space(4.0);
+                    ui.add_space(theme::SPACE_XS);
                     stat_header(ui, "Ferrous Link outputs");
-                    ui.add_space(4.0);
+                    ui.add_space(theme::SPACE_XS);
                     if ui.available_width() < 520.0 {
                         for (name, port, st) in &s.links {
                             ui.horizontal_wrapped(|ui| {
-                                ui.add(egui::Label::new(RichText::new(format!("{name} :{port}")).size(11.5).strong().color(theme::text())).truncate());
-                                ui.label(RichText::new(format!("{} receivers", st.clients.load(Relaxed))).font(theme::font_mono(10.5)).color(theme::muted()));
-                                ui.label(RichText::new(format!("{:.1} Mbps", st.kbps.load(Relaxed) as f32 / 1000.0)).font(theme::font_mono(10.5)).color(theme::muted()));
+                                ui.spacing_mut().item_spacing.x = theme::SPACE_S;
+                                ui.add(egui::Label::new(RichText::new(format!("{name} :{port}")).font(theme::font_ui(theme::TYPE_BODY)).strong().color(theme::text())).truncate());
+                                ui.label(RichText::new(format!("{} receivers", st.clients.load(Relaxed))).font(theme::font_mono(theme::TYPE_MICRO)).color(theme::faint()));
+                                ui.label(RichText::new(format!("{:.1} Mbps", st.kbps.load(Relaxed) as f32 / 1000.0)).font(theme::font_mono(theme::TYPE_MICRO)).color(theme::faint()));
                                 let q = st.quality.load(Relaxed);
                                 let codec = st.codec();
-                                ui.label(RichText::new(link_codec_short(codec, q)).font(theme::font_mono(10.5)).color(theme::muted()))
+                                ui.label(RichText::new(link_codec_short(codec, q)).font(theme::font_mono(theme::TYPE_MICRO)).color(theme::faint()))
                                     .on_hover_text(link_codec_line(codec, q));
-                                ui.label(RichText::new(format!("{} dropped / {} skipped", st.frames_dropped.load(Relaxed), st.frames_skipped.load(Relaxed))).font(theme::font_mono(10.5)).color(theme::muted()))
+                                ui.label(RichText::new(format!("{} dropped / {} skipped", st.frames_dropped.load(Relaxed), st.frames_skipped.load(Relaxed))).font(theme::font_mono(theme::TYPE_MICRO)).color(theme::faint()))
                                     .on_hover_text(LINK_DROPS_HINT);
                             });
                         }
                     } else {
-                        egui::Grid::new("links_grid").num_columns(5).striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
+                        egui::Grid::new("links_grid").num_columns(5).spacing([theme::SPACE_M, 6.0]).show(ui, |ui| {
                             for h in ["Link", "Receivers", "Bandwidth", "Codec", "Dropped / skipped"] {
-                                let head = ui.label(RichText::new(h.to_uppercase()).size(10.0).strong().color(theme::muted()));
+                                let head = ui.label(RichText::new(h.to_uppercase()).font(theme::font_ui(theme::TYPE_MICRO)).strong().color(theme::muted()));
                                 if h == "Dropped / skipped" {
                                     head.on_hover_text(LINK_DROPS_HINT);
                                 } else if h == "Codec" {
@@ -1736,14 +1900,14 @@ pub fn stats_dock(
                             }
                             ui.end_row();
                             for (name, port, st) in &s.links {
-                                ui.label(RichText::new(format!("{name} :{port}")).size(11.5).color(theme::text()));
-                                ui.label(RichText::new(st.clients.load(Relaxed).to_string()).font(theme::font_mono(10.5)).color(theme::text()));
-                                ui.label(RichText::new(format!("{:.1} Mbps", st.kbps.load(Relaxed) as f32 / 1000.0)).font(theme::font_mono(10.5)).color(theme::text()));
+                                ui.label(RichText::new(format!("{name} :{port}")).font(theme::font_ui(theme::TYPE_BODY)).color(theme::text()));
+                                ui.label(RichText::new(st.clients.load(Relaxed).to_string()).font(theme::font_mono(theme::TYPE_MICRO)).color(theme::text()));
+                                ui.label(RichText::new(format!("{:.1} Mbps", st.kbps.load(Relaxed) as f32 / 1000.0)).font(theme::font_mono(theme::TYPE_MICRO)).color(theme::text()));
                                 let q = st.quality.load(Relaxed);
                                 let codec = st.codec();
-                                ui.label(RichText::new(link_codec_short(codec, q)).font(theme::font_mono(10.5)).color(theme::text()))
+                                ui.label(RichText::new(link_codec_short(codec, q)).font(theme::font_mono(theme::TYPE_MICRO)).color(theme::text()))
                                     .on_hover_text(link_codec_line(codec, q));
-                                ui.label(RichText::new(format!("{} / {}", st.frames_dropped.load(Relaxed), st.frames_skipped.load(Relaxed))).font(theme::font_mono(10.5)).color(theme::text()));
+                                ui.label(RichText::new(format!("{} / {}", st.frames_dropped.load(Relaxed), st.frames_skipped.load(Relaxed))).font(theme::font_mono(theme::TYPE_MICRO)).color(theme::text()));
                                 ui.end_row();
                             }
                         });
@@ -1753,28 +1917,30 @@ pub fn stats_dock(
                     }
                 }
                 if s.receivers.is_empty() {
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("No Link receiver connected. Its session state, hand-off latency, drops and reconnect counts appear here when one is.")
-                            .size(10.0)
-                            .color(theme::muted()),
+                    section_hint(
+                        ui,
+                        "No Link receiver connected. Its session state, hand-off latency, drops and reconnect counts appear here when one is.",
                     );
                 } else {
-                    ui.add_space(10.0);
+                    ui.add_space(theme::SPACE_M);
                     stat_header(ui, "Ferrous Link receivers");
-                    ui.add_space(4.0);
+                    ui.add_space(theme::SPACE_XS);
                     for r in &s.receivers {
                         link_receiver_detail(ui, r);
                     }
                 }
             }
+        } else if on("links") {
+            // The section is on and there is nothing to report yet: say so in one quiet line
+            // rather than leaving the dock with a gap where the Link rows would be.
+            section_hint(ui, "No Ferrous Link outputs or receivers on this PC.");
         }
         if on("remote") {
-            ui.add_space(10.0);
+            ui.add_space(theme::SPACE_M);
             ui.label(RichText::new(match s.remote_clients {
                 Some(n) => format!("Remote control: {n} client(s) connected"),
                 None => "Remote control: off".into(),
-            }).size(11.0).color(theme::muted()));
+            }).font(theme::font_ui(theme::TYPE_MICRO)).color(theme::muted()));
         }
     });
 }
@@ -1917,21 +2083,21 @@ pub fn perf_dock(
     r.on_hover_text("Task Manager and RTSS show the CPU figure as a share of all cores. A program using several cores can pass 100% of one core: 200% means two cores' worth of work.");
     ui.label(
         RichText::new(format!("CPU {own_pct:.1}% of all cores = {own:.0}% of one core. GPU is the busiest engine on this system."))
-            .size(10.0)
-            .color(theme::muted()),
+            .font(theme::font_ui(theme::TYPE_MICRO))
+            .color(theme::faint()),
     );
     if let Some(line) = gpu_engines_line(&sys.own_gpu_engines) {
         ui.add(
             egui::Label::new(
                 RichText::new(format!("GPU engines: {line}"))
-                    .size(10.0)
-                    .color(theme::muted()),
+                    .font(theme::font_ui(theme::TYPE_MICRO))
+                    .color(theme::faint()),
             )
             .truncate(),
         )
         .on_hover_text(GPU_ENGINES_HINT);
     }
-    ui.add_space(6.0);
+    ui.add_space(theme::SPACE_S);
     let mut order: Vec<&PerfRow> = rows.iter().collect();
     if st.sort_by_cost {
         let cost = |r: &PerfRow| r.perf.source_ms + r.perf.composite_ms;
@@ -1953,17 +2119,22 @@ fn labelled_graph(
     let cpu_col = theme::accent();
     let gpu_col = theme::ok();
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.spacing_mut().item_spacing.x = theme::SPACE_S;
         let mut first = true;
         let mut key = |ui: &mut egui::Ui, col: Color32, text: String| {
             if !first {
-                ui.add_space(6.0);
+                ui.add_space(theme::SPACE_S);
             }
             first = false;
             let (dot, _) = ui.allocate_exact_size(Vec2::new(6.0, 6.0), Sense::hover());
             ui.painter().circle_filled(dot.center(), 3.0, col);
             ui.add(
-                egui::Label::new(RichText::new(text).size(10.0).color(theme::muted())).truncate(),
+                egui::Label::new(
+                    RichText::new(text)
+                        .font(theme::font_mono(theme::TYPE_MICRO))
+                        .color(theme::muted()),
+                )
+                .truncate(),
             );
         };
         key(ui, cpu_col, format!("Ferrous Studio CPU {cpu_now:.1}%"));
@@ -1973,7 +2144,7 @@ fn labelled_graph(
                 ui.add(
                     egui::Label::new(
                         RichText::new("System GPU: n/a")
-                            .size(10.0)
+                            .font(theme::font_mono(theme::TYPE_MICRO))
                             .color(theme::muted()),
                     )
                     .truncate(),
@@ -1987,11 +2158,12 @@ fn labelled_graph(
         Sense::hover(),
     );
     let p = ui.painter_at(rect);
+    // 64 pt of gutter on the right holds the axis labels and the two end-of-line values.
     let plot = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + 8.0, rect.top() + 8.0),
-        egui::pos2(rect.right() - 58.0, rect.bottom() - 16.0),
+        egui::pos2(rect.left() + theme::SPACE_S, rect.top() + theme::SPACE_S),
+        egui::pos2(rect.right() - 64.0, rect.bottom() - 16.0),
     );
-    p.rect_filled(plot, 3, theme::bg());
+    p.rect_filled(plot, theme::radius_control(), theme::bg());
     // Both lines on one percent scale: CPU as a share of all cores, GPU as reported.
     let cpu_pts: Vec<f32> = cpu.0.iter().map(|v| v / cores).collect();
     let gpu_pts: Vec<f32> = gpu
@@ -2057,28 +2229,28 @@ fn labelled_graph(
     for frac in [0.0, 0.5, 1.0] {
         let y = plot.bottom() - frac * plot.height();
         p.text(
-            egui::pos2(plot.right() - 4.0, y),
+            egui::pos2(plot.right() - theme::SPACE_XS, y),
             egui::Align2::RIGHT_CENTER,
             format!("{:.0}%", top * frac),
-            theme::font_mono(10.0),
+            theme::font_mono(theme::TYPE_MICRO),
             theme::muted(),
         );
     }
     if let Some(y) = cy {
         p.text(
-            egui::pos2(plot.right() + 6.0, y),
+            egui::pos2(plot.right() + theme::SPACE_S, y),
             egui::Align2::LEFT_CENTER,
             format!("CPU {cpu_now:.0}%"),
-            theme::font_mono(10.0),
+            theme::font_mono(theme::TYPE_MICRO),
             cpu_col,
         );
     }
     if let (Some(y), Some(g)) = (gy, gpu_now) {
         p.text(
-            egui::pos2(plot.right() + 6.0, y),
+            egui::pos2(plot.right() + theme::SPACE_S, y),
             egui::Align2::LEFT_CENTER,
             format!("GPU {g:.0}%"),
-            theme::font_mono(10.0),
+            theme::font_mono(theme::TYPE_MICRO),
             gpu_col,
         );
     }
@@ -2086,14 +2258,14 @@ fn labelled_graph(
         egui::pos2(plot.left(), rect.bottom() - 1.0),
         egui::Align2::LEFT_BOTTOM,
         "60 s ago",
-        theme::font_mono(10.0),
+        theme::font_mono(theme::TYPE_MICRO),
         theme::muted(),
     );
     p.text(
         egui::pos2(plot.right(), rect.bottom() - 1.0),
         egui::Align2::RIGHT_BOTTOM,
         "now",
-        theme::font_mono(10.0),
+        theme::font_mono(theme::TYPE_MICRO),
         theme::muted(),
     );
     resp
@@ -2117,7 +2289,7 @@ fn perf_cards(
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("Per source, ms per frame")
-                .small()
+                .font(theme::font_ui(theme::TYPE_MICRO))
                 .color(theme::muted()),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2127,24 +2299,40 @@ fn perf_cards(
                 } else {
                     "scene order"
                 })
-                .small()
+                .font(theme::font_ui(theme::TYPE_MICRO))
                 .color(theme::muted()),
             );
         });
     });
     let figure = |ui: &mut egui::Ui, label: &str, value: String, col: Color32| {
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new(label).small().color(theme::muted()));
-            ui.label(RichText::new(value).color(col));
+            ui.spacing_mut().item_spacing.y = theme::SPACE_XS;
+            ui.label(
+                RichText::new(label)
+                    .font(theme::font_ui(theme::TYPE_MICRO))
+                    .color(theme::faint()),
+            );
+            // Tabular figures for the numbers, body ink for words ("CPU path").
+            let font = if starts_numeric(&value) {
+                theme::font_mono(theme::TYPE_BODY)
+            } else {
+                theme::font_ui(theme::TYPE_BODY)
+            };
+            ui.label(RichText::new(value).font(font).color(col));
         });
     };
     let hist =
         |ui: &mut egui::Ui, caption: &str, h: Option<&History>, max: f32, col: Color32, w: f32| {
             if let Some(h) = h {
-                ui.label(RichText::new(caption).small().color(theme::muted()));
+                ui.label(
+                    RichText::new(caption)
+                        .font(theme::font_ui(theme::TYPE_MICRO))
+                        .color(theme::faint()),
+                );
                 sparkline(ui, h, max, col, Vec2::new(w, 18.0));
             }
         };
+    dock_scroll(ui);
     egui::ScrollArea::vertical()
         .id_salt("perf_scroll")
         .show(ui, |ui| {
@@ -2166,8 +2354,8 @@ fn perf_cards(
                     });
                     ui.label(
                         RichText::new(format!("{} · {}", r.kind, r.scene))
-                            .small()
-                            .color(theme::muted()),
+                            .font(theme::font_ui(theme::TYPE_MICRO))
+                            .color(theme::faint()),
                     );
                     ui.columns(3, |c| {
                         figure(
@@ -2207,8 +2395,8 @@ fn perf_cards(
                                 smooth.get(&format!("h{}", r.id), c),
                                 fmt_bytes(m)
                             ))
-                            .small()
-                            .color(theme::muted()),
+                            .font(theme::font_ui(theme::TYPE_MICRO))
+                            .color(theme::faint()),
                         );
                     }
                     let w = ui.available_width();
@@ -2244,8 +2432,8 @@ fn perf_cards(
                     });
                     ui.label(
                         RichText::new("output · FFmpeg")
-                            .small()
-                            .color(theme::muted()),
+                            .font(theme::font_ui(theme::TYPE_MICRO))
+                            .color(theme::faint()),
                     );
                     ui.columns(3, |c| {
                         figure(&mut c[0], "CPU", format!("{:.0}%", p.cpu), theme::text());
@@ -2277,7 +2465,7 @@ fn perf_cards(
                     break;
                 }
                 ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.spacing_mut().item_spacing.x = theme::SPACE_S;
                     for card in row {
                         ui.allocate_ui_with_layout(
                             Vec2::new(card_w, 0.0),
@@ -2285,17 +2473,20 @@ fn perf_cards(
                             |ui| {
                                 egui::Frame::new()
                                     .fill(theme::surface())
-                                    .corner_radius(10)
-                                    .inner_margin(egui::Margin::symmetric(10, 8))
+                                    .corner_radius(theme::radius_card() as u8)
+                                    .inner_margin(egui::Margin::symmetric(
+                                        theme::SPACE_M as i8,
+                                        theme::SPACE_S as i8,
+                                    ))
                                     .show(ui, |ui| {
-                                        ui.set_width(card_w - 20.0);
+                                        ui.set_width(card_w - 2.0 * theme::SPACE_M);
                                         card(ui, smooth);
                                     });
                             },
                         );
                     }
                 });
-                ui.add_space(6.0);
+                ui.add_space(theme::SPACE_S);
             }
         });
 }
@@ -2334,6 +2525,8 @@ pub mod multiview {
     };
 
     use crate::theme;
+
+    use super::empty_state;
 
     /// The engine's bound (`ferrous-multiview`'s 6 x 6): a larger grid is a refused config.
     pub const MAX_TILES: u32 = 36;
@@ -2788,6 +2981,7 @@ pub mod multiview {
         let sheet_up = picture.live_sheet().is_some();
 
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = theme::SPACE_S;
             if sheet_up {
                 chip(ui, "live tile sheet", theme::ok()).on_hover_text(
                     "Each tile is the source the tile names, composed alone at tile size by the \
@@ -2817,15 +3011,15 @@ pub mod multiview {
                         "{columns}x{rows} \u{b7} {count} tiles \u{b7} {} fps",
                         dock.max_fps.clamp(1, 240)
                     ))
-                    .font(theme::font_mono(10.0))
-                    .color(theme::muted()),
+                    .font(theme::font_mono(theme::TYPE_MICRO))
+                    .color(theme::faint()),
                 );
             }
             if let Some(ms) = status.per_tile_gpu_ms() {
                 ui.label(
                     RichText::new(format!("{ms:.4} ms/tile"))
-                        .font(theme::font_mono(10.0))
-                        .color(theme::muted()),
+                        .font(theme::font_mono(theme::TYPE_MICRO))
+                        .color(theme::faint()),
                 )
                 .on_hover_text(
                     "The sheet pass's GPU time divided by the cells it drew (the measured tier-(b) \
@@ -2848,22 +3042,37 @@ pub mod multiview {
                 "waiting for the tile sheet's first frame"
             };
             ui.add(
-                egui::Label::new(RichText::new(note).size(10.0).color(theme::muted())).truncate(),
+                egui::Label::new(
+                    RichText::new(note)
+                        .font(theme::font_ui(theme::TYPE_MICRO))
+                        .color(theme::faint()),
+                )
+                .truncate(),
             );
             if let Some(reason) = status.reason.as_deref().filter(|_| picture.waiting) {
                 ui.add(
-                    egui::Label::new(RichText::new(reason).size(10.0).color(theme::warn()))
-                        .truncate(),
+                    egui::Label::new(
+                        RichText::new(reason)
+                            .font(theme::font_ui(theme::TYPE_MICRO))
+                            .color(theme::warn()),
+                    )
+                    .truncate(),
                 );
             }
         }
 
+        if count == 0 {
+            // One scene becomes one tile, so no tiles means nothing to watch yet. Say it in the
+            // picture area instead of drawing a single empty cell.
+            empty_state(ui, "No tiles yet: each scene becomes one tile.");
+            return status;
+        }
         let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
         if rect.width() < 8.0 || rect.height() < 8.0 {
             return status;
         }
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, theme::radius_sm(), Color32::BLACK);
+        painter.rect_filled(rect, theme::radius_card(), theme::bg());
 
         if let Some((texture, size, cells)) = picture.live_sheet() {
             // Letterboxed by the sheet's **own** aspect (the size the engine composed), and each
@@ -2883,6 +3092,13 @@ pub mod multiview {
                     Pos2::new(cell.uv[2], cell.uv[3]),
                 );
                 painter.image(texture, dest, uv, Color32::WHITE);
+                // The same hairline a card draws, so a grid of pictures still reads as cells.
+                painter.rect_stroke(
+                    dest,
+                    0.0,
+                    Stroke::new(1.0, theme::line_soft()),
+                    egui::StrokeKind::Inside,
+                );
                 if let Some(tile) = dock.tiles.get(cell.index as usize) {
                     tile_tag(&painter, dest, &tile.label());
                 }
@@ -2900,6 +3116,12 @@ pub mod multiview {
                 let full = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
                 for (index, dest) in cell_places(columns, rows, fallback_rect, count) {
                     painter.image(programme, dest, full, Color32::WHITE);
+                    painter.rect_stroke(
+                        dest,
+                        0.0,
+                        Stroke::new(1.0, theme::line_soft()),
+                        egui::StrokeKind::Inside,
+                    );
                     if let Some(tile) = dock.tiles.get(index as usize) {
                         tile_tag(&painter, dest, &tile.label());
                     }
@@ -2907,22 +3129,23 @@ pub mod multiview {
             }
             TileSource::Schematic => {
                 for (index, dest) in cell_places(columns, rows, fallback_rect, count) {
-                    painter.rect_filled(dest, 2.0, theme::surface());
+                    let cell = dest.shrink(1.0);
+                    painter.rect_filled(cell, theme::radius_control(), theme::surface());
                     painter.rect_stroke(
-                        dest,
-                        2.0,
+                        cell,
+                        theme::radius_control(),
                         Stroke::new(1.0, theme::line_soft()),
                         egui::StrokeKind::Inside,
                     );
                     let Some(tile) = dock.tiles.get(index as usize) else {
                         continue;
                     };
-                    if dest.width() > 70.0 {
+                    if cell.width() > 70.0 {
                         painter.text(
-                            dest.center(),
+                            cell.center(),
                             Align2::CENTER_CENTER,
                             tile.label(),
-                            egui::FontId::proportional(11.0),
+                            theme::font_ui(theme::TYPE_MICRO),
                             theme::muted(),
                         );
                     }
@@ -2992,44 +3215,34 @@ pub mod multiview {
             .collect()
     }
 
-    /// A tinted status chip, like the Stats dock's (a local copy so the dock's hover text does
-    /// not change the shared helper's signature).
+    /// A tinted status chip: the Stats dock's own [`super::pill`], so every chip in the shell has
+    /// one radius, one padding and one type size.
     fn chip(ui: &mut egui::Ui, text: &str, tone: Color32) -> egui::Response {
-        egui::Frame::new()
-            .fill(theme::tint(tone, 0.22))
-            .corner_radius(theme::radius_sm())
-            .inner_margin(egui::Margin::symmetric(7, 2))
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new(text)
-                        .size(10.0)
-                        .strong()
-                        .color(tone.lerp_to_gamma(Color32::WHITE, 0.35)),
-                )
-            })
-            .inner
+        super::pill(ui, text, tone)
     }
 
     /// A tile's name tag, top-left, on a translucent plate. Skipped when the tile is too small
-    /// for the label to fit, so a long scene name can never spill into its neighbour.
+    /// for the label to fit, so a long scene name can never spill into its neighbour. Micro type
+    /// in the UI face and a plate dark enough to read over any picture.
     fn tile_tag(painter: &egui::Painter, rect: Rect, label: &str) {
-        if rect.width() < 64.0 || rect.height() < 28.0 {
+        let inset = theme::SPACE_XS;
+        let pad = Vec2::splat(theme::SPACE_XS);
+        // 64 x 32 is the smallest tile that holds a 4 pt plate around one micro line, so the
+        // fit check below can never reject a tag after deciding to draw one.
+        if rect.width() < 64.0 || rect.height() < 32.0 {
             return;
         }
         let galley = painter.layout_no_wrap(
             label.to_owned(),
-            egui::FontId::proportional(11.0),
+            theme::font_ui(theme::TYPE_MICRO),
             Color32::WHITE,
         );
-        let tag = Rect::from_min_size(
-            rect.min + Vec2::new(4.0, 4.0),
-            galley.size() + Vec2::new(10.0, 4.0),
-        );
+        let tag = Rect::from_min_size(rect.min + Vec2::splat(inset), galley.size() + pad * 2.0);
         if tag.max.x > rect.max.x - 2.0 || tag.max.y > rect.max.y - 2.0 {
             return;
         }
-        painter.rect_filled(tag, 2.0, Color32::from_black_alpha(170));
-        painter.galley(tag.min + Vec2::new(5.0, 2.0), galley, Color32::WHITE);
+        painter.rect_filled(tag, theme::radius_control(), Color32::from_black_alpha(200));
+        painter.galley(tag.min + pad, galley, Color32::WHITE);
     }
 
     #[cfg(test)]

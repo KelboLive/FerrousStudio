@@ -7,18 +7,24 @@
 //!   integration, a peak-hold line, and a clip light that latches for 2 s;
 //! - a fader on OBS's cubic curve (unity sits about three quarters along)
 //!   whose handle glides to new values set by hotkeys, the remote API or a
-//!   reset, grows under the pointer, and supports drag, Ctrl-drag for fine
-//!   control, the scroll wheel (0.5 dB steps) and double-click to 0 dB;
+//!   reset, and supports drag, Ctrl-drag for fine control, the scroll wheel
+//!   (0.5 dB steps) and double-click to 0 dB;
 //! - muting fades the meter to grey rather than snapping;
 //! - horizontal strips (default) or OBS's vertical layout;
-//! - strip chrome, header, footer and mute/solo/monitor buttons follow the
-//!   selected shell's radii and spacing (see `theme::radius_sm`, `theme::gap`);
-//! - [`strip`] draws the design's vertical channel card: name, M/S tags, fader
-//!   with a dB scale, two 7 pt gradient meters and a dB/monitor footer;
+//! - geometry, type and the four control states come from the shell's tokens
+//!   (`theme::SPACE_*`, `theme::radius_control`/`radius_card`, `theme::TYPE_*`,
+//!   `theme::hover_fill`/`pressed_fill`/`focus_ring`/`disabled` - see
+//!   `docs/UI-POLISH.md`);
+//! - [`strip`] draws the design's vertical channel card on one fixed grid: a
+//!   one-line name row, one 20 pt mute/solo/monitor row, a fixed-width fader
+//!   column, a fixed dB scale column beside the meter, two 7 pt gradient meters
+//!   and one right-aligned dB readout. Fixed rows and columns are what line every
+//!   strip's fader up and keep the scale from reflowing while a meter moves;
 //! - [`master_loudness`] draws the master's plain-language loudness verdict
 //!   (`Loudness: on target`, `… too quiet`, `… too loud`, `no reading yet`),
-//!   the ±1 LU target band with its notch, the target chip and the peaks
-//!   warning; the raw INT/TP/LRA numbers live behind its `Details` header.
+//!   the ±1 LU target band with its notch, the target chip, the peaks warning
+//!   and the limiter row; the raw INT/TP/LRA numbers live behind its `Details`
+//!   header.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -526,7 +532,7 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 /// Radius for a meter bar: the shell's small radius, capped so a 6 pt bar
 /// keeps a clean pill end rather than bulging.
 fn bar_radius(rect: Rect) -> f32 {
-    theme::radius_sm().min(rect.width().min(rect.height()) * 0.5)
+    theme::radius_control().min(rect.width().min(rect.height()) * 0.5)
 }
 
 /// A slice of a meter bar. Only the ends of the bar itself are rounded, so the
@@ -634,6 +640,110 @@ fn draw_ramp(
     });
 }
 
+/// Fixed width of the horizontal meter's peak readout column. It is reserved whether
+/// the number is `-60.0`, `-9.0` or `-inf`, so the dB scale never reflows while a
+/// meter moves.
+const METER_READOUT_W: f32 = 32.0;
+
+/// Where [`meter`] paints, given the rect the caller allocated.
+#[derive(Clone, Copy, Debug)]
+struct MeterLayout {
+    /// The two bars together (the scale's domain).
+    bars: Rect,
+    /// The clip lamp. In the horizontal layout it is the right-hand end cap; vertical,
+    /// it is the strip above the bars.
+    clip: Rect,
+    /// The dB scale's ticks and labels.
+    scale: Rect,
+    /// The numeric peak's reserved column.
+    readout: Rect,
+    b0: Rect,
+    b1: Rect,
+}
+
+/// The meter's geometry: a pure function of the allocated rect, so the scale and the
+/// readout can be tested without a UI.
+fn meter_layout(rect: Rect, vertical: bool) -> MeterLayout {
+    let bar_w = if vertical { 6.0 } else { 4.0 };
+    let gap = 2.0;
+    let stack = bar_w * 2.0 + gap;
+    let (bars, clip, scale, readout) = if vertical {
+        let readout =
+            Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.top() + STRIP_DB_H));
+        let clip = Rect::from_min_size(
+            Pos2::new(rect.left(), readout.bottom() + GAP_XS),
+            Vec2::new(stack, 7.0),
+        );
+        let bars = Rect::from_min_max(
+            Pos2::new(rect.left(), clip.bottom() + GAP_XS),
+            Pos2::new(rect.left() + stack, rect.bottom()),
+        );
+        let scale = Rect::from_min_max(
+            Pos2::new(bars.right() + GAP_XS, bars.top()),
+            Pos2::new(rect.right(), bars.bottom()),
+        );
+        (bars, clip, scale, readout)
+    } else {
+        let readout = Rect::from_min_max(
+            Pos2::new(rect.right() - METER_READOUT_W, rect.top()),
+            Pos2::new(rect.right(), rect.top() + stack),
+        );
+        let clip = Rect::from_min_max(
+            Pos2::new(readout.left() - GAP_XS - 7.0, rect.top()),
+            Pos2::new(readout.left() - GAP_XS, rect.top() + stack),
+        );
+        let bars = Rect::from_min_max(
+            rect.min,
+            Pos2::new(
+                (clip.left() - GAP_XS).max(rect.left() + 1.0),
+                rect.top() + stack,
+            ),
+        );
+        let scale = Rect::from_min_max(
+            Pos2::new(bars.left(), bars.bottom() + GAP_XS),
+            Pos2::new(bars.right(), rect.bottom()),
+        );
+        (bars, clip, scale, readout)
+    };
+    let (b0, b1) = if vertical {
+        let w = ((bars.width() - gap) / 2.0).max(1.0);
+        (
+            Rect::from_min_size(bars.min, Vec2::new(w, bars.height())),
+            Rect::from_min_size(
+                bars.min + Vec2::new(w + gap, 0.0),
+                Vec2::new(w, bars.height()),
+            ),
+        )
+    } else {
+        let h = ((bars.height() - gap) / 2.0).max(1.0);
+        (
+            Rect::from_min_size(bars.min, Vec2::new(bars.width(), h)),
+            Rect::from_min_size(
+                bars.min + Vec2::new(0.0, h + gap),
+                Vec2::new(bars.width(), h),
+            ),
+        )
+    };
+    MeterLayout {
+        bars,
+        clip,
+        scale,
+        readout,
+        b0,
+        b1,
+    }
+}
+
+/// The numeric peak as text: one decimal, or `-inf` at the display floor (a peak at
+/// -60 dBFS is digital silence, not a measured -60.0).
+fn peak_text(db: f32) -> String {
+    if db <= MIN_DB + 0.05 {
+        "-inf".to_owned()
+    } else {
+        format!("{db:.1}")
+    }
+}
+
 /// Stereo meter with clip light, dB scale and a numeric peak readout. `rect`
 /// covers bars, scale and readout.
 pub fn meter(
@@ -645,78 +755,18 @@ pub fn meter(
     active: bool,
 ) {
     let p = ui.painter_at(rect.expand(2.0));
-    let bar_w = 6.0;
-    let gap = 2.0;
-    let bars_w = bar_w * 2.0 + gap;
-    let clip = 7.0;
-    // Room for the numeric peak readout: above the bars when vertical, at the
-    // end of the scale row when horizontal.
-    let readout = 12.0;
-    let (bars, clip_rect, scale_rect) = if vertical {
-        let bars = Rect::from_min_max(
-            Pos2::new(
-                rect.left(),
-                (rect.top() + readout + clip + 2.0).min(rect.bottom()),
-            ),
-            Pos2::new(rect.left() + bars_w, rect.bottom()),
-        );
-        let clip_rect = Rect::from_min_size(
-            Pos2::new(rect.left(), rect.top() + readout),
-            Vec2::new(bars_w, clip),
-        );
-        let scale_rect = Rect::from_min_max(
-            Pos2::new(bars.right() + 2.0, bars.top()),
-            Pos2::new(rect.right(), bars.bottom()),
-        );
-        (bars, clip_rect, scale_rect)
-    } else {
-        let bars = Rect::from_min_max(
-            rect.min,
-            Pos2::new(
-                rect.right() - clip - 3.0,
-                (rect.top() + bars_w).min(rect.bottom()),
-            ),
-        );
-        let clip_rect = Rect::from_min_max(
-            Pos2::new(bars.right() + 3.0, bars.top()),
-            Pos2::new(rect.right(), bars.bottom()),
-        );
-        let scale_rect = Rect::from_min_max(
-            Pos2::new(bars.left(), bars.bottom() + 1.0),
-            Pos2::new(bars.right(), rect.bottom()),
-        );
-        (bars, clip_rect, scale_rect)
-    };
-    let (b0, b1) = if vertical {
-        let w = (bars.width() - gap) / 2.0;
-        (
-            Rect::from_min_size(bars.min, Vec2::new(w, bars.height())),
-            Rect::from_min_size(
-                bars.min + Vec2::new(w + gap, 0.0),
-                Vec2::new(w, bars.height()),
-            ),
-        )
-    } else {
-        let h = (bars.height() - gap) / 2.0;
-        (
-            Rect::from_min_size(bars.min, Vec2::new(bars.width(), h)),
-            Rect::from_min_size(
-                bars.min + Vec2::new(0.0, h + gap),
-                Vec2::new(bars.width(), h),
-            ),
-        )
-    };
+    let m = meter_layout(rect, vertical);
     bar(
-        &p, b0, vertical, s.peak[0], s.rms[0], s.hold[0], mute_t, active,
+        &p, m.b0, vertical, s.peak[0], s.rms[0], s.hold[0], mute_t, active,
     );
     bar(
-        &p, b1, vertical, s.peak[1], s.rms[1], s.hold[1], mute_t, active,
+        &p, m.b1, vertical, s.peak[1], s.rms[1], s.hold[1], mute_t, active,
     );
     // This is what the meter now shows: `needs_frame` measures the next change against it.
     s.note_painted(if vertical {
-        bars.height()
+        m.bars.height()
     } else {
-        bars.width()
+        m.bars.width()
     });
 
     let clip_on = active && s.clipping();
@@ -726,101 +776,85 @@ pub fn meter(
         0.0
     };
     p.rect_filled(
-        clip_rect,
-        CornerRadius::from(theme::radius_sm().min(clip_rect.height() * 0.5)),
+        m.clip,
+        CornerRadius::from(bar_radius(m.clip)),
         if clip_on {
             theme::live().linear_multiply(pulse)
         } else {
             theme::live().linear_multiply(0.12)
         },
     );
-
-    // The numeric peak, in tabular figures so it doesn't jitter as it falls.
-    let peak_font = theme::font_mono(10.0);
-    let peak_db = s.peak[0].max(s.peak[1]).clamp(MIN_DB, 0.0);
-    let peak_label = format!("{peak_db:.1}");
-    // Only the horizontal layout has to know how much of the scale row the
-    // readout takes; vertical strips give it a row of their own.
-    let peak_w = if vertical {
-        0.0
-    } else {
-        p.layout_no_wrap(peak_label.clone(), peak_font.clone(), theme::muted())
-            .size()
-            .x
-    };
-    if vertical {
-        p.text(
-            Pos2::new(rect.right(), rect.top() + 1.0),
-            Align2::RIGHT_TOP,
-            &peak_label,
-            peak_font.clone(),
-            theme::muted(),
-        );
+    if clip_on && theme::patterns() {
+        hatch(&p, m.clip.shrink(1.0), 3.0);
     }
 
-    // Scale: ticks every 5 dB, labels every 10 (every 20 when cramped).
-    let font = theme::font_mono(10.0);
+    // The numeric peak, in tabular figures so it doesn't jitter as it falls.
+    let peak_db = s.peak[0].max(s.peak[1]).clamp(MIN_DB, 0.0);
+    p.text(
+        Pos2::new(m.readout.right(), m.readout.center().y),
+        Align2::RIGHT_CENTER,
+        peak_text(peak_db),
+        theme::font_mono(theme::TYPE_MICRO),
+        theme::muted(),
+    );
+
+    // Scale: ticks every 5 dB, labels every 10 (every 20 when cramped). Labels sit a
+    // fixed 4 pt below (or right of) the bars, and the last one is right-aligned to the
+    // end of the scale so it cannot run past the meter or into the readout column.
+    let font = theme::font_mono(theme::TYPE_MICRO);
     let len = if vertical {
-        scale_rect.height()
+        m.scale.height()
     } else {
-        scale_rect.width()
+        m.scale.width()
     };
     let label_step = if len < 160.0 { 20 } else { 10 };
     for db in (MIN_DB as i32..=0).step_by(5) {
         let t = db_to_meter(db as f32);
         let major = db % label_step == 0;
         if vertical {
-            let y = bars.bottom() - t * bars.height();
+            let y = m.bars.bottom() - t * m.bars.height();
             p.line_segment(
                 [
-                    Pos2::new(scale_rect.left(), y),
-                    Pos2::new(scale_rect.left() + if major { 3.0 } else { 2.0 }, y),
+                    Pos2::new(m.scale.left(), y),
+                    Pos2::new(m.scale.left() + if major { 3.0 } else { 2.0 }, y),
                 ],
                 Stroke::new(1.0, theme::muted().linear_multiply(0.6)),
             );
             if major {
                 p.text(
-                    Pos2::new(scale_rect.right(), y),
+                    Pos2::new(m.scale.right(), y),
                     Align2::RIGHT_CENTER,
-                    db.abs().to_string(),
+                    scale_label(db as f32),
                     font.clone(),
                     theme::muted(),
                 );
             }
         } else {
-            let x = bars.left() + t * bars.width();
+            let x = m.bars.left() + t * m.bars.width();
             p.line_segment(
                 [
-                    Pos2::new(x, scale_rect.top()),
-                    Pos2::new(x, scale_rect.top() + if major { 3.0 } else { 2.0 }),
+                    Pos2::new(x, m.scale.top()),
+                    Pos2::new(x, m.scale.top() + if major { 3.0 } else { 2.0 }),
                 ],
                 Stroke::new(1.0, theme::muted().linear_multiply(0.6)),
             );
-            // The right end of the row belongs to the peak readout.
-            if major && x < rect.right() - peak_w - 8.0 {
-                let align = if db == MIN_DB as i32 {
-                    Align2::LEFT_TOP
+            if major {
+                let (pos, align) = if db == MIN_DB as i32 {
+                    (Pos2::new(m.bars.left(), m.scale.top()), Align2::LEFT_TOP)
+                } else if db == 0 {
+                    (Pos2::new(m.bars.right(), m.scale.top()), Align2::RIGHT_TOP)
                 } else {
-                    Align2::CENTER_TOP
+                    (Pos2::new(x, m.scale.top()), Align2::CENTER_TOP)
                 };
                 p.text(
-                    Pos2::new(x, scale_rect.top() + 3.0),
+                    pos,
                     align,
-                    db.to_string(),
+                    scale_label(db as f32),
                     font.clone(),
                     theme::muted(),
                 );
             }
         }
-    }
-    if !vertical {
-        p.text(
-            Pos2::new(rect.right(), scale_rect.top() + 1.0),
-            Align2::RIGHT_TOP,
-            &peak_label,
-            peak_font,
-            theme::muted(),
-        );
     }
 }
 
@@ -944,7 +978,7 @@ pub fn fader(
         ui.ctx()
             .animate_bool_with_time(id.with("hover"), resp.hovered() || resp.dragged(), 0.12);
     let track_w = 4.0;
-    let track_r = CornerRadius::from(theme::radius_sm().min(track_w * 0.5));
+    let track_r = CornerRadius::from(theme::radius_control().min(track_w * 0.5));
     let track = if vertical {
         Rect::from_center_size(rect.center(), Vec2::new(track_w, len - handle / 2.0))
     } else {
@@ -985,23 +1019,32 @@ pub fn fader(
         [u - n, u + n],
         Stroke::new(1.0, theme::muted().linear_multiply(0.7)),
     );
-    // Handle: 14×10, centred on the track, lifting a little under the pointer.
+    // Handle: one fixed 14×10 size in every strip (it does not grow under the pointer,
+    // so neighbouring faders never look like different controls). Hover is the thumb's
+    // own fill lifted 6 %, pressed 2 % further; a disabled fader is 40 %.
     let size = if vertical {
         Vec2::new(14.0, 10.0)
     } else {
         Vec2::new(10.0, 14.0)
-    } * (1.0 + 0.12 * hover_t);
+    };
     let h = Rect::from_center_size(hc, size);
-    let thumb_r = CornerRadius::same(4);
+    let thumb_r = CornerRadius::from(theme::radius_control().min(5.0));
+    let enabled = ui.is_enabled();
+    let base = lerp_color(theme::surface(), theme::text(), 0.15);
+    let fill = if resp.is_pointer_button_down_on() {
+        base.lerp_to_gamma(theme::text(), 0.12)
+    } else {
+        base.lerp_to_gamma(theme::text(), 0.06 * hover_t)
+    };
     p.rect_filled(
-        h.translate(Vec2::new(0.0, 1.0 + hover_t)),
+        h.translate(Vec2::new(0.0, 1.0)),
         thumb_r,
         Color32::from_black_alpha(90),
     );
     p.rect_filled(
         h,
         thumb_r,
-        lerp_color(theme::surface(), theme::text(), 0.15 + 0.25 * hover_t),
+        if enabled { fill } else { theme::disabled(fill) },
     );
     p.rect_stroke(
         h,
@@ -1021,8 +1064,8 @@ pub fn fader(
     if resp.has_focus() {
         p.rect_stroke(
             rect,
-            CornerRadius::from(theme::radius_sm()),
-            crate::widgets::focus_stroke(),
+            CornerRadius::from(theme::radius_control()),
+            theme::focus_ring(),
             StrokeKind::Inside,
         );
     }
@@ -1096,17 +1139,23 @@ pub fn limiter_needs_frame(previous: f32, current: f32) -> bool {
 /// The master limiter row: `LIMITER` and the current reduction on one line, a 4 px well with the
 /// lit warn→live part below. `master_loudness_with` calls it under the loudness verdict; the classic
 /// shell has no separate master fader row, so this is the master block's limiter row.
+///
+/// The row is 20 pt tall - the same key height as the strip's controls - and sits 8 pt under the
+/// block above it. Only the well and the type were polished; the fraction, the ramp and the
+/// demand-driven repaint are the measured ones.
 fn limiter_row(ui: &mut egui::Ui, reduction_db: f32, threshold_db: f32) {
     let reduction = reduction_db.max(0.0);
-    let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), STRIP_CONTROL_H),
+        Sense::hover(),
+    );
     let p = ui.painter_at(rect.expand(1.0));
     let label_colour = theme::faint();
     p.text(
         rect.left_top(),
         Align2::LEFT_TOP,
         "LIMITER",
-        theme::font_mono(8.5),
+        theme::font_mono(theme::TYPE_MICRO),
         label_colour,
     );
     let value = if reduction < 0.05 {
@@ -1118,7 +1167,7 @@ fn limiter_row(ui: &mut egui::Ui, reduction_db: f32, threshold_db: f32) {
         rect.right_top(),
         Align2::RIGHT_TOP,
         value,
-        theme::font_mono(9.5),
+        theme::font_mono(theme::TYPE_MICRO),
         if reduction >= 0.05 {
             theme::warn()
         } else {
@@ -1501,17 +1550,18 @@ pub mod loudness {
         tone: Color32,
         tip: &str,
     ) -> egui::Response {
-        let font = theme::font_ui(10.5);
+        let font = theme::font_ui(theme::TYPE_MICRO);
         let galley = ui.painter().layout_no_wrap(text.to_owned(), font, tone);
-        let size = Vec2::new(galley.size().x + 14.0, 18.0);
+        let size = Vec2::new(galley.size().x + 16.0, STRIP_CONTROL_H);
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-        let r = CornerRadius::from(theme::radius_sm().min(size.y * 0.5));
+        let r = CornerRadius::from(theme::radius_control().min(size.y * 0.5));
         let hover_t = ui
             .ctx()
             .animate_bool_with_time(resp.id, resp.hovered(), 0.1);
         let p = ui.painter_at(rect.expand(1.0));
-        let fill =
-            theme::surface().lerp_to_gamma(theme::surface().lerp_to_gamma(tone, 0.14), hover_t);
+        // Resting tint, lifted 6 % on hover (the shared hover step), never accent-only.
+        let rest = theme::surface().lerp_to_gamma(tone, 0.06);
+        let fill = rest.lerp_to_gamma(theme::hover_fill(), hover_t);
         p.rect_filled(rect, r, fill);
         p.rect_stroke(
             rect,
@@ -1529,7 +1579,7 @@ pub mod loudness {
             ink,
         );
         if resp.has_focus() {
-            p.rect_stroke(rect, r, crate::widgets::focus_stroke(), StrokeKind::Inside);
+            p.rect_stroke(rect, r, theme::focus_ring(), StrokeKind::Inside);
         }
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, accessible));
         if resp.hovered() {
@@ -1580,7 +1630,7 @@ pub mod loudness {
         let mut open_details = false;
 
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().item_spacing.x = GAP_S;
             let meter_w = (ui.available_width() * 0.30).clamp(48.0, 110.0);
             loudness_meter(ui, meter_w, &verdict, target.target()).on_hover_ui(|ui| {
                 // The same numbers as Details, without opening it: the Qt
@@ -1616,38 +1666,48 @@ pub mod loudness {
                 }
             });
         });
-        // The verdict gets its own full-width row: the mixer dock is ~250 px wide and the meter,
-        // sentence and target chip on one row truncated it to "Loudness: no readi...".
-        // One wrapped line on its own row; the delta is part of the text so a ~250 px dock cannot
-        // truncate the sentence to "Loudness: 12 to".
+        // The verdict owns a fixed 16 pt row, so `no reading yet` and `on target
+        // (+0.0 LU)` sit on the same baseline and the first reading cannot push the
+        // limiter row down. One line, ellipsised if a dock is ever narrow enough to need it.
         let mut line = verdict.text().to_string();
         if verdict.state != LoudnessState::Unknown {
             line.push_str(&format!("  ({:+.1} LU)", verdict.delta));
         }
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(line)
-                    .font(theme::font_ui(11.5))
-                    .color(loudness_colour(verdict.state)),
-            )
-            .wrap(),
+        let width = ui.available_width();
+        let colour = loudness_colour(verdict.state);
+        let galley = wrapped(
+            ui,
+            &line,
+            theme::font_ui(theme::TYPE_BODY),
+            colour,
+            width,
+            1,
+        );
+        let (row, _) = ui.allocate_exact_size(Vec2::new(width, STRIP_DB_H), Sense::hover());
+        ui.painter().galley(
+            Pos2::new(row.left(), row.center().y - galley.size().y * 0.5),
+            galley,
+            colour,
         );
 
         if clipping {
-            ui.add_space(2.0);
-            let chip = loudness_chip(
-                ui,
-                "Peaks clipping",
-                "Peaks clipping: true peak above -1 dBTP",
-                theme::warn(),
-                "The highest peaks are above -1 dBTP. Click for the numbers.",
-            );
-            if chip.clicked() {
-                open_details = true;
-            }
+            // Right-aligned to the block's edge, like the target chip above it.
+            ui.add_space(GAP_S);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let chip = loudness_chip(
+                    ui,
+                    "Peaks clipping",
+                    "Peaks clipping: true peak above -1 dBTP",
+                    theme::warn(),
+                    "The highest peaks are above -1 dBTP. Click for the numbers.",
+                );
+                if chip.clicked() {
+                    open_details = true;
+                }
+            });
         }
 
-        ui.add_space(3.0);
+        ui.add_space(GAP_S);
         limiter_row(
             ui,
             snapshot.map_or(0.0, |snapshot| snapshot.limiter_reduction_db),
@@ -1666,7 +1726,7 @@ pub mod loudness {
             .show_header(ui, |ui| {
                 ui.label(
                     egui::RichText::new("Details")
-                        .font(theme::font_ui(10.5))
+                        .font(theme::font_ui(theme::TYPE_BODY))
                         .color(theme::muted()),
                 );
             })
@@ -1674,7 +1734,7 @@ pub mod loudness {
                 for line in loudness_details(snapshot, clock_ms) {
                     ui.label(
                         egui::RichText::new(line)
-                            .font(theme::font_ui(10.5))
+                            .font(theme::font_ui(theme::TYPE_BODY))
                             .color(theme::muted()),
                     );
                 }
@@ -1683,29 +1743,59 @@ pub mod loudness {
 } // mod loudness
 
 // ------------------------------------------------------------- strip chrome
+//
+// The strip is one grid: a fixed name row, the M/S/monitor row, the fader rack and
+// the dB readout. Every row outside the rack has a fixed height and every column in
+// the rack a fixed width, so two strips line their faders up whatever their names
+// say, and nothing reflows while a meter moves.
 
-/// Smallest and largest width one channel strip may take, so a narrow dock
-/// still shows every control and a wide one doesn't stretch into emptiness.
-pub const STRIP_MIN_W: f32 = 56.0;
+/// Smallest and largest width one channel strip may take.
+///
+/// The floor is arithmetic, not taste. The header's control row is three 20 pt keys
+/// (M, S, monitor) with two 4 pt gaps inside the 8 pt card padding on each side
+/// (8 + 20 + 4 + 20 + 4 + 20 + 8 = 84), and the fader rack is 20 + 8 + 20 + 4 + 17
+/// plus the same padding (85). The wider of the two is the floor; narrower than this
+/// a key would overlap or the thumb would crowd the scale, so the strip refuses the
+/// width instead of drawing through itself.
+pub const STRIP_MIN_W: f32 = 85.0;
 pub const STRIP_MAX_W: f32 = 110.0;
-/// Edge of a mute/solo/monitor button's square hit area.
-pub const TOGGLE: f32 = 22.0;
+/// Edge of a mute/solo/monitor button's square hit area: the design's 20 pt key.
+pub const TOGGLE: f32 = 20.0;
 
-/// Inside a strip card: 8 pt top/bottom, 7 pt left/right (the design's
-/// `.strip` padding).
-const STRIP_PAD: Vec2 = Vec2::new(7.0, 8.0);
+/// Card padding: 8 on every side (the design's `.strip` padding).
+const STRIP_PAD: f32 = theme::SPACE_S;
+/// The name row: one 13 pt line with an ellipsis, never two. A second line would
+/// push this strip's controls and fader out of line with its neighbours.
+pub const STRIP_NAME_H: f32 = 20.0;
+/// The mute/solo/monitor row: the design's 20 pt key. Not `control_height()`
+/// (28/24): a strip has to fit three keys, a fader and a scale in 84 pt.
+pub const STRIP_CONTROL_H: f32 = 20.0;
+/// The dB readout under the fader.
+pub const STRIP_DB_H: f32 = 16.0;
+/// Label → control.
+const GAP_XS: f32 = theme::SPACE_XS;
+/// Block rhythm: header → rack, rack → readout, loudness rows.
+const GAP_S: f32 = theme::SPACE_S;
+
 /// Width of one of the two gradient meters and the gap between them (`.meter`).
 const METER_W: f32 = 7.0;
 const METER_GAP: f32 = 3.0;
-/// Space between the header, fader and footer (`.strip` gap).
-const STRIP_GAP: f32 = 7.0;
-/// The dB readout and the device/monitor icon stack in the footer (`.db`,
-/// `.dev`).
-const FOOT_DB_H: f32 = 12.0;
-const FOOT_ICON: f32 = 16.0;
+/// The meter column: two bars and their gutter. Fixed, never elastic - it is what
+/// makes the meters line up between strips and lets the dB scale stay put.
+pub const METER_COL_W: f32 = METER_W * 2.0 + METER_GAP;
+/// The fader column: a 20 pt hit area, with the 14 pt thumb centred in it.
+pub const FADER_COL_W: f32 = 20.0;
+/// The gap between the fader's column and the scale's label column: the thumb is
+/// 14 pt inside a 20 pt column, so the nearest label keeps more than 8 pt of air.
+const FADER_SCALE_GAP: f32 = GAP_S;
+/// The dB scale's label column: `-60` at micro mono, right-aligned.
+pub const SCALE_COL_W: f32 = 20.0;
+/// The gap between the scale labels and the meter they describe; the ticks live here.
+pub const SCALE_GAP: f32 = theme::SPACE_XS;
 
 /// Like [`line`], but wrapping to `rows` lines with an ellipsis instead of a
-/// hard cut. The channel name uses two rows.
+/// hard cut. The channel name uses one row; everything the strip draws inside a
+/// fixed row does, so a long name cannot push the layout.
 fn wrapped(
     ui: &egui::Ui,
     text: &str,
@@ -1736,9 +1826,9 @@ pub fn strip_width(available: f32) -> f32 {
     available.clamp(STRIP_MIN_W, STRIP_MAX_W)
 }
 
-/// The strip's fill and 1 pt outline, on the shell's shared small radius.
+/// The strip's fill and 1 pt outline, on the shell's card radius.
 pub fn strip_chrome(p: &egui::Painter, rect: Rect) {
-    let r = CornerRadius::from(theme::radius_sm());
+    let r = CornerRadius::from(theme::radius_card());
     p.rect_filled(rect, r, theme::bg());
     p.rect_stroke(
         rect,
@@ -1748,8 +1838,129 @@ pub fn strip_chrome(p: &egui::Painter, rect: Rect) {
     );
 }
 
+/// The fixed grid of one channel strip, in screen points.
+///
+/// Every row outside the fader rack has a fixed height, so two strips of different
+/// heights put their faders at the same y and their controls on the same pixels; the
+/// scale, fader and meter columns have fixed widths, so a moving meter can never
+/// reflow the scale beside it.
+#[derive(Clone, Copy, Debug)]
+pub struct StripLayout {
+    /// The one-line channel name (ellipsised, never wrapped).
+    pub name: Rect,
+    /// The M / S / monitor row.
+    pub controls: Rect,
+    /// The dB scale's label column, `None` when the strip is too narrow for a scale.
+    pub scale: Option<Rect>,
+    /// The fader column.
+    pub fader: Rect,
+    /// Both meter bars and their gutter (the clip lamp sits above them).
+    pub meters: Rect,
+    /// The clip lamp above the bars, part of the meter's hit area.
+    pub clip: Rect,
+    pub bar0: Rect,
+    pub bar1: Rect,
+    /// The dB readout row under the rack.
+    pub db: Rect,
+}
+
+impl StripLayout {
+    /// The three 20 pt control slots of the header row: mute, solo, monitor.
+    pub fn control_slots(&self) -> [Rect; 3] {
+        std::array::from_fn(|i| {
+            Rect::from_min_size(
+                Pos2::new(
+                    self.controls.left() + i as f32 * (TOGGLE + GAP_XS),
+                    self.controls.top(),
+                ),
+                Vec2::splat(TOGGLE),
+            )
+        })
+    }
+}
+
+/// The strip grid inside `rect`, or `None` when the card cannot hold one: the fixed
+/// rows need 92 pt inside the padding and the fixed columns 41 pt.
+pub fn strip_layout(rect: Rect) -> Option<StripLayout> {
+    let inner = rect.shrink(STRIP_PAD);
+    let min_h = STRIP_NAME_H + GAP_XS + STRIP_CONTROL_H + GAP_S + 16.0 + GAP_S + STRIP_DB_H;
+    let min_w = FADER_COL_W + GAP_XS + METER_COL_W;
+    if inner.width() < min_w || inner.height() < min_h {
+        return None;
+    }
+
+    let name = Rect::from_min_size(inner.min, Vec2::new(inner.width(), STRIP_NAME_H));
+    let controls = Rect::from_min_size(
+        Pos2::new(inner.left(), name.bottom() + GAP_XS),
+        Vec2::new(inner.width(), STRIP_CONTROL_H),
+    );
+    let db = Rect::from_min_max(
+        Pos2::new(inner.left(), inner.bottom() - STRIP_DB_H),
+        inner.max,
+    );
+    let rack_top = controls.bottom() + GAP_S;
+    let rack_bottom = db.top() - GAP_S;
+    let rack_h = rack_bottom - rack_top;
+
+    // Columns, left to right: the fader, the scale (which describes the meter), then
+    // the meter. The scale's right edge is `SCALE_GAP` from the meter; the fader's
+    // column is `FADER_SCALE_GAP` from the scale's label column so the thumb never
+    // crowds a number. The rack is centred as a block so every strip has the same
+    // internal spacing.
+    let full_w = FADER_COL_W + FADER_SCALE_GAP + SCALE_COL_W + SCALE_GAP + METER_COL_W;
+    let (scale, fader, meters) = if inner.width() >= full_w {
+        let left = inner.center().x - full_w * 0.5;
+        let fader = Rect::from_min_size(Pos2::new(left, rack_top), Vec2::new(FADER_COL_W, rack_h));
+        let scale = Rect::from_min_size(
+            Pos2::new(fader.right() + FADER_SCALE_GAP, rack_top),
+            Vec2::new(SCALE_COL_W, rack_h),
+        );
+        let meters = Rect::from_min_size(
+            Pos2::new(scale.right() + SCALE_GAP, rack_top),
+            Vec2::new(METER_COL_W, rack_h),
+        );
+        (Some(scale), fader, meters)
+    } else {
+        // Too narrow for the scale: the fader and meter keep their fixed widths and
+        // the space between them absorbs the difference (never below one gap).
+        let gap = (inner.width() - FADER_COL_W - METER_COL_W).max(GAP_S);
+        let left = inner.center().x - (FADER_COL_W + gap + METER_COL_W) * 0.5;
+        let fader = Rect::from_min_size(Pos2::new(left, rack_top), Vec2::new(FADER_COL_W, rack_h));
+        let meters = Rect::from_min_size(
+            Pos2::new(fader.right() + gap, rack_top),
+            Vec2::new(METER_COL_W, rack_h),
+        );
+        (None, fader, meters)
+    };
+
+    let bar_top = meters.top() + GAP_XS;
+    let clip = Rect::from_min_size(meters.min, Vec2::new(meters.width(), 3.0));
+    let bar_h = (meters.bottom() - bar_top).max(1.0);
+    let bar0 = Rect::from_min_size(Pos2::new(meters.left(), bar_top), Vec2::new(METER_W, bar_h));
+    let bar1 = Rect::from_min_size(
+        Pos2::new(meters.left() + METER_W + METER_GAP, bar_top),
+        Vec2::new(METER_W, bar_h),
+    );
+
+    Some(StripLayout {
+        name,
+        controls,
+        scale,
+        fader,
+        meters,
+        clip,
+        bar0,
+        bar1,
+        db,
+    })
+}
+
 /// A square mute/solo/monitor button: `t` is how far it is switched on, so the
 /// dock's mute crossfade still reads. The label is centred on both axes.
+///
+/// On state is a fill plus its contrasting ink, never colour alone; in the
+/// colour-blind (`theme::patterns`) mode the fill is also hatched, the same second cue
+/// the meter's hot zones use.
 pub fn strip_toggle(
     ui: &mut egui::Ui,
     rect: Rect,
@@ -1761,32 +1972,47 @@ pub fn strip_toggle(
     let side = TOGGLE.min(rect.width()).min(rect.height()).max(1.0);
     let rect = Rect::from_center_size(rect.center(), Vec2::splat(side));
     let resp = ui.interact(rect, id, Sense::click());
+    let enabled = ui.is_enabled();
     let hover_t = ui
         .ctx()
-        .animate_bool_with_time(id.with("hover"), resp.hovered(), 0.1);
-    let r = CornerRadius::from(theme::radius_sm().min(side * 0.5));
-    let idle = theme::surface()
-        .lerp_to_gamma(theme::surface().lerp_to_gamma(theme::text(), 0.08), hover_t);
+        .animate_bool_with_time(id.with("hover"), resp.hovered() && enabled, 0.1);
+    let r = CornerRadius::from(theme::radius_control().min(side * 0.5));
+    // The language's four states, from the tokens: hover is the control fill lifted
+    // 6 %, pressed 2 % below it, disabled 40 %.
+    let base = if resp.is_pointer_button_down_on() {
+        theme::pressed_fill()
+    } else {
+        theme::control_fill().lerp_to_gamma(theme::hover_fill(), hover_t)
+    };
     let t = t.clamp(0.0, 1.0);
     let p = ui.painter_at(rect.expand(1.0));
-    p.rect_filled(rect, r, idle.lerp_to_gamma(colour, t));
+    let fill = base.lerp_to_gamma(colour, t);
+    let fill = if enabled { fill } else { theme::disabled(fill) };
+    p.rect_filled(rect, r, fill);
+    if t > 0.5 && theme::patterns() {
+        hatch(&p, rect.shrink(1.0), 4.0);
+    }
     p.rect_stroke(
         rect,
         r,
         Stroke::new(1.0, theme::border().lerp_to_gamma(colour, t)),
         StrokeKind::Inside,
     );
+    let ink = theme::muted()
+        .lerp_to_gamma(theme::text(), hover_t)
+        .lerp_to_gamma(theme::on(colour), t);
     p.text(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(10.0),
-        theme::muted()
-            .lerp_to_gamma(theme::text(), hover_t)
-            .lerp_to_gamma(theme::on(colour), t),
+        theme::font_ui(theme::TYPE_BODY),
+        if enabled { ink } else { theme::disabled(ink) },
     );
     if resp.has_focus() {
-        p.rect_stroke(rect, r, crate::widgets::focus_stroke(), StrokeKind::Inside);
+        p.rect_stroke(rect, r, theme::focus_ring(), StrokeKind::Inside);
+    }
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
 }
@@ -1911,8 +2137,11 @@ fn activated_by_key(ui: &egui::Ui, response: &egui::Response) -> bool {
 
 /// One 7 pt gradient meter with a hold line. The bar is filled to its peak;
 /// the app keeps advancing `peak`/`hold` in [`Strip::step`].
+///
+/// The lit ramp and the hold tick are the measured ones and are untouched here; only
+/// the well is polished (a token radius and the 1 pt inner edge).
 fn gradient_meter(p: &egui::Painter, rect: Rect, peak: f32, hold: f32, mute_t: f32, active: bool) {
-    let r = CornerRadius::same(3);
+    let r = CornerRadius::from(bar_radius(rect));
     p.rect_filled(rect, r, theme::bg().lerp_to_gamma(theme::surface(), 0.22));
     let bar = rect.shrink(1.0);
     let level = if active { db_to_meter(peak) } else { 0.0 };
@@ -1937,35 +2166,117 @@ fn gradient_meter(p: &egui::Painter, rect: Rect, peak: f32, hold: f32, mute_t: f
     );
 }
 
-/// dB scale beside the fader. Ticks sit on the fader's real cubic taper, so a
-/// label stays next to the handle position that produces that level.
-fn fader_scale(p: &egui::Painter, rect: Rect, colour: Color32) {
-    const HANDLE: f32 = 14.0;
-    let usable = (rect.height() - HANDLE).max(1.0);
-    let y_of = |db: f32| rect.bottom() - HANDLE / 2.0 - gain_to_pos(db_to_lin(db)) * usable;
-    let font = theme::font_mono(8.0);
-    for db in [0.0, -6.0, -12.0, -20.0, -30.0, -40.0, -50.0, -60.0] {
-        let y = y_of(db);
+/// A dB scale label: one line of micro mono, right-aligned in the scale column.
+///
+/// Zero is `0`, never `-0` (which is what a naive sign formatter prints for `-0.0`),
+/// and the silence floor is spelled `-inf` rather than a made-up number.
+fn scale_label(db: f32) -> String {
+    if !db.is_finite() {
+        "-inf".to_owned()
+    } else if db.abs() < 0.05 {
+        "0".to_owned()
+    } else {
+        format!("{db:.0}")
+    }
+}
+
+/// The dB scale beside the meter: six labels on the meter's own -60..0 dBFS scale,
+/// right-aligned in a fixed column, 4 pt from the meter, in micro mono.
+///
+/// The scale describes the *meter*, not the fader's cubic gain taper, so a label sits
+/// at the level it names. It is a function of the meter column's rect alone: a bar
+/// moving a thousand times a second cannot reflow it, and the ticks live in the 4 pt gap.
+fn fader_scale(p: &egui::Painter, scale: Rect, bars: Rect, colour: Color32) {
+    let font = theme::font_mono(theme::TYPE_MICRO);
+    // Six 11 pt labels need ~72 pt; below that, label every 20 dB so two numbers
+    // cannot sit on top of each other.
+    let label_step = if bars.height() >= 96.0 { 10 } else { 20 };
+    for db in [0.0, -10.0, -20.0, -30.0, -40.0, -60.0] {
+        let t = db_to_meter(db);
+        let y = bars.bottom() - t * bars.height();
         p.line_segment(
-            [Pos2::new(rect.right() - 3.0, y), Pos2::new(rect.right(), y)],
+            [
+                Pos2::new(bars.left() - SCALE_GAP + 1.0, y),
+                Pos2::new(bars.left(), y),
+            ],
             Stroke::new(1.0, colour.linear_multiply(0.55)),
         );
+        if (db as i32) % label_step == 0 {
+            p.text(
+                Pos2::new(scale.right(), y),
+                Align2::RIGHT_CENTER,
+                scale_label(db),
+                font.clone(),
+                colour,
+            );
+        }
     }
-    // Label every 10 dB when there is room, every 20 dB on a short strip. The
-    // labels are drawn after the ticks so they read cleanly.
-    let labels: &[f32] = if usable >= 120.0 {
-        &[0.0, -10.0, -20.0, -30.0, -40.0, -60.0]
+}
+
+/// Which of the name row's two sizes the whole name fits at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NameFit {
+    /// The whole name at `TYPE_BODY`.
+    Body,
+    /// The whole name at `TYPE_MICRO` - one size step, never a half-word.
+    Micro,
+    /// Not even micro: the longest prefix plus `…`.
+    Ellipsis,
+}
+
+/// The name row's rule: body if the whole name fits, micro if only that fits, and an
+/// ellipsis only when even micro cannot hold it.
+fn name_fit(body_w: f32, micro_w: f32, max_w: f32) -> NameFit {
+    if body_w <= max_w {
+        NameFit::Body
+    } else if micro_w <= max_w {
+        NameFit::Micro
     } else {
-        &[0.0, -20.0, -40.0, -60.0]
+        NameFit::Ellipsis
+    }
+}
+
+/// The longest prefix of `text` that fits with an ellipsis, trailing space trimmed so
+/// the ellipsis never floats after a gap. `fits` is asked about the prefix only; the
+/// caller's closure already reserved the ellipsis's width.
+fn ellipsis_prefix(text: &str, mut fits: impl FnMut(&str) -> bool) -> String {
+    let mut end = 0;
+    for (i, ch) in text.char_indices() {
+        let next = i + ch.len_utf8();
+        if !fits(&text[..next]) {
+            break;
+        }
+        end = next;
+    }
+    format!("{}…", text[..end].trim_end())
+}
+
+/// The name row's galley: the whole name at `TYPE_BODY`, else the whole name at
+/// `TYPE_MICRO`, else micro with an ellipsis. The name is trimmed first, so a stored
+/// trailing space can neither spend a glyph nor sit in front of the ellipsis.
+fn fitted_name(
+    ui: &egui::Ui,
+    text: &str,
+    colour: Color32,
+    max_w: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let text = text.trim();
+    let layout = |s: &str, size: f32| {
+        ui.painter()
+            .layout_no_wrap(s.to_owned(), theme::font_display(size), colour)
     };
-    for db in labels {
-        p.text(
-            Pos2::new(rect.right() - 5.0, y_of(*db)),
-            Align2::RIGHT_CENTER,
-            format!("{db:.0}"),
-            font.clone(),
-            colour,
-        );
+    let body = layout(text, theme::TYPE_BODY);
+    let micro = layout(text, theme::TYPE_MICRO);
+    match name_fit(body.size().x, micro.size().x, max_w) {
+        NameFit::Body => body,
+        NameFit::Micro => micro,
+        NameFit::Ellipsis => {
+            let ell_w = layout("…", theme::TYPE_MICRO).size().x;
+            let cut = ellipsis_prefix(text, |prefix| {
+                layout(prefix, theme::TYPE_MICRO).size().x + ell_w <= max_w
+            });
+            layout(&cut, theme::TYPE_MICRO)
+        }
     }
 }
 
@@ -2001,8 +2312,7 @@ pub fn strip(ui: &mut egui::Ui, rect: Rect, state: &mut StripState<'_>) -> Strip
     let p = ui.painter_at(rect.expand(1.0));
     strip_chrome(&p, rect);
 
-    let inner = rect.shrink2(STRIP_PAD);
-    if inner.width() <= 2.0 || inner.height() <= 2.0 {
+    let Some(g) = strip_layout(rect) else {
         return StripResponse {
             fader: body.clone(),
             response: body,
@@ -2010,42 +2320,38 @@ pub fn strip(ui: &mut egui::Ui, rect: Rect, state: &mut StripState<'_>) -> Strip
             mute_clicked: false,
             monitor_clicked: false,
         };
-    }
+    };
 
     let meter = &mut *state.meter;
 
-    // Header: name (two lines at most) over the M/S tags.
-    let dot_w = if state.colour.is_some() { 11.0 } else { 0.0 };
-    let name_w = (inner.width() - dot_w).max(1.0);
+    // Header row: the name on one line. It drops one size (body → micro) before it
+    // truncates, so "Desktop Audio" is never shown as "Desktop A…"; only a name that
+    // is still too wide at micro gets an ellipsis.
+    let dot_w = if state.colour.is_some() { 12.0 } else { 0.0 };
+    let name_w = (g.name.width() - dot_w).max(1.0);
     let name_colour = if state.active {
         theme::text()
     } else {
         theme::muted().linear_multiply(0.7)
     };
-    let name = wrapped(
-        ui,
-        state.name,
-        theme::font_display(11.0),
+    let name = fitted_name(ui, state.name, name_colour, name_w);
+    p.galley(
+        Pos2::new(g.name.left(), g.name.center().y - name.size().y * 0.5),
+        name,
         name_colour,
-        name_w,
-        2,
     );
-    let name_h = name.size().y.max(1.0);
-    p.galley(inner.left_top(), name, name_colour);
     if let Some(c) = state.colour {
-        let dot = Pos2::new(inner.right() - 3.0, inner.top() + 6.0);
-        p.circle_filled(dot, 3.0, c);
+        let dot = Pos2::new(g.name.right() - 4.0, g.name.center().y);
+        p.circle_filled(dot, 4.0, c);
         p.circle_stroke(
             dot,
-            3.0,
+            4.0,
             Stroke::new(1.0, theme::bg().lerp_to_gamma(c, 0.45)),
         );
     }
 
-    let tag_y = inner.top() + name_h + 4.0;
-    let tag = Vec2::splat(16.0);
-    let m_rect = Rect::from_min_size(Pos2::new(inner.left(), tag_y), tag);
-    let s_rect = m_rect.translate(Vec2::new(16.0 + 3.0, 0.0));
+    // One 20 pt control row: mute, solo, monitor.
+    let [m_rect, s_rect, mon_rect] = g.control_slots();
     let mute = mute_button(ui, m_rect, state.id.with("mute"), state.muted, state.mute_t);
     mute.widget_info(|| {
         egui::WidgetInfo::selected(
@@ -2070,46 +2376,21 @@ pub fn strip(ui: &mut egui::Ui, rect: Rect, state: &mut StripState<'_>) -> Strip
             format!("{} solo", state.name),
         )
     });
-    let header_bottom = (tag_y + 16.0).min(inner.bottom());
+    let monitor = monitor_button(ui, mon_rect, state.id.with("monitor"), state.monitor);
+    monitor.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::Role::CheckBox,
+            true,
+            state.monitor > 0,
+            format!("{} monitoring", state.name),
+        )
+    });
 
-    // Footer: dB readout over the device/monitor icon.
-    let foot_h = FOOT_DB_H + 2.0 + FOOT_ICON;
-    let footer_top = (inner.bottom() - foot_h).max(header_bottom + 20.0);
-    let fader_bottom = (footer_top - STRIP_GAP).max(header_bottom + 1.0);
-    let fader_top = (header_bottom + STRIP_GAP).min(fader_bottom - 1.0);
-    let wrap = Rect::from_min_max(
-        Pos2::new(inner.left(), fader_top),
-        Pos2::new(inner.right(), fader_bottom),
-    );
-
-    // Faderwrap: scale / fader / two meters, exactly the design's `.faderwrap`.
-    let pair_w = METER_W * 2.0 + METER_GAP;
-    let show_scale = wrap.width() >= 62.0;
-    let scale_w = if show_scale { 18.0 } else { 0.0 };
-    let gap = if show_scale { 8.0 } else { 6.0 };
-    let fader_w = (wrap.width() - scale_w - pair_w - gap).max(14.0);
-    let fader_rect = Rect::from_min_size(
-        Pos2::new(wrap.left() + scale_w, wrap.top()),
-        Vec2::new(fader_w, wrap.height()),
-    );
-    if show_scale {
-        let scale_rect = Rect::from_min_max(
-            Pos2::new(wrap.left(), wrap.top()),
-            Pos2::new(wrap.left() + scale_w, wrap.bottom()),
-        );
-        fader_scale(&p, scale_rect, theme::faint());
+    // The rack: fader, the dB scale, then the meter. The scale is right-aligned
+    // against the meter's fixed column, so it reads the meter's own levels.
+    if let Some(scale) = g.scale {
+        fader_scale(&p, scale, g.meters, theme::faint());
     }
-
-    let meter_left = wrap.right() - pair_w;
-    let clip_h = 4.0;
-    let bar_h = (wrap.height() - clip_h).max(1.0);
-    let clip_rect = Rect::from_min_size(Pos2::new(meter_left, wrap.top()), Vec2::new(pair_w, 3.0));
-    let bar0 = Rect::from_min_size(
-        Pos2::new(meter_left, wrap.top() + clip_h),
-        Vec2::new(METER_W, bar_h),
-    );
-    let bar1 = bar0.translate(Vec2::new(METER_W + METER_GAP, 0.0));
-
     let clip_on = state.active && meter.clipping();
     let pulse = if clip_on {
         0.75 + 0.25 * (ui.input(|i| i.time) as f32 * 8.0).sin()
@@ -2117,18 +2398,22 @@ pub fn strip(ui: &mut egui::Ui, rect: Rect, state: &mut StripState<'_>) -> Strip
         0.0
     };
     p.rect_filled(
-        clip_rect,
-        CornerRadius::same(1),
+        g.clip,
+        CornerRadius::same(2),
         if clip_on {
             theme::live().linear_multiply(pulse)
         } else {
             theme::live().linear_multiply(0.12)
         },
     );
+    if clip_on && theme::patterns() {
+        // Colour is not the only cue the lamp is allowed: hatch it like the hot zones.
+        hatch(&p, g.clip.shrink(1.0), 3.0);
+    }
 
     gradient_meter(
         &p,
-        bar0,
+        g.bar0,
         meter.peak[0],
         meter.hold[0],
         state.mute_t,
@@ -2136,16 +2421,17 @@ pub fn strip(ui: &mut egui::Ui, rect: Rect, state: &mut StripState<'_>) -> Strip
     );
     gradient_meter(
         &p,
-        bar1,
+        g.bar1,
         meter.peak[1],
         meter.hold[1],
         state.mute_t,
         state.active,
     );
     // This is what the strip now shows: `needs_frame` measures the next change against it.
-    meter.note_painted(bar_h);
+    meter.note_painted(g.bar0.height());
 
-    let meter_rect = Rect::from_min_max(bar0.min, bar1.max);
+    // The lamp is part of the meter: one hit area from the lamp to the bottom of the bars.
+    let meter_rect = Rect::from_min_max(g.clip.min, g.bar1.max);
     let meter_resp = ui.interact(meter_rect, state.id.with("meter"), Sense::hover());
     let peak = meter.peak[0].max(meter.peak[1]);
     meter_resp.widget_info(|| {
@@ -2159,7 +2445,7 @@ pub fn strip(ui: &mut egui::Ui, rect: Rect, state: &mut StripState<'_>) -> Strip
     let db = lin_to_db(state.gain);
     let f = fader(
         ui,
-        fader_rect,
+        g.fader,
         state.id.with("fader"),
         meter,
         state.gain,
@@ -2179,59 +2465,29 @@ pub fn strip(ui: &mut egui::Ui, rect: Rect, state: &mut StripState<'_>) -> Strip
         )
     });
 
-    // The dB number is mono and tabular; add the unit only when it fits the
-    // narrowest strip.
-    let number = if db <= -95.0 {
-        "-inf".to_owned()
-    } else if db.abs() < 0.05 {
-        "0.0".to_owned()
-    } else {
-        format!("{db:+.1}")
-    };
-    let long = format!("{number} dB");
-    let db_font = theme::font_mono(9.5);
+    // The value under the fader: micro mono, tabular, right-aligned to the meter
+    // column's right edge so it grows leftwards and never shifts the layout.
     let db_colour = if state.active {
         theme::muted()
     } else {
-        theme::muted().linear_multiply(0.55)
+        theme::muted().linear_multiply(0.4)
     };
-    let label = if p
-        .layout_no_wrap(long.clone(), db_font.clone(), db_colour)
-        .size()
-        .x
-        <= inner.width()
-    {
-        long
-    } else {
-        number
-    };
-    let db_g = wrapped(ui, &label, db_font, db_colour, inner.width(), 1);
-    let db_rect = Rect::from_min_max(
-        Pos2::new(inner.left(), footer_top),
-        Pos2::new(inner.right(), footer_top + FOOT_DB_H),
+    let db_g = wrapped(
+        ui,
+        &db_text(db),
+        theme::font_mono(theme::TYPE_MICRO),
+        db_colour,
+        g.db.width(),
+        1,
     );
     p.galley(
         Pos2::new(
-            db_rect.center().x - db_g.size().x * 0.5,
-            db_rect.center().y - db_g.size().y * 0.5,
+            g.meters.right() - db_g.size().x,
+            g.db.center().y - db_g.size().y * 0.5,
         ),
         db_g,
         db_colour,
     );
-    let icon_row = Rect::from_min_max(
-        Pos2::new(inner.left(), footer_top + FOOT_DB_H + 2.0),
-        Pos2::new(inner.right(), footer_top + foot_h),
-    );
-    let mon_rect = Rect::from_center_size(icon_row.center(), Vec2::splat(FOOT_ICON));
-    let monitor = monitor_button(ui, mon_rect, state.id.with("monitor"), state.monitor);
-    monitor.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::Role::CheckBox,
-            true,
-            state.monitor > 0,
-            format!("{} monitoring", state.name),
-        )
-    });
 
     StripResponse {
         response: body,
@@ -2537,9 +2793,224 @@ mod tests {
         assert_eq!(strip_width(0.0), STRIP_MIN_W);
         assert_eq!(strip_width(-50.0), STRIP_MIN_W);
         assert_eq!(strip_width(1.0), STRIP_MIN_W);
-        assert_eq!(strip_width(80.0), 80.0);
+        assert_eq!(strip_width(90.0), 90.0);
         assert_eq!(strip_width(STRIP_MAX_W + 40.0), STRIP_MAX_W);
         assert_eq!(strip_width(f32::INFINITY), STRIP_MAX_W);
+        // The floor is the three 20 pt keys + two 4 pt gaps + the card padding.
+        const { assert!(STRIP_MIN_W >= 3.0 * TOGGLE + 2.0 * GAP_XS + 2.0 * STRIP_PAD) };
+        // ...and the fader/scale/meter rack plus the padding (85 pt).
+        const {
+            assert!(
+                STRIP_MIN_W
+                    >= 2.0 * STRIP_PAD
+                        + FADER_COL_W
+                        + FADER_SCALE_GAP
+                        + SCALE_COL_W
+                        + SCALE_GAP
+                        + METER_COL_W
+            )
+        };
+    }
+
+    fn card(w: f32, h: f32) -> Rect {
+        Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))
+    }
+
+    /// Overlap that tolerates a shared edge (two rects may touch).
+    fn overlap(a: Rect, b: Rect) -> bool {
+        a.left() < b.right() - 0.001
+            && b.left() < a.right() - 0.001
+            && a.top() < b.bottom() - 0.001
+            && b.top() < a.bottom() - 0.001
+    }
+
+    #[test]
+    fn one_grid_is_shared_by_every_strip_width() {
+        for w in [STRIP_MIN_W, 86.0, STRIP_MAX_W] {
+            let inner = card(w, 240.0).shrink(STRIP_PAD);
+            let g = strip_layout(card(w, 240.0)).expect("an allowed strip holds the grid");
+            assert_eq!(g.name.height(), STRIP_NAME_H);
+            assert_eq!(g.controls.height(), STRIP_CONTROL_H);
+            assert_eq!(g.db.height(), STRIP_DB_H);
+            // Fixed rows sit on the 4/8 pt rhythm and never overlap.
+            assert!((g.controls.top() - (g.name.bottom() + GAP_XS)).abs() < 1e-4);
+            assert!((g.fader.top() - (g.controls.bottom() + GAP_S)).abs() < 1e-4);
+            assert!((g.db.top() - (g.meters.bottom() + GAP_S)).abs() < 1e-4);
+            assert!(!overlap(g.name, g.controls));
+            assert!(!overlap(g.controls, g.fader));
+            assert!(!overlap(g.controls, g.meters));
+            assert!(!overlap(g.fader, g.db));
+            assert!(!overlap(g.meters, g.db));
+            // Fixed columns: a wider card does not make the fader or the meter wider.
+            assert_eq!(g.fader.width(), FADER_COL_W);
+            assert_eq!(g.meters.width(), METER_COL_W);
+            let scale = g.scale.expect("every allowed strip width has the scale");
+            assert_eq!(scale.width(), SCALE_COL_W);
+            // The fader's column is 8 pt from the scale's label column...
+            assert!((scale.left() - (g.fader.right() + FADER_SCALE_GAP)).abs() < 1e-4);
+            assert!((FADER_SCALE_GAP - 8.0).abs() < 1e-6);
+            // ...so the 14 pt thumb (centred in 20) keeps 11 pt of air from a label.
+            let thumb_right = g.fader.center().x + 7.0;
+            assert!(scale.left() - thumb_right >= 8.0);
+            // Exactly the 4 pt gap from the labels to the meter, and no more.
+            assert!((g.meters.left() - (scale.right() + SCALE_GAP)).abs() < 1e-4);
+            assert!((SCALE_GAP - 4.0).abs() < 1e-6);
+            // The lamp is above the bars; the bars fill the meter column.
+            assert!(g.clip.bottom() <= g.bar0.top() + 1e-4);
+            assert!(g.bar0.right() <= g.bar1.left());
+            assert!(g.bar1.right() <= g.meters.right() + 1e-4);
+            // Nothing leaves the card's padding, so nothing clips mid-glyph.
+            for r in [
+                g.name, g.controls, g.fader, g.meters, g.db, g.clip, g.bar0, g.bar1,
+            ] {
+                assert!(
+                    r.left() >= inner.left() - 1e-4 && r.right() <= inner.right() + 1e-4,
+                    "{r:?} leaves the inner card {w}"
+                );
+                assert!(
+                    r.top() >= inner.top() - 1e-4 && r.bottom() <= inner.bottom() + 1e-4,
+                    "{r:?} leaves the inner card {w}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_control_row_holds_three_keys_without_overlap() {
+        for w in [STRIP_MIN_W, 86.0, STRIP_MAX_W] {
+            let inner = card(w, 240.0).shrink(STRIP_PAD);
+            let g = strip_layout(card(w, 240.0)).unwrap();
+            let [m, s, mon] = g.control_slots();
+            for r in [m, s, mon] {
+                assert_eq!(r.width(), TOGGLE);
+                assert_eq!(r.height(), TOGGLE);
+                assert!(r.right() <= inner.right() + 1e-4);
+            }
+            assert!(!overlap(m, s) && !overlap(s, mon));
+            assert!((s.left() - (m.right() + GAP_XS)).abs() < 1e-4);
+            assert!((mon.left() - (s.right() + GAP_XS)).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn faders_line_up_whatever_the_strip_height() {
+        let tall = strip_layout(card(86.0, 420.0)).unwrap();
+        let short = strip_layout(card(86.0, 240.0)).unwrap();
+        // Everything above the rack is pinned to the card's top...
+        assert_eq!(tall.name, short.name);
+        assert_eq!(tall.controls, short.controls);
+        // ...so the fader starts at the same y and only its length changes.
+        assert_eq!(tall.fader.top(), short.fader.top());
+        assert_eq!(tall.meters.top(), short.meters.top());
+        assert!(tall.fader.height() > short.fader.height());
+        // The readout is pinned to the bottom.
+        assert!((tall.db.bottom() - (420.0 - STRIP_PAD)).abs() < 1e-4);
+    }
+
+    /// The narrowest dock this lane can find evidence for: the mixer dock's own
+    /// ~250 pt note in this file. Two 86 pt strips plus their 4 pt gap and the dock
+    /// body padding must fit, and each strip must keep its 8 pt card padding.
+    #[test]
+    fn two_strips_fit_the_narrowest_mixer_dock() {
+        let dock = 250.0;
+        let body = dock - 2.0 * theme::pad();
+        let strip = strip_width(86.0);
+        assert!(
+            2.0 * strip + GAP_XS <= body,
+            "two strips and their gap need {} of {body}",
+            2.0 * strip + GAP_XS
+        );
+        let g = strip_layout(card(strip, 240.0)).unwrap();
+        let inner = card(strip, 240.0).shrink(STRIP_PAD);
+        assert_eq!(inner.left(), STRIP_PAD);
+        assert!(inner.width() >= 3.0 * TOGGLE + 2.0 * GAP_XS);
+        assert!(
+            inner.width()
+                >= FADER_COL_W + FADER_SCALE_GAP + SCALE_COL_W + SCALE_GAP + METER_COL_W
+        );
+        // The scale still fits beside the fader and the meter at the app's width.
+        assert!(g.scale.is_some());
+    }
+
+    #[test]
+    fn the_name_drops_one_size_before_it_ellipsises() {
+        // Whole name at body (12) when it fits, exactly included.
+        assert_eq!(name_fit(60.0, 55.0, 60.0), NameFit::Body);
+        // Body does not fit, but the whole name at micro (11) does.
+        assert_eq!(name_fit(61.0, 55.0, 60.0), NameFit::Micro);
+        assert_eq!(name_fit(61.0, 60.0, 60.0), NameFit::Micro);
+        // Not even micro: only then an ellipsis.
+        assert_eq!(name_fit(61.0, 61.0, 60.0), NameFit::Ellipsis);
+    }
+
+    #[test]
+    fn the_ellipsis_never_floats_after_a_space() {
+        // `fits` is about the prefix; the ellipsis is the extra character.
+        let six = |s: &str| s.chars().count() < 6;
+        assert_eq!(ellipsis_prefix("Soundboard", six), "Sound…");
+        assert_eq!(ellipsis_prefix("Desktop Audio", six), "Deskt…");
+        // The cut lands on the space after "Desktop": it is trimmed, not kept.
+        let nine = |s: &str| s.chars().count() < 9;
+        assert_eq!(ellipsis_prefix("Desktop Audio", nine), "Desktop…");
+        // A stored trailing space is never a glyph of the name.
+        assert_eq!(ellipsis_prefix("Desktop ", nine), "Desktop…");
+    }
+
+    /// The strip is `max(dock body height, 240)` tall in `app.rs`; the readout is the
+    /// last 16 pt inside the 8 pt padding, so at the smallest strip the app draws the
+    /// `0.0 dB` line is inside the card, and it stays inside on a shorter card.
+    #[test]
+    fn the_readout_is_inside_the_smallest_strip_the_app_draws() {
+        let g = strip_layout(card(86.0, 240.0)).unwrap();
+        assert!((g.db.bottom() - (240.0 - STRIP_PAD)).abs() < 1e-4);
+        assert!((g.db.top() - (g.meters.bottom() + GAP_S)).abs() < 1e-4);
+        assert!(g.fader.height() >= 16.0);
+        // A caller that hands the strip less than 240 still keeps every row inside it
+        // (the rack shrinks; the fixed rows do not move).
+        let g = strip_layout(card(86.0, 140.0)).unwrap();
+        assert!((g.db.bottom() - (140.0 - STRIP_PAD)).abs() < 1e-4);
+        assert!(g.db.top() > g.controls.bottom());
+        assert!(g.fader.height() > 0.0);
+    }
+
+    #[test]
+    fn the_scale_labels_every_ten_db_and_handles_zero_and_silence() {
+        for (db, want) in [
+            (0.0, "0"),
+            (-10.0, "-10"),
+            (-20.0, "-20"),
+            (-30.0, "-30"),
+            (-40.0, "-40"),
+            (-60.0, "-60"),
+        ] {
+            assert_eq!(scale_label(db), want);
+        }
+        // Unity is never "-0", and the silence floor is named rather than faked.
+        assert_eq!(scale_label(-0.0), "0");
+        assert_eq!(scale_label(f32::NEG_INFINITY), "-inf");
+        assert_eq!(peak_text(MIN_DB), "-inf");
+        assert_eq!(peak_text(-12.34), "-12.3");
+    }
+
+    #[test]
+    fn the_horizontal_meter_reserves_a_fixed_peak_column() {
+        for width in [120.0, 236.0] {
+            let m = meter_layout(card(width, 26.0), false);
+            assert_eq!(m.readout.width(), METER_READOUT_W);
+            assert_eq!(m.readout.right(), width);
+            assert!(!overlap(m.bars, m.clip));
+            assert!(!overlap(m.bars, m.readout));
+            assert!(!overlap(m.clip, m.readout));
+            // A fixed 4 pt gap from the bars to the scale and from the bars to the lamp.
+            assert!((m.scale.top() - (m.bars.bottom() + GAP_XS)).abs() < 1e-4);
+            assert!((m.clip.left() - (m.bars.right() + GAP_XS)).abs() < 1e-4);
+            assert!((m.readout.left() - (m.clip.right() + GAP_XS)).abs() < 1e-4);
+            // The scale is a function of the bars alone: the number beside it cannot reflow it.
+            assert!((m.scale.width() - m.bars.width()).abs() < 1e-4);
+        }
+        // 11 pt labels under a 4 pt gap still fit the 26 pt row app.rs allocates.
+        let m = meter_layout(card(236.0, 26.0), false);
+        assert!(m.scale.top() + 14.0 <= 26.0 + 2.0);
     }
 
     #[test]

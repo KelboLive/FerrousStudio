@@ -8,27 +8,21 @@ pub fn fmt_duration(d: std::time::Duration) -> String {
     format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
 }
 
-/// The raised-control fill: the concept's white surface film on Glass, the
-/// opaque raised surface on the flat shells.
-fn control_fill() -> Color32 {
-    if theme::glassy() {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 13)
-    } else {
-        theme::surface()
-    }
-}
-
-/// A small status chip ("● LIVE 00:42", "REC 00:03:12").
+/// A small status chip ("● LIVE 00:42", "REC 00:03:12"). One geometry for every chip in the shell:
+/// the micro face, the control radius and the 8 × 4 inset of `docs/UI-POLISH.md` §6.2.
 pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
     egui::Frame::new()
         .fill(color.linear_multiply(0.16))
         .stroke(egui::Stroke::new(1.0, color.linear_multiply(0.85)))
-        .corner_radius(CornerRadius::same(theme::radius_sm() as u8))
-        .inner_margin(egui::Margin::symmetric(8, 2))
+        .corner_radius(CornerRadius::same(theme::radius_control() as u8))
+        .inner_margin(egui::Margin::symmetric(
+            theme::SPACE_S as i8,
+            theme::SPACE_XS as i8,
+        ))
         .show(ui, |ui| {
             ui.label(
                 egui::RichText::new(text)
-                    .font(theme::font_ui(10.5))
+                    .font(theme::font_ui(theme::TYPE_MICRO))
                     .color(color),
             );
         });
@@ -47,7 +41,9 @@ pub struct Toolbar {
     size: Vec2,
 }
 
-pub const TOOLBAR_HEIGHT: f32 = 38.0;
+/// The space a dock must reserve for its toolbar: the row gap above it, one
+/// compact control row, and a little air under it.
+pub const TOOLBAR_HEIGHT: f32 = theme::ROW_GAP + theme::CONTROL_HEIGHT_COMPACT + theme::SPACE_XS;
 
 pub fn toolbar(ui: &mut egui::Ui, count: usize, add: impl FnOnce(&mut egui::Ui, &Toolbar)) {
     let line = ui.available_rect_before_wrap();
@@ -56,16 +52,19 @@ pub fn toolbar(ui: &mut egui::Ui, count: usize, add: impl FnOnce(&mut egui::Ui, 
         line.top(),
         egui::Stroke::new(1.0, theme::line_soft()),
     );
-    ui.add_space(6.0);
-    let gap = 6.0;
+    ui.add_space(theme::row_gap());
+    let gap = theme::SPACE_XS;
     let w = ((ui.available_width() - gap * (count.max(1) as f32 - 1.0)) / count.max(1) as f32)
-        .clamp(20.0, 34.0);
+        .clamp(
+            theme::CONTROL_HEIGHT_COMPACT,
+            theme::CONTROL_HEIGHT + theme::ROW_GAP,
+        );
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
         add(
             ui,
             &Toolbar {
-                size: Vec2::new(w, 26.0),
+                size: Vec2::new(w, theme::control_height_compact()),
             },
         );
     });
@@ -76,25 +75,27 @@ struct Tool<'a> {
     size: Vec2,
     icon: Option<Icon>,
     glyph: Option<&'a str>,
+    /// The slot's name: its hover text, and its accessible name in the tree.
+    label: &'a str,
 }
 
 impl egui::Widget for Tool<'_> {
     fn ui(self, ui: &mut egui::Ui) -> egui::Response {
         let (rect, resp) = ui.allocate_exact_size(self.size, egui::Sense::click());
         let enabled = ui.is_enabled();
-        let radius = CornerRadius::same(theme::radius_sm() as u8);
+        let radius = CornerRadius::same(theme::radius_control() as u8);
         if enabled && (resp.hovered() || resp.is_pointer_button_down_on()) {
             let fill = if resp.is_pointer_button_down_on() {
-                control_fill().lerp_to_gamma(Color32::WHITE, 0.10)
+                theme::pressed_fill()
             } else {
-                control_fill()
+                theme::hover_fill()
             };
             ui.painter().rect_filled(rect, radius, fill);
         }
         let color = if enabled {
             theme::text()
         } else {
-            theme::muted().linear_multiply(0.5)
+            theme::disabled(theme::muted())
         };
         if let Some(icon) = self.icon {
             let side = rect.width().min(rect.height()).min(16.0);
@@ -110,7 +111,7 @@ impl egui::Widget for Tool<'_> {
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 glyph,
-                theme::font_ui(13.0),
+                theme::font_ui(theme::TYPE_TITLE),
                 color,
             );
         }
@@ -118,6 +119,10 @@ impl egui::Widget for Tool<'_> {
             ui.painter()
                 .rect_stroke(rect, radius, focus_stroke(), egui::StrokeKind::Inside);
         }
+        // A hand-painted button is invisible to the accessibility tree unless it says what it is:
+        // the slot's tip is also its name, and a disabled slot reports itself as disabled.
+        let label = self.label;
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
         if enabled && resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -134,6 +139,7 @@ impl Toolbar {
                 size: self.size,
                 icon: Some(icon),
                 glyph: None,
+                label: tip,
             },
         )
         .on_hover_text(tip)
@@ -154,6 +160,7 @@ impl Toolbar {
                 size: self.size,
                 icon: None,
                 glyph: Some(glyph),
+                label: tip,
             },
         )
         .on_hover_text(tip)
@@ -162,22 +169,23 @@ impl Toolbar {
 }
 
 pub fn section_title(ui: &mut egui::Ui, text: &str) {
-    ui.add_space(2.0);
+    ui.add_space(theme::SPACE_XS);
     theme::label(ui, text);
-    ui.add_space(2.0);
+    ui.add_space(theme::SPACE_XS);
 }
 
-/// The outline for a keyboard-focused widget. egui paints built-in widgets with the "active"
-/// visuals when they have focus; hand-painted ones draw this stroke themselves.
+/// The outline for a keyboard-focused widget, from the language's one definition (2 pt accent at
+/// 60 %, 3 pt in high contrast). egui paints built-in widgets with the "active" visuals when they
+/// have focus; hand-painted ones draw this stroke themselves.
 pub fn focus_stroke() -> egui::Stroke {
-    egui::Stroke::new(
-        if theme::high_contrast() { 3.0 } else { 2.0 },
-        theme::accent(),
-    )
+    theme::focus_ring()
 }
 
 /// How a big action button is drawn.
 #[derive(Clone, Copy, PartialEq, Eq)]
+// Primary is the only tone the chrome still uses; the other two are the framed
+// fallback for call sites that have not moved to the shell's secondary action.
+#[allow(dead_code)]
 pub enum Tone {
     /// Start Streaming / Transition: accent filled, red while live.
     Primary,
@@ -199,16 +207,18 @@ pub fn action_button(
 ) -> egui::Response {
     let size = Vec2::new(ui.available_width(), height);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    let radius = CornerRadius::same(theme::radius_sm() as u8);
+    let radius = CornerRadius::same(theme::radius_control() as u8);
     let down = resp.is_pointer_button_down_on();
     let hover = resp.hovered();
     let p = ui.painter();
 
+    // The language's two fill states: hover lifts 6 % toward white, pressed is 2 % darker than
+    // that. No fifth value per tone.
     let lift = |c: Color32| {
         if down {
-            c.gamma_multiply(0.82)
+            c.gamma_multiply(0.98)
         } else if hover {
-            c.lerp_to_gamma(Color32::WHITE, 0.10)
+            c.lerp_to_gamma(Color32::WHITE, 0.06)
         } else {
             c
         }
@@ -221,16 +231,15 @@ pub fn action_button(
         Tone::Primary => {
             // Accent gradient: the one decorative use of colour, and it always
             // means "the main action". 135 degrees, like the concept: light
-            // falls from the top-left.
+            // falls from the top-left. The shell's one shadow lifts it, and is
+            // dropped in high contrast where a soft halo only muddies the edge.
             let (a, b) = (theme::accent(), theme::accent2());
-            let shadow = egui::epaint::Shadow {
-                offset: [0, 6],
-                blur: 20,
-                spread: 0,
-                color: Color32::from_black_alpha(if theme::high_contrast() { 0 } else { 90 }),
-            };
+            let mut shadow = theme::shadow();
+            if theme::high_contrast() {
+                shadow.color = Color32::TRANSPARENT;
+            }
             p.add(shadow.as_shape(rect, radius));
-            theme::gradient_rect_angled(p, rect, lift(a), lift(b), theme::radius_sm(), 135.0);
+            theme::gradient_rect_angled(p, rect, lift(a), lift(b), theme::radius_control(), 135.0);
             (theme::on_accent(), None)
         }
         Tone::Record => {
@@ -239,7 +248,7 @@ pub fn action_button(
             } else {
                 theme::line_soft()
             };
-            p.rect_filled(rect, radius, lift(control_fill()));
+            p.rect_filled(rect, radius, lift(theme::control_fill()));
             p.rect_stroke(
                 rect,
                 radius,
@@ -249,7 +258,7 @@ pub fn action_button(
             (theme::text(), Some(theme::rec()))
         }
         Tone::Ghost => {
-            p.rect_filled(rect, radius, lift(control_fill()));
+            p.rect_filled(rect, radius, lift(theme::control_fill()));
             p.rect_stroke(
                 rect,
                 radius,
@@ -264,27 +273,24 @@ pub fn action_button(
     }
 
     // Icon (or dot), then the label, as one group centred on both axes. The
-    // label shrinks rather than being clipped when the dock is narrow.
-    let weight = if matches!(tone, Tone::Primary | Tone::Record) {
-        13.5
-    } else {
-        12.5
-    };
-    let mut font = weight;
+    // label shrinks rather than being clipped when the dock is narrow. Every
+    // action label is body size: the primary is distinguished by its gradient
+    // and its height, not by a fifth type size.
+    let mut font = theme::TYPE_BODY;
     let mut galley = p.layout_no_wrap(label.to_owned(), theme::font_ui(font), ink);
-    let room = rect.width() - 20.0;
+    let room = rect.width() - theme::icon_column();
     if galley.size().x > room && room > 0.0 {
-        font = (font * room / galley.size().x).max(10.0);
+        font = (font * room / galley.size().x).max(theme::TYPE_MICRO);
         galley = p.layout_no_wrap(label.to_owned(), theme::font_ui(font), ink);
     }
     let lead = if icon.is_some() {
         14.0
     } else if dot.is_some() {
-        8.0
+        theme::SPACE_S
     } else {
         0.0
     };
-    let gap = if lead > 0.0 { 8.0 } else { 0.0 };
+    let gap = if lead > 0.0 { theme::SPACE_S } else { 0.0 };
     let total = lead + gap + galley.size().x;
     let left = rect.center().x - total / 2.0;
     let cy = rect.center().y;
@@ -307,7 +313,8 @@ pub fn action_button(
         ink,
     );
 
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
+    let enabled = ui.is_enabled();
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, active, label));
     if hover {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }

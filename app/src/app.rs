@@ -1592,46 +1592,41 @@ impl FerrousApp {
     // ------------------------------------------------------------- top bar
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
-        // A 46px chrome bar (the panel sets the height): 28px menu buttons with soft 6px corners and
-        // muted labels, a gradient brand mark and a small version chip, as in the design.
-        ui.spacing_mut().interact_size.y = 28.0;
-        ui.spacing_mut().button_padding = Vec2::new(9.0, 0.0);
-        let button_radius = CornerRadius::same(6);
+        // One 28 pt chrome row (docs/UI-POLISH.md §6.2): equal menu padding, the
+        // shared 8 pt inline gap, and the 12 pt body baseline under the 13 pt title.
+        ui.spacing_mut().interact_size.y = theme::control_height();
+        ui.spacing_mut().button_padding = Vec2::new(theme::SPACE_M, 0.0);
+        ui.spacing_mut().item_spacing.x = theme::SPACE_XS;
         {
+            // A menu is a label, not a button: no frame at rest (the bar's hairline
+            // is the surface's one separator) and the hover fill is its only state.
             let v = ui.visuals_mut();
-            for w in [
-                &mut v.widgets.noninteractive,
-                &mut v.widgets.inactive,
-                &mut v.widgets.hovered,
-                &mut v.widgets.active,
-                &mut v.widgets.open,
-            ] {
-                w.corner_radius = button_radius;
+            for w in [&mut v.widgets.inactive, &mut v.widgets.open] {
+                w.weak_bg_fill = Color32::TRANSPARENT;
+                w.bg_fill = Color32::TRANSPARENT;
+                w.bg_stroke = Stroke::NONE;
             }
+            v.widgets.hovered.bg_stroke = Stroke::NONE;
         }
-        let pill = |ui: &mut egui::Ui, text: &str, color: Color32| {
-            egui::Frame::new()
-                .fill(color.linear_multiply(0.16))
-                .stroke(Stroke::new(1.0, color.linear_multiply(0.85)))
-                .corner_radius(CornerRadius::same(theme::radius_sm() as u8))
-                .inner_margin(egui::Margin::symmetric(8, 2))
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.horizontal(|ui| {
-                        let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                        ui.painter().circle_filled(dot.center(), 3.0, color);
-                        ui.label(RichText::new(text).font(theme::font_ui(10.5)).color(color));
-                    });
-                });
-        };
+        let simple = self.settings.ui.simple_mode;
+        // One baseline for the row: the menu labels are body size and egui centres
+        // their boxes in the 28 pt row, so the painted title (13) and version (11)
+        // are placed on that same y instead of being centred themselves.
+        let baseline = theme::baseline_in(ui, ui.max_rect(), &theme::font_ui(theme::TYPE_BODY));
         ui.horizontal_centered(|ui| {
             let (logo, logo_resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-            theme::gradient_rect(ui.painter(), logo, theme::accent(), theme::accent2(), 7.0);
+            theme::gradient_rect(
+                ui.painter(),
+                logo,
+                theme::accent(),
+                theme::accent2(),
+                theme::radius_control(),
+            );
             ui.painter().text(
                 logo.center(),
                 Align2::CENTER_CENTER,
                 "F",
-                theme::font_display(14.0),
+                theme::font_display(theme::TYPE_TITLE),
                 if theme::high_contrast() {
                     theme::on_accent()
                 } else {
@@ -1644,16 +1639,66 @@ impl FerrousApp {
                     RichText::new(format!("Ferrous Studio {}", crate::update::CURRENT)).small(),
                 );
             });
-            ui.label(
-                RichText::new("Ferrous Studio")
-                    .font(theme::font_display(13.0))
-                    .color(theme::text()),
-            );
-            version_chip(ui, crate::update::CURRENT);
-            ui.add_space(10.0);
+            ui.add_space(theme::SPACE_S);
+            // The brand: title and version chip painted on the row's baseline.
+            {
+                let title_font = theme::font_display(theme::TYPE_TITLE);
+                let ver_font = theme::font_ui(theme::TYPE_MICRO);
+                let title_w = ui
+                    .painter()
+                    .layout_no_wrap("Ferrous Studio".into(), title_font.clone(), theme::text())
+                    .size()
+                    .x;
+                let ver_w = ui
+                    .painter()
+                    .layout_no_wrap(
+                        crate::update::CURRENT.into(),
+                        ver_font.clone(),
+                        theme::faint(),
+                    )
+                    .size()
+                    .x;
+                let chip_pad = theme::SPACE_S;
+                let (block, _) = ui.allocate_exact_size(
+                    Vec2::new(
+                        title_w + theme::SPACE_S + ver_w + 2.0 * chip_pad,
+                        theme::control_height(),
+                    ),
+                    Sense::hover(),
+                );
+                let line = ui.ctx().fonts_mut(|f| f.row_height(&ver_font));
+                let pad_y = theme::SPACE_XS / 2.0;
+                let chip_x = block.left() + title_w + theme::SPACE_S;
+                let chip = Rect::from_min_max(
+                    egui::pos2(chip_x, baseline - line - pad_y),
+                    egui::pos2(chip_x + ver_w + 2.0 * chip_pad, baseline + pad_y),
+                );
+                let p = ui.painter();
+                p.text(
+                    egui::pos2(block.left(), baseline),
+                    Align2::LEFT_BOTTOM,
+                    "Ferrous Studio",
+                    title_font,
+                    theme::text(),
+                );
+                p.rect_stroke(
+                    chip,
+                    CornerRadius::same(theme::radius_control() as u8),
+                    Stroke::new(1.0, theme::line_soft()),
+                    StrokeKind::Inside,
+                );
+                p.text(
+                    egui::pos2(chip_x + chip_pad, baseline),
+                    Align2::LEFT_BOTTOM,
+                    crate::update::CURRENT,
+                    ver_font,
+                    theme::faint(),
+                );
+            }
+            ui.add_space(theme::SPACE_L);
             let menu = |text: &str| {
                 RichText::new(text)
-                    .font(theme::font_ui(12.0))
+                    .font(theme::font_ui(theme::TYPE_BODY))
                     .color(theme::muted())
             };
             ui.menu_button(menu("File"), |ui| {
@@ -1680,7 +1725,6 @@ impl FerrousApp {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
-            let simple = self.settings.ui.simple_mode;
             if !simple {
                 ui.menu_button(menu("Project"), |ui| {
                     ui.menu_button("Profile", |ui| self.library_menu(ui, ferrous_core::library::Kind::Profile));
@@ -1734,14 +1778,18 @@ impl FerrousApp {
                         }
                         ui.close();
                     }
-                    if installed && ui.button("Uninstall Virtual Camera…").clicked() {
-                        if let Some(d) = &dll {
-                            match ferrous_vcam::win::uninstall(d) {
-                                Ok(()) => self.toast("Virtual camera removed", false),
-                                Err(e) => self.toast(format!("{e:#}"), true),
+                    if installed {
+                        // Destructive: its own group, after a separator.
+                        ui.separator();
+                        if ui.button("Uninstall Virtual Camera…").clicked() {
+                            if let Some(d) = &dll {
+                                match ferrous_vcam::win::uninstall(d) {
+                                    Ok(()) => self.toast("Virtual camera removed", false),
+                                    Err(e) => self.toast(format!("{e:#}"), true),
+                                }
                             }
+                            ui.close();
                         }
-                        ui.close();
                     }
                     ui.separator();
                 }
@@ -1796,18 +1844,12 @@ impl FerrousApp {
                 }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                // Simple / Advanced, always one click away.
-                let mut simple_now = self.settings.ui.simple_mode;
-                ui.horizontal(|ui| {
-                    if ui.selectable_label(!simple_now, "Advanced").on_hover_text("Every panel and menu: studio mode, transitions, filters, stats, more.").clicked() {
-                        simple_now = false;
+                // Simple / Advanced, always one click away: one segmented control,
+                // not two labels that happen to sit next to each other.
+                if let Some(simple_now) = mode_switch(ui, simple) {
+                    if simple_now != self.settings.ui.simple_mode {
+                        self.set_simple_mode(simple_now);
                     }
-                    if ui.selectable_label(simple_now, "Simple").on_hover_text("Just scenes, sources, the preview, the mixer and the big buttons.").clicked() {
-                        simple_now = true;
-                    }
-                });
-                if simple_now != self.settings.ui.simple_mode {
-                    self.set_simple_mode(simple_now);
                 }
                 let st = self.engine.status();
                 if st.streaming.active || st.streaming.reconnecting {
@@ -1816,10 +1858,14 @@ impl FerrousApp {
                     } else {
                         format!("LIVE {}", fmt_duration(st.streaming.elapsed))
                     };
-                    pill(ui, &text, theme::live());
+                    status_pill(ui, &text, theme::live());
                 }
                 if st.recording.active {
-                    pill(ui, &format!("REC {}", fmt_duration(st.recording.elapsed)), theme::rec());
+                    status_pill(
+                        ui,
+                        &format!("REC {}", fmt_duration(st.recording.elapsed)),
+                        theme::rec(),
+                    );
                 }
             });
         });
@@ -1834,192 +1880,213 @@ impl FerrousApp {
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         let st = self.engine.status();
-        ui.spacing_mut().item_spacing.x = 8.0;
-        // Thin rules between groups, as in the design (egui's `separator` is 3px wide here).
-        let sep = |ui: &mut egui::Ui| {
-            let (r, _) = ui.allocate_exact_size(Vec2::new(1.0, 12.0), Sense::hover());
-            ui.painter().rect_filled(r, 0.0, theme::line_soft());
-        };
-        let dim = |text: String| {
-            RichText::new(text)
-                .font(theme::font_ui(10.5))
-                .color(theme::muted())
-        };
-        let value = |text: String| {
-            RichText::new(text)
-                .font(theme::font_mono(10.5))
-                .strong()
-                .color(theme::text())
-        };
         let bar = ui.max_rect();
         ui.painter().hline(
             bar.x_range(),
             bar.top() + 0.5,
             Stroke::new(1.0, theme::line_soft()),
         );
-        ui.horizontal_centered(|ui| {
-            ui.label(
-                RichText::new(st.renderer.clone())
-                    .font(theme::font_ui(10.5))
-                    .strong()
-                    .color(theme::text()),
-            );
-            sep(ui);
-            ui.label(value(format!("{:.1}", st.fps)));
-            ui.label(dim("fps".to_string()));
-            sep(ui);
-            if !self.settings.ui.simple_mode {
-                ui.label(dim("render".to_string()));
-                ui.label(value(format!("{:.1} ms", st.render_ms)));
-                sep(ui);
-                ui.label(dim("lagged".to_string()));
-                ui.label(
-                    RichText::new(st.lagged_frames.to_string())
-                        .font(theme::font_mono(10.5))
-                        .strong()
-                        .color(if st.lagged_frames == 0 {
-                            theme::ok()
-                        } else {
-                            theme::warn()
-                        }),
-                );
-            } else if st.lagged_frames > 0 {
-                ui.label(
-                    RichText::new(format!("{} late frames", st.lagged_frames))
-                        .font(theme::font_ui(10.5))
-                        .color(theme::warn()),
-                );
-            }
-            for (name, o) in [("stream", &st.streaming), ("rec", &st.recording)] {
-                if o.active {
-                    sep(ui);
-                    let total = (o.frames_written + o.frames_skipped).max(1);
-                    let pct = o.frames_skipped as f32 * 100.0 / total as f32;
-                    let speed_color = if o.speed > 0.0 && o.speed < 0.97 {
-                        theme::warn()
-                    } else {
-                        theme::muted()
-                    };
-                    ui.label(dim(name.to_string()));
-                    ui.label(value(format!("{:.0} kb/s", o.bitrate_kbps)));
-                    ui.label(dim(format!("· skipped {} ({pct:.1}%)", o.frames_skipped)));
-                    ui.label(
-                        RichText::new(format!("{:.2}x", o.speed))
-                            .font(theme::font_mono(10.5))
-                            .strong()
-                            .color(speed_color),
-                    )
-                    .on_hover_text(
-                        "Encoder speed vs real time. Below 1.0x means the encoder is overloaded.",
-                    );
-                }
-            }
-            // Session health, one line: the mixer's loudness verdict, frames the encoders could not
-            // take, the stream link and the encoder in use. All of it is already polled by this
-            // frame (engine status, the mixer's atomic loudness reading), so no new timer.
-            let room = ui.available_width();
-            // The four labelled chips need about 420 px; loudness and dropped alone about 200.
-            // Narrower than that, the row collapses to those two (and nothing at all in a truly
-            // cramped bar, where the per-output blocks above already say the most).
-            let full = room > 430.0;
-            if room > 200.0 {
-                let mixer = self.engine.mixer();
-                let reading = mixer.master_loudness();
-                let target = crate::mixer::loudness::LoudnessTarget::load(ui.ctx()).target();
-                let verdict = crate::mixer::loudness::loudness_verdict(
-                    Some(&reading),
-                    target,
-                    mixer.loudness_clock_ms(),
-                );
-                let text = verdict.text();
-                let short = text
-                    .strip_prefix("Loudness: ")
-                    .unwrap_or(&text)
-                    .to_string();
-                sep(ui);
-                ui.label(dim("loudness".to_string()));
-                ui.label(
-                    RichText::new(short)
-                        .font(theme::font_ui(10.5))
-                        .color(match verdict.state {
-                            crate::mixer::loudness::LoudnessState::OnTarget => theme::ok(),
-                            crate::mixer::loudness::LoudnessState::Quiet => theme::accent(),
-                            crate::mixer::loudness::LoudnessState::Loud => theme::warn(),
-                            crate::mixer::loudness::LoudnessState::Unknown => theme::muted(),
-                        }),
-                )
-                .on_hover_text(format!(
-                    "Master loudness against the {target} LUFS target. The Audio Mixer has the meter, the target chip and the exact numbers."
+        // One size, one baseline for the whole bar (docs/UI-POLISH.md §6.4).
+        // Every token — label, number, unit — is TYPE_MICRO and is painted
+        // bottom-aligned to one y, so a mono digit and a UI word cannot drift
+        // apart. Emphasis is colour, never size: a status bar is one line to
+        // scan, not a type hierarchy.
+        let fonts = StatusFonts {
+            ui: theme::font_ui(theme::TYPE_MICRO),
+            mono: theme::font_mono(theme::TYPE_MICRO),
+        };
+        let baseline = theme::baseline_in(ui, bar, &fonts.ui);
+        let mid = bar.center().y;
+
+        // Grouped by meaning: GPU · fps · render · lagged · stream/rec ·
+        // loudness · dropped · network · encoder.
+        let mut head: Vec<StatusCell> = Vec::new();
+        let mut row = |c: StatusCell| head.push(c);
+        row(StatusCell::label("GPU").group());
+        // `st.renderer` already reads "GPU: RTX …": the label above is the label.
+        row(StatusCell::word(
+            st.renderer
+                .strip_prefix("GPU: ")
+                .unwrap_or(&st.renderer)
+                .to_string(),
+            theme::text(),
+        ));
+        row(StatusCell::label("fps").group());
+        row(StatusCell::value(format!("{:.1}", st.fps), theme::text()));
+        if !self.settings.ui.simple_mode {
+            row(StatusCell::label("render").group());
+            row(StatusCell::value(
+                format!("{:.1} ms", st.render_ms),
+                theme::text(),
+            ));
+            row(StatusCell::label("lagged").group());
+            row(StatusCell::value(
+                st.lagged_frames.to_string(),
+                if st.lagged_frames == 0 {
+                    theme::muted()
+                } else {
+                    theme::warn()
+                },
+            ));
+        } else if st.lagged_frames > 0 {
+            row(StatusCell::label("lagged").group());
+            row(StatusCell::value(
+                st.lagged_frames.to_string(),
+                theme::warn(),
+            ));
+        }
+        for (name, o) in [("stream", &st.streaming), ("rec", &st.recording)] {
+            if o.active {
+                let total = (o.frames_written + o.frames_skipped).max(1);
+                let pct = o.frames_skipped as f32 * 100.0 / total as f32;
+                let speed_ink = if o.speed > 0.0 && o.speed < 0.97 {
+                    theme::warn()
+                } else {
+                    theme::muted()
+                };
+                row(StatusCell::label(name).group());
+                row(StatusCell::value(
+                    format!("{:.0} kb/s", o.bitrate_kbps),
+                    theme::text(),
                 ));
-                let dropped = st.recording.frames_skipped + st.streaming.frames_skipped;
-                sep(ui);
-                ui.label(dim("dropped".to_string()));
-                ui.label(
-                    RichText::new(dropped.to_string())
-                        .font(theme::font_mono(10.5))
-                        .strong()
-                        .color(if dropped == 0 {
-                            theme::ok()
-                        } else {
-                            theme::warn()
-                        }),
+                row(StatusCell::label(&format!(
+                    "· skipped {} ({pct:.1}%)",
+                    o.frames_skipped
+                )));
+                row(
+                    StatusCell::value(format!("{:.2}x", o.speed), speed_ink).tip(
+                        "Encoder speed vs real time. Below 1.0x means the encoder is overloaded.",
+                    ),
+                );
+            }
+        }
+        // What is left is enough for loudness + dropped only, or for the whole
+        // link/encoder pair as well. Measured from the width the fixed groups
+        // actually take, so the decision is about the room that is really left.
+        let head_line = StatusLine {
+            fonts: &fonts,
+            baseline,
+            mid,
+            cells: &head,
+            leading_dot: false,
+            run: 0,
+        };
+        let head_w = head_line.width(ui);
+        let detail = status_detail(bar.width() - head_w);
+        // Session health: the mixer's loudness verdict and the frames the
+        // encoders could not take. Both are already polled by this frame (engine
+        // status, the mixer's atomic loudness reading), so no new timer.
+        let mut health: Vec<StatusCell> = Vec::new();
+        if detail != StatusDetail::Minimal {
+            let mixer = self.engine.mixer();
+            let reading = mixer.master_loudness();
+            let target = crate::mixer::loudness::LoudnessTarget::load(ui.ctx()).target();
+            let verdict = crate::mixer::loudness::loudness_verdict(
+                Some(&reading),
+                target,
+                mixer.loudness_clock_ms(),
+            );
+            let text = verdict.text();
+            let short = text.strip_prefix("Loudness: ").unwrap_or(&text).to_string();
+            let ink = match verdict.state {
+                crate::mixer::loudness::LoudnessState::OnTarget => theme::ok(),
+                crate::mixer::loudness::LoudnessState::Quiet => theme::accent(),
+                crate::mixer::loudness::LoudnessState::Loud => theme::warn(),
+                crate::mixer::loudness::LoudnessState::Unknown => theme::muted(),
+            };
+            health.push(StatusCell::label("loudness").group());
+            health.push(StatusCell::word(short, ink).tip(format!(
+                "Master loudness against the {target} LUFS target. The Audio Mixer has the meter, the target chip and the exact numbers."
+            )));
+            let dropped = st.recording.frames_skipped + st.streaming.frames_skipped;
+            health.push(StatusCell::label("dropped").group());
+            health.push(
+                StatusCell::value(
+                    dropped.to_string(),
+                    // Zero is not an achievement: colour only means a problem.
+                    if dropped == 0 {
+                        theme::muted()
+                    } else {
+                        theme::warn()
+                    },
                 )
-                .on_hover_text(format!(
+                .tip(format!(
                     "Frames an encoder could not take: recording {} · stream {}.{}",
                     st.recording.frames_skipped,
                     st.streaming.frames_skipped,
-                    if full {
+                    if detail == StatusDetail::Full {
                         ""
                     } else {
                         " Network and encoder appear when the window is wide enough."
                     }
+                )),
+            );
+        }
+        // The link and the encoder read as one pair, right-aligned to the bar's
+        // edge instead of trailing the numbers wherever they happen to end.
+        let mut tail: Vec<StatusCell> = Vec::new();
+        if detail == StatusDetail::Full {
+            if st.streaming.reconnecting {
+                tail.push(StatusCell::label("network").group().tip(
+                    "The stream dropped and is recovering. The encoder keeps running while it retries.",
                 ));
-                if full {
-                    let (net, tone) = if st.streaming.reconnecting {
-                        ("reconnecting".to_string(), theme::warn())
-                    } else if st.streaming.active {
-                        let slow = st.streaming.speed > 0.0 && st.streaming.speed < 0.97;
-                        (
-                            format!("{:.0} kb/s", st.streaming.bitrate_kbps),
-                            if slow { theme::warn() } else { theme::text() },
-                        )
-                    } else {
-                        ("offline".to_string(), theme::muted())
-                    };
-                    let net_tip = if st.streaming.reconnecting {
-                        "The stream dropped and is recovering. The encoder keeps running while it retries."
-                            .to_string()
-                    } else if st.streaming.active {
-                        format!(
-                            "Streaming at {:.0} kb/s, {:.2}x real time. Change it in Settings → Stream.",
-                            st.streaming.bitrate_kbps, st.streaming.speed
-                        )
-                    } else {
-                        "Not streaming. The live bitrate appears here while you are on air."
-                            .to_string()
-                    };
-                    sep(ui);
-                    ui.label(dim("network".to_string()));
-                    ui.label(
-                        RichText::new(net)
-                            .font(theme::font_mono(10.5))
-                            .strong()
-                            .color(tone),
-                    )
-                    .on_hover_text(net_tip);
-                    let encoder = if st.streaming.active {
-                        self.settings.stream.encoder.encoder.as_str()
-                    } else {
-                        self.settings.effective_record_encoder().encoder.as_str()
-                    };
-                    sep(ui);
-                    ui.label(dim("encoder".to_string()));
-                    ui.label(value(encoder.to_string())).on_hover_text(
-                        "The encoder this session uses. Hardware encoders barely touch the CPU; x264 uses it instead.",
-                    );
-                }
+                tail.push(StatusCell::word("reconnecting".into(), theme::warn()));
+            } else if st.streaming.active {
+                let slow = st.streaming.speed > 0.0 && st.streaming.speed < 0.97;
+                tail.push(StatusCell::label("network").group().tip(format!(
+                    "Streaming at {:.0} kb/s, {:.2}x real time. Change it in Settings → Stream.",
+                    st.streaming.bitrate_kbps, st.streaming.speed
+                )));
+                tail.push(StatusCell::value(
+                    format!("{:.0} kb/s", st.streaming.bitrate_kbps),
+                    if slow { theme::warn() } else { theme::text() },
+                ));
+            } else {
+                // Not streaming is a neutral state, not an error: faint.
+                tail.push(
+                    StatusCell::label("network")
+                        .group()
+                        .tip("Not streaming. The live bitrate appears here while you are on air."),
+                );
+                tail.push(StatusCell::word("offline".into(), theme::faint()));
             }
-        });
+            let encoder = if st.streaming.active {
+                self.settings.stream.encoder.encoder.clone()
+            } else {
+                self.settings.effective_record_encoder().encoder.clone()
+            };
+            tail.push(StatusCell::label("encoder").group().tip(
+                "The encoder this session uses. Hardware encoders barely touch the CPU; x264 uses it instead.",
+            ));
+            tail.push(StatusCell::value(encoder, theme::text()));
+        }
+
+        // Paint: the head from the left edge, the health run after it, the tail
+        // flush right — all on the one baseline.
+        head_line.draw(ui, bar.left());
+        if !health.is_empty() {
+            StatusLine {
+                fonts: &fonts,
+                baseline,
+                mid,
+                cells: &health,
+                leading_dot: true,
+                run: 1,
+            }
+            .draw(ui, bar.left() + head_w);
+        }
+        if !tail.is_empty() {
+            let tail_line = StatusLine {
+                fonts: &fonts,
+                baseline,
+                mid,
+                cells: &tail,
+                leading_dot: true,
+                run: 2,
+            };
+            let w = tail_line.width(ui);
+            tail_line.draw(ui, bar.right() - w);
+        }
     }
 
     // ------------------------------------------------------- left: scenes
@@ -2059,7 +2126,48 @@ impl FerrousApp {
                     if self.scenes.scenes[i].transition.is_some() {
                         label.push_str("  ⇄");
                     }
-                    let r = ui.add_sized([ui.available_width(), 26.0], egui::Button::selectable(current, label));
+                    // One row height, one 8 pt text inset, and the two states the
+                    // language defines (docs/UI-POLISH.md §4): hover is a fill lift,
+                    // selected is the accent tint plus the rail. Painted by hand so
+                    // the inset is the token instead of a button's padding, and so a
+                    // long name ellipsises inside the dock rather than widening it.
+                    let width = ui.available_width();
+                    let (row, r) = ui.allocate_exact_size(
+                        Vec2::new(width, theme::control_height()),
+                        Sense::click(),
+                    );
+                    let radius = theme::radius_control();
+                    {
+                        let p = ui.painter();
+                        if current {
+                            p.rect_filled(row, radius, theme::selected_fill());
+                            theme::selection_rail(p, row, radius, theme::accent());
+                        } else if r.hovered() {
+                            p.rect_filled(row, radius, theme::hover_fill());
+                        }
+                        if r.has_focus() {
+                            p.rect_stroke(row, radius, theme::focus_ring(), StrokeKind::Inside);
+                        }
+                    }
+                    r.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::Role::Button, true, current, &label)
+                    });
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(row.shrink2(Vec2::new(theme::SPACE_S, 0.0)))
+                            .layout(Layout::left_to_right(Align::Center)),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&label)
+                                        .font(theme::font_ui(theme::TYPE_BODY))
+                                        .color(theme::text()),
+                                )
+                                .truncate()
+                                .selectable(false),
+                            );
+                        },
+                    );
                     let count = self.scenes.scenes.len();
                     r.context_menu(|ui| {
                         ui.set_min_width(210.0);
@@ -2230,47 +2338,48 @@ impl FerrousApp {
                         else {
                             continue;
                         };
-                        // OBS-style row: name on the left, fixed-size eye and lock
-                        // toggles on the right (so they line up in every row whatever
-                        // their state), right-click for the source menu.
-                        let row = ui.allocate_space(Vec2::new(ui.available_width(), 28.0)).1;
+                        // OBS-style row: name on the left, three fixed icon slots on the
+                        // right (so they line up down the list whatever the name length
+                        // or which toggles are showing), right-click for the source menu.
+                        let row = ui
+                            .allocate_space(Vec2::new(
+                                ui.available_width(),
+                                theme::control_height(),
+                            ))
+                            .1;
                         let resp =
                             ui.interact(row, egui::Id::new(("source_row", id)), Sense::click());
-                        let (row_name, row_visible) = (item.name.clone(), item.visible);
+                        // A hidden source says so in words as well as in colour: the eye
+                        // icon is the same shape on and off, so colour would be the only
+                        // cue (and the accessible name already carries "(hidden)").
+                        let row_name = if item.visible {
+                            item.name.clone()
+                        } else {
+                            format!("{} (hidden)", item.name)
+                        };
                         resp.widget_info(|| {
-                            let mut info = egui::WidgetInfo::selected(
+                            egui::WidgetInfo::selected(
                                 egui::Role::Button,
                                 true,
                                 selected,
                                 &row_name,
-                            );
-                            if !row_visible {
-                                info.label = Some(format!("{row_name} (hidden)"));
-                            }
-                            info
+                            )
                         });
                         let tint = item.color.map(|c| Color32::from_rgb(c[0], c[1], c[2]));
-                        let fill = if selected {
-                            Some(theme::accent().linear_multiply(0.22))
-                        } else if resp.hovered() {
-                            Some(theme::surface())
-                        } else {
-                            tint.map(|c| c.linear_multiply(0.18))
-                        };
-                        if let Some(f) = fill {
-                            ui.painter().rect_filled(
-                                row,
-                                CornerRadius::same(theme::radius_sm() as u8),
-                                f,
-                            );
-                        }
-                        if resp.has_focus() {
-                            ui.painter().rect_stroke(
-                                row,
-                                CornerRadius::same(theme::radius_sm() as u8),
-                                widgets::focus_stroke(),
-                                StrokeKind::Inside,
-                            );
+                        let radius = theme::radius_control();
+                        {
+                            let p = ui.painter();
+                            if selected {
+                                p.rect_filled(row, radius, theme::selected_fill());
+                                theme::selection_rail(p, row, radius, theme::accent());
+                            } else if resp.hovered() {
+                                p.rect_filled(row, radius, theme::hover_fill());
+                            } else if let Some(c) = tint {
+                                p.rect_filled(row, radius, c.linear_multiply(0.18));
+                            }
+                            if resp.has_focus() {
+                                p.rect_stroke(row, radius, theme::focus_ring(), StrokeKind::Inside);
+                            }
                         }
                         if resp.clicked() || resp.secondary_clicked() {
                             *selected_slot = Some(id);
@@ -2310,23 +2419,26 @@ impl FerrousApp {
                         }
                         ui.scope_builder(
                             egui::UiBuilder::new()
-                                .max_rect(row.shrink2(Vec2::new(6.0, 0.0)))
+                                .max_rect(row.shrink2(Vec2::new(theme::SPACE_S, 0.0)))
                                 .layout(Layout::right_to_left(Align::Center)),
                             |ui| {
+                                // One slot per toggle, always reserved, so the eye does not
+                                // move when the lock or the vertical toggle appears: the
+                                // right-hand column is fixed (left-to-right: vertical, eye,
+                                // lock) and the name ellipsises before it.
+                                let slot = theme::control_height_compact();
                                 let icon =
                                     |ui: &mut egui::Ui, ic: Icon, on: bool, tip: &str| -> bool {
                                         let (rect, resp) = ui
-                                            .allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                                            .allocate_exact_size(Vec2::splat(slot), Sense::click());
+                                        let radius = theme::radius_control();
+                                        let p = ui.painter();
                                         if resp.hovered() {
-                                            ui.painter().rect_filled(
-                                                rect,
-                                                CornerRadius::same(theme::radius_sm() as u8),
-                                                theme::surface(),
-                                            );
+                                            p.rect_filled(rect, radius, theme::hover_fill());
                                         }
                                         let side = rect.width().min(rect.height()).min(14.0);
                                         icons::paint(
-                                            ui.painter(),
+                                            p,
                                             egui::Rect::from_center_size(
                                                 rect.center(),
                                                 Vec2::splat(side),
@@ -2335,15 +2447,15 @@ impl FerrousApp {
                                             if on {
                                                 theme::text()
                                             } else {
-                                                theme::muted().linear_multiply(0.55)
+                                                theme::disabled(theme::muted())
                                             },
                                             1.7,
                                         );
                                         if resp.has_focus() {
-                                            ui.painter().rect_stroke(
+                                            p.rect_stroke(
                                                 rect,
-                                                CornerRadius::same(theme::radius_sm() as u8),
-                                                widgets::focus_stroke(),
+                                                radius,
+                                                theme::focus_ring(),
                                                 StrokeKind::Inside,
                                             );
                                         }
@@ -2352,9 +2464,10 @@ impl FerrousApp {
                                 // Only the eye is always shown: it is the source's state. The lock and the
                                 // vertical toggle appear on the selected or hovered row, or when they are
                                 // switched off, so a list of sources stays readable. The right-click menu
-                                // also has Show/Hide and Lock.
+                                // also has Show/Hide and Lock. A hidden toggle keeps its slot.
                                 let row_active = selected || resp.hovered();
-                                if (row_active || item.locked)
+                                let lock_shown = row_active || item.locked;
+                                if lock_shown
                                     && icon(
                                         ui,
                                         if item.locked {
@@ -2367,6 +2480,8 @@ impl FerrousApp {
                                     )
                                 {
                                     item.locked = !item.locked;
+                                } else if !lock_shown {
+                                    ui.allocate_space(Vec2::splat(slot));
                                 }
                                 if icon(ui, Icon::Eye, item.visible, "Show / hide") {
                                     item.visible = !item.visible;
@@ -2377,7 +2492,8 @@ impl FerrousApp {
                                         .find(|(i, _)| *i == id)
                                         .map(|(_, v)| *v)
                                         .unwrap_or(item.visible);
-                                    if (row_active || !vis)
+                                    let shown = row_active || !vis;
+                                    if shown
                                         && icon(
                                             ui,
                                             Icon::Monitor,
@@ -2386,6 +2502,8 @@ impl FerrousApp {
                                         )
                                     {
                                         toggle_vertical = Some(id);
+                                    } else if !shown {
+                                        ui.allocate_space(Vec2::splat(slot));
                                     }
                                 }
                                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -2410,7 +2528,7 @@ impl FerrousApp {
                                             return;
                                         }
                                     }
-                                    let mut text = RichText::new(&item.name);
+                                    let mut text = RichText::new(&row_name);
                                     if !item.visible {
                                         text = text.color(theme::muted());
                                     }
@@ -2418,9 +2536,11 @@ impl FerrousApp {
                                         text = text.color(theme::warn());
                                     }
                                     ui.add(
-                                        egui::Label::new(text.font(theme::font_ui(12.5)))
-                                            .truncate()
-                                            .selectable(false),
+                                        egui::Label::new(
+                                            text.font(theme::font_ui(theme::TYPE_BODY)),
+                                        )
+                                        .truncate()
+                                        .selectable(false),
                                     );
                                 });
                             },
@@ -4402,25 +4522,46 @@ impl FerrousApp {
             // Design order: Start Streaming (primary), Start Recording, then the replay pair and the
             // virtual camera, with Settings/Recordings as the footer. Studio Mode sits in "More" so
             // it never pushes Stop off the dock.
-            let gap = ui.spacing().item_spacing.y;
-            let full = 5.0 * 40.0 + 28.0 + 18.0 + 22.0 + 6.0 * gap + 12.0;
+            let h = theme::control_height();
+            let gap = theme::row_gap();
+            // Dock padding, two primary rows, three secondary rows, the lifecycle
+            // line, More, the footer and the gaps between them.
+            let primary = h + theme::SPACE_M;
+            let full =
+                2.0 * primary + 3.0 * h + theme::SPACE_L + 2.0 * h + 6.0 * gap + theme::SPACE_M;
             self.controls_compact = ui.available_height() < full;
-            let action_h = if self.controls_compact { 32.0 } else { 40.0 };
+            let action_h = if self.controls_compact {
+                h + theme::SPACE_XS
+            } else {
+                primary
+            };
             let st = self.engine.status();
             ui.horizontal(|ui| {
                 widgets::dock_title(ui, "Controls");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("📁").on_hover_text("Recordings: open the folder").clicked() {
+                    if ui
+                        .small_button("📁")
+                        .on_hover_text("Recordings: open the folder")
+                        .clicked()
+                    {
                         open_folder(&self.settings.record.folder);
                     }
                     if ui.small_button("⚙").on_hover_text("Settings").clicked() {
                         self.settings_win.open_with(&self.settings, &self.scenes);
                     }
                     if st.recording.active {
-                        widgets::pill(ui, &format!("REC {}", fmt_duration(st.recording.elapsed)), theme::rec());
+                        status_pill(
+                            ui,
+                            &format!("REC {}", fmt_duration(st.recording.elapsed)),
+                            theme::rec(),
+                        );
                     }
                     if st.streaming.active {
-                        widgets::pill(ui, &format!("LIVE {}", fmt_duration(st.streaming.elapsed)), theme::live());
+                        status_pill(
+                            ui,
+                            &format!("LIVE {}", fmt_duration(st.streaming.elapsed)),
+                            theme::live(),
+                        );
                     }
                 });
             });
@@ -4433,6 +4574,7 @@ impl FerrousApp {
                 "Start Streaming"
             };
             let streaming_icon = if streaming { Icon::Stop } else { Icon::Play };
+            // The primary action: the one accent gradient in the column.
             if widgets::action_button(
                 ui,
                 Some(streaming_icon),
@@ -4453,13 +4595,17 @@ impl FerrousApp {
             } else {
                 "Start Recording"
             };
-            if widgets::action_button(
+            // Everything else is one button style, icon in the 20 pt gutter.
+            if secondary_action(
                 ui,
-                Some(if recording { Icon::Stop } else { Icon::Record }),
+                Lead::Icon(
+                    if recording { Icon::Stop } else { Icon::Record },
+                    theme::rec(),
+                ),
                 label,
-                Tone::Record,
                 recording,
-                action_h,
+                true,
+                Vec2::new(ui.available_width(), action_h),
             )
             .clicked()
             {
@@ -4467,28 +4613,49 @@ impl FerrousApp {
             }
             self.replay_and_vcam(ui);
             self.output_lifecycle_line(ui, &st);
-            let mut more = egui::CollapsingHeader::new(
-                RichText::new("More").small().color(theme::muted()),
-            )
-            .id_salt("controls_more");
-            if self.studio_mode {
-                more = more.open(Some(true));
-            }
-            more.show(ui, |ui| {
-                let label = if self.studio_mode { "Exit Studio Mode" } else { "Studio Mode" };
-                let row_h = if self.controls_compact { 24.0 } else { 28.0 };
-                if ui
-                    .add_sized([ui.available_width(), row_h], egui::Button::selectable(self.studio_mode, label))
-                    .on_hover_text("Edit the next scene privately in a second preview, then push it live with Transition.")
-                    .clicked()
-                {
-                    self.studio_mode = !self.studio_mode;
-                    self.studio_scene = self.scenes.current;
-                    self.selected = None;
-                }
-            });
+            self.more_disclosure(ui);
             self.settings_and_recordings(ui);
         });
+    }
+
+    /// The "More" disclosure: Studio Mode lives here so it never pushes Stop off the dock. One row on
+    /// the action grid; the open state is per-dock temp data, as the old collapsing header's was.
+    fn more_disclosure(&mut self, ui: &mut egui::Ui) {
+        let id = ui.make_persistent_id("controls_more");
+        let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+        if self.studio_mode {
+            open = true;
+        }
+        if disclosure_row(ui, "More", open, theme::control_height()).clicked() && !self.studio_mode
+        {
+            open = !open;
+            ui.data_mut(|d| d.insert_temp(id, open));
+        }
+        if !open {
+            return;
+        }
+        let label = if self.studio_mode {
+            "Exit Studio Mode"
+        } else {
+            "Studio Mode"
+        };
+        if secondary_action(
+            ui,
+            Lead::None,
+            label,
+            self.studio_mode,
+            true,
+            Vec2::new(ui.available_width(), theme::control_height()),
+        )
+        .on_hover_text(
+            "Edit the next scene privately in a second preview, then push it live with Transition.",
+        )
+        .clicked()
+        {
+            self.studio_mode = !self.studio_mode;
+            self.studio_scene = self.scenes.current;
+            self.selected = None;
+        }
     }
 
     /// The Simple layout's controls: two big buttons and little else.
@@ -4499,6 +4666,9 @@ impl FerrousApp {
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             widgets::dock_title(ui, "Controls");
+            // The two big buttons are page-title weight on the control radius; the
+            // 52 pt height is the control height plus a section gap.
+            let big_h = theme::control_height() + theme::SPACE_XL;
             let big = |ui: &mut egui::Ui, text: &str, active: bool| -> egui::Response {
                 let base = if active {
                     theme::live()
@@ -4506,15 +4676,14 @@ impl FerrousApp {
                     theme::accent().linear_multiply(0.75)
                 };
                 ui.add_sized(
-                    [ui.available_width(), 52.0],
+                    [ui.available_width(), big_h],
                     egui::Button::new(
                         RichText::new(text)
-                            .size(18.0)
-                            .strong()
+                            .font(theme::font_display(theme::TYPE_DIALOG))
                             .color(Color32::WHITE),
                     )
                     .fill(base)
-                    .corner_radius(10),
+                    .corner_radius(theme::radius_control() as u8),
                 )
             };
             let recording = self.engine.is_recording();
@@ -4538,7 +4707,7 @@ impl FerrousApp {
                 format!("Saves to {}", self.settings.record.folder.display())
             };
             ui.label(RichText::new(hint).small().color(theme::muted()));
-            ui.add_space(6.0);
+            ui.add_space(theme::row_gap());
             let streaming = self.engine.is_streaming();
             let label = if self.is_starting(Start2::Stream) {
                 "…  Starting"
@@ -4560,18 +4729,22 @@ impl FerrousApp {
             };
             ui.label(RichText::new(hint).small().color(theme::muted()));
             self.output_lifecycle_line(ui, &st);
-            ui.add_space(8.0);
+            self.more_disclosure(ui);
+            // The footer sits at the bottom of the card when it is tall: a column
+            // that ends in a gap reads as a missing panel.
+            let footer = theme::control_height();
+            let spare = ui.available_height() - footer;
+            if spare.is_finite() && spare > theme::SPACE_L {
+                ui.add_space(spare - theme::SPACE_L);
+            } else {
+                ui.add_space(theme::SPACE_S);
+            }
             self.settings_and_recordings(ui);
-            egui::CollapsingHeader::new(RichText::new("More").small().color(theme::muted()))
-                .id_salt("simple_more")
-                .show(ui, |ui| {
-                    self.replay_and_vcam(ui);
-                });
         });
     }
 
     /// Settings and Recordings, sharing the row evenly so they stay centred at any dock width (and
-    /// stacking when it is too narrow for both labels).
+    /// stacking when it is too narrow for both labels). Two halves of the one action style.
     fn settings_and_recordings(&mut self, ui: &mut egui::Ui) {
         // A hairline and a little air separate the footer from the action stack.
         let top = ui.available_rect_before_wrap().top();
@@ -4580,28 +4753,56 @@ impl FerrousApp {
             top,
             Stroke::new(1.0, theme::line_soft()),
         );
-        ui.add_space(6.0);
+        ui.add_space(theme::SPACE_S);
         let full = ui.available_width();
-        let gap = ui.spacing().item_spacing.x;
-        let settings_text = RichText::new("⚙ Settings").font(theme::font_ui(11.0));
-        let recordings_text = RichText::new("📁 Recordings").font(theme::font_ui(11.0));
+        let gap = theme::SPACE_S;
+        let h = theme::control_height();
         let (settings, recordings) = if full >= 220.0 {
             let w = (full - gap) / 2.0;
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
                 (
-                    ui.add_sized([w, 28.0], egui::Button::new(settings_text))
-                        .clicked(),
-                    ui.add_sized([w, 28.0], egui::Button::new(recordings_text))
-                        .clicked(),
+                    secondary_action(
+                        ui,
+                        Lead::Glyph("⚙"),
+                        "Settings",
+                        false,
+                        true,
+                        Vec2::new(w, h),
+                    )
+                    .clicked(),
+                    secondary_action(
+                        ui,
+                        Lead::Glyph("📁"),
+                        "Recordings",
+                        false,
+                        true,
+                        Vec2::new(w, h),
+                    )
+                    .clicked(),
                 )
             })
             .inner
         } else {
             (
-                ui.add_sized([full, 28.0], egui::Button::new(settings_text))
-                    .clicked(),
-                ui.add_sized([full, 28.0], egui::Button::new(recordings_text))
-                    .clicked(),
+                secondary_action(
+                    ui,
+                    Lead::Glyph("⚙"),
+                    "Settings",
+                    false,
+                    true,
+                    Vec2::new(full, h),
+                )
+                .clicked(),
+                secondary_action(
+                    ui,
+                    Lead::Glyph("📁"),
+                    "Recordings",
+                    false,
+                    true,
+                    Vec2::new(full, h),
+                )
+                .clicked(),
             )
         };
         if settings {
@@ -4643,9 +4844,14 @@ impl FerrousApp {
         .on_hover_text(tip);
     }
 
-    /// Instant replay and the virtual camera, stacked full width as in the design.
+    /// Instant replay and the virtual camera, stacked full width in the design. Both are the one
+    /// secondary action style, so their icons line up in the 20 pt gutter.
     fn replay_and_vcam(&mut self, ui: &mut egui::Ui) {
-        let row_h = if self.controls_compact { 24.0 } else { 28.0 };
+        let row_h = if self.controls_compact {
+            theme::control_height_compact()
+        } else {
+            theme::control_height()
+        };
         let replay = self.engine.is_replay_active();
         let label = if self.is_starting(StartKind::Replay) {
             "Starting…"
@@ -4654,28 +4860,37 @@ impl FerrousApp {
         } else {
             "Start Replay Buffer"
         };
-        let toggle = ui
-            .add_sized(
-                [ui.available_width(), row_h],
-                egui::Button::selectable(replay, label),
-            )
-            .on_hover_text(
-                "Keeps the last few seconds in memory so you can save a replay after something happens.",
-            )
-            .clicked();
-        let save = ui
-            .add_enabled_ui(replay, |ui| {
-                widgets::action_button(
-                    ui,
-                    Some(Icon::Save),
-                    "Save Replay",
-                    Tone::Ghost,
-                    false,
-                    row_h,
-                )
-            })
-            .inner
-            .clicked();
+        let toggle = secondary_action(
+            ui,
+            Lead::Icon(
+                if replay { Icon::Stop } else { Icon::Play },
+                theme::text(),
+            ),
+            label,
+            replay,
+            true,
+            Vec2::new(ui.available_width(), row_h),
+        )
+        .on_hover_text(
+            "Keeps the last few seconds in memory so you can save a replay after something happens.",
+        )
+        .clicked();
+        let save = secondary_action(
+            ui,
+            Lead::Icon(Icon::Save, theme::text()),
+            "Save Replay",
+            false,
+            replay,
+            Vec2::new(ui.available_width(), row_h),
+        )
+        // A disabled row still hovers (Sense::hover), so the why must be the tip
+        // itself: `on_disabled_hover_text` keys off the Ui's enabled flag, not ours.
+        .on_hover_text(if replay {
+            "Writes the replay buffer to a file now."
+        } else {
+            "Start the replay buffer first; it holds the last few seconds."
+        })
+        .clicked();
         if toggle {
             self.perform(HotkeyAction::ToggleReplayBuffer);
         }
@@ -4688,7 +4903,15 @@ impl FerrousApp {
             Some((true, _)) => "Stop Virtual Camera  ·  in use".to_string(),
             Some((false, _)) => "Stop Virtual Camera".to_string(),
         };
-        let r = ui.add_sized([ui.available_width(), row_h], egui::Button::selectable(vcam.is_some(), label)).on_hover_text(
+        let r = secondary_action(
+            ui,
+            Lead::Icon(Icon::Monitor, theme::text()),
+            &label,
+            vcam.is_some(),
+            true,
+            Vec2::new(ui.available_width(), row_h),
+        )
+        .on_hover_text(
             "\"Ferrous Studio Virtual Camera\" (1080p30) for Zoom, Teams, Discord, browsers… Needs Windows 11 and the camera installed once (Tools → Install Virtual Camera).",
         );
         if r.clicked() {
@@ -5984,6 +6207,10 @@ impl FerrousApp {
         egui_stack::DockArea::new(&mut tree)
             .id(egui::Id::new("ember_docks"))
             .style(style)
+            // The tab strip is chrome, not the crate's default: 12 pt title inset, the close
+            // action in a 20 pt column, a 2 pt accent underline under the active tab
+            // (docs/UI-POLISH.md §6.6; the painter lives in `layout.rs`).
+            .painter(&crate::layout::TAB_PAINTER)
             .hidable_tab_bars(false)
             .tab_context_menus(false)
             .draggable_tabs(!locked)
@@ -7157,21 +7384,34 @@ impl FerrousApp {
         }
         let mut clicked: Option<ToastAction> = None;
         let mut dismiss: Option<usize> = None;
+        // Above the status bar, one section gap in from the edge.
         egui::Area::new(egui::Id::new("toasts"))
-            .anchor(Align2::RIGHT_BOTTOM, [-16.0, -40.0])
+            .anchor(
+                Align2::RIGHT_BOTTOM,
+                [
+                    -theme::SPACE_L,
+                    -(theme::status_bar_height() + theme::SPACE_S),
+                ],
+            )
             .show(ctx, |ui| {
                 for (n, t) in self.toasts.iter().enumerate() {
-                    let color = if t.error { theme::live() } else { theme::ok() };
-                    egui::Frame::new()
+                    // The success/error colour is the selected-row rail, not a border:
+                    // the surface's separator is the one shadow (UI-POLISH §5).
+                    let rail = if t.error { theme::live() } else { theme::ok() };
+                    let shown = egui::Frame::new()
                         .fill(theme::surface())
-                        .stroke(Stroke::new(1.0, color))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .shadow(theme::shadow())
+                        .corner_radius(CornerRadius::same(theme::radius_panel() as u8))
+                        .inner_margin(egui::Margin::same(theme::SPACE_M as i8))
                         .show(ui, |ui| {
-                            ui.set_max_width(420.0);
+                            ui.set_max_width(theme::toast_width());
                             ui.label(&t.text);
                             if let Some(d) = &t.detail {
-                                ui.label(RichText::new(d).small().color(theme::muted()));
+                                ui.label(
+                                    RichText::new(d)
+                                        .font(theme::font_ui(theme::TYPE_MICRO))
+                                        .color(theme::muted()),
+                                );
                             }
                             if let Some(a) = &t.action {
                                 let label = match a {
@@ -7187,7 +7427,13 @@ impl FerrousApp {
                                 });
                             }
                         });
-                    ui.add_space(6.0);
+                    theme::selection_rail(
+                        ui.painter(),
+                        shown.response.rect,
+                        theme::radius_panel(),
+                        rail,
+                    );
+                    ui.add_space(theme::row_gap());
                 }
             });
         if let Some(n) = dismiss {
@@ -7626,7 +7872,13 @@ impl FerrousApp {
     /// The Sources list of an empty scene: big tiles for the common things.
     fn empty_sources(&mut self, ui: &mut egui::Ui) {
         use crate::add_source::Kind;
-        ui.label(RichText::new("What do you want to show?").strong());
+        /// The tile's emoji: a glyph size, not a step on the text ramp.
+        const TILE_GLYPH: f32 = 20.0;
+        ui.label(
+            RichText::new("What do you want to show?")
+                .font(theme::font_display(theme::TYPE_TITLE))
+                .color(theme::text()),
+        );
         let tiles: [(&str, &str, Kind, &str); 6] = [
             (
                 "🖥",
@@ -7656,38 +7908,33 @@ impl FerrousApp {
                     resp.widget_info(|| {
                         egui::WidgetInfo::labeled(egui::Role::Button, true, *label)
                     });
+                    // The one hover/pressed pair; the accent is not a hover colour, so
+                    // the old accent outline is gone (one separator: the fill).
                     let fill = if resp.is_pointer_button_down_on() {
-                        theme::surface().gamma_multiply(0.8)
+                        theme::pressed_fill()
                     } else if resp.hovered() {
-                        theme::surface().lerp_to_gamma(Color32::WHITE, 0.1)
+                        theme::hover_fill()
                     } else {
-                        theme::surface()
+                        theme::control_fill()
                     };
+                    let radius = theme::radius_control();
                     let p = ui.painter();
-                    p.rect_filled(rect, 8.0, fill);
-                    if resp.hovered() {
-                        p.rect_stroke(
-                            rect,
-                            8.0,
-                            Stroke::new(1.0, theme::accent()),
-                            StrokeKind::Inside,
-                        );
-                    }
+                    p.rect_filled(rect, radius, fill);
                     if resp.has_focus() {
-                        p.rect_stroke(rect, 8.0, widgets::focus_stroke(), StrokeKind::Inside);
+                        p.rect_stroke(rect, radius, theme::focus_ring(), StrokeKind::Inside);
                     }
                     p.text(
                         rect.center() - Vec2::new(0.0, 10.0),
                         Align2::CENTER_CENTER,
                         icon,
-                        egui::FontId::proportional(20.0),
+                        egui::FontId::proportional(TILE_GLYPH),
                         theme::text(),
                     );
                     p.text(
                         rect.center() + Vec2::new(0.0, 16.0),
                         Align2::CENTER_CENTER,
                         label,
-                        egui::FontId::proportional(13.0),
+                        theme::font_ui(theme::TYPE_TITLE),
                         theme::text(),
                     );
                     if resp.clicked() {
@@ -8274,21 +8521,21 @@ impl eframe::App for FerrousApp {
         );
 
         egui::Panel::top("top")
-            .exact_size(46.0)
+            .exact_size(theme::top_bar_height())
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(theme::chrome())
-                    .inner_margin(egui::Margin::symmetric(12, 0)),
+                    .inner_margin(egui::Margin::symmetric(theme::SPACE_M as i8, 0)),
             )
             .show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("status")
-            .exact_size(30.0)
+            .exact_size(theme::status_bar_height())
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(theme::chrome())
-                    .inner_margin(egui::Margin::symmetric(12, 0)),
+                    .inner_margin(egui::Margin::symmetric(theme::SPACE_M as i8, 0)),
             )
             .show(ui, |ui| self.status_bar(ui));
         egui::CentralPanel::default()
@@ -8788,19 +9035,529 @@ fn paint_canvas_image(painter: &egui::Painter, rect: Rect, rounding: f32, tex: e
     ));
 }
 
-/// The small bordered build-version chip next to the brand name.
-fn version_chip(ui: &mut egui::Ui, version: &str) {
-    egui::Frame::new()
-        .stroke(Stroke::new(1.0, theme::line_soft()))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(egui::Margin::symmetric(5, 1))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(version)
-                    .font(theme::font_ui(9.5))
-                    .color(theme::faint()),
+// ------------------------------------------------------------ shell widgets
+//
+// The chrome's shared shapes (docs/UI-POLISH.md §6). They are plain shapes on
+// an allocated rect: no texture, no extra pass, the same cost class as the
+// widgets they replace.
+
+/// What sits in an action row's 20 pt icon gutter.
+#[derive(Clone, Copy)]
+enum Lead<'a> {
+    /// A vector icon, in the ink the caller means (red for the record dot).
+    Icon(Icon, Color32),
+    /// A text glyph, for the two footer rows that have no vector icon.
+    Glyph(&'a str),
+    /// Nothing: the label still starts after the gutter, so the column holds.
+    None,
+}
+
+/// The one secondary action style: surface fill and a hairline at rest, the
+/// hover/pressed fills, the accent tint plus rail when selected, the icon in the
+/// 20 pt gutter and the label 8 pt after it, disabled ink at 40 %.
+fn secondary_action(
+    ui: &mut egui::Ui,
+    lead: Lead<'_>,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+    size: Vec2,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        size,
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let radius = theme::radius_control();
+    let hover = enabled && resp.hovered();
+    let down = enabled && resp.is_pointer_button_down_on();
+    let fill = if !enabled {
+        theme::control_fill()
+    } else if down {
+        theme::pressed_fill()
+    } else if hover {
+        theme::hover_fill()
+    } else if selected {
+        theme::selected_fill()
+    } else {
+        theme::control_fill()
+    };
+    let ink = if enabled {
+        theme::text()
+    } else {
+        theme::disabled(theme::text())
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, radius, fill);
+    // One separator per surface: selected rows carry the rail instead of a border.
+    if !selected {
+        p.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, theme::line_soft()),
+            StrokeKind::Inside,
+        );
+    } else {
+        theme::selection_rail(p, rect, radius, theme::accent());
+    }
+    if resp.has_focus() {
+        p.rect_stroke(rect, radius, theme::focus_ring(), StrokeKind::Inside);
+    }
+    let gutter = Rect::from_min_size(
+        egui::pos2(rect.left() + theme::SPACE_M, rect.top()),
+        Vec2::new(theme::icon_column(), size.y),
+    );
+    match lead {
+        Lead::Icon(icon, tint) => icons::paint(
+            p,
+            Rect::from_center_size(gutter.center(), Vec2::splat(14.0)),
+            icon,
+            if enabled { tint } else { theme::disabled(tint) },
+            1.7,
+        ),
+        Lead::Glyph(glyph) => {
+            p.text(
+                gutter.center(),
+                Align2::CENTER_CENTER,
+                glyph,
+                theme::font_ui(theme::TYPE_BODY),
+                ink,
             );
+        }
+        Lead::None => {}
+    }
+    p.text(
+        egui::pos2(
+            rect.left() + theme::SPACE_M + theme::icon_column() + theme::SPACE_S,
+            rect.center().y,
+        ),
+        Align2::LEFT_CENTER,
+        label,
+        theme::font_ui(theme::TYPE_BODY),
+        ink,
+    );
+    if hover {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, label));
+    resp
+}
+
+/// A disclosure row on the action grid: the chevron in the 20 pt gutter, the
+/// label where action labels start, hover as a fill, the focus ring. The caller
+/// owns the open state (it is per-dock temp data).
+fn disclosure_row(ui: &mut egui::Ui, label: &str, open: bool, height: f32) -> egui::Response {
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let ink = if resp.hovered() {
+        theme::text()
+    } else {
+        theme::muted()
+    };
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(rect, theme::radius_control(), theme::hover_fill());
+    }
+    if resp.has_focus() {
+        p.rect_stroke(
+            rect,
+            theme::radius_control(),
+            theme::focus_ring(),
+            StrokeKind::Inside,
+        );
+    }
+    // The chevron: two arms of one 4 pt step, pointing right when closed and
+    // down when open.
+    let cx = rect.left() + theme::SPACE_M + theme::icon_column() / 2.0;
+    let cy = rect.center().y;
+    let a = theme::SPACE_XS;
+    let stroke = Stroke::new(1.7, ink);
+    if open {
+        p.line_segment(
+            [
+                egui::pos2(cx - a, cy - a / 2.0),
+                egui::pos2(cx, cy + a / 2.0),
+            ],
+            stroke,
+        );
+        p.line_segment(
+            [
+                egui::pos2(cx, cy + a / 2.0),
+                egui::pos2(cx + a, cy - a / 2.0),
+            ],
+            stroke,
+        );
+    } else {
+        p.line_segment(
+            [
+                egui::pos2(cx - a / 2.0, cy - a),
+                egui::pos2(cx + a / 2.0, cy),
+            ],
+            stroke,
+        );
+        p.line_segment(
+            [
+                egui::pos2(cx + a / 2.0, cy),
+                egui::pos2(cx - a / 2.0, cy + a),
+            ],
+            stroke,
+        );
+    }
+    p.text(
+        egui::pos2(
+            rect.left() + theme::SPACE_M + theme::icon_column() + theme::SPACE_S,
+            cy,
+        ),
+        Align2::LEFT_CENTER,
+        label,
+        theme::font_ui(theme::TYPE_BODY),
+        ink,
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, label));
+    resp
+}
+
+/// The `Simple | Advanced` segmented control: one container, two equal halves,
+/// one selected fill plus its rail, hover on the half under the pointer, and the
+/// focus ring around the whole control. Returns the mode the user picked.
+fn mode_switch(ui: &mut egui::Ui, simple: bool) -> Option<bool> {
+    let font = theme::font_ui(theme::TYPE_BODY);
+    let widest = ["Simple", "Advanced"]
+        .iter()
+        .map(|t| {
+            ui.painter()
+                .layout_no_wrap((*t).to_owned(), font.clone(), theme::text())
+                .size()
+                .x
+        })
+        .fold(0.0_f32, f32::max);
+    let half_w = widest + 2.0 * theme::SPACE_M;
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(half_w * 2.0, theme::control_height()),
+        Sense::click(),
+    );
+    let r = theme::radius_control();
+    let cut = rect.center().x;
+    let halves = [
+        Rect::from_min_max(rect.min, egui::pos2(cut, rect.max.y)),
+        Rect::from_min_max(egui::pos2(cut, rect.min.y), rect.max),
+    ];
+    let hovered = ui
+        .ctx()
+        .pointer_latest_pos()
+        .filter(|_| resp.hovered())
+        .and_then(|pos| halves.iter().position(|h| h.contains(pos)));
+    let selected = usize::from(!simple);
+    let p = ui.painter();
+    p.rect_filled(rect, r, theme::control_fill());
+    p.rect_stroke(
+        rect,
+        r,
+        Stroke::new(1.0, theme::line_soft()),
+        StrokeKind::Inside,
+    );
+    for (i, half) in halves.iter().enumerate() {
+        let outer = r as u8;
+        let corner = CornerRadius {
+            nw: if i == 0 { outer } else { 0 },
+            sw: if i == 0 { outer } else { 0 },
+            ne: if i == 1 { outer } else { 0 },
+            se: if i == 1 { outer } else { 0 },
+        };
+        if i == selected {
+            p.rect_filled(*half, corner, theme::selected_fill());
+            // The fill alone is not the language: selected always carries the rail.
+            theme::selection_rail(p, *half, if i == 0 { r } else { 0.0 }, theme::accent());
+        } else if hovered == Some(i) {
+            p.rect_filled(*half, corner, theme::hover_fill());
+        }
+        p.text(
+            half.center(),
+            Align2::CENTER_CENTER,
+            if i == 0 { "Simple" } else { "Advanced" },
+            font.clone(),
+            if i == selected {
+                theme::text()
+            } else {
+                theme::muted()
+            },
+        );
+    }
+    if resp.has_focus() {
+        p.rect_stroke(rect, r, theme::focus_ring(), StrokeKind::Inside);
+    }
+    let picked = resp
+        .interact_pointer_pos()
+        .filter(|_| resp.clicked())
+        .and_then(|pos| halves.iter().position(|h| h.contains(pos)));
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::Role::Button,
+            true,
+            simple,
+            format!("Mode: {}", if simple { "Simple" } else { "Advanced" }),
+        )
+    });
+    match hovered {
+        Some(0) => {
+            let _ = resp
+                .clone()
+                .on_hover_text("Just scenes, sources, the preview, the mixer and the big buttons.");
+        }
+        Some(1) => {
+            let _ = resp.clone().on_hover_text(
+                "Every panel and menu: studio mode, transitions, filters, stats, more.",
+            );
+        }
+        _ => {}
+    }
+    picked.map(|i| i == 0)
+}
+
+/// A status chip ("● LIVE 00:42", "REC 00:03:12"): the one chip style, shared by
+/// the top bar and the Controls header.
+fn status_pill(ui: &mut egui::Ui, text: &str, color: Color32) {
+    egui::Frame::new()
+        .fill(color.linear_multiply(0.16))
+        .stroke(Stroke::new(1.0, color.linear_multiply(0.85)))
+        .corner_radius(CornerRadius::same(theme::radius_control() as u8))
+        .inner_margin(egui::Margin::symmetric(
+            theme::SPACE_S as i8,
+            theme::SPACE_XS as i8,
+        ))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = theme::SPACE_XS;
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(Vec2::splat(theme::SPACE_S), Sense::hover());
+                ui.painter()
+                    .circle_filled(dot.center(), theme::SPACE_S / 2.0, color);
+                ui.label(
+                    RichText::new(text)
+                        .font(theme::font_ui(theme::TYPE_MICRO))
+                        .color(color),
+                );
+            });
         });
+}
+
+/// The measured width of the two always-on status chips (loudness + dropped) and
+/// of the full set; below them the bar collapses the advanced groups.
+const STATUS_SESSION_MIN: f32 = 200.0;
+const STATUS_FULL_MIN: f32 = 430.0;
+
+/// How much of the status bar fits in `room` points.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StatusDetail {
+    /// Nothing beyond the always-visible groups.
+    Minimal,
+    /// Loudness and dropped, no link/encoder pair.
+    Session,
+    /// Everything, the encoder right-aligned.
+    Full,
+}
+
+fn status_detail(room: f32) -> StatusDetail {
+    // A non-finite room (an auto-sized row) is treated like "no room", so the
+    // bar collapses instead of asking for an infinite width.
+    if !room.is_finite() || room <= STATUS_SESSION_MIN {
+        StatusDetail::Minimal
+    } else if room > STATUS_FULL_MIN {
+        StatusDetail::Full
+    } else {
+        StatusDetail::Session
+    }
+}
+
+/// One cell of the status bar: a group's name or one of its values.
+struct StatusCell {
+    text: String,
+    ink: Color32,
+    font: StatusFont,
+    /// This cell starts a group: a faint dot is drawn before it (except the first).
+    group_start: bool,
+    tip: Option<String>,
+}
+
+/// The two faces of the bar. Size is one for both (`TYPE_MICRO`): the mono face
+/// is for figures, not for emphasis.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatusFont {
+    /// A word: a group's name, or a state in words (the renderer, the link).
+    Ui,
+    /// A number, in mono so columns stop jittering.
+    Mono,
+}
+
+/// The bar's two fonts at the one size it uses.
+struct StatusFonts {
+    ui: egui::FontId,
+    mono: egui::FontId,
+}
+
+impl StatusFonts {
+    fn of(&self, c: &StatusCell) -> &egui::FontId {
+        match c.font {
+            StatusFont::Ui => &self.ui,
+            StatusFont::Mono => &self.mono,
+        }
+    }
+}
+
+impl StatusCell {
+    fn label(text: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            ink: theme::muted(),
+            font: StatusFont::Ui,
+            group_start: false,
+            tip: None,
+        }
+    }
+
+    /// A figure, in mono, in the ink the caller means.
+    fn value(text: String, ink: Color32) -> Self {
+        Self {
+            text,
+            ink,
+            font: StatusFont::Mono,
+            group_start: false,
+            tip: None,
+        }
+    }
+
+    /// A word that is data (the renderer, the loudness verdict, the link state):
+    /// UI face, the caller's ink.
+    fn word(text: String, ink: Color32) -> Self {
+        Self {
+            text,
+            ink,
+            font: StatusFont::Ui,
+            group_start: false,
+            tip: None,
+        }
+    }
+
+    fn group(mut self) -> Self {
+        self.group_start = true;
+        self
+    }
+
+    fn tip(mut self, tip: impl Into<String>) -> Self {
+        self.tip = Some(tip.into());
+        self
+    }
+}
+
+/// The gap before cell `i` of a run: 4 pt inside a group (label ↔ value) and 8 pt
+/// between groups, with the faint dot centred *inside* that 8. One function so
+/// the measurement and the painting cannot disagree about the rhythm.
+fn status_gap_before(cells: &[StatusCell], i: usize, leading_dot: bool) -> f32 {
+    let grouped = cells[i].group_start && (i > 0 || leading_dot);
+    if grouped {
+        theme::SPACE_S
+    } else if i > 0 {
+        theme::SPACE_XS
+    } else {
+        0.0
+    }
+}
+
+/// Paints one status token with its line box on the bar's baseline and returns
+/// the x just after it. `LEFT_BOTTOM` is the whole point: every token ends on
+/// the same line, which centring widgets cannot do across two fonts.
+fn status_token(
+    ui: &egui::Ui,
+    x: f32,
+    baseline: f32,
+    text: &str,
+    font: &egui::FontId,
+    color: Color32,
+) -> f32 {
+    ui.painter()
+        .text(
+            egui::pos2(x, baseline),
+            Align2::LEFT_BOTTOM,
+            text,
+            font.clone(),
+            color,
+        )
+        .right()
+}
+
+/// The faint dot between groups, centred in the gap and on the tokens' vertical
+/// middle.
+fn status_dot(ui: &egui::Ui, centre: egui::Pos2) {
+    ui.painter()
+        .circle_filled(centre, theme::SPACE_XS / 2.0, theme::faint());
+}
+
+fn status_token_width(ui: &egui::Ui, fonts: &StatusFonts, c: &StatusCell) -> f32 {
+    ui.ctx().fonts_mut(|f| {
+        f.layout_no_wrap(c.text.clone(), fonts.of(c).clone(), c.ink)
+            .size()
+            .x
+    })
+}
+
+/// One run of cells and the bar state it is painted with: one size, one
+/// baseline, one vertical middle, and whether it opens with a separator.
+struct StatusLine<'a> {
+    fonts: &'a StatusFonts,
+    baseline: f32,
+    mid: f32,
+    cells: &'a [StatusCell],
+    leading_dot: bool,
+    /// Distinguishes the tooltip ids of one run from another's.
+    run: usize,
+}
+
+impl StatusLine<'_> {
+    /// How wide the run will be: its tokens plus the shared rhythm.
+    fn width(&self, ui: &egui::Ui) -> f32 {
+        let mut w = 0.0;
+        for (i, c) in self.cells.iter().enumerate() {
+            w += status_gap_before(self.cells, i, self.leading_dot);
+            w += status_token_width(ui, self.fonts, c);
+        }
+        w
+    }
+
+    /// Paints the run from `x` on the one baseline; returns the x after it.
+    fn draw(&self, ui: &egui::Ui, mut x: f32) -> f32 {
+        for (i, c) in self.cells.iter().enumerate() {
+            let gap = status_gap_before(self.cells, i, self.leading_dot);
+            if gap > 0.0 && c.group_start {
+                // The dot lives inside the 8 pt gap, so it adds no width.
+                status_dot(ui, egui::pos2(x + gap / 2.0, self.mid));
+            }
+            x += gap;
+            let left = x;
+            x = status_token(ui, x, self.baseline, &c.text, self.fonts.of(c), c.ink);
+            if let Some(tip) = &c.tip {
+                let r = egui::Rect::from_min_max(
+                    egui::pos2(left, self.mid - theme::SPACE_S),
+                    egui::pos2(x, self.mid + theme::SPACE_S),
+                );
+                let _ = ui
+                    .interact(
+                        r,
+                        egui::Id::new(("status_tip", self.run, i)),
+                        Sense::hover(),
+                    )
+                    .on_hover_text(tip);
+            }
+        }
+        x
+    }
 }
 
 struct DockViewer<'a> {
@@ -9557,7 +10314,9 @@ fn capture_limit_ui_dxgi(ui: &mut egui::Ui, max_fps: &mut u32) {
 mod tests {
     use super::{
         fmt_bytes, hotkey_event, needs_preview_repaint, pointer_need, press_start,
-        scene_can_animate, stop_summary, write_commit, HotkeyEvent, PointerNeed, PressStart,
+        scene_can_animate, status_detail, status_gap_before, stop_summary, write_commit,
+        HotkeyEvent, PointerNeed, PressStart, StatusCell, StatusDetail, StatusFonts,
+        STATUS_FULL_MIN, STATUS_SESSION_MIN,
     };
     use crate::canvas_drag;
     use crate::canvas_handles::{self, HandleKind, HandleMode};
@@ -9584,6 +10343,70 @@ mod tests {
             needs_preview_repaint(9, 1, false, false),
             "a serial reset (device rebuild)"
         );
+    }
+
+    /// The source row's toggle column is fixed: three compact slots plus the 8 pt
+    /// insets on both sides leave a name even in a narrow dock (the old layout let
+    /// the eye move when the lock appeared, and a long name pushed the column).
+    #[test]
+    fn a_source_row_keeps_a_fixed_toggle_column() {
+        let slots = 3.0 * crate::theme::control_height_compact();
+        let insets = 2.0 * crate::theme::SPACE_S;
+        let name_min = 40.0;
+        assert!(
+            slots + insets + name_min <= 160.0,
+            "a 160 pt dock must still show part of the name ({} + {} + {})",
+            slots,
+            insets,
+            name_min
+        );
+        // The eye is one slot wide in every row, whatever the state.
+        assert_eq!(crate::theme::control_height_compact(), 24.0);
+    }
+
+    /// The status bar's rhythm is one function for measuring and painting: 4 pt
+    /// between a label and its value, 8 + dot + 8 between groups, nothing before
+    /// the first group of a run.
+    #[test]
+    fn status_groups_keep_one_rhythm() {
+        let cells = vec![
+            StatusCell::label("fps").group(),
+            StatusCell::value("60.0".into(), eframe::egui::Color32::WHITE),
+            StatusCell::label("render").group(),
+            StatusCell::value("0.2 ms".into(), eframe::egui::Color32::WHITE),
+        ];
+        assert_eq!(status_gap_before(&cells, 0, false), 0.0);
+        assert_eq!(status_gap_before(&cells, 1, false), crate::theme::SPACE_XS);
+        assert_eq!(status_gap_before(&cells, 2, false), crate::theme::SPACE_S);
+        // A run that follows another opens with the separator.
+        assert_eq!(status_gap_before(&cells, 0, true), crate::theme::SPACE_S);
+        // Every token is one size (micro) and only the face changes.
+        let fonts = StatusFonts {
+            ui: crate::theme::font_ui(crate::theme::TYPE_MICRO),
+            mono: crate::theme::font_mono(crate::theme::TYPE_MICRO),
+        };
+        assert_eq!(fonts.of(&cells[0]).size, crate::theme::TYPE_MICRO);
+        assert_eq!(fonts.of(&cells[1]).size, crate::theme::TYPE_MICRO);
+        assert_ne!(fonts.of(&cells[0]).family, fonts.of(&cells[1]).family);
+    }
+
+    /// The status bar drops its advanced groups in two measured steps, and a
+    /// non-finite room (an auto-sized row) collapses rather than panicking.
+    #[test]
+    fn the_status_bar_collapses_in_two_steps() {
+        assert_eq!(status_detail(0.0), StatusDetail::Minimal);
+        assert_eq!(
+            status_detail(STATUS_SESSION_MIN),
+            StatusDetail::Minimal,
+            "exactly the minimum still collapses"
+        );
+        assert_eq!(
+            status_detail(STATUS_SESSION_MIN + 1.0),
+            StatusDetail::Session
+        );
+        assert_eq!(status_detail(STATUS_FULL_MIN), StatusDetail::Session);
+        assert_eq!(status_detail(STATUS_FULL_MIN + 1.0), StatusDetail::Full);
+        assert_eq!(status_detail(f32::NAN), StatusDetail::Minimal);
     }
 
     /// A still scene is not live; a capture is; a nested scene recurses. This is what keeps an
