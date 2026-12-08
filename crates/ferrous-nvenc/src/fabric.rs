@@ -253,6 +253,13 @@ struct SlotState {
     value: u64,
     /// Submissions (across every session) that may still read this slot.
     refs: usize,
+    /// The converter has picked this slot for the frame it is converting right now (E9).
+    ///
+    /// It is set inside the same lock as the choice and cleared when the picture is published, so a
+    /// shrink that runs in between cannot free a slot a blit is about to write. Without it the
+    /// tail could disappear between `claim_slot` and `publish`, which is the one race the "no
+    /// allocation per frame" argument would otherwise hide.
+    claimed: bool,
 }
 
 /// The NV12 ring's bookkeeping: slot states plus one cursor per live session.
@@ -303,15 +310,58 @@ impl Roster {
     }
 
     /// The slot the conversion thread may overwrite for `value`.
-    fn claim(&self, min_cursor: u64) -> Option<usize> {
-        self.slots
+    ///
+    /// Reserves it: the returned slot has `claimed` set until [`Self::publish`] (or
+    /// [`Self::abandon`]), so a concurrent shrink cannot drop it between the choice and the blit.
+    fn claim(&mut self, min_cursor: u64) -> Option<usize> {
+        let index = self
+            .slots
             .iter()
-            .position(|s| s.refs == 0 && (s.value == 0 || s.value < min_cursor))
+            .position(|s| !s.claimed && s.refs == 0 && (s.value == 0 || s.value < min_cursor))?;
+        self.slots[index].claimed = true;
+        Some(index)
+    }
+
+    /// Gives back a claim whose conversion failed before it published anything.
+    fn abandon(&mut self, slot: usize) {
+        if let Some(s) = self.slots.get_mut(slot) {
+            s.claimed = false;
+        }
+    }
+
+    /// Drops claimable slots from the tail while the ring is deeper than `want` (E9).
+    ///
+    /// The claimable rule is the converter's own: no submission reads the slot (`refs == 0`), the
+    /// converter is not writing it (`claimed`), and every live session has moved past the picture
+    /// it holds (`value < min_cursor`) — exactly the condition under which the converter could
+    /// overwrite it. Freeing only the *tail* keeps the indices dense, and a slot that fails the
+    /// rule stops the shrink rather than being skipped, so the ring never ends up with a hole a
+    /// session could still be reading.
+    ///
+    /// Returns how many slots were dropped (the caller truncates the textures by the same count).
+    fn shrink_to(&mut self, want: usize, min_cursor: u64) -> usize {
+        let want = want.max(crate::MIN_INPUT_POOL);
+        let mut dropped = 0;
+        while self.slots.len() > want {
+            let last = match self.slots.last() {
+                Some(slot) => *slot,
+                None => break,
+            };
+            let claimable =
+                !last.claimed && last.refs == 0 && (last.value == 0 || last.value < min_cursor);
+            if !claimable {
+                break;
+            }
+            self.slots.pop();
+            dropped += 1;
+        }
+        dropped
     }
 
     fn publish(&mut self, slot: usize, value: u64) {
         if let Some(s) = self.slots.get_mut(slot) {
             s.value = value;
+            s.claimed = false;
         }
     }
 
@@ -343,9 +393,14 @@ impl Roster {
 }
 
 /// The NV12 ring: textures (index-aligned with the roster) and their lifetime state.
+/// The NV12 ring the sessions read.
 struct Ring {
     slots: Vec<Slot>,
     roster: Roster,
+    /// Bumped whenever the layout changes (a grow or a shrink). A session caches its per-slot NVENC
+    /// registration with the generation it was opened at, so a slot that was freed and later
+    /// re-created at the same index is re-registered instead of being encoded into (E9).
+    generation: u64,
 }
 
 /// The BGRA ring's render-thread state.
@@ -388,6 +443,15 @@ pub struct Conversions {
     resolved: ID3D12Fence,
     bg: Mutex<BgRing>,
     slots: Mutex<Ring>,
+    /// The pool each live session asked for (E9). The ring's depth is the **largest** of these, not
+    /// their sum: sessions share the slots, and one slot can serve any of them (the claim rule needs
+    /// `refs == 0` and every cursor past its picture). Releasing the deepest claim shrinks the ring
+    /// back to the next one, so a stopped recording no longer leaves its spare slots allocated.
+    depth_claims: Mutex<Vec<(u64, usize)>>,
+    /// Ids for [`Self::claim_depth`]; never reused, so a stale release cannot drop a live claim.
+    next_claim: AtomicU64,
+    /// `create_slots` calls that actually allocated: a bench shows this flat at steady state.
+    slot_allocations: AtomicU64,
     /// Last frame value handed out by [`Self::begin`]; the next one is `+ 1`.
     next_value: AtomicU64,
     /// `VideoProcessorBlt` calls that wrote a slot.
@@ -533,8 +597,12 @@ impl Conversions {
             slots: Mutex::new(Ring {
                 roster: Roster::new(slots.len()),
                 slots,
+                generation: 0,
             }),
             next_value: AtomicU64::new(0),
+            depth_claims: Mutex::new(Vec::new()),
+            next_claim: AtomicU64::new(1),
+            slot_allocations: AtomicU64::new(1),
             conversions: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             stalled: AtomicU64::new(0),
@@ -593,21 +661,82 @@ impl Conversions {
         self.slots.lock().roster.len()
     }
 
-    /// Grow the ring so it can hold every in-flight picture of a session joining with `depth`.
+    /// Claims `depth` slots for a session and grows the ring to the **largest** live claim (E9).
     ///
-    /// Called on the control path (a session opening), never per frame. Existing sessions register
-    /// the new textures lazily on their next frame, before they acquire them.
-    pub fn ensure_depth(&self, depth: usize) -> anyhow::Result<()> {
+    /// Returns an id for [`Self::release_depth`]. Called on the control path (a session opening),
+    /// never per frame. Existing sessions register the new textures lazily on their next frame,
+    /// before they acquire them (the ring's layout generation is part of the slot handle).
+    pub fn claim_depth(&self, depth: usize) -> anyhow::Result<u64> {
+        let id = self.next_claim.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut claims = self.depth_claims.lock();
+            claims.push((id, depth));
+        }
+        if let Err(e) = self.grow_to(crate::desired_depth(&self.depth_claims.lock())) {
+            // Undo the claim: the session never started, so it must not hold the ceiling up.
+            self.depth_claims.lock().retain(|(claim, _)| *claim != id);
+            return Err(e);
+        }
+        Ok(id)
+    }
+
+    /// Releases a claim and shrinks the ring back to the next largest one.
+    ///
+    /// Only the tail is dropped, and only slots the converter could already overwrite (no submission
+    /// reads them, every live cursor has moved past them) — see [`Roster::shrink_to`]. A slot that
+    /// cannot be freed stops the shrink, so the ring stays dense and no session keeps reading a slot
+    /// that is gone.
+    pub fn release_depth(&self, id: u64) {
+        {
+            let mut claims = self.depth_claims.lock();
+            let before = claims.len();
+            claims.retain(|(claim, _)| *claim != id);
+            if claims.len() == before {
+                return; // already released (a double shutdown must not lower the ceiling)
+            }
+        }
+        let want = crate::desired_depth(&self.depth_claims.lock());
+        let mut ring = self.slots.lock();
+        let min_cursor = ring.roster.min_cursor();
+        let dropped = ring.roster.shrink_to(want, min_cursor);
+        if dropped > 0 {
+            let keep = ring.slots.len().saturating_sub(dropped);
+            ring.slots.truncate(keep);
+            ring.generation = ring.generation.wrapping_add(1);
+            log::info!(
+                "GPU conversion ring: released a depth claim; dropped {dropped} slot(s), {keep} left \
+                 ({} MB) and kept the rest for the sessions still reading them",
+                (keep as u64 * self.key.bytes_per_frame()) / (1024 * 1024)
+            );
+        }
+    }
+
+    /// Grow the ring to `depth` (never shrinks; [`Self::release_depth`] does that).
+    fn grow_to(&self, depth: usize) -> anyhow::Result<()> {
         let mut ring = self.slots.lock();
         if ring.roster.len() >= depth {
             return Ok(());
         }
         let extra = create_slots(&self.device, self.key, depth - ring.roster.len())?;
+        let added = extra.len();
         for slot in extra {
             ring.slots.push(slot);
         }
         ring.roster.ensure(depth);
+        ring.generation = ring.generation.wrapping_add(1);
+        self.slot_allocations.fetch_add(1, Ordering::Relaxed);
+        log::debug!(
+            "GPU conversion ring: grew to {} slot(s) (+{added}, {} MB)",
+            ring.roster.len(),
+            (ring.roster.len() as u64 * self.key.bytes_per_frame()) / (1024 * 1024)
+        );
         Ok(())
+    }
+
+    /// The NV12 slots allocated over this ring's lifetime (grow/shrink bursts). Flat after the
+    /// first sessions have joined; a counter a bench can show rather than infer.
+    pub fn slot_allocations(&self) -> u64 {
+        self.slot_allocations.load(Ordering::Relaxed)
     }
 
     /// The shared BGRA slot textures, for the renderer to wrap and copy into.
@@ -724,14 +853,14 @@ impl Conversions {
         cursor
     }
 
-    /// The NT handle a session opens slot `slot` with, so it can register the shared texture on its
-    /// own D3D11 device.
-    pub fn slot_handle(&self, slot: usize) -> Option<HANDLE> {
-        self.slots
-            .lock()
-            .slots
+    /// The NT handle a session opens slot `slot` with, and the ring's layout generation at that
+    /// moment. A session must re-open a slot when the generation it cached is older: a freed slot
+    /// re-created at the same index is a different texture (E9).
+    pub fn slot_handle(&self, slot: usize) -> Option<(HANDLE, u64)> {
+        let ring = self.slots.lock();
+        ring.slots
             .get(slot)
-            .map(|s| HANDLE(s.handle as *mut core::ffi::c_void))
+            .map(|s| (HANDLE(s.handle as *mut core::ffi::c_void), ring.generation))
     }
 
     /// The ring's own texture for a slot (the conversion side; sessions open the handle instead).
@@ -779,10 +908,16 @@ impl Conversions {
         self.slots.lock().roster.min_cursor()
     }
 
-    /// The slot the converter may overwrite for `value`: no reader, and every live session is past
-    /// the picture it holds.
+    /// The slot the converter may overwrite for `value`: no reader, no other conversion, and every
+    /// live session is past the picture it holds.
     fn claim_slot(&self, min_cursor: u64) -> Option<usize> {
-        self.slots.lock().roster.claim(min_cursor)
+        let mut ring = self.slots.lock();
+        ring.roster.claim(min_cursor)
+    }
+
+    /// Gives back a claim whose conversion failed before publishing (E9).
+    fn abandon_claim(&self, slot: usize) {
+        self.slots.lock().roster.abandon(slot);
     }
 
     fn publish(&self, slot: usize, value: u64) {
@@ -881,7 +1016,13 @@ impl Converter {
             self.resolve(value);
             return Ok(());
         };
-        let out = self.output_view(&ring, slot)?;
+        let out = match self.output_view(&ring, slot) {
+            Ok(view) => view,
+            Err(e) => {
+                ring.abandon_claim(slot);
+                return Err(e);
+            }
+        };
         // 3. One conversion for the whole group.
         // Test-only (`FERROUS_SKIP_VP_BLIT=1`): skip the video-processor conversion while keeping the
         // whole hand-off (publish, signals, NVENC submit). The recording repeats stale pictures, which
@@ -891,7 +1032,7 @@ impl Converter {
             std::env::var("FERROUS_SKIP_VP_BLIT").is_ok_and(|v| !v.is_empty() && v != "0");
         if !skip_vp {
             // SAFETY: the stream struct's view is released right after the call.
-            unsafe {
+            let result = unsafe {
                 let stream = D3D11_VIDEO_PROCESSOR_STREAM {
                     Enable: true.into(),
                     pInputSurface: ManuallyDrop::new(Some(self.in_views[bgra].clone())),
@@ -901,7 +1042,12 @@ impl Converter {
                 let result = self.vctx.VideoProcessorBlt(&self.vp, &out, 0, &streams);
                 let [mut stream] = streams;
                 ManuallyDrop::drop(&mut stream.pInputSurface);
-                result?;
+                result
+            };
+            if let Err(e) = result {
+                // Nothing was published: the slot must not stay reserved for this frame.
+                ring.abandon_claim(slot);
+                return Err(e.into());
             }
         }
         // 4. Publish, then signal: sessions see the fence only after the picture is in the slot.
@@ -1122,8 +1268,7 @@ mod ring_tests {
         r.publish(0, 1);
         assert_eq!(r.find(1), Some(0));
         r.publish(1, 2);
-        assert_eq!(r.find(2), Some(1));
-        // A value lives on exactly one slot, and an unwritten slot holds none.
+        assert_eq!(r.find(2), Some(1)); // A value lives on exactly one slot, and an unwritten slot holds none.
         assert_eq!(r.slots.iter().filter(|s| s.value == 2).count(), 1);
         assert_eq!(r.find(3), None);
     }
@@ -1312,5 +1457,100 @@ mod ring_tests {
             Some(0),
             "the session moved on: the ring can reuse frame 1's slot"
         );
+    }
+
+    // --- E9: the depth rule and the shrink ---
+
+    /// The ring is as deep as its **deepest** claim, not their sum. A recording with look-ahead 8
+    /// joining a live stream with depth 2 raises the ring to 8; the stream leaving does not lower it,
+    /// the recording leaving does.
+    #[test]
+    fn the_ring_is_as_deep_as_the_deepest_claim_not_their_sum() {
+        assert_eq!(
+            crate::desired_depth(&[]),
+            crate::MIN_INPUT_POOL,
+            "an empty group still has the floor"
+        );
+        assert_eq!(
+            crate::desired_depth(&[(1, 2), (2, 8), (3, 2)]),
+            8,
+            "three sessions asking for 2+8+2 do not need 12 slots, one deep pipeline needs 8"
+        );
+        assert_eq!(crate::desired_depth(&[(1, 8), (2, 8)]), 8);
+        assert_eq!(crate::desired_depth(&[(1, 1)]), crate::MIN_INPUT_POOL);
+    }
+
+    /// The shrink rule is the converter's own claim rule, applied to the tail only: it frees what no
+    /// submission reads and every live cursor has passed, and it stops at the first slot that is
+    /// still needed (so indices stay dense instead of leaving a hole).
+    #[test]
+    fn a_shrink_stops_at_a_slot_a_session_can_still_read() {
+        let mut r = Roster::new(6);
+        let a = join(&mut r, 1);
+        for slot in 0..6 {
+            r.publish(slot, slot as u64 + 1);
+        }
+        let min = r.min_cursor();
+        assert_eq!(
+            r.shrink_to(3, min),
+            0,
+            "the tail picture (6) is ahead of the cursor, so nothing can be freed"
+        );
+        assert_eq!(r.len(), 6);
+        a.reach(7); // past every picture
+        let min = r.min_cursor();
+        assert_eq!(r.shrink_to(3, min), 3);
+        assert_eq!(r.len(), 3, "back to the depth the next claim asks for");
+        assert_eq!(
+            r.claim(min),
+            Some(0),
+            "the surviving slots are still claimable, in order"
+        );
+        assert_eq!(
+            r.shrink_to(0, min),
+            0,
+            "a shrink never goes below MIN_INPUT_POOL"
+        );
+    }
+
+    /// The converter reserves the slot it picked, in the same lock, so a shrink that runs between
+    /// the choice and the blit cannot free the texture underneath it (E9).
+    #[test]
+    fn the_converter_reserves_the_slot_it_is_writing() {
+        let mut r = Roster::new(5);
+        let a = join(&mut r, 5);
+        // Four slots are read by submissions; the fifth has never been written.
+        for slot in 0..4 {
+            r.acquire(slot);
+        }
+        let tail = r.claim(r.min_cursor()).expect("the free tail");
+        assert_eq!(tail, 4, "the only claimable slot is the tail");
+        assert_eq!(
+            r.claim(r.min_cursor()),
+            None,
+            "a reserved slot is not handed out twice"
+        );
+        assert_eq!(
+            r.shrink_to(4, r.min_cursor()),
+            0,
+            "a slot the converter is writing is never freed"
+        );
+        // The conversion failed before publishing: the claim is given back, not left pinning the
+        // ring.
+        r.abandon(4);
+        assert_eq!(r.shrink_to(4, r.min_cursor()), 1);
+        assert_eq!(r.len(), 4);
+        // Publishing clears the reservation too, so the slot can be claimed and freed later.
+        a.reach(10);
+        r.release(3);
+        let at = r.claim(r.min_cursor()).expect("slot 3 is free now");
+        assert_eq!(at, 3);
+        r.publish(3, 9);
+        assert_eq!(
+            r.shrink_to(3, r.min_cursor()),
+            1,
+            "the published slot is the tail"
+        );
+        assert_eq!(r.len(), 3);
     }
 }

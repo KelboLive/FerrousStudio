@@ -11,5 +11,7 @@ pub mod ffmpeg;
 pub mod presets;
 pub mod probe;
 
-pub use catalog::{Codec, EncoderInfo, Vendor, ENCODERS};
-pub use probe::{probe, ProbeResult};
+pub use catalog::{preset_number, Codec, EncoderInfo, Vendor, ENCODERS};
+pub use probe::{
+    cached_probe, probe, probe_async, probe_wait, Fingerprint, ProbeHandle, ProbeResult, PROBE_WAIT,
+};

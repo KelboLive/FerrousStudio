@@ -365,14 +365,228 @@ impl Config {
     }
 
     /// [`Config::session_settings`] with the environment override supplied, for tests.
+    ///
+    /// This is the *requested* line (no GPU, so no driver limits); the session itself logs the
+    /// [`AppliedConfig`] built with them, which is the same strings plus any cap the driver applied.
     fn session_settings_with(&self, env: Option<&str>) -> String {
-        format!(
-            "{:?}, p{}, gop {} frame(s), {}",
-            self.rate,
-            self.preset,
-            self.keyframe_interval_frames.max(1),
-            self.latency_settings_with(env)
+        AppliedConfig::from_config(
+            self,
+            self.lookahead_depth_with(env) as u16,
+            self.effective_bframes(),
+            self.multipass,
+            DriverLimits::UNKNOWN,
+            tuning_name(),
         )
+        .describe()
+    }
+}
+
+/// One rate-control mode as NVENC receives it, with the exact values the product sets (E11).
+///
+/// The units are NVENC's: bits per second for the rates, bits for the VBV buffer. `Quality` and
+/// `Cqp` set no bitrate at all (NVENC's own semantics), which is why they carry only the quantiser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppliedRate {
+    /// Constant bitrate: average = max = VBV = initial delay, i.e. one second of bits.
+    Cbr {
+        average_bps: u32,
+        max_bps: u32,
+        vbv_bits: u32,
+        initial_bits: u32,
+    },
+    /// Variable bitrate: a target average, 1.5x peak and a 2 s VBV.
+    Vbr {
+        average_bps: u32,
+        max_bps: u32,
+        vbv_bits: u32,
+    },
+    /// NVENC's constant-quality mode (VBR with a target quality and no bitrate): 1-51, lower is
+    /// better. This is FFmpeg's `-rc vbr -cq N -b:v 0`.
+    Quality { cq: u8 },
+    /// Constant quantiser for every frame type.
+    Cqp { qp: u8 },
+}
+
+/// What can lower a [`Config`] at the driver: the GPU's maximum B-frames and whether it supports
+/// look-ahead. `UNKNOWN` applies nothing, which is what a line built without a session uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DriverLimits {
+    /// `NV_ENC_CAPS_NUM_MAX_BFRAMES` when it could be read.
+    pub max_bframes: Option<u32>,
+    /// `NV_ENC_CAPS_SUPPORT_LOOKAHEAD`; `true` when it could not be read (do not disable silently).
+    pub lookahead: bool,
+}
+
+impl DriverLimits {
+    /// No limits known: the configuration as requested.
+    pub const UNKNOWN: Self = Self {
+        max_bframes: None,
+        lookahead: true,
+    };
+}
+
+/// The exact values one session hands NVENC, after every clamp the product applies (E11).
+///
+/// Built once, on the encoder thread, from the [`Config`] the output asked for plus the driver's
+/// limits; [`Session::initialize`](crate::encoder) fills the `NV_ENC_CONFIG`/`NV_ENC_INITIALIZE_PARAMS`
+/// from this struct rather than recomputing, so "what we log" and "what NVENC gets" cannot drift.
+/// The fields are the five a user can set (rate control, bitrate/quality, preset, keyframe interval,
+/// B-frames) plus the profile knobs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AppliedConfig {
+    pub codec: Codec,
+    pub preset: u8,
+    /// Encoded size (even); the input size is the canvas, scaled by the video processor.
+    pub output: (u32, u32),
+    pub fps: u32,
+    pub rate: AppliedRate,
+    /// `gopLength` and `idrPeriod`, in frames.
+    pub gop_frames: u32,
+    /// `frameIntervalP - 1`: the B-frames NVENC actually gets.
+    pub bframes: u32,
+    /// What was asked for when the driver's limit lowered it.
+    pub bframes_limited_from: Option<u32>,
+    pub lookahead: u16,
+    /// The caller asked for look-ahead but this GPU does not support it.
+    pub lookahead_limited_off: bool,
+    pub multipass: bool,
+    /// `hq`, `lowlatency` or `ultralowlatency`, as sent in `tuningInfo`.
+    pub tuning: &'static str,
+    pub b_ref: bool,
+}
+
+impl AppliedConfig {
+    /// Applies every product clamp in one place.
+    ///
+    /// `bframes` is what the caller asked for after the product's own cap (see
+    /// [`Config::effective_bframes`]); `limits` is what the driver reported. `multipass` and
+    /// `tuning` are passed resolved because both have measurement overrides in the encoder.
+    pub fn from_config(
+        config: &Config,
+        lookahead: u16,
+        bframes: u32,
+        multipass: bool,
+        limits: DriverLimits,
+        tuning: &'static str,
+    ) -> Self {
+        let rate = match config.rate {
+            Rate::Cbr(kbps) => {
+                // One second of bits for both the peak and the VBV; NVENC takes bps.
+                let bps = kbps.max(1).saturating_mul(1000);
+                AppliedRate::Cbr {
+                    average_bps: bps,
+                    max_bps: bps,
+                    vbv_bits: bps,
+                    initial_bits: bps,
+                }
+            }
+            Rate::Vbr(kbps) => {
+                let bps = kbps.max(1).saturating_mul(1000);
+                AppliedRate::Vbr {
+                    average_bps: bps,
+                    max_bps: bps.saturating_mul(3) / 2,
+                    vbv_bits: bps.saturating_mul(2),
+                }
+            }
+            // NVENC's CQ is 1-51 (0 means "no target"); the UI allows 0-63, so both ends are
+            // clamped here, exactly as the FFmpeg path clamps `-cq`/`-qp`.
+            Rate::Quality(q) => AppliedRate::Quality { cq: q.clamp(1, 51) },
+            Rate::Cqp(q) => AppliedRate::Cqp { qp: q.min(51) },
+        };
+        let requested = bframes;
+        let bframes = limits
+            .max_bframes
+            .map_or(requested, |max| requested.min(max));
+        let requested_lookahead = lookahead;
+        let lookahead = if limits.lookahead { lookahead } else { 0 };
+        Self {
+            codec: config.codec,
+            preset: config.preset,
+            output: config.output,
+            fps: config.fps.max(1),
+            rate,
+            gop_frames: config.keyframe_interval_frames.max(1),
+            bframes,
+            bframes_limited_from: (bframes != requested).then_some(requested),
+            lookahead,
+            lookahead_limited_off: requested_lookahead > 0 && lookahead == 0,
+            multipass,
+            tuning,
+            b_ref: config.b_ref,
+        }
+    }
+
+    /// The keyframe spacing the encoder will produce, in seconds.
+    pub fn gop_seconds(&self) -> f64 {
+        f64::from(self.gop_frames) / f64::from(self.fps.max(1))
+    }
+
+    /// The NV12 pool this session needs, from its *applied* look-ahead and B-frames.
+    pub fn pool(&self) -> usize {
+        input_pool_size_for(u32::from(self.lookahead), self.bframes)
+    }
+
+    /// The line the session logs: rate control, preset, keyframe cadence, B-frames and the latency
+    /// knobs, every value the one NVENC receives.
+    pub fn describe(&self) -> String {
+        let rate = match self.rate {
+            AppliedRate::Cbr {
+                average_bps,
+                max_bps,
+                vbv_bits,
+                initial_bits,
+            } => format!(
+                "CBR {} kbps (max {}, vbv {:.1} s, initial {:.2} s)",
+                average_bps / 1000,
+                max_bps / 1000,
+                f64::from(vbv_bits) / f64::from(average_bps.max(1)),
+                f64::from(initial_bits) / f64::from(average_bps.max(1))
+            ),
+            AppliedRate::Vbr {
+                average_bps,
+                max_bps,
+                vbv_bits,
+            } => format!(
+                "VBR {} kbps (max {}, vbv {:.1} s)",
+                average_bps / 1000,
+                max_bps / 1000,
+                f64::from(vbv_bits) / f64::from(average_bps.max(1))
+            ),
+            AppliedRate::Quality { cq } => format!("CQ {cq}"),
+            AppliedRate::Cqp { qp } => format!("QP {qp}"),
+        };
+        let capped = match self.bframes_limited_from {
+            Some(requested) => format!(" (asked {requested}, driver max {})", self.bframes),
+            None => String::new(),
+        };
+        format!(
+            "{rate}, p{}, keyframe {} frames = {:.2} s at {} fps, B-frames {}{capped}, \
+             look-ahead {} frame(s){}, multipass {}, {} tuning, {}-texture NV12 pool",
+            self.preset,
+            self.gop_frames,
+            self.gop_seconds(),
+            self.fps,
+            self.bframes,
+            self.lookahead,
+            if self.lookahead_limited_off {
+                " (this GPU has none)"
+            } else {
+                ""
+            },
+            if self.multipass { "on" } else { "off" },
+            self.tuning,
+            self.pool()
+        )
+    }
+}
+
+/// The `tuningInfo` this process uses: `hq` unless `FERROUS_NVENC_TUNING` selects one of the latency
+/// tunings for a measurement. Part of [`AppliedConfig`] because it is a value NVENC receives.
+pub(crate) fn tuning_name() -> &'static str {
+    match std::env::var("FERROUS_NVENC_TUNING").as_deref() {
+        Ok("lowlatency") => "lowlatency",
+        Ok("ultralowlatency") => "ultralowlatency",
+        _ => "hq",
     }
 }
 
@@ -489,6 +703,22 @@ pub(crate) const fn input_pool_size_for(lookahead: u32, bframes: u32) -> usize {
     }
 }
 
+/// The depth a shared ring must have for the sessions that are open on it: the **largest** pool any
+/// of them asked for, floored at [`MIN_INPUT_POOL`] (E9).
+///
+/// Not the sum: sessions share the slots, and the claim rule lets any session encode from any slot
+/// that no submission reads and every cursor has passed, so one session's in-flight pictures never
+/// have to be *additional* slots while another session is deep — the deepest pipeline is the
+/// requirement. When the deepest session leaves, the ring can therefore go back to the next one.
+pub(crate) fn desired_depth(claims: &[(u64, usize)]) -> usize {
+    claims
+        .iter()
+        .map(|(_, depth)| *depth)
+        .max()
+        .unwrap_or(0)
+        .max(MIN_INPUT_POOL)
+}
+
 /// Counters the engine shows and logs.
 #[derive(Default)]
 pub struct Stats {
@@ -502,6 +732,12 @@ pub struct Stats {
     /// rings were split (P1-2); kept so a regression is visible without a PIX trace.
     pub copies: AtomicU64,
     pub bytes: AtomicU64,
+    /// The NVENC session is open and may be handed pictures (E5).
+    ///
+    /// The session opens on the encoder thread, not on the thread that attaches the output: until
+    /// this is set the render thread gets "not ready" from [`GpuEncoder::feed`] instead of a stall,
+    /// and the output's start waits for it off the render thread (see `Stats::accepts_frames`).
+    pub opened: AtomicBool,
     pub failed: AtomicBool,
     pub error: Mutex<String>,
     /// Per-picture encode submission time, EMA-smoothed (see [`Self::record_encode`]): the bits of
@@ -515,6 +751,28 @@ impl Stats {
         log::error!("GPU encoder: {e}");
         *self.error.lock() = e.to_string();
         self.failed.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether this session may be handed a picture: open, and not failed (E5).
+    ///
+    /// The render thread asks this before feeding: a session that is still opening refuses the
+    /// frame, which the compositor treats exactly like a full queue (the picture is discarded and
+    /// the last one repeated), so the canvas never waits for a session to come up.
+    pub fn accepts_frames(&self) -> bool {
+        self.opened.load(Ordering::Relaxed) && !self.failed.load(Ordering::Relaxed)
+    }
+
+    /// Whether the session has opened (it may also have failed since; see [`Self::open_failure`]).
+    pub fn is_open(&self) -> bool {
+        self.opened.load(Ordering::Relaxed)
+    }
+
+    /// Why the session could not open, once it has failed (`None` while it is still starting or
+    /// after a clean run). Carries the driver's words, including the session-limit sentence.
+    pub fn open_failure(&self) -> Option<String> {
+        self.failed
+            .load(Ordering::Relaxed)
+            .then(|| self.error.lock().clone())
     }
 
     /// Records one picture's encode submission: from just before `nvEncEncodePicture` to just after
@@ -548,6 +806,32 @@ impl Stats {
     }
 }
 
+/// Waits until a session's encoder is open, or returns why it failed — for the thread that started
+/// an output, never a render thread (E5).
+///
+/// The encoder thread publishes the gate ([`Stats::opened`]) and any failure through
+/// [`Stats::fail`]; this is the only place a start needs to look, so a session that never opens
+/// fails the output with its cause (the NVENC session limit, an unsupported GPU, a lost device)
+/// instead of leaving a muxer waiting for pictures that cannot come.
+pub fn wait_open(stats: &Stats, bound: Duration) -> anyhow::Result<()> {
+    let deadline = std::time::Instant::now() + bound;
+    loop {
+        if let Some(e) = stats.open_failure() {
+            return Err(anyhow::anyhow!(e));
+        }
+        if stats.is_open() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(anyhow::anyhow!(
+                "the GPU encoder session did not open within {} ms",
+                bound.as_millis()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 /// Where compressed frames go. Returning false stops the encoder (the output has ended).
 pub type Sink = Box<dyn FnMut(Packet<'_>) -> bool + Send>;
 
@@ -560,6 +844,37 @@ pub struct Packet<'a> {
     /// Decode position, in frames (may start negative with B-frames); never after `pts`.
     pub dts: i64,
     pub keyframe: bool,
+}
+
+/// The phrase every session-limit failure carries, wherever it came from (this crate or FFmpeg).
+///
+/// It is part of the message on purpose: the engine decides "do not retry" by looking for it in the
+/// `OutputFailure` it already has, and the user sees the same words in the event.
+pub const SESSION_LIMIT_MARKER: &str = "NVENC session limit reached";
+
+/// What to tell the user when the GPU's concurrent encode-session limit is in the way.
+///
+/// Consumer drivers license a small number of concurrent NVENC sessions (8 on current drivers, 2–3
+/// on older ones). Every output path — the in-process encoder *and* FFmpeg's NVENC — needs its own,
+/// so the fix is to run fewer at once, never to retry.
+pub const SESSION_LIMIT_HINT: &str =
+    "close another recording or stream (or run one output path) and start again";
+
+/// Whether a failure message is the GPU's concurrent-session limit rather than a lost device.
+///
+/// Matches both shapes the product can produce: this crate's `open_session_error` (status 10 from
+/// `nvEncOpenEncodeSessionEx`) and FFmpeg's, which prints
+/// `OpenEncodeSessionEx failed: out of memory (10)` and then exits. The driver reports the limit as
+/// out-of-memory, which is why `ferrous_output`'s classifier calls it a *device* failure and the
+/// engine would otherwise retry it five times.
+pub fn is_session_limit_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains(&SESSION_LIMIT_MARKER.to_ascii_lowercase())
+        || lower.contains("openencodesessionex failed")
+        // The status text FFmpeg appends; narrow enough not to catch a generic out-of-memory.
+        || lower.contains("out of memory (10)")
+        || lower.contains("out of sessions")
+        || lower.contains("too many concurrent")
 }
 
 /// The driver's NVENC entry points.
@@ -1110,16 +1425,16 @@ mod tests {
         assert_eq!(record.profile_label(), "record");
         assert_eq!(
             record.session_settings_with(None),
-            "Vbr(6000), p6, gop 120 frame(s), look-ahead 8 frame(s), \
-             B-frames 3, multipass on, 13-texture NV12 pool"
+            "VBR 6000 kbps (max 9000, vbv 2.0 s), p6, keyframe 120 frames = 2.00 s at 60 fps, \
+             B-frames 3, look-ahead 8 frame(s), multipass on, hq tuning, 13-texture NV12 pool"
         );
 
         let live = base.clone().with_profile(TargetProfile::Live, 0);
         assert_eq!(live.profile_label(), "live");
         assert_eq!(
             live.session_settings_with(None),
-            "Vbr(6000), p6, gop 120 frame(s), look-ahead 0 frame(s), \
-             B-frames 3, multipass off, 5-texture NV12 pool"
+            "VBR 6000 kbps (max 9000, vbv 2.0 s), p6, keyframe 120 frames = 2.00 s at 60 fps, \
+             B-frames 3, look-ahead 0 frame(s), multipass off, hq tuning, 5-texture NV12 pool"
         );
 
         // Replay reports the live profile it applies; the line's GOP is what makes a replay
@@ -1130,9 +1445,287 @@ mod tests {
         assert_eq!(replay.profile_label(), "live");
         assert!(replay
             .session_settings_with(None)
-            .contains("gop 120 frame(s)"));
+            .contains("keyframe 120 frames = 2.00 s at 60 fps"));
 
         // A hand-built config that mixes the knobs must not claim to be a target profile.
         assert_eq!(base.profile_label(), "custom");
+    }
+
+    // ---- E11: what the UI shows vs what NVENC receives ----
+
+    /// The three profiles a user can run, from one set of "UI" settings, as the engine builds them.
+    fn profiles() -> Vec<(&'static str, Config)> {
+        let base = Config {
+            codec: Codec::H264,
+            input: (1920, 1080),
+            output: (1920, 1080),
+            fps: 60,
+            rate: Rate::Vbr(6000),
+            preset: 5,
+            // The UI's 2 s, in frames.
+            keyframe_interval_frames: 120,
+            lookahead: false,
+            multipass: false,
+            bframes: 2,
+            b_ref: false,
+        };
+        vec![
+            (
+                "record",
+                base.clone().with_profile(TargetProfile::Record, 0),
+            ),
+            ("live", base.clone().with_profile(TargetProfile::Live, 0)),
+            (
+                "replay (5 s segment)",
+                base.clone().with_profile(TargetProfile::Replay, 5),
+            ),
+        ]
+    }
+
+    fn apply(config: &Config, limits: DriverLimits) -> AppliedConfig {
+        AppliedConfig::from_config(
+            config,
+            config.lookahead_depth_with(None) as u16,
+            config.effective_bframes(),
+            config.multipass,
+            limits,
+            "hq",
+        )
+    }
+
+    #[test]
+    fn the_rate_control_is_what_the_ui_says_for_every_profile() {
+        for (name, config) in profiles() {
+            let applied = apply(&config, DriverLimits::UNKNOWN);
+            match (config.rate, applied.rate) {
+                (Rate::Vbr(k), AppliedRate::Vbr { average_bps, .. }) => {
+                    assert_eq!(average_bps, k * 1000, "{name}: VBR target")
+                }
+                (Rate::Cbr(k), AppliedRate::Cbr { average_bps, .. }) => {
+                    assert_eq!(average_bps, k * 1000, "{name}: CBR target")
+                }
+                (Rate::Quality(q), AppliedRate::Quality { cq }) => {
+                    assert_eq!(cq, q.clamp(1, 51), "{name}: CQ")
+                }
+                (Rate::Cqp(q), AppliedRate::Cqp { qp }) => {
+                    assert_eq!(qp, q.min(51), "{name}: QP")
+                }
+                (want, got) => panic!("{name}: {want:?} became {got:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_bitrate_or_quality_is_what_the_ui_says_for_every_profile() {
+        // CBR: average = max = VBV = initial, i.e. one second of bits; VBR: 1.5x peak, 2 s VBV;
+        // Quality: the CQ value and no bitrate at all (NVENC's own semantics).
+        let mut cbr = profiles()[1].1.clone();
+        cbr.rate = Rate::Cbr(6000);
+        assert_eq!(
+            apply(&cbr, DriverLimits::UNKNOWN).rate,
+            AppliedRate::Cbr {
+                average_bps: 6_000_000,
+                max_bps: 6_000_000,
+                vbv_bits: 6_000_000,
+                initial_bits: 6_000_000
+            }
+        );
+        let mut vbr = profiles()[1].1.clone();
+        vbr.rate = Rate::Vbr(6000);
+        assert_eq!(
+            apply(&vbr, DriverLimits::UNKNOWN).rate,
+            AppliedRate::Vbr {
+                average_bps: 6_000_000,
+                max_bps: 9_000_000,
+                vbv_bits: 12_000_000
+            }
+        );
+        for (name, config) in profiles() {
+            let mut quality = config.clone();
+            quality.rate = Rate::Quality(20);
+            assert_eq!(
+                apply(&quality, DriverLimits::UNKNOWN).rate,
+                AppliedRate::Quality { cq: 20 },
+                "{name}: CQ"
+            );
+        }
+    }
+
+    #[test]
+    fn the_preset_is_what_the_ui_says_for_every_profile() {
+        // The engine resolves `p1`..`p7` (and the catalog's default); nothing here may substitute a
+        // different preset, which is what made a "Quality" preset secretly p5 before.
+        for (name, config) in profiles() {
+            for preset in 1..=7u8 {
+                let mut c = config.clone();
+                c.preset = preset;
+                assert_eq!(
+                    apply(&c, DriverLimits::UNKNOWN).preset,
+                    preset,
+                    "{name}: p{preset}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_keyframe_interval_is_what_the_ui_says_for_every_profile() {
+        for (name, config) in profiles() {
+            // 2 s at 60 fps is 120 frames: exactly two seconds, not a rounded-off 2.58.
+            let applied = apply(&config, DriverLimits::UNKNOWN);
+            assert_eq!(applied.gop_frames, 120, "{name}");
+            assert!(
+                (applied.gop_seconds() - 2.0).abs() < 1e-9,
+                "{name}: {} s",
+                applied.gop_seconds()
+            );
+        }
+        // The replay profile caps the GOP at its segment: a UI 10 s becomes the segment's 5 s, and
+        // that is the one documented divergence (the buffer must start every piece on a keyframe).
+        let mut long = profiles()[2].1.clone();
+        long.keyframe_interval_frames = 600;
+        let replay = long.with_profile(TargetProfile::Replay, 5);
+        let applied = apply(&replay, DriverLimits::UNKNOWN);
+        assert_eq!(applied.gop_frames, 300, "5 s at 60 fps");
+        assert!((applied.gop_seconds() - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_b_frames_are_what_the_ui_says_for_every_profile() {
+        for (name, config) in profiles() {
+            for bframes in 0..=4u32 {
+                let mut c = config.clone();
+                c.bframes = bframes;
+                assert_eq!(
+                    apply(&c, DriverLimits::UNKNOWN).bframes,
+                    bframes,
+                    "{name}: {bframes} B-frames"
+                );
+            }
+        }
+        // AV1 supports no B-frames, and the applied value says 0 rather than echoing the setting.
+        let mut av1 = profiles()[1].1.clone();
+        av1.codec = Codec::Av1;
+        av1.bframes = 3;
+        assert_eq!(apply(&av1, DriverLimits::UNKNOWN).bframes, 0);
+    }
+
+    #[test]
+    fn the_driver_limits_are_applied_and_reported_not_silent() {
+        let mut live = profiles()[1].1.clone();
+        live.bframes = 3;
+        // A GPU whose maximum is 2: the applied value is 2 and the line says what was asked for.
+        let capped = apply(
+            &live,
+            DriverLimits {
+                max_bframes: Some(2),
+                lookahead: true,
+            },
+        );
+        assert_eq!(capped.bframes, 2);
+        assert_eq!(capped.bframes_limited_from, Some(3));
+        assert!(capped.describe().contains("asked 3, driver max 2"));
+        // A failed capability query (None) must not silently drop B-frames.
+        assert_eq!(apply(&live, DriverLimits::UNKNOWN).bframes, 3);
+        // A GPU without look-ahead gets 0 and says so, instead of setting a depth NVENC ignores.
+        let mut record = profiles()[0].1.clone();
+        record.lookahead = true;
+        let no_la = apply(
+            &record,
+            DriverLimits {
+                max_bframes: None,
+                lookahead: false,
+            },
+        );
+        assert_eq!(no_la.lookahead, 0);
+        assert!(no_la.lookahead_limited_off);
+        assert!(no_la.describe().contains("this GPU has none"));
+    }
+
+    #[test]
+    fn the_quality_field_is_clamped_to_the_nvenc_range() {
+        // The UI's quality slider allows 0..=63; NVENC's CQ is 1..=51 (0 means "no target"), and a
+        // constant QP is 0..=51. Both ends are clamped in the one place the FFmpeg path clamps them
+        // too, so the two paths cannot disagree.
+        for (q, cq, qp) in [(0u8, 1u8, 0u8), (20, 20, 20), (51, 51, 51), (63, 51, 51)] {
+            let mut c = profiles()[1].1.clone();
+            c.rate = Rate::Quality(q);
+            assert_eq!(
+                apply(&c, DriverLimits::UNKNOWN).rate,
+                AppliedRate::Quality { cq },
+                "quality {q}"
+            );
+            c.rate = Rate::Cqp(q);
+            assert_eq!(
+                apply(&c, DriverLimits::UNKNOWN).rate,
+                AppliedRate::Cqp { qp },
+                "QP {q}"
+            );
+        }
+    }
+
+    /// The report table for the audit's §E11: every field, every profile, and the value NVENC gets.
+    #[test]
+    fn the_applied_table_matches_the_ui_for_every_profile_and_field() {
+        println!("\nprofile | field | UI / setting | applied to NVENC");
+        for (name, config) in profiles() {
+            let applied = apply(&config, DriverLimits::UNKNOWN);
+            println!(
+                "{name} | rate control | {:?} | {}",
+                config.rate,
+                applied.describe().split(',').next().unwrap_or_default()
+            );
+            println!(
+                "{name} | bitrate / quality | {:?} | {:?}",
+                config.rate, applied.rate
+            );
+            println!("{name} | preset | p{} | p{}", config.preset, applied.preset);
+            println!(
+                "{name} | keyframe | {} frames | {} frames = {:.2} s",
+                config.keyframe_interval_frames,
+                applied.gop_frames,
+                applied.gop_seconds()
+            );
+            println!(
+                "{name} | B-frames | {} | {}",
+                config.bframes, applied.bframes
+            );
+        }
+        println!();
+    }
+
+    /// The session-limit class must catch both shapes the product can produce (this crate's typed
+    /// error and FFmpeg's own line) and nothing else — in particular not a lost device, and not a
+    /// generic out-of-memory without the driver's status.
+    #[test]
+    fn the_session_limit_is_recognised_from_this_crate_and_from_ffmpeg() {
+        // FFmpeg's nvenc wrapper, verbatim, when `nvEncOpenEncodeSessionEx` reports the limit.
+        assert!(is_session_limit_message(
+            "OpenEncodeSessionEx failed: out of memory (10): (no details)"
+        ));
+        // This crate's typed error from `open_session_error`.
+        assert!(is_session_limit_message(&format!(
+            "NVENC open session failed (status 10, NV_ENC_ERR_OUT_OF_MEMORY): {SESSION_LIMIT_MARKER} - \
+             {SESSION_LIMIT_HINT}"
+        )));
+        // The FFmpeg line as the output's stop report carries it (the writer's message, then the
+        // driver's line appended by the late-line upgrade).
+        assert!(is_session_limit_message(
+            "FFmpeg stopped accepting video: OpenEncodeSessionEx failed: out of memory (10)"
+        ));
+        assert!(is_session_limit_message("out of sessions"));
+        assert!(is_session_limit_message("too many concurrent encoders"));
+
+        // Not this class: a lost device (the retryable case), a plain GPU out-of-memory with no
+        // driver status, a missing encoder, and a disk error.
+        assert!(!is_session_limit_message(
+            "device lost, the encoder session went with it"
+        ));
+        assert!(!is_session_limit_message(
+            "DXGI_ERROR_DEVICE_REMOVED (0x887A0005)"
+        ));
+        assert!(!is_session_limit_message("CUDA_ERROR_OUT_OF_MEMORY"));
+        assert!(!is_session_limit_message("Unknown encoder 'hevc_nvenc'"));
+        assert!(!is_session_limit_message("No space left on device"));
     }
 }

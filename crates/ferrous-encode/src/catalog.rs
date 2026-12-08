@@ -131,3 +131,49 @@ pub static ENCODERS: &[EncoderInfo] = &[
 pub fn find(name: &str) -> Option<&'static EncoderInfo> {
     ENCODERS.iter().find(|e| e.name == name)
 }
+
+/// The encoder's preset as a number for the in-process NVENC path, resolved the same way the FFmpeg
+/// path resolves it (E11).
+///
+/// * empty: the catalog's `default_preset` for this encoder, which is what `args.rs` passes as
+///   `-preset` (so "encoder default" means one value on both paths);
+/// * `p1`..`p7`: that number;
+/// * anything else (a preset name for another vendor, or a typo from a hand-edited settings file):
+///   `None`. The caller must then decline the in-process path rather than silently substitute a
+///   preset the user did not choose — FFmpeg will report the unknown name.
+pub fn preset_number(encoder: &str, preset: &str) -> Option<u8> {
+    let preset = preset.trim();
+    let resolved = if preset.is_empty() {
+        find(encoder).map(|e| e.default_preset)?
+    } else {
+        preset
+    };
+    resolved
+        .strip_prefix(['p', 'P'])
+        .and_then(|p| p.parse::<u8>().ok())
+        .filter(|p| (1..=7).contains(p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preset_number;
+
+    /// E11: the in-process path must resolve a preset exactly as the FFmpeg path does, and must not
+    /// substitute one the user did not choose.
+    #[test]
+    fn the_in_process_preset_resolves_like_the_ffmpeg_one() {
+        // Empty means the catalog's default, which is what `args.rs` passes as `-preset`.
+        assert_eq!(preset_number("h264_nvenc", ""), Some(5));
+        assert_eq!(preset_number("hevc_nvenc", ""), Some(5));
+        assert_eq!(preset_number("h264_nvenc", "p1"), Some(1));
+        assert_eq!(preset_number("h264_nvenc", "p7"), Some(7));
+        assert_eq!(preset_number("h264_nvenc", " P5 "), Some(5));
+        // Out of range, another vendor's name, or a typo: no substitution.
+        assert_eq!(preset_number("h264_nvenc", "p0"), None);
+        assert_eq!(preset_number("h264_nvenc", "p8"), None);
+        assert_eq!(preset_number("h264_nvenc", "quality"), None);
+        assert_eq!(preset_number("h264_nvenc", "medium"), None);
+        // An encoder with no numeric preset never takes the NVENC in-process path.
+        assert_eq!(preset_number("libx264", ""), None);
+    }
+}

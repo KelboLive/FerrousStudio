@@ -45,6 +45,10 @@ pub fn video_args(s: &EncoderSettings, fps: u32, live: bool) -> Vec<String> {
     let peak = format!("{}k", s.bitrate_kbps * 3 / 2);
     let buf = format!("{}k", s.bitrate_kbps * 2);
     let q = s.quality.to_string();
+    // NVENC's CQ is 1..=51 (0 means "no target") and a constant QP is 0..=51; the UI's slider is
+    // 0..=63. Clamp here so the FFmpeg path applies exactly what the in-process path does (E11).
+    let nv_cq = s.quality.clamp(1, 51).to_string();
+    let nv_qp = s.quality.min(51).to_string();
     let gop = (fps * s.keyframe_interval_secs.max(1)).to_string();
 
     push(&mut a, &["-c:v", &s.encoder]);
@@ -126,8 +130,10 @@ pub fn video_args(s: &EncoderSettings, fps: u32, live: bool) -> Vec<String> {
                             "-rc", "vbr", "-b:v", &br, "-maxrate", &peak, "-bufsize", &buf,
                         ],
                     ),
-                    RateControl::Quality => push(&mut a, &["-rc", "vbr", "-cq", &q, "-b:v", "0"]),
-                    RateControl::Cqp => push(&mut a, &["-rc", "constqp", "-qp", &q]),
+                    RateControl::Quality => {
+                        push(&mut a, &["-rc", "vbr", "-cq", &nv_cq, "-b:v", "0"])
+                    }
+                    RateControl::Cqp => push(&mut a, &["-rc", "constqp", "-qp", &nv_qp]),
                 }
                 push(
                     &mut a,
@@ -381,6 +387,92 @@ mod tests {
         assert!(j.contains("-preset p5"), "{j}");
         assert!(j.contains("-rc vbr -cq 19 -b:v 0"), "{j}");
         assert_eq!(encoder_pix_fmt("hevc_nvenc"), "nv12");
+    }
+
+    /// E11: the UI allows 0..=63, NVENC takes 1..=51 for CQ and 0..=51 for a constant QP. The
+    /// FFmpeg path clamps exactly as the in-process path does, so the two cannot disagree.
+    #[test]
+    fn nvenc_quality_is_clamped_to_the_driver_range() {
+        let mk = |rc, quality| EncoderSettings {
+            encoder: "h264_nvenc".into(),
+            rate_control: rc,
+            quality,
+            ..EncoderSettings::streaming_default()
+        };
+        for (quality, want) in [(0, 1), (20, 20), (51, 51), (63, 51)] {
+            let j = joined(&mk(RateControl::Quality, quality));
+            assert!(j.contains(&format!("-cq {want} -b:v 0")), "{j}");
+        }
+        // A constant QP is 0..=51, so the UI's 0 is a real (near-lossless) quantiser there.
+        for (quality, want) in [(0, 0), (20, 20), (51, 51), (63, 51)] {
+            let j = joined(&mk(RateControl::Cqp, quality));
+            assert!(j.contains(&format!("-qp {want}")), "{j}");
+        }
+    }
+
+    /// E11: the FFmpeg path's column of the report table, for the same three settings sets the
+    /// in-process table uses. Prints the NVENC arguments and asserts the five user-visible fields.
+    #[test]
+    fn the_ffmpeg_nvenc_arguments_for_the_three_profiles() {
+        let base = EncoderSettings {
+            encoder: "h264_nvenc".into(),
+            rate_control: RateControl::Cbr,
+            bitrate_kbps: 6000,
+            quality: 20,
+            preset: "p5".into(),
+            keyframe_interval_secs: 2,
+            b_frames: 2,
+            ..EncoderSettings::streaming_default()
+        };
+        let rows = [
+            ("record", base.clone(), false),
+            ("live", base.clone(), true),
+            (
+                "replay (5 s segment, UI keyframe 10 s)",
+                EncoderSettings {
+                    keyframe_interval_secs: 10,
+                    ..base.clone()
+                },
+                false,
+            ),
+        ];
+        println!("\nprofile | FFmpeg NVENC arguments (command line fragment)");
+        for (name, s, live) in rows {
+            let j = video_args(&s, 60, live).join(" ");
+            println!("{name} | {j}");
+        }
+        // The replay row above keeps the UI's 10 s GOP (`-g 600`): this path never caps it at the
+        // segment (the in-process replay profile does, to 300). That is the one keyframe divergence,
+        // and it belongs to the replay output's args (`ferrous-output`), not to this table.
+        let replay = EncoderSettings {
+            keyframe_interval_secs: 10,
+            ..base.clone()
+        };
+        assert!(
+            video_args(&replay, 60, false).join(" ").contains("-g 600"),
+            "the FFmpeg path keeps the requested GOP"
+        );
+        // The five fields, as flags.
+        let record = EncoderSettings {
+            rate_control: RateControl::Quality,
+            preset: "p7".into(),
+            b_frames: 3,
+            ..base.clone()
+        };
+        let j = video_args(&record, 60, false).join(" ");
+        assert!(j.contains("-c:v h264_nvenc -preset p7"), "{j}");
+        assert!(j.contains("-rc vbr -cq 20 -b:v 0"), "{j}");
+        assert!(j.contains("-bf 3"), "{j}");
+        assert!(j.contains("-g 120 -keyint_min 120"), "{j}");
+        let j = video_args(&base, 60, false).join(" ");
+        assert!(
+            j.contains("-rc cbr -b:v 6000k -maxrate 6000k -bufsize 6000k"),
+            "{j}"
+        );
+        assert!(j.contains("-g 120"), "{j}");
+        // A live stream: no look-ahead, no multipass (the in-process live profile's choices).
+        let j = video_args(&base, 60, true).join(" ");
+        assert!(j.contains("-multipass disabled -rc-lookahead 0"), "{j}");
     }
 
     #[test]

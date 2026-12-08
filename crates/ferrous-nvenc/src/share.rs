@@ -45,16 +45,47 @@
 //!   is closed when its worker thread exits.
 //! * Queues are bounded by [`AttachOptions::queue_capacity`]. When full, the policy is to drop the
 //!   oldest or the newest packet and count it; the queue length never grows past the bound.
+//!
+//! ## Stopping without losing the tail (E3)
+//!
+//! A stop must not close the queue before the encoder's end-of-stream flush has run: NVENC holds up
+//! to `pool - 1` pictures (look-ahead plus B-frame reorder), and the flush is what collects them.
+//! Closing first made `publish` refuse them, `collect_one` set `ended`, and `flush` stop — up to 12
+//! pictures lost per stop, and bitstream buffers destroyed with a picture still in them.
+//!
+//! The order is therefore:
+//!
+//! 1. the output's lease asks the drain thread to stop (`AtomicBool`);
+//! 2. the drain calls [`Consumer::finish`], which asks the last consumer's session to flush
+//!    **without closing this queue**, and keeps receiving;
+//! 3. the flush's packets arrive through the still-open queue, in order;
+//! 4. once the producer has ended — or [`FLUSH_BOUND`] expires — the drain detaches, and only then
+//!    is the queue closed.
+//!
+//! With several consumers on one session only the last one finishes it; the others stop as soon as
+//! their queue is empty, because the session keeps running for the others.
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 
 use crate::{Codec, Config, Packet, Rate};
+
+/// How long a consumer keeps draining after its output asked to stop, so the encoder's
+/// end-of-stream flush can still deliver what it holds (up to `pool - 1` pictures, e.g. 12).
+///
+/// Bounded on purpose: an encoder that never finishes must not keep the output's stop alive. The
+/// flush is a dozen locked bitstreams on the encoder's own thread (single-digit milliseconds); this
+/// is ~100× that. When it expires the consumer detaches without the tail, logs
+/// [`DrainOutcome::TimedOut`], and the stop continues exactly as it did before this existed.
+pub const FLUSH_BOUND: Duration = Duration::from_millis(1000);
+
+/// How often a draining consumer wakes to re-check the stop flag and the producer.
+pub const DRAIN_POLL: Duration = Duration::from_millis(25);
 
 /// Bumped if the digest inputs ever change, so hashes from two builds are never mixed silently.
 const HASH_VERSION: u8 = 1;
@@ -315,6 +346,8 @@ struct ConsumerSlot {
     capacity: usize,
     policy: OverflowPolicy,
     received: AtomicU64,
+    /// This output asked the session to stop (its lease fired): no new pictures are owed to it.
+    finished: AtomicBool,
 }
 
 impl ConsumerSlot {
@@ -393,6 +426,23 @@ pub enum RecvError {
     Disconnected,
 }
 
+/// Why a draining consumer stopped (see [`Consumer::drain_until_end`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrainOutcome {
+    /// The session ended and everything it produced was handed to the sink (the normal stop).
+    Finished,
+    /// This consumer was not the session's last one: its queue was drained and the session lives on
+    /// for the other outputs.
+    Detached,
+    /// The sink refused a packet: the output is already gone (failed, or its muxer closed).
+    SinkRefused,
+    /// [`FLUSH_BOUND`] expired with the encoder still running: the pictures it held were not
+    /// delivered. The stop continues without them.
+    TimedOut,
+    /// The queue was closed under us (the group was torn down).
+    Closed,
+}
+
 /// One output's end of a shared session: a bounded packet queue plus a detach handle.
 ///
 /// Dropping the `Consumer` also detaches it. `detach` is idempotent and does not block on the
@@ -444,6 +494,97 @@ impl Consumer {
 
     pub fn is_closed(&self) -> bool {
         self.slot.is_closed()
+    }
+
+    /// Whether this output has asked the session to stop (see [`Self::finish`]).
+    pub fn is_finished(&self) -> bool {
+        self.slot.finished.load(Ordering::Relaxed)
+    }
+
+    /// Whether the session has been asked to flush and finish (by any consumer). Its queues are
+    /// still open while this is true.
+    pub fn is_finishing(&self) -> bool {
+        self.hub.is_finishing()
+    }
+
+    /// Whether the session's encoder thread is still running. False once it has exited, which is
+    /// the signal that its end-of-stream flush has been collected.
+    pub fn producer_alive(&self) -> bool {
+        self.hub.producer_alive()
+    }
+
+    /// Ask the session to flush and finish **without closing this queue**, so the pictures NVENC
+    /// still holds reach this output instead of being refused.
+    ///
+    /// Returns whether this call finished the session: with several consumers on one session only
+    /// the last one may finish it, and a consumer that stops while others keep running gets `false`
+    /// (it then just drains what is already queued — see [`Self::drain_until_end`]). Idempotent and
+    /// safe from any thread.
+    pub fn finish(&self) -> bool {
+        self.slot.finished.store(true, Ordering::Relaxed);
+        self.hub.finish(self.slot.id)
+    }
+
+    /// Drains packets until the session ends, the sink refuses one, or `bound` expires after
+    /// `stop` was seen — the stop protocol described in the module docs (E3).
+    ///
+    /// This is the whole contract of an output's drain thread, kept here so it is tested without a
+    /// GPU or an engine: `stop` is the output's lease, `sink` returns false when its muxer is gone.
+    /// Returns why it stopped; the caller detaches afterwards, never before.
+    pub fn drain_until_end(
+        &self,
+        stop: &AtomicBool,
+        bound: Duration,
+        sink: &mut dyn FnMut(&OwnedPacket) -> bool,
+    ) -> DrainOutcome {
+        // "The flush is over" is producer-dead **and** queue-empty: the producer publishes its last
+        // pictures just before it reports itself dead, so liveness alone would drop the tail.
+        let drained = || !self.producer_alive() && self.queue_len() == 0;
+        let mut finishing = false;
+        // Only meaningful once the session was asked to finish; unused for the "other consumers
+        // keep it alive" case, which ends on an empty queue instead.
+        let mut deadline = Instant::now() + bound;
+        loop {
+            match self.recv_timeout(DRAIN_POLL) {
+                Ok(packet) => {
+                    if !sink(&packet) {
+                        return DrainOutcome::SinkRefused;
+                    }
+                    // The producer may have ended right after its last packet: do not sit out the
+                    // whole poll interval waiting for a disconnect that will not come.
+                    if finishing && drained() {
+                        return DrainOutcome::Finished;
+                    }
+                }
+                Err(RecvError::Timeout) => {
+                    if !finishing && stop.load(Ordering::Relaxed) {
+                        finishing = true;
+                        deadline = Instant::now() + bound;
+                        if !self.finish() && !self.is_finishing() {
+                            // Another output is still feeding this session: it keeps producing, so
+                            // nothing more is owed to us. Take what is queued and leave.
+                            while let Some(packet) = self.try_recv() {
+                                if !sink(&packet) {
+                                    return DrainOutcome::SinkRefused;
+                                }
+                            }
+                            return DrainOutcome::Detached;
+                        }
+                        // Otherwise either this call finished the session, or another consumer did:
+                        // either way its flush is on the way and we wait for the producer to end.
+                    }
+                    if finishing {
+                        if drained() {
+                            return DrainOutcome::Finished;
+                        }
+                        if Instant::now() >= deadline {
+                            return DrainOutcome::TimedOut;
+                        }
+                    }
+                }
+                Err(RecvError::Disconnected) => return DrainOutcome::Closed,
+            }
+        }
     }
 
     /// Ask the session for an IDR, for example after a drop so the decoder can resynchronise.
@@ -510,6 +651,9 @@ struct HubState {
     next_id: u64,
     closed: bool,
     idle_since: Option<Instant>,
+    /// The last consumer asked the session to flush and finish (E3). The queues stay **open** so the
+    /// flush's pictures are delivered; `closed` is what stops delivery, and that comes later.
+    finishing: bool,
 }
 
 /// The encoder-facing fan-out core: owns the consumer list and their queues, not the session.
@@ -537,6 +681,7 @@ impl ConsumerHub {
                 next_id: 1,
                 closed: false,
                 idle_since: None,
+                finishing: false,
             }),
             control: Mutex::new(None),
             published: AtomicU64::new(0),
@@ -558,6 +703,21 @@ impl ConsumerHub {
 
     pub fn is_closed(&self) -> bool {
         self.state.lock().closed
+    }
+
+    /// Whether the session was asked to flush and finish (its queues are still open; see the module
+    /// docs on stopping).
+    pub fn is_finishing(&self) -> bool {
+        self.state.lock().finishing
+    }
+
+    /// Whether the encoder thread behind this hub is still running. `false` also when no control is
+    /// installed (a hub with no session can never publish again).
+    pub fn producer_alive(&self) -> bool {
+        match self.control.lock().as_ref().and_then(Weak::upgrade) {
+            Some(control) => control.is_alive(),
+            None => false,
+        }
     }
 
     /// Packets fanned out (before per-consumer drops).
@@ -604,6 +764,7 @@ impl ConsumerHub {
             capacity: options.bounded_capacity(),
             policy: options.overflow,
             received: AtomicU64::new(0),
+            finished: AtomicBool::new(false),
         });
         state.consumers.push(slot.clone());
         // A consumer joined inside the idle grace: keep the session.
@@ -641,6 +802,37 @@ impl ConsumerHub {
             any_open |= slot.push(Arc::clone(&packet));
         }
         any_open
+    }
+
+    /// The last consumer asked to stop: flush and finish the session **without closing the queues**,
+    /// so the pictures NVENC still holds are delivered (E3). Returns whether this call finished the
+    /// session.
+    ///
+    /// A consumer that has already asked to stop (its `finished` flag) no longer counts as "still
+    /// running": several outputs can stop at the same instant (`Engine::drop` releases every lease
+    /// together), and the last one to get here must still take the flush instead of each waiting for
+    /// the others. A consumer that has *not* asked to stop keeps the session alive for itself, in
+    /// which case this returns false and nothing is flushed on its behalf.
+    ///
+    /// Safe to call repeatedly. The queues are closed later, by the detach that follows the drain.
+    pub fn finish(&self, id: u64) -> bool {
+        {
+            let mut state = self.state.lock();
+            if state.closed || state.finishing {
+                return false;
+            }
+            let others_running = state
+                .consumers
+                .iter()
+                .any(|c| c.id != id && !c.finished.load(Ordering::Relaxed));
+            if others_running {
+                // Another output still reads this session: nothing may be flushed on its behalf.
+                return false;
+            }
+            state.finishing = true;
+        }
+        self.stop_control();
+        true
     }
 
     fn detach(&self, id: u64) {
@@ -1355,5 +1547,305 @@ mod tests {
         consumers.store(1, Ordering::Relaxed);
         assert_eq!(registry.sweep(), 0);
         assert_eq!(registry.len(), 1);
+    }
+
+    // ---- E3: a stop must take the encoder's end-of-stream flush before it tears the consumer down.
+
+    /// A synthetic encoder: it holds `held` pictures back (what NVENC's look-ahead and B-frame
+    /// reorder do), produces them on `stop_async` from its own thread — the end-of-stream flush —
+    /// and only then reports itself dead. `stalled` models an encoder that never finishes.
+    struct FlushingEncoder {
+        me: Mutex<Weak<FlushingEncoder>>,
+        hub: Mutex<Weak<ConsumerHub>>,
+        alive: AtomicBool,
+        stops: AtomicUsize,
+        held: u64,
+        first_pts: u64,
+        published: AtomicUsize,
+        refused: AtomicUsize,
+        stalled: bool,
+        delay: Duration,
+    }
+
+    impl FlushingEncoder {
+        fn new(held: u64, first_pts: u64, stalled: bool, delay: Duration) -> Arc<Self> {
+            let me = Arc::new(Self {
+                me: Mutex::new(Weak::new()),
+                hub: Mutex::new(Weak::new()),
+                alive: AtomicBool::new(true),
+                stops: AtomicUsize::new(0),
+                held,
+                first_pts,
+                published: AtomicUsize::new(0),
+                refused: AtomicUsize::new(0),
+                stalled,
+                delay,
+            });
+            *me.me.lock() = Arc::downgrade(&me);
+            me
+        }
+
+        fn bind(&self, hub: &Arc<ConsumerHub>) {
+            *self.hub.lock() = Arc::downgrade(hub);
+            let me = self.me.lock().upgrade().expect("the test holds the Arc");
+            hub.set_control(Arc::downgrade(&me) as Weak<dyn SessionControl>);
+        }
+    }
+
+    impl SessionControl for FlushingEncoder {
+        fn stop_async(&self) {
+            self.stops.fetch_add(1, Ordering::Relaxed);
+            if self.stalled {
+                return; // a wedged encoder: no flush, never ends
+            }
+            let Some(me) = self.me.lock().upgrade() else {
+                return;
+            };
+            let hub = self.hub.lock().clone();
+            // The flush runs on the encoder's own thread, not inside this call, exactly like
+            // `Worker::flush`; the drain has to wait for the producer to end.
+            std::thread::spawn(move || {
+                std::thread::sleep(me.delay);
+                let Some(hub) = hub.upgrade() else {
+                    me.alive.store(false, Ordering::Relaxed);
+                    return;
+                };
+                for i in 0..me.held {
+                    let pts = me.first_pts + i;
+                    let ok = hub.publish(Packet {
+                        data: &[0x5a, i as u8],
+                        pts,
+                        dts: pts as i64,
+                        keyframe: i == 0,
+                    });
+                    if ok {
+                        me.published.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        // The queue was closed under the flush: exactly the E3 bug.
+                        me.refused.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                me.alive.store(false, Ordering::Relaxed);
+            });
+        }
+
+        fn force_keyframe(&self) {}
+
+        fn is_alive(&self) -> bool {
+            self.alive.load(Ordering::Relaxed)
+        }
+    }
+
+    fn drain_hub(encoder: &Arc<FlushingEncoder>, config: Config) -> (Arc<ConsumerHub>, Consumer) {
+        let hub = Arc::new(ConsumerHub::new(config.clone(), None));
+        encoder.bind(&hub);
+        let consumer = hub
+            .attach(&config, AttachOptions::new().with_queue_capacity(64))
+            .expect("consumer");
+        (hub, consumer)
+    }
+
+    /// The pictures NVENC holds when the output stops must reach the muxer: the queue stays open
+    /// until the flush has arrived, and the drain detaches only afterwards.
+    #[test]
+    fn a_stop_takes_the_encoders_flush_before_it_detaches() {
+        const HELD: u64 = 12; // pool - 1 for the record profile: look-ahead 8 + 3 B-frames
+        const HELD_FROM: u64 = 100;
+        let encoder = FlushingEncoder::new(HELD, HELD_FROM, false, Duration::from_millis(20));
+        let (hub, consumer) = drain_hub(&encoder, base());
+
+        // Two pictures already in flight when the stop arrives.
+        for pts in 0..2 {
+            assert!(hub.publish(packet(pts, pts == 0)));
+        }
+
+        let stop = AtomicBool::new(true); // the lease fired while those two were queued
+        let mut seen: Vec<u64> = Vec::new();
+        let outcome = consumer.drain_until_end(&stop, FLUSH_BOUND, &mut |p| {
+            seen.push(p.pts);
+            true
+        });
+
+        assert_eq!(
+            outcome,
+            DrainOutcome::Finished,
+            "the session ended: the flush completed"
+        );
+        let mut expected: Vec<u64> = (0..2).collect();
+        expected.extend(HELD_FROM..HELD_FROM + HELD);
+        assert_eq!(
+            seen, expected,
+            "every picture arrived, in order, including the flushed tail"
+        );
+        assert_eq!(
+            encoder.refused.load(Ordering::Relaxed),
+            0,
+            "the hub was closed before the flush: the tail would have been refused"
+        );
+        assert_eq!(encoder.published.load(Ordering::Relaxed), HELD as usize);
+        assert_eq!(consumer.received(), 2 + HELD);
+        assert_eq!(
+            encoder.stops.load(Ordering::Relaxed),
+            1,
+            "the session was asked to flush once"
+        );
+
+        consumer.detach();
+        assert_eq!(hub.consumer_count(), 0);
+        assert!(hub.is_closed(), "the last detach closed the session");
+    }
+
+    /// A stopped consumer that is not the session's last one must not flush the session for the
+    /// others (a stream and a recording share one session): it takes what is queued and leaves.
+    #[test]
+    fn a_consumer_that_is_not_the_last_does_not_finish_the_session() {
+        let encoder = FlushingEncoder::new(4, 500, false, Duration::from_millis(10));
+        let (hub, first) = drain_hub(&encoder, base());
+        let second = hub
+            .attach(&base(), AttachOptions::new())
+            .expect("second consumer");
+
+        assert!(!first.finish(), "another consumer still reads the session");
+        assert_eq!(
+            encoder.stops.load(Ordering::Relaxed),
+            0,
+            "the session must keep running"
+        );
+        assert!(!hub.is_finishing());
+
+        let stop = AtomicBool::new(true);
+        let outcome = first.drain_until_end(&stop, FLUSH_BOUND, &mut |_| true);
+        assert_eq!(outcome, DrainOutcome::Detached);
+        first.detach();
+        assert_eq!(
+            hub.consumer_count(),
+            1,
+            "the other output keeps the session open"
+        );
+        assert!(!hub.is_closed());
+
+        // The last one does finish it, and the flush reaches it.
+        let mut tail = 0;
+        let outcome = second.drain_until_end(&stop, FLUSH_BOUND, &mut |_| {
+            tail += 1;
+            true
+        });
+        assert_eq!(outcome, DrainOutcome::Finished);
+        assert_eq!(tail, 4, "the last consumer got the flushed pictures");
+        assert_eq!(encoder.stops.load(Ordering::Relaxed), 1);
+        second.detach();
+        assert!(hub.is_closed());
+    }
+
+    /// Both consumers stop at the same instant (`Engine::drop` releases every lease together). The
+    /// first one must decline while the other still reads the session, the second must take the
+    /// flush, and both drains — still attached while it runs — must receive the tail.
+    #[test]
+    fn two_consumers_stopping_together_still_flush_once_and_both_get_the_tail() {
+        let encoder = FlushingEncoder::new(4, 700, false, Duration::from_millis(10));
+        let (hub, first) = drain_hub(&encoder, base());
+        let second = hub
+            .attach(&base(), AttachOptions::new())
+            .expect("second consumer");
+
+        assert!(
+            !first.finish(),
+            "the second output had not asked to stop yet"
+        );
+        assert!(
+            second.finish(),
+            "the last consumer takes the flush for the session"
+        );
+        assert_eq!(
+            encoder.stops.load(Ordering::Relaxed),
+            1,
+            "one flush, not two"
+        );
+
+        let stop = AtomicBool::new(true);
+        let (mut a, mut b) = (0, 0);
+        let out_first = first.drain_until_end(&stop, FLUSH_BOUND, &mut |_| {
+            a += 1;
+            true
+        });
+        let out_second = second.drain_until_end(&stop, FLUSH_BOUND, &mut |_| {
+            b += 1;
+            true
+        });
+        assert_eq!(out_first, DrainOutcome::Finished);
+        assert_eq!(out_second, DrainOutcome::Finished);
+        assert_eq!(
+            (a, b),
+            (4, 4),
+            "both outputs of the shared session got the flushed pictures"
+        );
+        first.detach();
+        assert!(
+            !hub.is_closed(),
+            "one output leaving keeps the session for the other"
+        );
+        second.detach();
+        assert!(hub.is_closed());
+    }
+
+    /// A wedged encoder must not hold the stop: the drain gives up at its bound and the stop
+    /// continues without the tail.
+    #[test]
+    fn a_stalled_encoder_still_lets_the_stop_return_inside_the_bound() {
+        let bound = Duration::from_millis(150);
+        let encoder = FlushingEncoder::new(0, 0, true, Duration::ZERO);
+        let (hub, consumer) = drain_hub(&encoder, base());
+        let stop = AtomicBool::new(true);
+        let started = Instant::now();
+        let outcome = consumer.drain_until_end(&stop, bound, &mut |_| true);
+        let took = started.elapsed();
+        assert_eq!(outcome, DrainOutcome::TimedOut);
+        assert!(
+            took >= bound,
+            "it must wait for the flush, not give up early ({took:?})"
+        );
+        assert!(
+            took < Duration::from_secs(1),
+            "a wedged encoder must not hold the stop past its bound ({took:?})"
+        );
+        consumer.detach();
+        assert!(hub.is_closed(), "the stop still closes the session");
+    }
+
+    /// A stop on a session that is already dead ends at once (no waiting, no detach loop).
+    #[test]
+    fn a_stop_after_the_producer_ended_returns_at_once() {
+        let encoder = FlushingEncoder::new(0, 0, false, Duration::ZERO);
+        let (hub, consumer) = drain_hub(&encoder, base());
+        encoder.alive.store(false, Ordering::Relaxed);
+        let stop = AtomicBool::new(true);
+        let started = Instant::now();
+        let outcome = consumer.drain_until_end(&stop, FLUSH_BOUND, &mut |_| true);
+        assert_eq!(outcome, DrainOutcome::Finished);
+        assert!(
+            started.elapsed() < DRAIN_POLL + Duration::from_millis(100),
+            "a dead producer must not cost the flush bound"
+        );
+        consumer.detach();
+        assert!(hub.is_closed());
+    }
+
+    /// A sink that refuses a packet (the output died, e.g. FFmpeg exited) ends the drain at once:
+    /// the stop must not then wait out the flush bound for pictures nobody will take.
+    #[test]
+    fn a_refusing_sink_ends_the_drain_without_waiting_for_the_bound() {
+        let encoder = FlushingEncoder::new(4, 200, false, Duration::from_millis(50));
+        let (hub, consumer) = drain_hub(&encoder, base());
+        assert!(hub.publish(packet(0, true)));
+        let stop = AtomicBool::new(false); // no stop yet: the sink alone must end it
+        let started = Instant::now();
+        let outcome = consumer.drain_until_end(&stop, FLUSH_BOUND, &mut |_| false);
+        assert_eq!(outcome, DrainOutcome::SinkRefused);
+        assert!(
+            started.elapsed() < DRAIN_POLL + Duration::from_millis(100),
+            "a gone output must not wait for the flush"
+        );
+        consumer.detach();
+        assert!(hub.is_closed());
     }
 }

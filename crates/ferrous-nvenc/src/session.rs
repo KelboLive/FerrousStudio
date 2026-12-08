@@ -186,6 +186,16 @@ impl SessionGroup {
         self.hub.attach(&self.config, options)
     }
 
+    /// Waits until this session's NVENC session is open, on the caller's thread (a start path),
+    /// never a render thread (E5). A session that is still opening returns when it does; a failed
+    /// open returns the driver's message, including the session-limit sentence.
+    pub fn wait_ready(&self, bound: Duration) -> anyhow::Result<()> {
+        match self.control.with(|e| e.wait_open(bound)) {
+            Some(result) => result,
+            None => anyhow::bail!("the GPU encoder session ended before it opened"),
+        }
+    }
+
     pub fn consumer_count(&self) -> usize {
         self.hub.consumer_count()
     }
@@ -707,6 +717,106 @@ mod tests {
         }
     }
 
+    /// E11 on hardware: the keyframe interval the settings ask for is the keyframe interval the
+    /// bitstream has. `keyframe_interval_frames = 120` at 60 fps must be an IDR every 120 frames
+    /// (2.000 s), not a rounding of it. The session's own "applied" line (logged by this test's
+    /// `install_logging`) prints the rest of the values NVENC received. Run with
+    /// `cargo test -p ferrous-nvenc hardware_probe_keyframe_cadence -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs an NVIDIA GPU and a D3D12 device"]
+    fn hardware_probe_keyframe_cadence_is_the_applied_gop() {
+        use crate::Sink;
+        use crossbeam_channel::unbounded;
+
+        install_logging();
+        // The live profile: no look-ahead, so NVENC cannot insert adaptive I-frames at scene cuts and
+        // the cadence is exactly `gopLength`.
+        let config = Config {
+            codec: Codec::H264,
+            input: (640, 360),
+            output: (640, 360),
+            fps: 60,
+            rate: Rate::Cbr(2000),
+            preset: 5,
+            keyframe_interval_frames: 120,
+            lookahead: false,
+            multipass: false,
+            bframes: 2,
+            b_ref: false,
+        }
+        .live_defaults();
+
+        // SAFETY: a D3D12 device is created below and outlives the encoder and feeder.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device).expect("a D3D12 device");
+            let device = device.expect("a D3D12 device");
+            let (tx, rx) = unbounded::<(u64, bool)>();
+            let sink: Sink = Box::new(move |p| tx.send((p.pts, p.keyframe)).is_ok());
+            let mut encoder =
+                GpuEncoder::new(&device, config.clone(), sink, false).expect("NVENC session");
+            let mut feeder = Feeder::with(
+                &device,
+                encoder.slot_resources().to_vec(),
+                encoder.ready_fence().clone(),
+            )
+            .expect("D3D12 feeder");
+            let frames = 400u64;
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut pts = 0u64;
+            while pts < frames {
+                assert!(Instant::now() < deadline, "timed out feeding 400 frames");
+                let Some(pending) = encoder.begin() else {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                };
+                feeder
+                    .clear(pending.slot, pending.value, pts)
+                    .expect("clear canvas slot");
+                encoder.submitted(pending, pts);
+                pts += 1;
+            }
+            encoder.stop_async();
+            let collect_until = Instant::now() + Duration::from_secs(10);
+            let mut keyframes = Vec::new();
+            let mut packets = 0usize;
+            while Instant::now() < collect_until {
+                match rx.try_recv() {
+                    Ok((p, true)) => {
+                        keyframes.push(p);
+                        packets += 1;
+                    }
+                    Ok((_, false)) => packets += 1,
+                    Err(_) if !encoder.is_alive() => break,
+                    Err(_) => thread::sleep(Duration::from_millis(2)),
+                }
+            }
+            println!(
+                "probe: {} packets, IDR at {:?} (every {} frame(s) = {:.3} s)",
+                packets,
+                &keyframes[..keyframes.len().min(5)],
+                120,
+                120.0 / 60.0
+            );
+            assert!(packets >= 300, "only {packets} packets");
+            assert_eq!(keyframes.first(), Some(&0), "the first picture is an IDR");
+            assert!(
+                keyframes.len() >= 3,
+                "expected IDRs at 0, 120 and 240; got {keyframes:?}"
+            );
+            let gaps: Vec<u64> = keyframes.windows(2).map(|w| w[1] - w[0]).collect();
+            assert!(
+                gaps.iter().all(|g| *g == 120),
+                "the applied GOP must be 120 frames: {keyframes:?}"
+            );
+            if encoder.is_alive() {
+                std::mem::forget(encoder);
+            } else {
+                encoder.shutdown();
+            }
+        }
+    }
+
     /// P2-1 on hardware: the stream and record profiles differ, so they open **two sessions on one
     /// conversion group** — the group still runs exactly one BGRA→NV12 blit per frame (B1). The
     /// "identical profiles → one session" half is
@@ -776,6 +886,15 @@ mod tests {
             );
             assert_eq!(stream.config().profile_label(), "live");
             assert_eq!(recording.config().profile_label(), "record");
+            // E5: both sessions open on their own encoder threads. The probe waits for them here
+            // (the start path does the same) so the first frame it feeds is one both encode; the
+            // ring's final depth assertion below also assumes both have claimed by then.
+            stream
+                .wait_ready(Duration::from_secs(10))
+                .expect("stream session open");
+            recording
+                .wait_ready(Duration::from_secs(10))
+                .expect("record session open");
 
             let stream_consumer = stream
                 .attach(
@@ -858,7 +977,7 @@ mod tests {
             println!(
                 "probe: 2 sessions (hashes {} / {}) on one group: {} conversions for {} frames, \
                  {} drops, ring depth {} (stream pool {}, record pool {}), {} / {} packet(s), {} \
-                 common pts",
+                 common pts, {} ring allocation(s) over the run",
                 stream.config_hash(),
                 recording.config_hash(),
                 conversions,
@@ -869,7 +988,15 @@ mod tests {
                 record.input_pool_size(),
                 ps.len(),
                 pr.len(),
-                common.len()
+                common.len(),
+                ring.slot_allocations()
+            );
+            // E9: the ring was created at the deepest pool the group needs, so a run of frames adds
+            // no allocation at all (the counter is the bench's proof, not an inference).
+            assert_eq!(
+                ring.slot_allocations(),
+                1,
+                "the ring is allocated once, when it is created, and never grows in a steady run"
             );
         }
     }

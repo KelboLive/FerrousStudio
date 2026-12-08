@@ -110,7 +110,10 @@ use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Fence, ID3D12Reso
 use crate::fabric::{ConversionKey, Conversions, Cursor};
 use crate::share::ConfigHash;
 use crate::sys::*;
-use crate::{check, struct_ver, Api, Codec, Config, Rate, Sink, Stats};
+use crate::{
+    check, struct_ver, tuning_name, Api, AppliedConfig, AppliedRate, Codec, Config, DriverLimits,
+    Sink, Stats,
+};
 
 pub use crate::fabric::Pending;
 
@@ -144,6 +147,50 @@ fn catch_up(next: Option<u64>, pts: u64) -> Option<std::ops::Range<u64>> {
 // handles in `Worker` are not `Send`. The worker is moved to its own thread whole and never shared.
 struct SendBox<T>(T);
 unsafe impl<T> Send for SendBox<T> {}
+
+/// The job loop half of a session, so the startup path can be tested without a GPU (E5).
+///
+/// The real implementation is [`SendBox<Worker>`]; the test one only records the jobs it receives,
+/// which is enough to prove that the gate opens before the loop starts and that nothing is handed
+/// over while the "open" is still running.
+trait SessionWorker {
+    fn run(self, rx: Receiver<Job>);
+}
+
+impl SessionWorker for SendBox<Worker> {
+    fn run(self, rx: Receiver<Job>) {
+        let SendBox(mut worker) = self;
+        worker.run(rx);
+    }
+}
+
+/// Starts the encoder thread and runs `open` **on it**, opening the gate when it succeeds (E5).
+///
+/// The caller (the thread that attached the output) only gets the thread handle: it never waits for
+/// the open, which is what lets the render thread keep composing while a session comes up. `open`
+/// failing sets [`Stats::failed`] with its message, so the output's start can report the cause
+/// (including the NVENC session limit) instead of a session that never produces a picture.
+fn spawn_session<W, F>(
+    stats: Arc<Stats>,
+    rx: Receiver<Job>,
+    open: F,
+) -> std::io::Result<JoinHandle<()>>
+where
+    W: SessionWorker + 'static,
+    F: FnOnce() -> anyhow::Result<W> + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name("gpu-encoder".into())
+        .spawn(move || match open() {
+            Ok(worker) => {
+                // Open before the loop, so the frame the render thread hands over next is accepted
+                // and encoded: the first picture after this store is the session's first picture.
+                stats.opened.store(true, Ordering::Relaxed);
+                worker.run(rx);
+            }
+            Err(e) => stats.fail(e),
+        })
+}
 
 /// What the once-per-session log line reports, and when it is fired.
 ///
@@ -185,8 +232,6 @@ impl SessionReport {
 pub struct GpuEncoder {
     /// The group's shared conversion ring (private to this encoder for the single-session path).
     ring: Arc<Conversions>,
-    /// This session's reader position in the ring.
-    cursor: Arc<Cursor>,
     /// Highest pts sent to the encoder thread.
     sent_pts: Option<u64>,
     /// A link that holds its last picture when the canvas is unchanged, instead of re-encoding it.
@@ -220,116 +265,35 @@ impl GpuEncoder {
     ///
     /// The ring must be for this config's input/output size and colour; the group's key check has
     /// already established that, and this asserts it again.
+    ///
+    /// **The session itself opens on the encoder thread** (E5). This call wires the queue, the
+    /// startup gate ([`Stats::opened`]) and the worker, and returns: the render thread can start
+    /// handing it pictures at once, and gets "not ready" (a discarded frame, repeated) until the
+    /// session is up. See [`Worker::open`] for what moved off the caller's thread.
     pub fn new_on_ring(
         ring: Arc<Conversions>,
         config: Config,
         sink: Sink,
         hold_static: bool,
     ) -> anyhow::Result<Self> {
-        // Starts before the NVENC session is opened: the reported first-packet latency is the whole
-        // cold path (session, pool, bitstream buffers, worker thread), not just the first encode.
-        let opened = Instant::now();
         anyhow::ensure!(
             ring.key() == ConversionKey::nv12(config.input, config.output),
             "the conversion ring is for another size or colour space"
         );
-        let api = Arc::new(Api::load()?);
-        // Look-ahead is a depth now: 0 for live streams, 8 for recordings by default (see Config).
-        // The old fixed depth was 20, which held 12 more pictures back at the cost of latency and
-        // VRAM and did not buy a visible quality difference on the presets Ferrous ships.
-        let lookahead = config.lookahead_depth() as u16;
-        let bframes = config.effective_bframes();
-        let pool = config.input_pool_size();
-        // The shared ring must be able to hold every picture this session may keep in flight. It is
-        // a control-path growth (a new session joining), never per frame.
-        ring.ensure_depth(pool)?;
-        // NVENC's D3D11 path is driven from one thread per device, so each session gets its own
-        // device on the ring's adapter and opens the ring's NV12 textures through their shared
-        // handles. That is what lets one conversion feed several sessions without sharing a device.
-        let (device, context) = crate::fabric::create_device(ring.luid())?;
-        let device1: ID3D11Device1 = device.cast()?;
-        // SAFETY: the device is live for as long as the ring and the session.
-        let enc = unsafe {
-            let session = Session::open(api.clone(), device.as_raw())?;
-            session.initialize(&config, lookahead, bframes)?
-        };
-        // The bitstreams belong to submissions, not inputs (see "Static repeats" in the module
-        // docs). `pool` of them means at most `pool - 1` submissions in flight and the next
-        // bitstream slot is always one whose packet has been collected.
-        let mut bitstreams = Vec::with_capacity(pool);
-        for _ in 0..pool {
-            // SAFETY: the session is open and owns the buffer.
-            bitstreams.push(unsafe { enc.bitstream_buffer() }?);
-        }
-        let submissions = Submissions::new(pool);
-        let resolved_event = create_event()?;
-
         let stats = Arc::new(Stats::default());
         let force_key = Arc::new(AtomicBool::new(false));
-        let cursor = ring.join_cursor();
-        let report = SessionReport {
-            hash: ConfigHash::of(&config),
-            group: ring.group_id(),
-            profile: config.profile_label(),
-            settings: config.session_settings(),
-            opened,
-            logged: false,
-        };
         let (tx, rx) = crossbeam_channel::bounded::<Job>(JOB_QUEUE);
-        let worker = Worker {
-            enc,
-            ring: Arc::clone(&ring),
-            cursor: Arc::clone(&cursor),
-            force_key: force_key.clone(),
-            device1,
-            inputs: Vec::new(),
-            bitstreams,
-            submissions,
-            resolved_event,
-            first: true,
-            first_pts: None,
-            output_delay: i64::from(bframes),
-            ended: false,
-            stats: stats.clone(),
-            sink,
-            report,
-            output: config.output,
-            _api: api,
-            _device: device,
-            _context: context,
-        };
-        let job_rx = SendBox((worker, rx));
-        let thread = std::thread::Builder::new()
-            .name("gpu-encoder".into())
-            .spawn(move || {
-                // (Bind the box whole, so the closure captures the Send wrapper and not its fields.)
-                let boxed = job_rx;
-                let SendBox((mut w, rx)) = boxed;
-                w.run(rx);
-            })?;
-        log::info!(
-            "GPU encoder: {:?} {}x{} -> {}x{} at {} fps, {:?}, p{}, look-ahead {}, B-frames {}, {} NV12 inputs ({} MiB), {} ring slot(s) shared (group {:#x})",
-            config.codec,
-            config.input.0,
-            config.input.1,
-            config.output.0,
-            config.output.1,
-            config.fps,
-            config.rate,
-            config.preset,
-            lookahead,
-            bframes,
-            pool,
-            (pool as u64 * u64::from(config.output.0) * u64::from(config.output.1) * 3 / 2)
-                / (1024 * 1024),
-            ring.depth(),
-            ring.group_id()
+        let (worker_ring, worker_config, worker_force, worker_stats) = (
+            Arc::clone(&ring),
+            config.clone(),
+            force_key.clone(),
+            Arc::clone(&stats),
         );
-        // The latency line itself is logged by the worker when the first packet arrives: it carries
-        // the measured first-packet time as well as the chosen settings. See `SessionReport`.
+        let thread = spawn_session(Arc::clone(&stats), rx, move || {
+            Worker::open(worker_ring, worker_config, sink, worker_force, worker_stats).map(SendBox)
+        })?;
         Ok(Self {
             ring,
-            cursor,
             sent_pts: None,
             hold_static,
             force_key,
@@ -360,10 +324,21 @@ impl GpuEncoder {
         self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
 
+    /// Waits until the session is open (or failed), for the output's start thread — never the
+    /// render thread. See [`Stats::opened`] for why the open is not part of attaching the output.
+    pub fn wait_open(&self, bound: Duration) -> anyhow::Result<()> {
+        crate::wait_open(&self.stats, bound)
+    }
+
     /// The BGRA slot to copy this frame into, or `None` when the group's converter is behind (the
     /// frame is left out and repeated instead).
     pub fn begin(&mut self) -> Option<Pending> {
         if !self.is_alive() {
+            return None;
+        }
+        // E5: a session that is still opening refuses the frame; the compositor repeats the last
+        // picture, so a cold session never shows up as a stalled preview.
+        if !self.stats.accepts_frames() {
             return None;
         }
         let pending = self.ring.begin();
@@ -381,6 +356,10 @@ impl GpuEncoder {
     /// encoder is stopping) is **not** converted: publishing a value no session will acquire pins
     /// its NV12 slot for the life of the ring (see [`Conversions::discard`]).
     pub fn submitted(&mut self, p: Pending, pts: u64) -> bool {
+        if !self.stats.accepts_frames() {
+            self.ring.discard(p);
+            return false;
+        }
         let accepted = self.send(Job::Frame {
             value: p.value,
             pts,
@@ -400,6 +379,9 @@ impl GpuEncoder {
     /// session of the group returned `true`; otherwise it discards the frame (see
     /// [`Conversions::discard`]).
     pub fn feed(&mut self, value: u64, pts: u64) -> bool {
+        if !self.stats.accepts_frames() {
+            return false;
+        }
         self.send(Job::Frame { value, pts })
     }
 
@@ -410,6 +392,11 @@ impl GpuEncoder {
     /// A link that holds static frames instead sends an [`Job::Idle`]: the receiver keeps the last
     /// picture and the GPU does nothing.
     pub fn tick(&mut self, pts: u64) {
+        if !self.stats.accepts_frames() {
+            // Still opening: there is no previous picture to repeat and the timeline has not
+            // started. Nothing is sent, nothing is counted as skipped.
+            return;
+        }
         if self.sent_pts.is_some_and(|s| s < pts) {
             // A refused repeat is not lost: `sent_pts` stays put, so the next tick retries with a
             // later `pts` and the worker's catch-up fills the gap (one packet per tick either way).
@@ -441,9 +428,8 @@ impl GpuEncoder {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        // Every submission has been collected by the flush above; the ring may now rewrite the
-        // frames this session was holding.
-        self.cursor.finish();
+        // The session's ring cursor and its depth claim are released by `Worker`'s drop, on the
+        // thread that held them (E9).
     }
 
     /// Whether this encoder holds its last picture on unchanged frames (see [`Job::Idle`]).
@@ -476,7 +462,8 @@ impl GpuEncoder {
 
 impl Drop for GpuEncoder {
     fn drop(&mut self) {
-        // Closing the channel lets the thread flush the encoder and end.
+        // Closing the channel lets the thread flush the encoder and end. If it is still opening,
+        // this waits for that open — a stop during a start, which already waited for the session.
         self.shutdown();
     }
 }
@@ -499,37 +486,81 @@ impl Session {
             .f
             .nvEncOpenEncodeSessionEx
             .ok_or_else(|| anyhow::anyhow!("NVENC: no open-session entry"))?;
-        check("open session", open(&mut p, &mut enc))?;
+        let status = open(&mut p, &mut enc);
+        if status != _NVENCSTATUS_NV_ENC_SUCCESS {
+            return Err(open_session_error(status));
+        }
         Ok(Self { api, enc })
     }
 
     /// An encoder capability for `codec` (0 when it can't be read).
     unsafe fn cap(&self, codec: GUID, cap: NV_ENC_CAPS) -> i32 {
-        let Some(get) = self.api.f.nvEncGetEncodeCaps else {
-            return 0;
-        };
+        self.cap_opt(codec, cap).unwrap_or(0)
+    }
+
+    /// An encoder capability, or `None` when this driver/GPU cannot answer (E11: the difference
+    /// matters, because an answered 0 means "this codec supports none" while `None` must not
+    /// silently lower a setting).
+    unsafe fn cap_opt(&self, codec: GUID, cap: NV_ENC_CAPS) -> Option<i32> {
+        let get = self.api.f.nvEncGetEncodeCaps?;
         let mut param: NV_ENC_CAPS_PARAM = std::mem::zeroed();
         param.version = struct_ver(1);
         param.capsToQuery = cap;
         let mut value: i32 = 0;
-        if check("capability", get(self.enc, codec, &mut param, &mut value)).is_err() {
-            return 0;
-        }
-        value
+        check("capability", get(self.enc, codec, &mut param, &mut value))
+            .ok()
+            .map(|()| value)
     }
 
-    unsafe fn initialize(self, cfg: &Config, lookahead: u16, bframes: u32) -> anyhow::Result<Self> {
+    unsafe fn initialize(
+        self,
+        cfg: &Config,
+        lookahead: u16,
+        bframes: u32,
+    ) -> anyhow::Result<(Self, AppliedConfig)> {
         let f = &self.api.f;
         let codec = cfg.codec.guid();
         let preset = preset_guid(cfg.preset);
         // Tuning decides how much motion work the encoder does up front. HIGH_QUALITY is the shipped
         // default; LOW_LATENCY/ULTRA_LOW_LATENCY are the single-PC levers and are env-selectable for
         // measurement (`FERROUS_NVENC_TUNING=lowlatency|ultralowlatency`).
-        let tuning = match std::env::var("FERROUS_NVENC_TUNING").as_deref() {
-            Ok("lowlatency") => NV_ENC_TUNING_INFO_NV_ENC_TUNING_INFO_LOW_LATENCY,
-            Ok("ultralowlatency") => NV_ENC_TUNING_INFO_NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+        let tuning = match tuning_name() {
+            "lowlatency" => NV_ENC_TUNING_INFO_NV_ENC_TUNING_INFO_LOW_LATENCY,
+            "ultralowlatency" => NV_ENC_TUNING_INFO_NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
             _ => NV_ENC_TUNING_INFO_NV_ENC_TUNING_INFO_HIGH_QUALITY,
         };
+        // What the driver can lower (E11). Both answers are only trusted when the query succeeds:
+        // `None` means "do not clamp", never "0 B-frames".
+        let max_bframes = self
+            .cap_opt(codec, _NV_ENC_CAPS_NV_ENC_CAPS_NUM_MAX_BFRAMES)
+            .map(|v| v.max(0) as u32);
+        let lookahead_supported = self
+            .cap_opt(codec, _NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_LOOKAHEAD)
+            .is_none_or(|v| v != 0);
+        // The same first pass FFmpeg's NVENC options pick. Test-only switch so the cost can be
+        // measured: `FERROUS_NVENC_MULTIPASS=0`.
+        let multipass =
+            cfg.multipass && !std::env::var("FERROUS_NVENC_MULTIPASS").is_ok_and(|v| v == "0");
+        // One struct holds every value this session will hand NVENC, after the driver's limits.
+        // The code below fills the NVENC structs from it, so the session line, the tests and the
+        // driver cannot disagree about what was applied.
+        let applied = AppliedConfig::from_config(
+            cfg,
+            lookahead,
+            bframes,
+            multipass,
+            DriverLimits {
+                max_bframes,
+                lookahead: lookahead_supported,
+            },
+            tuning_name(),
+        );
+        log::debug!(
+            "NVENC caps for {:?}: max B-frames {:?}, look-ahead {}",
+            cfg.codec,
+            max_bframes,
+            lookahead_supported
+        );
         let mut pc: NV_ENC_PRESET_CONFIG = std::mem::zeroed();
         pc.version = struct_ver(5) | (1 << 31);
         pc.presetCfg.version = struct_ver(9) | (1 << 31);
@@ -541,54 +572,59 @@ impl Session {
             get(self.enc, codec, preset, tuning, &mut pc),
         )?;
         let mut c = pc.presetCfg;
-        let gop = cfg.keyframe_interval_frames.max(1);
+        let gop = applied.gop_frames;
         c.gopLength = gop;
         // B-frames: frames come out in decode order, so each packet carries its own pts/dts.
-        c.frameIntervalP = bframes as i32 + 1;
+        c.frameIntervalP = applied.bframes as i32 + 1;
         let rc = &mut c.rcParams;
-        match cfg.rate {
-            Rate::Cbr(k) => {
+        match applied.rate {
+            AppliedRate::Cbr {
+                average_bps,
+                max_bps,
+                vbv_bits,
+                initial_bits,
+            } => {
                 rc.rateControlMode = _NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_CBR;
-                rc.averageBitRate = k * 1000;
-                rc.maxBitRate = k * 1000;
-                rc.vbvBufferSize = k * 1000;
-                rc.vbvInitialDelay = k * 1000;
+                rc.averageBitRate = average_bps;
+                rc.maxBitRate = max_bps;
+                rc.vbvBufferSize = vbv_bits;
+                rc.vbvInitialDelay = initial_bits;
             }
-            Rate::Vbr(k) => {
+            AppliedRate::Vbr {
+                average_bps,
+                max_bps,
+                vbv_bits,
+            } => {
                 rc.rateControlMode = _NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_VBR;
-                rc.averageBitRate = k * 1000;
-                rc.maxBitRate = k * 1500;
-                rc.vbvBufferSize = k * 2000;
+                rc.averageBitRate = average_bps;
+                rc.maxBitRate = max_bps;
+                rc.vbvBufferSize = vbv_bits;
             }
-            Rate::Quality(q) => {
+            AppliedRate::Quality { cq } => {
                 rc.rateControlMode = _NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_VBR;
                 rc.averageBitRate = 0;
                 rc.maxBitRate = 0;
-                rc.targetQuality = q.clamp(1, 51);
+                rc.targetQuality = cq;
             }
-            Rate::Cqp(q) => {
+            AppliedRate::Cqp { qp } => {
                 rc.rateControlMode = _NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_CONSTQP;
-                let q = u32::from(q.min(51));
+                let qp = u32::from(qp);
                 rc.constQP = NV_ENC_QP {
-                    qpInterP: q,
-                    qpInterB: q,
-                    qpIntra: q,
+                    qpInterP: qp,
+                    qpInterB: qp,
+                    qpIntra: qp,
                 };
             }
         }
         rc.set_enableAQ(1);
-        if lookahead > 0 {
+        if applied.lookahead > 0 {
             rc.set_enableLookahead(1);
-            rc.lookaheadDepth = lookahead;
+            rc.lookaheadDepth = applied.lookahead;
             rc.set_enableTemporalAQ(1);
         }
-        // The same first pass FFmpeg's NVENC options pick: full resolution on the slowest presets (p6, p7),
-        // quarter resolution on the others.
-        let multipass =
-            cfg.multipass && !std::env::var("FERROUS_NVENC_MULTIPASS").is_ok_and(|v| v == "0");
-        rc.multiPass = if !multipass {
+        rc.multiPass = if !applied.multipass {
             _NV_ENC_MULTI_PASS_NV_ENC_MULTI_PASS_DISABLED
-        } else if cfg.preset >= 6 {
+        } else if applied.preset >= 6 {
             _NV_ENC_MULTI_PASS_NV_ENC_TWO_PASS_FULL_RESOLUTION
         } else {
             _NV_ENC_MULTI_PASS_NV_ENC_TWO_PASS_QUARTER_RESOLUTION
@@ -600,7 +636,7 @@ impl Session {
         // understood. FERROUS_NVENC_BREF forces it on for every output, to test.
         let b_ref = (cfg.b_ref || std::env::var_os("FERROUS_NVENC_BREF").is_some())
             && cfg.codec == Codec::Hevc
-            && bframes >= 2
+            && applied.bframes >= 2
             && self.cap(codec, _NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE) & 2 != 0;
         // BT.709, limited range, signalled in the stream so players show the right colours.
         match cfg.codec {
@@ -630,7 +666,7 @@ impl Session {
                 a.colorRange = 0;
             }
         }
-        let (w, h) = cfg.output;
+        let (w, h) = applied.output;
         let mut init: NV_ENC_INITIALIZE_PARAMS = std::mem::zeroed();
         init.version = struct_ver(7) | (1 << 31);
         init.encodeGUID = codec;
@@ -641,7 +677,7 @@ impl Session {
         init.darHeight = h;
         init.maxEncodeWidth = w;
         init.maxEncodeHeight = h;
-        init.frameRateNum = cfg.fps.max(1);
+        init.frameRateNum = applied.fps;
         init.frameRateDen = 1;
         // Not enabled: see "Async submission" in the module docs for the event-per-buffer protocol
         // and the call sites it changes. Flipping this without that protocol corrupts output.
@@ -654,7 +690,14 @@ impl Session {
             .ok_or_else(|| anyhow::anyhow!("no initialise entry"))?;
         check("initialise", initialize(self.enc, &mut init))
             .map_err(|e| anyhow::anyhow!("{e}: {}", self.last_error()))?;
-        Ok(self)
+        if applied.bframes_limited_from.is_some() || applied.lookahead_limited_off {
+            // The driver took less than the settings asked for: say so once, with the applied value.
+            log::info!(
+                "GPU encoder: the driver lowered the requested settings; applied: {}",
+                applied.describe()
+            );
+        }
+        Ok((self, applied))
     }
 
     fn last_error(&self) -> String {
@@ -709,6 +752,33 @@ impl Drop for Session {
             // SAFETY: destroyed once, after every resource of the session was released.
             unsafe { destroy(self.enc) };
         }
+    }
+}
+
+/// Maps a failed `nvEncOpenEncodeSessionEx` to an error that says what the user can do about it.
+///
+/// The driver returns `NV_ENC_ERR_OUT_OF_MEMORY` (status 10) both when GPU memory is exhausted and
+/// when the **concurrent-session limit** is reached — a licensing limit on consumer GPUs (8 on
+/// current drivers, 2–3 on older ones). Opening a session is the only call that hits the session
+/// limit, so a status 10 here is reported as that (with memory as the alternative) and carries
+/// [`SESSION_LIMIT_HINT`], which is what the engine's "do not retry" decision and the user message
+/// key on. `NV_ENC_ERR_UNSUPPORTED_DEVICE`/`INVALID_DEVICE`/`NO_ENCODE_DEVICE` stay separate: those
+/// are "this GPU cannot encode", a different fix.
+fn open_session_error(status: NVENCSTATUS) -> anyhow::Error {
+    use crate::{SESSION_LIMIT_HINT, SESSION_LIMIT_MARKER};
+    match status {
+        _NVENCSTATUS_NV_ENC_ERR_OUT_OF_MEMORY => anyhow::anyhow!(
+            "NVENC open session failed (status {status}, NV_ENC_ERR_OUT_OF_MEMORY): {SESSION_LIMIT_MARKER} \
+             - {SESSION_LIMIT_HINT}"
+        ),
+        _NVENCSTATUS_NV_ENC_ERR_UNSUPPORTED_DEVICE
+        | _NVENCSTATUS_NV_ENC_ERR_INVALID_DEVICE
+        | _NVENCSTATUS_NV_ENC_ERR_INVALID_ENCODERDEVICE
+        | _NVENCSTATUS_NV_ENC_ERR_NO_ENCODE_DEVICE => anyhow::anyhow!(
+            "NVENC open session failed (status {status}): this GPU cannot open an encode session \
+             (unsupported or invalid device, or no encoder at all)"
+        ),
+        _ => anyhow::anyhow!("NVENC open session failed (status {status})"),
     }
 }
 
@@ -783,6 +853,10 @@ struct NvInput {
     registered: *mut c_void,
     mapped: *mut c_void,
     buffer_format: NV_ENC_BUFFER_FORMAT,
+    /// The ring's layout generation this input was opened at (E9). A freed slot re-created at the
+    /// same index is a different texture, so an input whose generation is stale is replaced before
+    /// it is used again.
+    generation: u64,
 }
 
 /// What the encoder thread should do for one tick.
@@ -844,8 +918,13 @@ impl Submissions {
         self.submitted - self.collected < self.in_flight_inputs.len() as u64
     }
 
+    /// Pictures submitted but not yet collected: exactly the work an end-of-stream flush has left.
+    fn pending(&self) -> u64 {
+        self.submitted - self.collected
+    }
+
     fn has_pending(&self) -> bool {
-        self.collected < self.submitted
+        self.pending() > 0
     }
 
     /// Plan a new picture in the slot the group converted for this frame.
@@ -951,6 +1030,9 @@ struct Worker {
     report: SessionReport,
     sink: Sink,
     output: (u32, u32),
+    /// This session's depth claim on the shared ring (E9), released after the last unmap so a
+    /// finished recording gives its spare slots back to the group.
+    depth_claim: Option<u64>,
     _api: Arc<Api>,
     /// The session's own D3D11 device and its immediate context (NVENC drives both).
     _device: ID3D11Device,
@@ -958,6 +1040,116 @@ struct Worker {
 }
 
 impl Worker {
+    /// Opens the encoder session for one output: the API handle, the session's own D3D11 device,
+    /// the NVENC session and its initialisation, the bitstream buffers, the ring registration and
+    /// the ring depth claim.
+    ///
+    /// **Runs on the encoder thread, never on the caller's** (E5): everything above can cost tens to
+    /// hundreds of milliseconds on first use, and it used to run inline where a frame was being
+    /// composed (a visible hitch when a user pressed Go Live). The caller gets a queue and a gate
+    /// instead; the first picture is accepted once `stats.opened` is set, and a failure is recorded
+    /// with [`Stats::fail`] so the output's start reports it (the canvas never shows it).
+    fn open(
+        ring: Arc<Conversions>,
+        config: Config,
+        sink: Sink,
+        force_key: Arc<AtomicBool>,
+        stats: Arc<Stats>,
+    ) -> anyhow::Result<Self> {
+        // The cold path in one number: API load, device, session, initialisation, bitstreams, ring
+        // growth. Logged here (on the encoder thread) and, again, with the first packet.
+        let opened = Instant::now();
+        let api = Arc::new(Api::load()?);
+        // Look-ahead is a depth now: 0 for live streams, 8 for recordings by default (see Config).
+        // The old fixed depth was 20, which held 12 more pictures back at the cost of latency and
+        // VRAM and did not buy a visible quality difference on the presets Ferrous ships.
+        // The saw the settings asked for; what NVENC actually gets is `applied` (below), after the
+        // product's clamps and the driver's limits (E11).
+        let lookahead = config.lookahead_depth() as u16;
+        let bframes = config.effective_bframes();
+        // NVENC's D3D11 path is driven from one thread per device, so each session gets its own
+        // device on the ring's adapter and opens the ring's NV12 textures through their shared
+        // handles. That is what lets one conversion feed several sessions without sharing a device.
+        let (device, context) = crate::fabric::create_device(ring.luid())?;
+        let device1: ID3D11Device1 = device.cast()?;
+        // SAFETY: the device is live for as long as the ring and the session.
+        let (enc, applied) = unsafe {
+            let session = Session::open(api.clone(), device.as_raw())?;
+            session.initialize(&config, lookahead, bframes)?
+        };
+        // Everything below uses the *applied* values: the driver can lower B-frames or refuse
+        // look-ahead, and the pool, the reorder depth and the log all follow what NVENC got.
+        let pool = applied.pool();
+        // The bitstreams belong to submissions, not inputs (see "Static repeats" in the module
+        // docs). `pool` of them means at most `pool - 1` submissions in flight and the next
+        // bitstream slot is always one whose packet has been collected.
+        let mut bitstreams = Vec::with_capacity(pool);
+        for _ in 0..pool {
+            // SAFETY: the session is open and owns the buffer.
+            bitstreams.push(unsafe { enc.bitstream_buffer() }?);
+        }
+        let submissions = Submissions::new(pool);
+        let resolved_event = create_event()?;
+        // The shared ring must be able to hold every picture this session may keep in flight. It is
+        // a control-path growth (a new session joining), never per frame — and now it happens on the
+        // encoder thread too, not under a composing frame. The claim is the ring's record of *why*
+        // it needs this depth: the ring is as deep as the deepest live claim and shrinks back when
+        // that session drops (E9).
+        let depth_claim = ring.claim_depth(pool)?;
+        let cursor = ring.join_cursor();
+        let report = SessionReport {
+            hash: ConfigHash::of(&config),
+            group: ring.group_id(),
+            profile: config.profile_label(),
+            settings: applied.describe(),
+            opened,
+            logged: false,
+        };
+        log::info!(
+            "GPU encoder: session opened in {:.1} ms on the encoder thread (the render thread did \
+             not wait for it); {:?} {}x{} -> {}x{} at {} fps; {}; {} NV12 inputs ({} MiB), {} ring \
+             slot(s) shared (group {:#x})",
+            opened.elapsed().as_secs_f64() * 1000.0,
+            config.codec,
+            config.input.0,
+            config.input.1,
+            config.output.0,
+            config.output.1,
+            config.fps,
+            applied.describe(),
+            pool,
+            (pool as u64 * u64::from(config.output.0) * u64::from(config.output.1) * 3 / 2)
+                / (1024 * 1024),
+            ring.depth(),
+            ring.group_id()
+        );
+        // The latency line itself is logged by the worker when the first packet arrives: it carries
+        // the measured first-packet time as well as the chosen settings. See `SessionReport`.
+        Ok(Self {
+            enc,
+            ring,
+            cursor,
+            force_key,
+            device1,
+            inputs: Vec::new(),
+            bitstreams,
+            submissions,
+            resolved_event,
+            first: true,
+            first_pts: None,
+            output_delay: i64::from(applied.bframes),
+            ended: false,
+            stats,
+            sink,
+            report,
+            output: config.output,
+            depth_claim: Some(depth_claim),
+            _api: api,
+            _device: device,
+            _context: context,
+        })
+    }
+
     fn run(&mut self, rx: Receiver<Job>) {
         self.run_jobs(rx);
         // Even on an error path, the ring must know this session will not read another slot.
@@ -996,6 +1188,11 @@ impl Worker {
             next_pts = Some(pts + 1);
             if self.ended {
                 log::info!("GPU encoder: output finished");
+                // The sink is gone, but the bitstreams and the input mappings are not: empty them
+                // (a refused packet is still unlocked and released) before the session is destroyed.
+                if let Err(e) = self.flush() {
+                    log::warn!("GPU encoder: flush after the output ended: {e:#}");
+                }
                 return;
             }
             if self.stats.failed.load(Ordering::Relaxed) {
@@ -1091,16 +1288,39 @@ impl Worker {
         Ok(())
     }
 
-    /// Register slot `input` with this session on first use, and map it for encoding.
+    /// Register slot `input` with this session, and map it for encoding.
+    ///
+    /// The first use opens the slot; a *stale* generation (the ring shrank, then grew again with a
+    /// different texture at this index, E9) replaces it. Replacing is only legal when nothing is
+    /// encoding from it: the shrink rule only frees a slot with no submission reading it and every
+    /// cursor past its picture, so the session has already unmapped it. The check below is the
+    /// defensive half of that argument — it never fires in practice.
     fn mapped_input(&mut self, input: usize) -> anyhow::Result<*mut c_void> {
         if self.inputs.len() <= input {
             self.inputs.resize_with(input + 1, || None);
         }
+        let (handle, generation) = self
+            .ring
+            .slot_handle(input)
+            .ok_or_else(|| anyhow::anyhow!("no NV12 handle for slot {input}"))?;
+        let stale = self.inputs[input]
+            .as_ref()
+            .is_some_and(|existing| existing.generation != generation);
+        if stale {
+            let mapped = self.inputs[input]
+                .as_ref()
+                .is_some_and(|existing| !existing.mapped.is_null());
+            if mapped {
+                // Cannot happen: a freed slot has no submission in flight, so its input was
+                // unmapped when that submission was collected.
+                anyhow::bail!(
+                    "NV12 slot {input} changed layout (generation {generation}) while this session \
+                     still had it mapped"
+                );
+            }
+            self.inputs[input] = None;
+        }
         if self.inputs[input].is_none() {
-            let handle = self
-                .ring
-                .slot_handle(input)
-                .ok_or_else(|| anyhow::anyhow!("no NV12 handle for slot {input}"))?;
             // SAFETY: the handle belongs to the ring's shared texture; the opened texture is kept
             // alive by `NvInput` for as long as the registration.
             let texture: ID3D11Texture2D = unsafe { self.device1.OpenSharedResource1(handle)? };
@@ -1114,6 +1334,7 @@ impl Worker {
                 registered,
                 mapped: std::ptr::null_mut(),
                 buffer_format: _NV_ENC_BUFFER_FORMAT_NV_ENC_BUFFER_FORMAT_NV12,
+                generation,
             });
         }
         let input_state = self.inputs[input]
@@ -1271,16 +1492,77 @@ impl Worker {
                 let _ = encode(self.enc.enc, &mut p);
             }
         }
-        while self.submissions.has_pending() && !self.ended {
+        // Collect everything, **including when the sink already refused a packet** (`ended`). The
+        // old loop stopped on `ended`, so a stop that closed the output first left up to `pool - 1`
+        // pictures (look-ahead plus B-frame reorder) in the bitstreams, which `Worker::drop` then
+        // destroyed: frames silently missing from the file and an illegal teardown. A refused packet
+        // is still unlocked, released and unmapped here — only its delivery is skipped.
+        let (left, error) = flush_pending(self.submissions.pending(), || {
             self.collect_one()?;
+            Ok(self.submissions.pending())
+        });
+        if left > 0 {
+            match &error {
+                Some(e) => {
+                    log::warn!("GPU encoder flush: {left} picture(s) left uncollected: {e:#}")
+                }
+                None => log::warn!("GPU encoder flush: {left} picture(s) left uncollected"),
+            }
+            return Err(error.unwrap_or_else(|| {
+                anyhow::anyhow!("{left} picture(s) left uncollected at the end of the stream")
+            }));
         }
-        Ok(())
+        match error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
+}
+
+/// Runs an end-of-stream flush until the bitstreams are empty.
+///
+/// `collect` collects one picture and returns how many are still outstanding. It is never asked
+/// whether the sink refused a packet (`ended`), and the loop has no such early exit: a session must
+/// empty its bitstreams before it is destroyed, whether or not its output is still listening (E3,
+/// `docs/wip/perf/AUDIT-ENCODE-OUTPUT.md`). Returns what is left and, when the loop could not finish
+/// it, why — the caller logs both.
+fn flush_pending(
+    mut outstanding: u64,
+    mut collect: impl FnMut() -> anyhow::Result<u64>,
+) -> (u64, Option<anyhow::Error>) {
+    while outstanding > 0 {
+        match collect() {
+            Ok(left) => {
+                if left >= outstanding {
+                    // No progress: stop rather than spin. The real collector always finishes the
+                    // submission it started, so this is a guard, not a path.
+                    return (
+                        left,
+                        Some(anyhow::anyhow!(
+                            "flush made no progress: {left} of {outstanding} left"
+                        )),
+                    );
+                }
+                outstanding = left;
+            }
+            Err(e) => return (outstanding, Some(e)),
+        }
+    }
+    (0, None)
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
         let f = &self.enc.api.f;
+        // A bitstream destroyed with a picture still in it is lost video and an illegal teardown:
+        // `flush` should have emptied them. Say so loudly if it did not (a driver error mid-flush).
+        let pending = self.submissions.pending();
+        if pending > 0 {
+            log::error!(
+                "GPU encoder: destroying {pending} bitstream(s) that still hold a picture; \
+                 the end-of-stream flush did not finish"
+            );
+        }
         // SAFETY: releases this session's resources before the session itself (dropped after). The
         // textures themselves belong to the ring; only the registration and mapping are per session.
         unsafe {
@@ -1304,6 +1586,11 @@ impl Drop for Worker {
         // SAFETY: the event was created for this worker and is closed once.
         unsafe {
             let _ = CloseHandle(self.resolved_event);
+        }
+        // Last: the ring may rewrite (or free) the slots this session was reading. After the unmaps
+        // above and the cursor's finish in `run`, nothing points at them (E9).
+        if let Some(id) = self.depth_claim.take() {
+            self.ring.release_depth(id);
         }
     }
 }
@@ -1474,6 +1761,54 @@ mod submissions_tests {
         assert!(s.has_room());
     }
 
+    /// E3: the end-of-stream flush must empty the bitstreams **even when the sink already refused a
+    /// packet**. The old loop stopped at `ended`, so a stop that closed the output first left up to
+    /// `pool - 1` pictures in their bitstreams and `Worker::drop` destroyed them.
+    #[test]
+    fn a_flush_collects_every_picture_even_after_the_sink_refused() {
+        let mut s = Submissions::new(5);
+        for slot in 0..4 {
+            s.plan_frame_on(slot).expect("four pictures in flight");
+        }
+        assert_eq!(s.pending(), 4);
+        let mut collected = 0;
+        let (left, error) = super::flush_pending(s.pending(), || {
+            let step = s.collect_start().expect("a pending picture");
+            s.collect_finish(step);
+            collected += 1;
+            Ok(s.pending())
+        });
+        assert_eq!(collected, 4, "every in-flight picture was collected");
+        assert_eq!(left, 0, "nothing left for `Worker::drop` to destroy");
+        assert!(error.is_none());
+        assert_eq!(s.pending(), 0);
+    }
+
+    /// A collector that makes no progress ends the loop instead of spinning, and the caller learns
+    /// how many pictures are stranded.
+    #[test]
+    fn a_flush_that_cannot_progress_stops_and_reports_what_is_left() {
+        let (left, error) = super::flush_pending(3, || Ok(3));
+        assert_eq!(left, 3);
+        assert!(error.is_some(), "the caller must be able to log the reason");
+    }
+
+    /// A driver error mid-flush stops it and reports the count it reached, so the log says how much
+    /// video was lost rather than nothing at all.
+    #[test]
+    fn a_flush_stops_on_a_driver_error_with_the_count_it_reached() {
+        let mut left = 4u64;
+        let (remaining, error) = super::flush_pending(left, || {
+            if left == 2 {
+                anyhow::bail!("lock bitstream failed");
+            }
+            left -= 1;
+            Ok(left)
+        });
+        assert_eq!(remaining, 2, "the two pictures the collector never reached");
+        assert!(error.is_some());
+    }
+
     #[test]
     fn the_ring_can_grow_under_a_running_session() {
         // A session that opened before a deeper one joined must accept larger slot indices.
@@ -1498,5 +1833,225 @@ mod catch_up_tests {
         // A held or paused output: never burst a backlog of duplicate encodes.
         assert_eq!(catch_up(Some(10), 19), None);
         assert_eq!(catch_up(None, 19), None);
+    }
+}
+
+/// E6: `nvEncOpenEncodeSessionEx` reports the concurrent-session limit as `NV_ENC_ERR_OUT_OF_MEMORY`
+/// (status 10). Opening a session is the only call that hits it, so the error must say so — and must
+/// not claim the GPU is gone, which is what makes the engine retry it.
+#[cfg(test)]
+mod open_session_tests {
+    use super::open_session_error;
+    use crate::sys::{
+        _NVENCSTATUS_NV_ENC_ERR_INVALID_DEVICE, _NVENCSTATUS_NV_ENC_ERR_INVALID_PARAM,
+        _NVENCSTATUS_NV_ENC_ERR_OUT_OF_MEMORY, _NVENCSTATUS_NV_ENC_ERR_UNSUPPORTED_DEVICE,
+    };
+    use crate::{is_session_limit_message, SESSION_LIMIT_HINT, SESSION_LIMIT_MARKER};
+
+    #[test]
+    fn the_session_limit_names_the_cause_and_the_fix() {
+        let message = format!(
+            "{:#}",
+            open_session_error(_NVENCSTATUS_NV_ENC_ERR_OUT_OF_MEMORY)
+        );
+        assert!(message.contains("status 10"), "{message}");
+        assert!(message.contains(SESSION_LIMIT_MARKER), "{message}");
+        assert!(message.contains(SESSION_LIMIT_HINT), "{message}");
+        assert!(
+            is_session_limit_message(&message),
+            "the engine's no-retry rule keys on this message: {message}"
+        );
+        // It must not read like a lost device: `ferrous_output` classifies "device lost" as a
+        // retryable device failure.
+        assert!(!message.to_ascii_lowercase().contains("device lost"));
+    }
+
+    #[test]
+    fn an_unsupported_or_invalid_device_is_not_a_session_limit() {
+        for status in [
+            _NVENCSTATUS_NV_ENC_ERR_UNSUPPORTED_DEVICE,
+            _NVENCSTATUS_NV_ENC_ERR_INVALID_DEVICE,
+        ] {
+            let message = format!("{:#}", open_session_error(status));
+            assert!(
+                message.contains("cannot open an encode session"),
+                "{message}"
+            );
+            assert!(!is_session_limit_message(&message), "{message}");
+        }
+    }
+
+    #[test]
+    fn any_other_status_stays_generic() {
+        let message = format!(
+            "{:#}",
+            open_session_error(_NVENCSTATUS_NV_ENC_ERR_INVALID_PARAM)
+        );
+        assert!(message.contains("status 8"), "{message}");
+        assert!(!is_session_limit_message(&message), "{message}");
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::{spawn_session, Job, SessionWorker};
+    use crate::{is_session_limit_message, wait_open, Stats, SESSION_LIMIT_MARKER};
+    use crossbeam_channel::Receiver;
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::{Arc, Mutex};
+    use std::thread::{self, ThreadId};
+    use std::time::{Duration, Instant};
+
+    /// The job-loop half of a session, without a GPU: it records the picture timestamps it was
+    /// handed, which is all the ordering test needs.
+    struct FakeWorker {
+        jobs: Arc<Mutex<Vec<u64>>>,
+    }
+
+    impl SessionWorker for FakeWorker {
+        fn run(self, rx: Receiver<Job>) {
+            for job in rx {
+                if let Job::Frame { pts, .. } = job {
+                    self.jobs.lock().expect("lock").push(pts);
+                }
+            }
+        }
+    }
+
+    /// E5, the whole contract in one test: the "open" runs on the encoder thread (not the caller's),
+    /// takes its time, and during that time the render thread is never blocked and never has a
+    /// picture accepted; the first picture it hands over after the open is the one the session
+    /// encodes.
+    #[test]
+    fn the_open_never_blocks_the_frame_path_and_the_first_picture_waits_for_it() {
+        const OPEN: Duration = Duration::from_millis(200);
+        let stats = Arc::new(Stats::default());
+        let (tx, rx) = crossbeam_channel::bounded::<Job>(8);
+        let jobs = Arc::new(Mutex::new(Vec::new()));
+        let opened_on: Arc<Mutex<Option<ThreadId>>> = Arc::new(Mutex::new(None));
+        let caller = thread::current().id();
+        let hoisted = Arc::clone(&opened_on);
+        let fake_jobs = Arc::clone(&jobs);
+        let started = Instant::now();
+        let thread = spawn_session(Arc::clone(&stats), rx, move || {
+            *hoisted.lock().expect("lock") = Some(thread::current().id());
+            // A fake whose open sleeps: the real one is the NVENC session, initialisation and its
+            // bitstream buffers, tens to hundreds of milliseconds on first use.
+            thread::sleep(OPEN);
+            Ok(FakeWorker { jobs: fake_jobs })
+        })
+        .expect("the encoder thread starts");
+
+        // The render thread's half, for as long as the open takes: every picture is refused by the
+        // gate (the compositor repeats instead) and none of these calls waits.
+        let mut refused = 0;
+        while started.elapsed() < OPEN / 2 {
+            assert!(
+                !stats.accepts_frames(),
+                "no picture is taken before the open"
+            );
+            if stats.accepts_frames() {
+                let _ = tx.try_send(Job::Frame { value: 0, pts: 0 });
+            } else {
+                refused += 1;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(refused > 0);
+        assert!(
+            started.elapsed() < OPEN,
+            "the caller came back while the session was still opening"
+        );
+
+        wait_open(&stats, Duration::from_secs(2)).expect("the fake session opens");
+        assert!(stats.accepts_frames());
+        assert_ne!(
+            opened_on
+                .lock()
+                .expect("lock")
+                .expect("the fake recorded its thread"),
+            caller,
+            "the open ran on the encoder thread, never on the caller's"
+        );
+
+        // The first picture after the gate opens is the first one handed to the session.
+        tx.send(Job::Frame { value: 1, pts: 7 }).expect("queue");
+        drop(tx);
+        thread.join().expect("the encoder thread ends");
+        assert_eq!(*jobs.lock().expect("lock"), vec![7]);
+    }
+
+    /// A session that cannot open fails the start with the driver's own words, and never accepts a
+    /// picture: the canvas repeats while the output reports the cause (E6's session limit included).
+    #[test]
+    fn a_session_that_cannot_open_fails_the_start_and_never_takes_a_picture() {
+        let stats = Arc::new(Stats::default());
+        let (_tx, rx) = crossbeam_channel::bounded::<Job>(1);
+        let message = format!(
+            "NVENC open session failed (status 10, NV_ENC_ERR_OUT_OF_MEMORY): {SESSION_LIMIT_MARKER}"
+        );
+        let hoisted = message.clone();
+        let thread = spawn_session(
+            Arc::clone(&stats),
+            rx,
+            move || -> anyhow::Result<FakeWorker> {
+                thread::sleep(Duration::from_millis(20));
+                anyhow::bail!(hoisted)
+            },
+        )
+        .expect("the encoder thread starts");
+        let error = wait_open(&stats, Duration::from_secs(2)).expect_err("the open fails");
+        let text = format!("{error:#}");
+        assert!(text.contains(SESSION_LIMIT_MARKER), "{text}");
+        assert!(
+            is_session_limit_message(&text),
+            "the start's error still reaches the engine's no-retry rule"
+        );
+        assert!(!stats.accepts_frames());
+        assert!(stats.open_failure().is_some());
+        thread.join().expect("the encoder thread ends");
+    }
+
+    /// The start does not wait forever: a wedged open fails the output's start at the bound.
+    #[test]
+    fn the_start_stops_waiting_at_its_bound() {
+        let stats = Arc::new(Stats::default());
+        let (tx, rx) = crossbeam_channel::bounded::<Job>(1);
+        let thread = spawn_session(Arc::clone(&stats), rx, move || {
+            thread::sleep(Duration::from_millis(400));
+            Ok(FakeWorker {
+                jobs: Arc::new(Mutex::new(Vec::new())),
+            })
+        })
+        .expect("the encoder thread starts");
+        let error = wait_open(&stats, Duration::from_millis(40)).expect_err("the bound expires");
+        assert!(
+            format!("{error:#}").contains("did not open within 40 ms"),
+            "{error:#}"
+        );
+        assert!(!stats.accepts_frames());
+        // Let the fake finish so the thread is not leaked across tests.
+        drop(tx);
+        thread.join().expect("the encoder thread ends");
+    }
+
+    /// The gate is a plain flag pair: open + not failed. A failure after the open closes it too.
+    #[test]
+    fn the_gate_is_open_only_while_the_session_is_open_and_healthy() {
+        let stats = Stats::default();
+        assert!(!stats.accepts_frames(), "nothing before the open");
+        stats.opened.store(true, Relaxed);
+        assert!(stats.accepts_frames());
+        assert!(stats.is_open());
+        assert_eq!(stats.open_failure(), None);
+        stats.fail("NVENC encode failed (status 3)");
+        assert!(
+            !stats.accepts_frames(),
+            "a failed session takes no more frames"
+        );
+        assert_eq!(
+            stats.open_failure().as_deref(),
+            Some("NVENC encode failed (status 3)")
+        );
     }
 }
