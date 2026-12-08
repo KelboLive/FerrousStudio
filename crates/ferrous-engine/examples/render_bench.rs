@@ -90,7 +90,7 @@ use std::time::{Duration, Instant};
 use ferrous_core::{
     filters::{Filter, VideoFilter},
     LinkCodec, LinkOutputSettings, LinkSourceTarget, RateControl, RendererMode, SceneCollection,
-    Settings, SourceConfig, TextAlign, Transform, VideoSettings,
+    Settings, SourceConfig, TextAlign, Transform, Transition, TransitionKind, VideoSettings,
 };
 use ferrous_engine::{
     CanvasTarget, Engine, FilterPreview, FilterPreviewSide, PreviewConfig, SharedPreviewConfig,
@@ -169,7 +169,7 @@ fn print_usage() {
         "usage: render_bench [secs] [cpu|gpu] [scene] [--warmup <sec>] [--json <path>]\n\
          \n\
          scenes: light static filters heavy 4k encode encode4k encode4kfile encode-mixed studio projector1 projector2 projector3\n\
-         \x20       projector-idle multiview filters-ab (default light)\n\
+         \x20       projector-idle multiview filters-ab ring luma prefix (default light)\n\
          --warmup <sec>  seconds slept before the counters are read (default 3)\n\
          --json <path>   also write the rows as JSON (ferrous.render-bench v1)"
     );
@@ -392,6 +392,26 @@ fn sample_side_gpu(engine: &Engine, secs: u64) -> Vec<f32> {
     samples
 }
 
+/// Sleeps `secs`, and for the transition row flips the program scene every 200 ms: a transition only
+/// starts on a programme change, so this is what makes the measured window a stream of transitions.
+/// Both are needed: the loop compares the live scene index and starts the transition from the
+/// previous picture, so the flip is the only trigger there is.
+fn wait_flipping(engine: &Engine, scenes: &mut SceneCollection, secs: u64) {
+    const FLIP: Duration = Duration::from_millis(200);
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let mut flip = false;
+    loop {
+        flip = !flip;
+        scenes.current = usize::from(flip);
+        engine.set_scenes(scenes);
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        std::thread::sleep(FLIP.min(deadline - now));
+    }
+}
+
 /// Sum of the shared ring allocations currently reported by the engine (BGRA8, 3 slots each).
 /// This is an allocation size computed from the published metadata, not a measurement of process
 /// VRAM; `tools/gpu-probe.ps1` is the source for the latter.
@@ -428,10 +448,53 @@ fn sample_multiview_gpu(engine: &Engine, secs: u64) -> Vec<f32> {
     samples
 }
 
+/// A process-wide allocation counter for the audit's per-frame allocation question (R8:
+// "allocations per composition"). Counting is off unless `FERROUS_BENCH_ALLOC=1`; the counter is one
+// relaxed add per allocation, so even on it costs nothing measurable next to the allocator itself.
+struct CountingAlloc;
+
+static ALLOCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COUNTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+use std::alloc::{GlobalAlloc, System};
+
+// SAFETY: every method forwards to `System` unchanged; the counter is a relaxed increment.
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        if COUNTING.load(std::sync::atomic::Ordering::Relaxed) {
+            ALLOCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        System.alloc(layout)
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        System.dealloc(ptr, layout)
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new: usize) -> *mut u8 {
+        if COUNTING.load(std::sync::atomic::Ordering::Relaxed) {
+            ALLOCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        System.realloc(ptr, layout, new)
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
+
+/// Allocations since the last call, and the per-frame rate over `frames`.
+fn take_allocs(frames: u64) -> (u64, f64) {
+    let n = ALLOCS.swap(0, std::sync::atomic::Ordering::Relaxed);
+    (n, n as f64 / frames.max(1) as f64)
+}
+
 fn main() {
     let args = parse_args(std::env::args().skip(1));
     let secs = args.secs;
     let gpu = args.gpu;
+    // R8's instrument: count every allocation in the measured window (off unless asked).
+    let counting = std::env::var_os("FERROUS_BENCH_ALLOC").is_some_and(|v| v != "0");
+    if counting {
+        COUNTING.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let warmup_secs = args.warmup_secs;
     let scene = args.scene.as_str();
     // This bench prints the compose pass GPU time, so it is a stats consumer: turn timestamp
@@ -465,8 +528,12 @@ fn main() {
     // Mostly-static canvases (B4/B3) and the encoder variants, all with one small moving box.
     let static_mix = matches!(
         scene,
-        "static" | "filters" | "encode" | "encode4k" | "encode4kfile" | "encode-mixed"
+        "static" | "filters" | "encode" | "encode4k" | "encode4kfile" | "encode-mixed" | "prefix"
     );
+    // R5's row: the `static` layout with its bottom layer toggled every frame, so the prefix plan
+    // changes every frame and the cache rebuilds every frame (the worst case the allocation churn
+    // was paid at).
+    let prefix_row = scene == "prefix";
     let filtered = scene == "filters";
     // FILTERS-AB's row: one filtered item in its own scene, compared through the preview target.
     let ab = scene == "filters-ab";
@@ -481,6 +548,10 @@ fn main() {
     // with the CPU preview off — so the ring is the program picture's only consumer and the rate
     // gate is allowed to skip compositions, not just publications.
     let ring = scene == "ring";
+    // R3's row: the `light` layout with a luma wipe between its program scene and a second, shifted
+    // copy of it. The programme scene is flipped every 200 ms while the row runs (a transition only
+    // starts on a programme change), so the measured window is almost all transition frames.
+    let luma_row = scene == "luma";
     // Projector rows: N distinct-scene projectors, the idle shape, or the multiview grid.
     let projector = projector_row(scene);
     // Multiview tier (b): the grid row. `FERROUS_BENCH_MV=off` is the same layout with the dock
@@ -653,10 +724,12 @@ fn main() {
     scenes.current_scene_mut().items.clear();
     // The one item the static/filters/encode scenes animate (`u64::MAX` = none).
     let mut movers: Vec<u64> = Vec::new();
+    // The `prefix` row hides and shows this item every frame (the prefix plan's bottom layer).
+    let mut prefix_bottom: Option<u64> = None;
     if static_mix {
         // Bottom-up: a still full-canvas colour (the prefix's main layer), a still colour strip,
         // a still text overlay, then the only thing that changes: the small box.
-        scenes.add_item(
+        let bg = scenes.add_item(
             "Bg",
             SourceConfig::Color {
                 bgra: [24, 28, 40, 255],
@@ -664,6 +737,9 @@ fn main() {
                 height: base_h,
             },
         );
+        if prefix_row {
+            prefix_bottom = Some(bg);
+        }
         let strip = scenes.add_item(
             "Strip",
             SourceConfig::Color {
@@ -827,6 +903,34 @@ fn main() {
             scenes.scenes.push(projected);
         }
         scenes.current = 0;
+    } else if luma_row {
+        // R3's row: the `light` layout on air plus a second scene (the same layers, shifted) and a
+        // luma wipe between them. `light` is the no-transition baseline; the difference is one mix
+        // pass, two scratch pictures and the mask.
+        let program = scenes.current_scene_mut();
+        program.name = "Program".into();
+        let items: Vec<_> = program.items.clone();
+        let mut incoming = ferrous_core::Scene::new("Incoming");
+        incoming.items = items
+            .iter()
+            .map(|item| {
+                let mut copy = item.clone();
+                copy.id = item.id.wrapping_add(1000);
+                copy.transform.x += 64.0;
+                copy
+            })
+            .collect();
+        scenes.scenes.push(incoming);
+        scenes.current = 0;
+        scenes.transition = Transition {
+            kind: TransitionKind::Luma {
+                wipe: "linear-h".into(),
+                image: None,
+                softness: 0.08,
+                invert: false,
+            },
+            duration_ms: 400,
+        };
     }
     // FILTERS-AB: the compared item, in a second scene so the program keeps the `light` layout the
     // other rows are measured against. Its *applied* chain is the document's; the request carries a
@@ -919,8 +1023,12 @@ fn main() {
              size (both convert one canvas)"
         );
     }
+    // R9's idle row: `FERROUS_BENCH_IDLE=1` leaves the program with no consumer at all (no preview,
+    // no ring, no output), which is the loop shape the encoder poll and the VRAM walk must cost
+    // nothing in. Compare its `work mean` and the `encoder polls`/`vram walks` counters.
+    let idle_row = std::env::var_os("FERROUS_BENCH_IDLE").is_some_and(|v| v != "0");
     engine.set_preview_config(PreviewConfig {
-        enabled: true,
+        enabled: !idle_row,
         main: true,
         vertical: true,
         max_fps: 0,
@@ -973,6 +1081,22 @@ fn main() {
             eprintln!(
                 "ring bench: the program target did not publish a ring; the row measures the \
                  program with the CPU preview off (shared target unavailable)"
+            );
+        }
+    }
+    // R13's row: `FERROUS_BENCH_RING_AUX=1` attaches the source projector's aux compose (one scene
+    // item alone, every 33 ms, on this same compositor) to the ring row — the shape where an aux
+    // composition lands on the program canvas between the ring's frames. Without it, nothing else
+    // composes on that compositor and the audit's still-open half (the aux compose invalidating the
+    // program's B3/B4 state) cannot be seen.
+    let ring_aux = std::env::var_os("FERROUS_BENCH_RING_AUX").is_some_and(|v| v != "0");
+    if ring_aux {
+        if let Some(item) = scenes.current_scene().items.first() {
+            engine.watch_source(Some(item.id));
+            println!(
+                "ring-aux: watching item {} (the source projector's 33 ms aux compose on the program \
+                 compositor)",
+                item.id
             );
         }
     }
@@ -1250,11 +1374,33 @@ fn main() {
     if warmup_secs > 0 {
         // `--warmup` (default 3 s, the value this bench used to hard-code) lets the caller decide
         // what is discarded before the counters are read.
-        std::thread::sleep(Duration::from_secs(warmup_secs));
+        if luma_row {
+            wait_flipping(&engine, &mut scenes, warmup_secs);
+        } else {
+            std::thread::sleep(Duration::from_secs(warmup_secs));
+        }
     }
     let (pipe_before, pipe_frames_before) = engine.pipeline_counters();
     let lag0 = engine.status().lagged_frames;
-    if static_mix {
+    if let Some(bottom) = prefix_bottom {
+        // R5's row: hide/show the bottom layer every frame, so the prefix plan changes and the cache
+        // rebuilds every frame (the worst case the 8.29 MB-per-build churn was paid at).
+        let start = Instant::now();
+        let mut hidden = false;
+        while start.elapsed() < Duration::from_secs(secs) {
+            hidden = !hidden;
+            if let Some(item) = scenes
+                .current_scene_mut()
+                .items
+                .iter_mut()
+                .find(|i| i.id == bottom)
+            {
+                item.visible = !hidden;
+            }
+            engine.set_scenes(&scenes);
+            std::thread::sleep(Duration::from_millis(16));
+        }
+    } else if static_mix {
         // Push the box's new position like the UI does (a scene update per tick); the box's own
         // TestPattern animation makes each dynamic frame new even between updates.
         let start = Instant::now();
@@ -1275,6 +1421,8 @@ fn main() {
     } else if mv_lease.is_some() {
         // The grid's own compose: sampled per published sheet, with the cells each pass drew.
         mv_gpu_samples = sample_multiview_gpu(&engine, secs);
+    } else if luma_row {
+        wait_flipping(&engine, &mut scenes, secs);
     } else {
         std::thread::sleep(Duration::from_secs(secs));
     }
@@ -1359,6 +1507,12 @@ fn main() {
                 ),
             },
             "layerDrawsPerFrame": per(pipe.layer_draws),
+            "composeDrawsPerFrame": per(pipe.compose_draws),
+            "composeSkipsPerFrame": per(pipe.compose_skips),
+            "ringPerFrame": {
+                "published": per(pipe.ring_publishes),
+                "gated": per(pipe.ring_gated),
+            },
             "copiesPerFrame": {
                 "canvas": per(pipe.canvas_copies),
                 "slot": per(pipe.encoder_slot_copies),
@@ -1463,6 +1617,10 @@ fn main() {
         let ring_mb_value = published.as_ref().map(ring_mb).unwrap_or(0.0);
         let compose_per_frame = fmt_per(pipe.compose_passes, pipe_frames);
         let copies_per_frame = fmt_per(pipe.canvas_copies, pipe_frames);
+        let draws_per_frame = fmt_per(pipe.compose_draws, pipe_frames);
+        let skips_per_frame = fmt_per(pipe.compose_skips, pipe_frames);
+        let publishes_per_frame = fmt_per(pipe.ring_publishes, pipe_frames);
+        let gated_per_frame = fmt_per(pipe.ring_gated, pipe_frames);
         // The gate, stated as a number: the ring's own rate must be what the compositions follow.
         // At `ring_fps` = 60 on the 60 fps loop this is `light`'s 1.00; at half the rate it must be
         // ~0.50 (R1). `canvas copies` follows the *publications*, so it stays at the ring's rate in
@@ -1470,8 +1628,10 @@ fn main() {
         // count).
         println!(
             "    ring: program target {ring_fps} fps requested, held={} generation={:?} serial={:?} \
-             {:?}x{:?} ({ring_mb_value:.1} MB of ring) | compose {compose_per_frame:.2} passes/frame, \
-             canvas copies {copies_per_frame:.2}/frame, work mean {wmean:.2} ms \
+             {:?}x{:?} ({ring_mb_value:.1} MB of ring) | compose {compose_per_frame:.2} passes/frame \
+             ({draws_per_frame:.2} draws, {skips_per_frame:.2} skipped), canvas copies \
+             {copies_per_frame:.2}/frame, ring {publishes_per_frame:.2} published / {gated_per_frame:.2} \
+             gated per frame, work mean {wmean:.2} ms \
              (gate: compose ~= ring_fps/60; copies = the publication rate)",
             ring_lease.is_some(),
             published.as_ref().map(|p| p.generation),
@@ -1489,8 +1649,65 @@ fn main() {
             "height": published.as_ref().map(|p| p.height),
             "ringMB": round2(ring_mb_value),
             "composePassesPerFrame": compose_per_frame,
+            "composeDrawsPerFrame": draws_per_frame,
+            "composeSkipsPerFrame": skips_per_frame,
             "canvasCopiesPerFrame": copies_per_frame,
+            "ringPublishesPerFrame": publishes_per_frame,
+            "ringGatedPerFrame": gated_per_frame,
         });
+    }
+    // R3's row: the luma wipe's mask uploads. The picture is the `light` layout plus one mix pass;
+    // the mask is uploaded once per transition when its version changes, not once per frame.
+    let mut luma_json = Value::Null;
+    if luma_row {
+        let frames = pipe_frames.max(1) as f64;
+        let per = |v: u64| ((v as f64 / frames) * 1000.0).round() / 1000.0;
+        let uploads = pipe.mask_uploads;
+        println!(
+            "    luma: luma wipe between two scenes at a 400 ms duration | mask uploads {uploads} over \
+             {} frames ({:.3}/frame), compose {:.2} passes/frame ({:.2} draws), work mean {wmean:.2} ms \
+             (one upload per transition: the map's version is unchanged for its whole length)",
+            pipe_frames,
+            per(uploads),
+            per(pipe.compose_passes),
+            per(pipe.compose_draws),
+        );
+        luma_json = json!({
+            "maskUploads": uploads,
+            "maskUploadsPerFrame": per(uploads),
+            "composePassesPerFrame": per(pipe.compose_passes),
+            "composeDrawsPerFrame": per(pipe.compose_draws),
+        });
+    }
+    // R5's row: the static prefix rebuilt every frame. `prefix reallocations` is the number that must
+    // stay at 1 (the first build); the cache MB is one canvas-sized texture either way.
+    let mut prefix_json = Value::Null;
+    if prefix_row {
+        let mb = |v: u64| ((v as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0;
+        println!(
+            "    prefix: {} builds, {} reallocations over {} frames | cache {:.1} MB | work mean {wmean:.2} ms \
+             (a rebuild re-renders into the texture the last build used)",
+            pipe.prefix_builds,
+            pipe.prefix_reallocations,
+            pipe_frames,
+            mb(pipe.vram_cache_bytes),
+        );
+        prefix_json = json!({
+            "builds": pipe.prefix_builds,
+            "reallocations": pipe.prefix_reallocations,
+            "frames": pipe_frames,
+            "cacheMB": mb(pipe.vram_cache_bytes),
+        });
+    }
+    // R8: process allocations over the measured window, per frame (it counts every thread; in a bench
+    // the render thread is the only busy one). The number the audit's falsifier is checked against.
+    let mut alloc_json = Value::Null;
+    if counting {
+        let (total, per_frame) = take_allocs(pipe_frames);
+        println!(
+            "    alloc: {total} process allocations over {pipe_frames} frames ({per_frame:.2}/frame)"
+        );
+        alloc_json = json!({ "total": total, "perFrame": round2(per_frame) });
     }
     let mut projector_json = Value::Null;
     if let Some(row) = projector {
@@ -1821,6 +2038,9 @@ fn main() {
             "studio": studio_json,
             "encode": encode_json,
             "ring": ring_json,
+            "luma": luma_json,
+            "prefix": prefix_json,
+            "alloc": alloc_json,
             "projector": projector_json,
             "multiview": multiview_json,
             "filtersAb": ab_json,

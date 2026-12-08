@@ -23,8 +23,10 @@ use ferrous_capture::Source;
 pub use ferrous_core::{GpuVendor, HardwareFacts, OutputMode};
 use ferrous_core::{SceneCollection, Settings, SourceConfig, VideoFrame};
 pub use ferrous_link::{LinkQuality, SenderStats};
+pub use ferrous_output::{
+    gap_note_for, OutputPhase, ReplayBuffer, StopOutcome, StopReport, StopStatus, STOP_BOUND,
+};
 use ferrous_output::{Output, OutputConfig, Target};
-pub use ferrous_output::{OutputPhase, ReplayBuffer, StopReport, StopStatus, STOP_BOUND};
 use ferrous_render::{Layer, PipelineCounters, Renderer};
 use parking_lot::Mutex;
 
@@ -296,6 +298,10 @@ pub(crate) type LinkReceivers = HashMap<u64, Arc<dyn LinkQualitySource>>;
 
 /// One running Link output as the engine publishes it: its display name, its port, and the live
 /// sender stats (queue, drops, published codec facts).
+///
+/// The counters are [`ferrous_link::SenderStats`]'s own, so new additions (the L13 split of
+/// `frames_skipped` into `frames_skipped_in_flight` + `frames_encode_shed`, with the total kept)
+/// reach the UI through [`Engine::link_stats`] with no engine-side copy to update.
 pub type LinkSenderStats = (String, u16, Arc<ferrous_link::SenderStats>);
 
 /// What the UI wants from the preview: whether to make one at all, how
@@ -1189,6 +1195,10 @@ pub struct OutputStatus {
     pub speed: f32,
     pub frames_written: u64,
     pub frames_skipped: u64,
+    /// Encoded packets the output's consumer dropped because the muxer could not keep up (E4): a
+    /// file with a non-zero count is valid but has a gap. 0 for an FFmpeg-encoded output and for a
+    /// clean run. The final count is in [`last_stop`](Self::last_stop).
+    pub packets_dropped: u64,
     /// Bytes handed to the muxer: video/audio written to FFmpeg's pipe, or NV12 written to the
     /// virtual camera's region. 0 until the output has written something.
     pub bytes_written: u64,
@@ -1277,6 +1287,62 @@ pub struct EngineStatus {
     /// generation, and the follow/lost/returned counters (§14.15). Filled by
     /// [`Engine::status`], not by the render loop.
     pub audio_devices: Vec<ferrous_audio::AudioDeviceState>,
+    /// What the Link GPU picture path is doing (AUDIT-LINK-FULL C8/L9, §14.17): the decoders'
+    /// per-picture decision state, the two counters that separate "a consumer asked for pixels" from
+    /// "the path is broken", and the L10 blit/copy counters. Filled by the render loop's supervise
+    /// tick.
+    pub link_gpu: LinkGpuState,
+}
+
+/// Ferrous Link pictures kept on the GPU, as a shell can show it (AUDIT-LINK-FULL C8/L9).
+///
+/// The switch is process-wide (one "Keep Link pictures on the GPU" setting for every hardware Link),
+/// so this is one state and not one per receiver; `receivers` says how many decoders it covers.
+/// `state` is how the decoders are doing with it:
+///
+/// * `"off"` - not wanted (the setting is off, or the compositor cannot take shared pictures);
+/// * `"on"` - pictures are being published on the GPU (or the next one will be);
+/// * `"cooling"` - a publication failed and the retry schedule is waiting (`retry_in_ms`);
+/// * `"adapter-wait"` - the compositor draws on another adapter; the decoder rebuilds at the next
+///   keyframe (`rebuilds` counts those);
+/// * `"gave-up"` - six failures in a row; pictures are read into memory until the compositor's
+///   device changes (which gives the path another session);
+/// * `"cpu-requested"` - a consumer polled for readable pixels and cleared the preference; the engine
+///   re-asserts it after [`ferrous_link::PIXELS_REQUEST_GRACE`] (`cpu_requests`/`rearms` count the
+///   requests and the re-asserts).
+///
+/// It is not a per-receiver breakdown: the decoders are identified by their adapter, not by the scene
+/// item they belong to (that needs the receiver to carry the flag; see §14.17).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkGpuState {
+    /// The setting is on and the compositor can take shared textures.
+    pub enabled: bool,
+    /// The compositor's adapter (the LUID the decoders were told to follow).
+    pub adapter_luid: Option<i64>,
+    pub state: &'static str,
+    /// Hardware Link decoders running right now.
+    pub receivers: u32,
+    /// Consumers that asked for readable pixels (and so cleared the preference), and the times the
+    /// engine re-asserted its own choice after the grace.
+    pub cpu_requests: u64,
+    pub rearms: u64,
+    /// Pictures whose GPU publication failed, in a row and over the session, and the last reason.
+    pub failures: u64,
+    pub consecutive_failures: u32,
+    pub last_error: Option<String>,
+    /// Pictures read into memory because every ring slot was still held by a consumer (not a fault).
+    pub slot_busy: u64,
+    /// Pictures published on the GPU, ones read into memory, and the split of the published ones
+    /// between a blit straight into the ring slot (L10) and a copy.
+    pub on_gpu: u64,
+    pub in_memory: u64,
+    pub direct: u64,
+    pub copies: u64,
+    /// Decoder devices rebuilt on the compositor's adapter (a device change, or the compositor
+    /// answering after the decoder opened).
+    pub rebuilds: u64,
+    /// Milliseconds until the next attempt while `"cooling"`.
+    pub retry_in_ms: u32,
 }
 
 /// Completion of an asynchronous stop.
@@ -2070,6 +2136,11 @@ struct Shared {
     /// Replaced (not mutated) on change, so the render loop takes a
     /// pointer copy each frame instead of deep-cloning every scene.
     scenes: Mutex<Arc<SceneCollection>>,
+    /// Transient per-item placements for a canvas drag in progress (see
+    /// [`ferrous_render::TransformOverrides`]). Replaced, not mutated, when the shell publishes a
+    /// new draft, so the render loop takes one pointer copy per frame like `scenes`. Never part of
+    /// `scenes`: a drag cannot reach the saved project, the history or the dirty flag.
+    overrides: Mutex<Arc<ferrous_render::TransformOverrides>>,
     preview: Mutex<Option<Arc<PreviewFrame>>>,
     /// The program preview as a texture on the window's own device, when the compositor shares it.
     window_preview: Mutex<Option<WindowPreview>>,
@@ -2198,6 +2269,23 @@ struct Shared {
 }
 
 impl Shared {
+    /// The drag overrides for one composition, with anything stale dropped first.
+    ///
+    /// Called once per rendered frame. The map is not shared at this point (the previous frame's
+    /// copy is gone), so pruning is in place and allocation-free; an entry that expired is simply
+    /// dropped, which is the one thing that can change the picture here. `get` on the returned map
+    /// costs one hash lookup per visible item and reads no clock.
+    fn transform_overrides(&self) -> Arc<ferrous_render::TransformOverrides> {
+        let mut slot = self.overrides.lock();
+        if !slot.is_empty() {
+            let dropped = Arc::make_mut(&mut *slot).prune(Instant::now());
+            if dropped {
+                log::debug!("dropped a canvas drag override nothing refreshed");
+            }
+        }
+        slot.clone()
+    }
+
     /// Drops the GPU encoder leases for `kind` and returns one "flushed" flag per released output.
     ///
     /// Each lease's drain thread flushes and drains on its next poll, then sets its flag; the caller
@@ -2235,6 +2323,17 @@ impl Shared {
 /// serialise with a module lock so two swaps cannot overwrite each other's reading.
 #[cfg(test)]
 static LAST_SCENE_SWAP_HOLD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Drops every drag override (see [`TransformOverrides`]).
+///
+/// Called when the picture the overrides were made for is gone: a new scene collection (a switch, an
+/// item removal, an undo, a loaded project) or a rebuilt compositor. This is the safety net that
+/// keeps a placement left behind — a gesture the shell never finished, a panic between publishing it
+/// and clearing it — off the canvas; the shell also removes its own entry on release and on Escape,
+/// and an entry nothing refreshes expires (`OVERRIDE_TTL`).
+fn clear_drag_overrides(slot: &Mutex<Arc<ferrous_render::TransformOverrides>>) {
+    Arc::make_mut(&mut *slot.lock()).clear();
+}
 
 /// R12: publishes `scenes` into `slot` without holding the write lock for the deep work.
 ///
@@ -2336,7 +2435,7 @@ fn wait_for_encoder_flush(done: &[Arc<AtomicBool>], what: &str) -> bool {
     let bound = FLUSH_BOUND + DRAIN_POLL;
     let deadline = Instant::now() + bound;
     for flag in done {
-        while !flag.load(Ordering::Relaxed) {
+        while !flag.load(Ordering::Acquire) {
             if Instant::now() >= deadline {
                 log::warn!(
                     "{what}: the GPU encoder did not flush within {} ms; stopping without the \
@@ -2349,6 +2448,26 @@ fn wait_for_encoder_flush(done: &[Arc<AtomicBool>], what: &str) -> bool {
         }
     }
     true
+}
+
+/// The terminal event for a saved output (E4).
+///
+/// A clean stop says "[Recording saved: path]". A stop whose muxer could not keep up says
+/// "saved with gaps" and names the count and the resource that was too slow, instead of reporting a
+/// clean stop: the file is kept (never truncated or deleted), but the user has to know its video
+/// has a hole. It is an [`EngineEvent::Error`] so the shell surfaces it; the wording still says
+/// "saved", never "failed", because the output itself finalised.
+fn saved_event(saved: String, report: &StopReport) -> EngineEvent {
+    let Some(note) = &report.gap_note else {
+        return EngineEvent::Info(saved);
+    };
+    let line = match saved.split_once(": ") {
+        Some((lead, rest)) => {
+            format!("{lead} with gaps: {rest} — {note}. Nothing was truncated or deleted.")
+        }
+        None => format!("{saved} with gaps — {note}. Nothing was truncated or deleted."),
+    };
+    EngineEvent::Error(line)
 }
 
 /// Where the GPU encoder's packets go before and after the FFmpeg muxer is up.
@@ -2574,6 +2693,37 @@ fn start_output_on(
     Ok(out)
 }
 
+/// Publishes one zero-copy consumer's dropped-packet count into its output's stats (E4).
+///
+/// The drain thread samples `Consumer::dropped()` before every packet it hands to the muxer and once
+/// more when the stop protocol ends; the sink binds the output's stats when the muxer exists. The
+/// stats slot is needed because the drain starts before the output (and its `OutputStats`) does.
+/// The final sample is published before the drain sets its `done` flag, and the stop paths wait for
+/// that flag (bounded, like the E3 flush) before calling `stop_report`, so the report carries the
+/// whole count on a normal stop and the last delivered packet's count if the flush bound expired.
+#[derive(Clone, Default)]
+struct DropWatch {
+    /// The newest count the drain observed, so a stats handle attached late starts from it.
+    count: Arc<AtomicU64>,
+    stats: Arc<Mutex<Option<Arc<ferrous_output::OutputStats>>>>,
+}
+
+impl DropWatch {
+    /// One sample from the consumer: publish it live (if the output exists yet) and remember it.
+    fn sample(&self, dropped: u64) {
+        self.count.store(dropped, Ordering::Relaxed);
+        if let Some(stats) = self.stats.lock().as_ref() {
+            stats.set_packets_dropped(dropped);
+        }
+    }
+
+    /// Binds the output's stats once the output exists, seeded with what the drain already saw.
+    fn attach(&self, stats: &Arc<ferrous_output::OutputStats>) {
+        stats.set_packets_dropped(self.count.load(Ordering::Relaxed));
+        *self.stats.lock() = Some(stats.clone());
+    }
+}
+
 /// Spawns the thread that drains one output's packet queue into its sink.
 ///
 /// The encoder thread only ever appends to the bounded queue; this thread does the (possibly
@@ -2587,6 +2737,7 @@ fn spawn_packet_drain(
     attachment: ferrous_render::EncoderAttachment,
     mut sink: ferrous_render::ferrous_nvenc::Sink,
     label: String,
+    drops: DropWatch,
 ) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
     let stop = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
@@ -2596,18 +2747,19 @@ fn spawn_packet_drain(
         .spawn(move || {
             use ferrous_render::ferrous_nvenc::share::{DrainOutcome, FLUSH_BOUND};
             let consumer = attachment.consumer;
-            let outcome = consumer.drain_until_end(
-                &lease,
-                FLUSH_BOUND,
-                &mut |packet| {
-                    sink(ferrous_render::ferrous_nvenc::Packet {
-                        data: packet.data(),
-                        pts: packet.pts,
-                        dts: packet.dts,
-                        keyframe: packet.keyframe,
-                    })
-                },
-            );
+            // E4: every delivered packet is a chance to publish a drop that happened while the muxer
+            // was behind; the final sample after the drain covers what the last packet missed.
+            let mut deliver = |packet: &ferrous_render::ferrous_nvenc::share::OwnedPacket| {
+                drops.sample(consumer.dropped());
+                sink(ferrous_render::ferrous_nvenc::Packet {
+                    data: packet.data(),
+                    pts: packet.pts,
+                    dts: packet.dts,
+                    keyframe: packet.keyframe,
+                })
+            };
+            let outcome = consumer.drain_until_end(&lease, FLUSH_BOUND, &mut deliver);
+            drops.sample(consumer.dropped());
             match outcome {
                 DrainOutcome::TimedOut => log::warn!(
                     "GPU encoder drain ({label}): the session did not finish its flush within {} ms; \
@@ -2619,12 +2771,14 @@ fn spawn_packet_drain(
             }
             // Leaves the shared session; the last consumer to detach stops/closes it.
             consumer.detach();
-            finished.store(true, Ordering::Relaxed);
+            // Release, so a stop path that waits for this flag (Acquire) also sees the final drop
+            // count the sample above published.
+            finished.store(true, Ordering::Release);
         });
     if let Err(e) = spawned {
         log::warn!("GPU encoder: could not start the packet drain thread: {e}");
         // Nothing will ever flush or detach: release anyone waiting on the tail at once.
-        done.store(true, Ordering::Relaxed);
+        done.store(true, Ordering::Release);
     }
     (stop, done)
 }
@@ -2740,6 +2894,11 @@ fn start_zero_copy(
     // encode-submission average is the honest ENCODE number for this output: copy it into the
     // output's stats per packet (no second smoothing, one relaxed store each). See
     // `ferrous_output::OutputStats::set_encode_ms`.
+    // E4: the shared session's consumer drops packets when the muxer falls behind (a file keeps the
+    // oldest and drops the newest, so the loss punches a hole in a GOP); publish that count into the
+    // output's stats so a stop reports the file's gaps instead of a clean stop. The drain samples it
+    // per packet and once at the end; the stats handle is attached when the output exists.
+    let drops = DropWatch::default();
     let encode_stats = attachment.stats.clone();
     let sink: ferrous_render::ferrous_nvenc::Sink = {
         let state = state.clone();
@@ -2776,6 +2935,7 @@ fn start_zero_copy(
             Target::Replay { .. } => "replay",
         }
         .to_string(),
+        drops.clone(),
     );
     let lease = EncoderLease { kind, stop, done };
     if cancel.is_cancelled() {
@@ -2816,6 +2976,9 @@ fn start_zero_copy(
             }
             *st = SinkState::Ready(packets);
             drop(st);
+            // The output (and its stats) exists: bind the drain's drop counter to it, so the report
+            // and the live status carry what the consumer lost while the muxer was behind (E4).
+            drops.attach(&out.stats);
             // A start whose session was opened before a rebuild is on the old device: its drain has
             // already ended. Fail it the way the rebuild fails the outputs it can see, so M3 restarts it
             // on the new compositor instead of leaving a muxer waiting for packets that cannot come.
@@ -2873,6 +3036,11 @@ impl Engine {
         // the cache and never waits for it. The cache holds the handle, so dropping this is fine.
         let ffmpeg = ferrous_encode::ffmpeg::locate(&settings.ffmpeg_path);
         drop(ferrous_encode::probe_async(&ffmpeg));
+        // E13's other half: the `-thread_queue_size` capability is one FFmpeg process (measured
+        // 23 ms cold / 16 ms warm) and used to run inline in the first output's start. Probe it now,
+        // on this thread at launch, so `Output::start` only reads the cached answer (a stat and a
+        // mutex). This is the crate's own probe, keyed by the binary fingerprint.
+        ferrous_output::prewarm_ffmpeg(&ffmpeg);
         // Free text can hold a pasted secret, so it goes through `scrub`. That is best-effort:
         // only the fields above and this summary may be logged, never a whole settings document.
         log::debug!(
@@ -2901,6 +3069,7 @@ impl Engine {
         );
         let shared = Arc::new(Shared {
             scenes: Mutex::new(Arc::new(scenes)),
+            overrides: Mutex::new(Arc::new(ferrous_render::TransformOverrides::new())),
             preview: Mutex::new(None),
             window_preview: Mutex::new(None),
             window_vertical_preview: Mutex::new(None),
@@ -2969,7 +3138,7 @@ impl Engine {
         let render = Some(spawn_render(shared.clone(), audio.clone(), &settings));
         // After the render thread is up: a Hardware Link asks it for a GPU encoder (before, it waited
         // 3 s for an answer that couldn't come and fell back to FFmpeg).
-        sync_links(&shared, &audio, &settings);
+        sync_links(&shared, &audio, &settings, false);
         Self {
             shared,
             audio,
@@ -3128,13 +3297,19 @@ impl Engine {
             ferrous_core::cpu::configure(settings.cpu_mode);
         }
         // Link senders are restarted when their own settings moved, and when the render pipeline
-        // they were started on was replaced (a device/audio restart). An in-place video change must
-        // **not** go through here: `sync_links` stops and re-starts every sender, which would throw
-        // away a live in-process encoder session for an fps tweak.
+        // they were started on was replaced (a device/audio restart). A change only quality/audio
+        // touches is applied to the running sender, so no receiver reconnects (AUDIT-LINK-FULL L14).
+        // An in-place video change must **not** restart them: `sync_links` hot-applies what it can
+        // and would otherwise throw away a live in-process encoder session for an fps tweak.
         if settings.links != self.settings.links
             || (apply == VideoApply::Restart && pipeline_changed)
         {
-            sync_links(&self.shared, &self.audio, &settings);
+            sync_links(
+                &self.shared,
+                &self.audio,
+                &settings,
+                apply == VideoApply::Restart && pipeline_changed,
+            );
         }
         self.settings = settings;
         log::info!(
@@ -3145,6 +3320,28 @@ impl Engine {
             self.settings.record.encoder.encoder
         );
         Ok(())
+    }
+
+    /// Publishes (or, with `None`, removes) the transient placement the compositor draws for `id`
+    /// on `target` while a canvas gesture is in progress.
+    ///
+    /// Preview-only state: it never reaches the scene collection, the history or the autosave, and
+    /// removing it restores exactly what the scene says. The shell republishes it every UI frame
+    /// during a drag, which is also what keeps it alive — an entry nothing refreshed for
+    /// [`ferrous_render::overrides::OVERRIDE_TTL`] is dropped — removes it on release and on Escape,
+    /// and the engine clears the map whenever the scene collection really changes (`set_scenes`) or
+    /// a compositor is rebuilt (`rebuild_compositors`).
+    pub fn set_transform_override(
+        &self,
+        target: ferrous_render::CanvasTarget,
+        id: u64,
+        transform: Option<ferrous_core::Transform>,
+    ) {
+        let mut slot = self.shared.overrides.lock();
+        match transform {
+            Some(t) => Arc::make_mut(&mut *slot).set(target, id, t, Instant::now()),
+            None => Arc::make_mut(&mut *slot).remove(target, id),
+        }
     }
 
     pub fn set_scenes(&self, scenes: &SceneCollection) {
@@ -3159,6 +3356,11 @@ impl Engine {
             *self.shared.studio_scene.lock() = studio.index_in(new);
         });
         if swapped {
+            // A drag override belongs to the collection it was started on: a scene switch, an item
+            // removal, an undo or a loaded project must not leave a placement pointing at an item
+            // that has moved or gone. The shell republishes next frame if the gesture is still live
+            // (it drops the gesture itself when the scene it started on is no longer the edit scene).
+            clear_drag_overrides(&self.shared.overrides);
             if let Some(changes) = changes {
                 self.emit_studio(changes);
             }
@@ -4274,8 +4476,10 @@ impl Control {
                 match &result {
                     Ok(()) => {
                         let p = v_path.map(|p| p.display().to_string()).unwrap_or_default();
-                        let _ = events
-                            .try_send(EngineEvent::Info(format!("Vertical recording saved: {p}")));
+                        let _ = events.try_send(saved_event(
+                            format!("Vertical recording saved: {p}"),
+                            &report,
+                        ));
                     }
                     Err(e) => {
                         let _ = events.try_send(EngineEvent::Error(format!(
@@ -4289,10 +4493,10 @@ impl Control {
             // A recording that already stopped for good (a permanent failure or the last recovery)
             // left its segments on disk: join them, still off the caller's thread.
             if let Some(join) = join {
-                let events = self.shared.events.clone();
+                let shared = self.shared.clone();
                 let _ = thread::Builder::new()
                     .name("recording-join".into())
-                    .spawn(move || join_finished_recording(&events, join));
+                    .spawn(move || join_finished_recording(&shared, join));
             }
             return finished(Ok(()));
         };
@@ -4310,7 +4514,7 @@ impl Control {
             match &result {
                 Ok(()) => {
                     let p = path.map(|p| p.display().to_string()).unwrap_or_default();
-                    let _ = events.try_send(EngineEvent::Info(format!("Recording saved: {p}")));
+                    let _ = events.try_send(saved_event(format!("Recording saved: {p}"), &report));
                 }
                 Err(e) => {
                     let _ = events.try_send(EngineEvent::Error(format!("Recording failed: {e}")));
@@ -4321,7 +4525,7 @@ impl Control {
             // Post-processing continues after the stop is reported: joining reads and copies whole
             // files, which must never run on the render thread.
             if let Some(join) = join {
-                join_finished_recording(&events, join);
+                join_finished_recording(&shared, join);
             }
         });
         rx
@@ -4596,6 +4800,8 @@ impl Control {
                     elapsed: Duration::ZERO,
                     drift_ms: None,
                     audio_chunks_dropped: 0,
+                    packets_dropped: 0,
+                    gap_note: None,
                     error: (!cancelled).then(|| format!("{error:#}")),
                 });
                 Err(error)
@@ -4619,6 +4825,8 @@ impl Control {
                 elapsed: v.started.elapsed(),
                 drift_ms: None,
                 audio_chunks_dropped: 0,
+                packets_dropped: 0,
+                gap_note: None,
                 error: None,
             };
             o.vcam_last_stop = Some(report);
@@ -4907,7 +5115,7 @@ impl Control {
                 if let Err(e) = &result {
                     log::warn!("stream stop: {e}");
                 }
-                let _ = events.try_send(EngineEvent::Info("Stream ended".into()));
+                let _ = events.try_send(saved_event("Stream ended".into(), &report));
                 finaliser.finish(result);
             });
         }
@@ -5390,6 +5598,7 @@ fn output_status(
                 speed: state.speed,
                 frames_written: state.frames_written,
                 frames_skipped: o.stats.frames_skipped.load(Ordering::Relaxed),
+                packets_dropped: o.stats.packets_dropped.load(Ordering::Relaxed),
                 bytes_written: state.bytes_piped,
                 bytes_output: state.bytes_written,
                 replay: state.replay,
@@ -5924,6 +6133,46 @@ fn ring_is_the_only_main_reason(reasons: [bool; MAIN_REASONS.len()]) -> bool {
             .any(|(i, on)| i != MAIN_REASON_RING && *on)
 }
 
+/// The program ring's facts for one frame, and the single source the gate and the counters read
+/// (`AUDIT-RENDER-PIPELINE.md` R1 for the skip, R11 for the counters).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RingFrame {
+    /// A slot was handed to the ring's consumers: the target was due and live.
+    published: bool,
+    /// The rate gate suppressed this frame: the ring is requested, but this is not one of its due
+    /// frames, so nothing was published. Every `gated` frame is a publication the ring did not get.
+    gated: bool,
+    /// The program composition was served from the previous picture (R1's saving): not a due frame,
+    /// the ring is the only consumer, and the last picture is still the right size.
+    skip_compose: bool,
+}
+
+/// What the loop knows about the program ring on one frame; see [`ring_frame`].
+#[derive(Clone, Copy, Debug, Default)]
+struct RingInputs {
+    /// This frame is one of the ring's due frames (`max_fps` on the render clock).
+    due: bool,
+    /// The ring exists and the adapter can host one (a requested target that has been applied).
+    live: bool,
+    /// The shell asked for the target (the `program ring request` entry of [`MAIN_REASONS`]).
+    requested: bool,
+    /// [`ring_is_the_only_main_reason`]: no output, Link, camera, studio mode, transition, encoder,
+    /// extra output or CPU preview needs the picture itself.
+    ring_is_the_only_reason: bool,
+    /// `program_last` holds a picture at the compositor's current size, so it can be reused.
+    can_reuse_last: bool,
+}
+
+/// One frame's program-ring accounting. The gate and the counters both come from here, so a change
+/// to the rule cannot leave `compose skips` counting something the compositor did not skip.
+fn ring_frame(i: RingInputs) -> RingFrame {
+    RingFrame {
+        published: i.due && i.live,
+        gated: i.requested && !i.due,
+        skip_compose: !i.due && i.live && i.ring_is_the_only_reason && i.can_reuse_last,
+    }
+}
+
 /// The consumers that could keep the main canvas composing this frame, in [`MAIN_REASONS`] order.
 ///
 /// The two output flags are named for the canvas they actually read, not for whether a session is
@@ -6246,6 +6495,133 @@ impl VideoTarget<'_> {
     }
 }
 
+/// A consumer's request for readable pixels is honoured for this long before the engine re-asserts
+/// the Link GPU preference (AUDIT-LINK-FULL C8/L9): the same 2 s as the media source's `CPU_GRACE`,
+/// and short enough that a Link that is only drawn on the GPU gets its path back quickly.
+const LINK_GPU_REQUEST_GRACE: Duration = ferrous_link::PIXELS_REQUEST_GRACE;
+
+/// Watches the process-wide Link GPU preference for clears that came from a consumer's poll.
+///
+/// [`ferrous_link::LinkReceiver::latest_frame`] cannot convert a shared GPU picture, so taking one
+/// clears the preference (`ferrous_link::set_gpu_frames(None)`) and shows nothing for that tick. That
+/// is a request for pixels, not the setting being switched off: the engine's own intent is still on,
+/// so only a poll can have cleared it. Leaving it cleared would downgrade every hardware Link in the
+/// process for the rest of the session (the audit's poison pill), so the engine re-asserts the
+/// compositor's adapter once the request is [`LINK_GPU_REQUEST_GRACE`] old: a consumer that still
+/// wants pixels asks again on the next GPU picture, and one that stopped asking gets the path back.
+#[derive(Default)]
+struct LinkGpuWatch {
+    /// When the preference was seen cleared while the engine still wants it.
+    cleared_at: Option<Instant>,
+    /// Clears seen (one per request, not one per tick).
+    requests: u64,
+    /// Times the engine re-asserted its own choice afterwards.
+    rearms: u64,
+}
+
+impl LinkGpuWatch {
+    /// One supervise tick. `wanted` is the engine's own intent (the setting is on and the compositor
+    /// can take shared pictures), `live` what the Link decoders see, `luid` the compositor's adapter.
+    /// Returns the adapter to re-assert, at most once per request.
+    fn step(
+        &mut self,
+        wanted: bool,
+        live: Option<i64>,
+        luid: Option<i64>,
+        now: Instant,
+    ) -> Option<i64> {
+        let Some(luid) = luid.filter(|_| wanted) else {
+            self.cleared_at = None;
+            return None;
+        };
+        if live.is_some() {
+            self.cleared_at = None;
+            return None;
+        }
+        match self.cleared_at {
+            None => {
+                self.cleared_at = Some(now);
+                self.requests += 1;
+                log::info!(
+                    "a Link consumer asked for readable pixels; keeping Link pictures in memory for \
+                     {} s before trying the GPU path again",
+                    LINK_GPU_REQUEST_GRACE.as_secs()
+                );
+                None
+            }
+            Some(since) if now.duration_since(since) < LINK_GPU_REQUEST_GRACE => None,
+            Some(_) => {
+                self.cleared_at = None;
+                self.rearms += 1;
+                Some(luid)
+            }
+        }
+    }
+}
+
+/// How bad a decoder's GPU path state is, worst highest: what the aggregate shows.
+fn gpu_state_rank(state: &str) -> u8 {
+    match state {
+        "gave-up" => 5,
+        "cooling" => 4,
+        "adapter-wait" => 3,
+        "on" => 2,
+        "off" => 1,
+        _ => 0,
+    }
+}
+
+/// The engine's [`LinkGpuState`]: the setting and the compositor, plus the decoders' published states.
+/// The worst decoder state wins, so one path that gave up is never hidden by another that works.
+fn link_gpu_state(
+    wanted: bool,
+    luid: Option<i64>,
+    watch: &LinkGpuWatch,
+    paths: &[ferrous_link::gpu_path::GpuPathStatus],
+) -> LinkGpuState {
+    let mut st = LinkGpuState {
+        enabled: wanted,
+        adapter_luid: luid,
+        receivers: paths.len() as u32,
+        cpu_requests: watch.requests,
+        rearms: watch.rearms,
+        ..Default::default()
+    };
+    // Only a decoder that is worse than "on" outranks the engine's own view: a path that gave up,
+    // one cooling after a failure, or one waiting for a keyframe to follow the compositor.
+    let mut worst = paths
+        .iter()
+        .max_by_key(|p| gpu_state_rank(p.state))
+        .filter(|p| gpu_state_rank(p.state) > 2);
+    for p in paths {
+        st.failures += p.failures;
+        st.slot_busy += p.slot_busy;
+        st.on_gpu += p.on_gpu;
+        st.in_memory += p.in_memory;
+        st.direct += p.direct;
+        st.copies += p.copies;
+        st.rebuilds += p.rebuilds;
+        st.consecutive_failures = st.consecutive_failures.max(p.consecutive_failures);
+        st.retry_in_ms = st.retry_in_ms.max(p.retry_in_ms);
+    }
+    if let Some(worst) = worst.take() {
+        st.state = worst.state;
+        st.last_error = worst.last_error.clone();
+        return st;
+    }
+    st.state = if !wanted {
+        "off"
+    } else if watch.cleared_at.is_some() {
+        "cpu-requested"
+    } else if st.receivers == 0 {
+        // Wanted but no hardware Link is decoding: nothing is on the GPU to describe.
+        "off"
+    } else {
+        "on"
+    };
+    st
+}
+
 fn render_loop(
     shared: Arc<Shared>,
     audio: Arc<AudioEngine>,
@@ -6316,6 +6692,8 @@ fn render_loop(
     // transition progress is a count of drawn frames (`DESIGN-TRANSITIONS.md` §4, AC-3).
     let mut render_frame: u64 = 0;
     let mut last_supervise = Instant::now();
+    // C8/L9: consumers that poll Link pictures as pixels, and the re-asserts that follow.
+    let mut link_gpu_watch = LinkGpuWatch::default();
     let mut fps_window = (Instant::now(), 0u32);
     let mut lagged = 0u64;
     let mut render_ms_avg = 0f32;
@@ -6332,6 +6710,8 @@ fn render_loop(
     // The program index and the collection it was taken from (a pointer
     // copy), so a transition can start from the scene as it was.
     let mut last_program: Option<(usize, Arc<SceneCollection>)> = None;
+    // The drag-override generation the last composition saw (see `Shared::transform_overrides`).
+    let mut last_override_generation = 0u64;
     let mut transition: Option<ActiveTransition> = None;
     let mut last_synced: Option<Arc<SceneCollection>> = None;
     // Which canvases the last frame drew; decides which of the program scene's items need to run.
@@ -6696,6 +7076,23 @@ fn render_loop(
         let filter_ab_item = filter_ab_shown.as_ref().map(|r| r.item_id);
 
         let scenes = shared.scenes.lock().clone();
+        // The transient placements of a canvas gesture (a drag in progress). One pointer copy per
+        // frame, like `scenes`; `get` on it is one hash lookup per visible item.
+        let overrides = shared.transform_overrides();
+        // A drag override that starts, moves or ends must draw once even when the memo already holds
+        // the resulting layer set. A memo hit draws nothing and publishes no window preview, so the
+        // pane would otherwise keep the previous picture: the item would not follow the first
+        // pointer movement, and would stay at the dragged place after the gesture ended.
+        if overrides.generation() != last_override_generation {
+            last_override_generation = overrides.generation();
+            compositor.force_next_draw();
+            if let Some((_, vr)) = vertical.as_mut() {
+                vr.force_next_draw();
+            }
+        }
+        // Composes that are not a canvas the user is dragging on (a Link Scene target, a multiview
+        // thumbnail, a source projector) see no override: a UI gesture must not leak into them.
+        let no_overrides = ferrous_render::TransformOverrides::new();
         // Diff sources against the scenes only when they changed, plus a
         // periodic pass to restart dead sources and retry failed ones.
         let collection_changed = !last_synced
@@ -7306,19 +7703,25 @@ fn render_loop(
         // One read of the ring's shape, used by the publication gate and the compose gate below.
         let program_ring_live = applied_shared[CanvasTarget::Program.index()].is_some()
             && shared.shared_preview_support.lock().supported;
-        let shared_on = program_ring_due && program_ring_live;
+        // R1/R11: this frame's program-ring facts, from one function, so the compose gate and the
+        // three counters (`compose_skips`, `ring_publishes`, `ring_gated`) cannot disagree.
+        let ring_now = ring_frame(RingInputs {
+            due: program_ring_due,
+            live: program_ring_live,
+            requested: main_reasons[MAIN_REASON_RING],
+            ring_is_the_only_reason: ring_is_the_only_main_reason(main_reasons),
+            can_reuse_last: program_last
+                .as_ref()
+                .is_some_and(|f| (f.width, f.height) == compositor.size()),
+        });
+        let shared_on = ring_now.published;
         compositor.set_shared_preview_live(shared_on);
         // R1: the ring's rate gate has to gate the *composition*, not only the publication. When the
         // ring is the program picture's only consumer and this is not one of its due frames, the
         // picture it published last time is the one it would show now: reuse it instead of composing
         // (and publishing nothing). Every other consumer keeps `main_idle` false here, so the gate
         // can never starve an output, a Link, the camera or studio mode (brief 7.9).
-        let program_ring_skip = !program_ring_due
-            && program_ring_live
-            && ring_is_the_only_main_reason(main_reasons)
-            && program_last
-                .as_ref()
-                .is_some_and(|f| (f.width, f.height) == compositor.size());
+        let program_ring_skip = ring_now.skip_compose;
         // The perf log's "main canvas rendered" is a compose count, so a ring-only skip frame does not
         // count as rendered (the reasons array still shows the ring's *demand* at 100 %).
         if let Some(p) = &mut perf_log {
@@ -7365,6 +7768,7 @@ fn render_loop(
                 0,
                 &mut Vec::new(),
                 &mut nest_warnings,
+                &overrides,
             )
         };
         compositor.set_encode_pts(None);
@@ -7416,6 +7820,7 @@ fn render_loop(
                             &mut Vec::new(),
                             &mut nest_warnings,
                             None,
+                            &overrides,
                         );
                         let to_layers = scene_layers(
                             &scenes.scenes[program],
@@ -7426,6 +7831,7 @@ fn render_loop(
                             &mut Vec::new(),
                             &mut nest_warnings,
                             None,
+                            &overrides,
                         );
                         let from = from_layers.layers();
                         let to = to_layers.layers();
@@ -7580,6 +7986,7 @@ fn render_loop(
                                 0,
                                 &mut Vec::new(),
                                 &mut nest_warnings,
+                                &overrides,
                             );
                             let from = compose_nested(
                                 &t.from,
@@ -7589,6 +7996,7 @@ fn render_loop(
                                 0,
                                 &mut Vec::new(),
                                 &mut nest_warnings,
+                                &overrides,
                             );
                             blend_transition_cpu(
                                 &t.cfg.kind,
@@ -7787,6 +8195,7 @@ fn render_loop(
                 *size,
                 (video.base_width, video.base_height),
                 &mut nest_warnings,
+                &overrides,
             );
             vr.set_encode_pts(None);
             if on_gpu {
@@ -7818,6 +8227,7 @@ fn render_loop(
                         *size,
                         (video.base_width, video.base_height),
                         &mut nest_warnings,
+                        &overrides,
                     );
                     ferrous_render::transitions::apply(&t.cfg.kind, &from, &to, p.min(1.0))
                 }
@@ -7990,6 +8400,7 @@ fn render_loop(
                                 0,
                                 &mut Vec::new(),
                                 &mut nest_warnings,
+                                &no_overrides,
                             );
                             l.sender.push_frame(&f);
                         }
@@ -8090,6 +8501,7 @@ fn render_loop(
                     &mut Vec::new(),
                     &mut nest_warnings,
                     None,
+                    &overrides,
                 );
                 let layers = gathered.layers();
                 match compositor.compose_to_target(CanvasTarget::Preview, &layers) {
@@ -8112,6 +8524,7 @@ fn render_loop(
                     0,
                     &mut Vec::new(),
                     &mut nest_warnings,
+                    &overrides,
                 );
                 if !same_buffer(&studio_src, &f) {
                     studio_src = Some(f.data.clone());
@@ -8342,6 +8755,7 @@ fn render_loop(
                     0,
                     &mut Vec::new(),
                     &mut nest_warnings,
+                    &no_overrides,
                 );
                 let (w, h, rgba) = ferrous_render::preview_rgba(&f, 360);
                 serial += 1;
@@ -8404,6 +8818,7 @@ fn render_loop(
                             0,
                             &mut Vec::new(),
                             &mut nest_warnings,
+                            &no_overrides,
                         )
                     };
                     let (w, h) = (
@@ -8445,6 +8860,23 @@ fn render_loop(
             if gpu_link && !compositor.takes_gpu_frames() {
                 gpu_link = false;
                 ferrous_link::set_gpu_frames(None);
+            }
+            // C8/L9: a Link consumer that cannot read a shared picture clears the preference, which is
+            // a request for pixels rather than the setting being switched off. Re-assert it once the
+            // request has had its grace, so one CPU consumer cannot downgrade every hardware Link for
+            // the session. `gpu_link` (the engine's own intent) is untouched by the clear.
+            if let Some(luid) = link_gpu_watch.step(
+                gpu_link,
+                ferrous_link::gpu_frames_wanted(),
+                compositor.adapter_luid(),
+                Instant::now(),
+            ) {
+                ferrous_link::set_gpu_frames(Some(luid));
+            }
+            {
+                let paths = ferrous_link::gpu_path::statuses();
+                shared.status.lock().link_gpu =
+                    link_gpu_state(gpu_link, compositor.adapter_luid(), &link_gpu_watch, &paths);
             }
             supervise(&shared, &audio);
             {
@@ -8571,6 +9003,12 @@ fn render_loop(
         pipe.vram_canvas_bytes += vpipe.vram_canvas_bytes;
         pipe.vram_cache_bytes += vpipe.vram_cache_bytes;
         pipe.vram_bytes += vpipe.vram_bytes;
+        // R11: the program ring's own accounting for this frame (the gate's answer, and the two
+        // publication facts behind it). Loop-counted, not compositor-counted: the rate gate is the
+        // loop's decision (see `ring_frame`).
+        pipe.compose_skips += u64::from(ring_now.skip_compose);
+        pipe.ring_publishes += u64::from(ring_now.published);
+        pipe.ring_gated += u64::from(ring_now.gated);
         pipe_total += pipe;
         pipe_frames += 1;
         if let Some(p) = &mut perf_log {
@@ -8750,6 +9188,9 @@ fn rebuild_compositors(
     vertical: &mut Option<((u32, u32), Renderer)>,
     prefer_gpu: bool,
 ) -> Option<String> {
+    // A gesture's transient placement was made for a picture the old device drew: the gesture is
+    // gone with the rebuild, so drop it rather than let it survive into the new compositor.
+    clear_drag_overrides(&shared.overrides);
     // The published preview holds a lease on the old generation's ring. That ring is about to be
     // retired and the device it lives on is dead, so nothing may still be pinning it when it gets
     // there: drop the publication first. A consumer that acquired the generation keeps its own lease
@@ -8971,6 +9412,70 @@ fn stop_links(old: Vec<ActiveLink>) {
     }
 }
 
+/// A Link's resolved frame rate: its own setting capped to the canvas rate, and 0 means "the canvas".
+fn link_fps(cfg: &ferrous_core::LinkOutputSettings, v: &ferrous_core::VideoSettings) -> u32 {
+    if cfg.fps == 0 {
+        v.fps
+    } else {
+        cfg.fps.min(v.fps)
+    }
+}
+
+/// A Link's resolved wire size: 0 = the canvas, and both axes made even for the encoders.
+fn link_size(
+    cfg: &ferrous_core::LinkOutputSettings,
+    v: &ferrous_core::VideoSettings,
+) -> (u32, u32) {
+    if cfg.width == 0 || cfg.height == 0 {
+        (v.base_width, v.base_height)
+    } else {
+        (cfg.width & !1, cfg.height & !1)
+    }
+}
+
+/// The sender config a Link's settings describe at start. The engine may later change
+/// `external_stream` (a GPU-encoded Hardware link); that is the engine's choice, not a setting, so a
+/// hot apply keeps the live value.
+fn link_sender_config(
+    cfg: &ferrous_core::LinkOutputSettings,
+    v: &ferrous_core::VideoSettings,
+    ffmpeg: &Path,
+) -> ferrous_link::sender::SenderConfig {
+    let (width, height) = link_size(cfg, v);
+    ferrous_link::sender::SenderConfig {
+        name: cfg.name.clone(),
+        codec: cfg.codec.clone(),
+        width,
+        height,
+        fps: link_fps(cfg, v),
+        port: cfg.port,
+        pin: cfg.pin.clone(),
+        audio: cfg.audio,
+        ffmpeg: ffmpeg.to_path_buf(),
+        external_stream: false,
+    }
+}
+
+/// One Link's mixer feed: a track subscription pumped into the sender until `stop` is set. Returning
+/// the flag is what lets a live audio on/off start and end the feed (AUDIT-LINK-FULL L14).
+fn spawn_link_audio_feed(
+    audio: &AudioEngine,
+    sender: &Arc<ferrous_link::LinkSender>,
+    track: usize,
+) -> Arc<AtomicBool> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let rx = audio.subscribe_track(track);
+    let (s, st) = (sender.clone(), stop.clone());
+    thread::spawn(move || {
+        while !st.load(Ordering::Relaxed) {
+            if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(100)) {
+                s.push_audio(&chunk);
+            }
+        }
+    });
+    stop
+}
+
 /// Starts one Ferrous Link output (its sender, in-process GPU encoder when it can, and audio feed).
 /// Waits for the render thread when it asks for a GPU encoder, so it must not run on that thread.
 fn start_active_link(
@@ -8980,43 +9485,16 @@ fn start_active_link(
     ffmpeg: &Path,
     cfg: &ferrous_core::LinkOutputSettings,
 ) -> Option<ActiveLink> {
-    let fps = if cfg.fps == 0 {
-        v.fps
-    } else {
-        cfg.fps.min(v.fps)
-    };
-    let (w, h) = if cfg.width == 0 || cfg.height == 0 {
-        (v.base_width, v.base_height)
-    } else {
-        (cfg.width & !1, cfg.height & !1)
-    };
-    let sc = ferrous_link::sender::SenderConfig {
-        name: cfg.name.clone(),
-        codec: cfg.codec.clone(),
-        width: w,
-        height: h,
-        fps,
-        port: cfg.port,
-        pin: cfg.pin.clone(),
-        audio: cfg.audio,
-        ffmpeg: ffmpeg.to_path_buf(),
-        external_stream: false,
-    };
+    let fps = link_fps(cfg, v);
+    let sc = link_sender_config(cfg, v, ffmpeg);
     match start_link_sender(shared, sc, cfg, v) {
         Ok((sender, encoder_lease)) => {
             let sender = Arc::new(sender);
-            let audio_stop = Arc::new(AtomicBool::new(false));
-            if cfg.audio {
-                let rx = audio.subscribe_track(cfg.audio_track);
-                let (s, stop) = (sender.clone(), audio_stop.clone());
-                thread::spawn(move || {
-                    while !stop.load(Ordering::Relaxed) {
-                        if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(100)) {
-                            s.push_audio(&chunk);
-                        }
-                    }
-                });
-            }
+            let audio_stop = if cfg.audio {
+                spawn_link_audio_feed(audio, &sender, cfg.audio_track)
+            } else {
+                Arc::new(AtomicBool::new(false))
+            };
             let _ = shared.events.try_send(EngineEvent::Info(format!(
                 "Ferrous Link \"{}\" ready on port {}",
                 cfg.name, sender.port
@@ -9041,19 +9519,153 @@ fn start_active_link(
     }
 }
 
+/// The fields the engine owns that a [`ferrous_link::sender::SenderConfig`] cannot carry: the target
+/// scene/source (the push path and the GPU-encoder choice are built from it), the mixer track
+/// subscription, and the resolved frame rate the cadence uses. A change to any of them restarts the
+/// Link; everything else is the sender's own diff.
+fn link_rebuild_reason(
+    link: &ActiveLink,
+    cfg: &ferrous_core::LinkOutputSettings,
+    fps: u32,
+) -> Option<&'static str> {
+    if link.cfg.target != cfg.target {
+        return Some(
+            "the target scene/source is fixed when the Link starts (and decides whether the GPU \
+             encoder can be used)",
+        );
+    }
+    if link.cfg.audio_track != cfg.audio_track {
+        return Some("the mixer track subscription is created when the Link starts");
+    }
+    if link.fps != fps.max(1) {
+        return Some(
+            "the resolved frame rate changed; the receiver's frame period comes from the Hello",
+        );
+    }
+    None
+}
+
+/// Applies a new settings value to one **running** Link (AUDIT-LINK-FULL L14).
+///
+/// `None` means it was absorbed in place: the sender keeps every receiver connected (quality and
+/// audio are hot), and the engine's own per-frame bookkeeping is updated. `Some(reason)` means this
+/// Link must be stopped and started again; `reason` names the first field that cannot change under
+/// live receivers and is what the caller logs.
+fn apply_link_settings(
+    link: &mut ActiveLink,
+    cfg: &ferrous_core::LinkOutputSettings,
+    v: &ferrous_core::VideoSettings,
+    ffmpeg: &Path,
+) -> Option<String> {
+    let fps = link_fps(cfg, v);
+    if let Some(reason) = link_rebuild_reason(link, cfg, fps) {
+        return Some(reason.to_string());
+    }
+    // Start from what the live sender is actually running (the engine chose `external_stream` for a
+    // GPU-encoded Hardware link) and overlay only the settings fields.
+    let mut next = link.sender.config();
+    next.name = cfg.name.clone();
+    next.codec = cfg.codec.clone();
+    let (width, height) = link_size(cfg, v);
+    next.width = width;
+    next.height = height;
+    next.fps = fps;
+    next.port = cfg.port;
+    next.pin = cfg.pin.clone();
+    next.audio = cfg.audio;
+    next.ffmpeg = ffmpeg.to_path_buf();
+    let report = link.sender.apply(&next);
+    if report.needs_rebuild() {
+        return Some(report.summary());
+    }
+    link.cfg = cfg.clone();
+    link.fps = fps.max(1);
+    link.canvas_fps = v.fps.max(1);
+    // The cadence changed meaning: push on the next frame rather than waiting for a due tick that may
+    // already have passed.
+    link.last_due = u64::MAX;
+    None
+}
+
+/// The engine half of a hot audio on/off (L14): the sender's gate is already updated by
+/// [`apply_link_settings`], but a feed has to exist for anything to arrive. Off stops the pump; on
+/// starts a subscription to the same track (`audio_track` itself is a rebuild).
+fn hot_apply_link_audio(
+    audio: &AudioEngine,
+    link: &mut ActiveLink,
+    cfg: &ferrous_core::LinkOutputSettings,
+    was_audio: bool,
+) {
+    if was_audio == cfg.audio {
+        return;
+    }
+    if cfg.audio {
+        link.audio_stop = spawn_link_audio_feed(audio, &link.sender, cfg.audio_track);
+    } else {
+        link.audio_stop.store(true, Ordering::Relaxed);
+        // A fresh flag so a later enable starts clean; the old feed only watches the old one.
+        link.audio_stop = Arc::new(AtomicBool::new(true));
+    }
+}
+
 /// Starts/stops Ferrous Link outputs to match the settings.
-fn sync_links(shared: &Shared, audio: &AudioEngine, settings: &Settings) {
-    stop_links(std::mem::take(&mut *shared.links.lock()));
-    // (The new links are built without holding the lock: starting a GPU encoder waits for the render
-    // thread, which takes that lock every frame.)
+///
+/// A settings apply pairs each configured Link with the sender that was running it and calls
+/// [`ferrous_link::sender::LinkSender::apply`]: a quality or audio change is absorbed in place and
+/// **no receiver reconnects**. Only a Link whose diff names a session fact (codec, size, fps, port,
+/// PIN, name, encoder source) or an engine-owned field ([`link_rebuild_reason`]) is stopped and
+/// started again. `force_restart` keeps the old behaviour for a replaced render/audio pipeline: every
+/// sender is rebuilt on the new one.
+fn sync_links(shared: &Shared, audio: &AudioEngine, settings: &Settings, force_restart: bool) {
     let ffmpeg = ferrous_encode::ffmpeg::locate(&settings.ffmpeg_path);
-    let links: Vec<ActiveLink> = settings
-        .links
-        .iter()
-        .filter(|l| l.enabled)
-        .filter_map(|cfg| start_active_link(shared, audio, &settings.video, &ffmpeg, cfg))
-        .collect();
-    *shared.links.lock() = links;
+    let enabled: Vec<&ferrous_core::LinkOutputSettings> =
+        settings.links.iter().filter(|l| l.enabled).collect();
+    // Take the running senders out of the shared list (the render thread must not hold it while a
+    // start waits for it). Old links that no configured Link claims are stopped below.
+    let mut old = std::mem::take(&mut *shared.links.lock()).into_iter();
+    let mut slots: Vec<Option<ActiveLink>> = (0..enabled.len()).map(|_| None).collect();
+    let mut to_stop: Vec<ActiveLink> = Vec::new();
+    let mut to_start: Vec<(usize, ferrous_core::LinkOutputSettings)> = Vec::new();
+    for (i, cfg) in enabled.iter().enumerate() {
+        let Some(mut link) = old.next() else {
+            to_start.push((i, (*cfg).clone()));
+            continue;
+        };
+        let reason = if force_restart {
+            Some("the render/audio pipeline was replaced".to_string())
+        } else {
+            let was_audio = link.cfg.audio;
+            let reason = apply_link_settings(&mut link, cfg, &settings.video, &ffmpeg);
+            if reason.is_none() {
+                hot_apply_link_audio(audio, &mut link, cfg, was_audio);
+            }
+            reason
+        };
+        match reason {
+            None => slots[i] = Some(link),
+            Some(reason) => {
+                // The sender logged any of its own fields (a codec change, and so on); this names the
+                // Link and covers the fields only the engine can see (target, track, resolved fps).
+                log::warn!(
+                    "Ferrous Link \"{}\": restarting the sender ({reason}), so its receivers reconnect",
+                    cfg.name
+                );
+                to_stop.push(link);
+                to_start.push((i, (*cfg).clone()));
+            }
+        }
+    }
+    // A Link that was removed or disabled is stopped too.
+    to_stop.extend(old);
+    // Stop and start outside the lock: a stop waits for the audio feed (up to 500 ms) and a start may
+    // wait for the render thread.
+    stop_links(to_stop);
+    for (i, cfg) in to_start {
+        if let Some(link) = start_active_link(shared, audio, &settings.video, &ffmpeg, &cfg) {
+            slots[i] = Some(link);
+        }
+    }
+    *shared.links.lock() = slots.into_iter().flatten().collect();
 }
 
 /// After a device rebuild: restarts the Link senders whose encoder ran in process (their session died
@@ -9213,7 +9825,8 @@ fn start_link_sender(
                     cfg.name,
                     attachment.session_consumers
                 );
-                let (stop, done) = spawn_packet_drain(attachment, sink, cfg.name.clone());
+                let (stop, done) =
+                    spawn_packet_drain(attachment, sink, cfg.name.clone(), DropWatch::default());
                 // The lease travels with the link: dropping the ActiveLink detaches this consumer.
                 return Ok((
                     sender,
@@ -9481,6 +10094,7 @@ impl SceneLayers {
 }
 
 /// Composes a scene by gathering its layers and handing them to the compositor.
+#[allow(clippy::too_many_arguments)]
 fn compose_nested<'a>(
     scene: &'a ferrous_core::Scene,
     all: Option<&'a SceneCollection>,
@@ -9489,8 +10103,11 @@ fn compose_nested<'a>(
     depth: usize,
     path: &mut Vec<&'a str>,
     warnings: &mut NestWarnings,
+    overrides: &ferrous_render::TransformOverrides,
 ) -> VideoFrame {
-    let gathered = scene_layers(scene, all, cache, compositor, depth, path, warnings, None);
+    let gathered = scene_layers(
+        scene, all, cache, compositor, depth, path, warnings, None, overrides,
+    );
     let layers = gathered.layers();
     if depth > 0 {
         compositor.compose_transparent(&layers)
@@ -9533,6 +10150,7 @@ fn scene_layers<'a>(
     path: &mut Vec<&'a str>,
     warnings: &mut NestWarnings,
     mut preview: Option<&mut PreviewOverride<'_>>,
+    overrides: &ferrous_render::TransformOverrides,
 ) -> SceneLayers {
     path.push(scene.name.as_str());
     // One slot per drawn item, in order; filtered frames are dropped into
@@ -9551,6 +10169,11 @@ fn scene_layers<'a>(
         let Some(transform) = presence(cache, item) else {
             continue;
         };
+        // A canvas gesture in progress draws where the pointer is: the shell's transient override
+        // replaces the item's own transform (the scene is untouched until the gesture commits).
+        let transform = overrides
+            .get(ferrous_render::CanvasTarget::Program, item.id)
+            .unwrap_or(transform);
         // A member sits inside its group(s): position and uniform scale compose exactly, so this is
         // the same layer as an item placed there by hand. No pass, texture or copy is added.
         let transform = if group.grouped {
@@ -9579,6 +10202,7 @@ fn scene_layers<'a>(
                     depth + 1,
                     path,
                     warnings,
+                    overrides,
                 );
                 if let Some(c) = cache.get_mut(&item.id) {
                     c.size = (f.width, f.height);
@@ -9988,6 +10612,8 @@ fn compose_multiview_grid(
             &mut Vec::new(),
             warnings,
             None,
+            // A tile shows one source by itself: a canvas gesture has nothing to say about it.
+            &ferrous_render::TransformOverrides::new(),
         );
         if layers.slots.is_empty() {
             continue;
@@ -10113,6 +10739,8 @@ fn compose_filter_ab(
         &mut Vec::new(),
         warnings,
         Some(&mut preview_item),
+        // FILTERS-AB's one-item picture is its own target, not a canvas being dragged on.
+        &ferrous_render::TransformOverrides::new(),
     );
     let layers = gathered.layers();
     match compositor.compose_to_target_serial(CanvasTarget::Preview, &layers, request.serial) {
@@ -10257,6 +10885,7 @@ fn attribute(cache: &mut HashMap<u64, CachedSource>, ids: &[u64], out: &ferrous_
 }
 
 /// Composes a scene on the vertical canvas using its vertical layout.
+#[allow(clippy::too_many_arguments)]
 fn compose_vertical<'a>(
     scene: &'a ferrous_core::Scene,
     all: &'a SceneCollection,
@@ -10265,6 +10894,7 @@ fn compose_vertical<'a>(
     canvas: (u32, u32),
     main: (u32, u32),
     warnings: &mut NestWarnings,
+    overrides: &ferrous_render::TransformOverrides,
 ) -> VideoFrame {
     // The vertical scene is a scene the user sees as the top level, so it starts the nesting path.
     let mut path = vec![scene.name.as_str()];
@@ -10283,7 +10913,16 @@ fn compose_vertical<'a>(
                 .iter()
                 .find(|s| s.name == *name && s.name != scene.name)
                 .map(|inner| {
-                    compose_nested(inner, Some(all), cache, compositor, 1, &mut path, warnings)
+                    compose_nested(
+                        inner,
+                        Some(all),
+                        cache,
+                        compositor,
+                        1,
+                        &mut path,
+                        warnings,
+                        overrides,
+                    )
                 })
         } else {
             let gpu = (compositor.takes_gpu_frames() || compositor.takes_nv12_frames())
@@ -10304,6 +10943,12 @@ fn compose_vertical<'a>(
         }
         let (t, visible) = scene.vertical_layout_in(item, &group, canvas, main);
         if visible {
+            // A gesture on the vertical pane carries its own canvas: the override is expressed in
+            // this canvas's space, so it replaces the resolved vertical placement (and only for an
+            // item the vertical layout draws at all — an override never makes a hidden one appear).
+            let t = overrides
+                .get(ferrous_render::CanvasTarget::Vertical, item.id)
+                .unwrap_or(t);
             let mut plan = Vec::new();
             if item.video_filters.iter().any(|f| f.enabled) {
                 // A nested scene's frame was composed on the CPU and is filtered on the CPU too,
@@ -10727,12 +11372,62 @@ fn output_kind_label(kind: OutputKind) -> &'static str {
     }
 }
 
+/// E12: the stop report after a successful join describes the file the user actually has — the
+/// `… (joined)` file — instead of the last recovered segment.
+///
+/// Only the *file totals* change: `bytes_written`, `frames_written` and `elapsed` come from the
+/// joined file (its size on disk, the summed video packets a `-c copy` keeps, and the media length).
+/// `status`, `error` and E4's `packets_dropped`/`gap_note` keep their meaning: they describe how the
+/// recording ended, and a stop that failed or lost packets still says so.
+///
+/// The per-segment view is not lost: every original segment is left on disk unchanged (the join
+/// never modifies them), and the join event names how many there were. This report deliberately
+/// does not sum the segments' reports — only the last segment's report is stored, so the joined
+/// totals are the honest figure, and the segment files are the per-segment record.
+fn joined_stop_report(
+    last_segment: &StopReport,
+    joined: &ferrous_output::JoinOutcome,
+) -> StopReport {
+    StopReport {
+        bytes_written: joined.bytes,
+        frames_written: joined.frames,
+        elapsed: Duration::from_secs_f64(joined.duration_secs),
+        ..last_segment.clone()
+    }
+}
+
+/// Writes the joined totals into the stored terminal report (the main recording, or the vertical
+/// companion). Returns the updated report when one was stored, so the caller can re-emit the
+/// terminal event; `None` means the output failed for good before a final stop (no report to fix).
+fn apply_joined_totals(
+    outputs: &Mutex<Outputs>,
+    vertical: bool,
+    joined: &ferrous_output::JoinOutcome,
+) -> Option<StopReport> {
+    let mut o = outputs.lock();
+    let slot = if vertical {
+        &mut o.record_vertical_last_stop
+    } else {
+        &mut o.record_last_stop
+    };
+    let updated = slot.as_ref().map(|last| joined_stop_report(last, joined));
+    if let Some(report) = &updated {
+        *slot = Some(report.clone());
+    }
+    updated
+}
+
 /// Joins a finished recording's recovered segments into `… (joined).mkv` (the M3 follow-up).
 ///
 /// Runs on a helper thread only: it probes whole files and copies them with FFmpeg's concat
 /// demuxer, so it must never touch the render thread. Progress and completion are events; every
 /// original segment is left exactly as it was, and a failed join leaves them as the answer.
-fn join_finished_recording(events: &Sender<EngineEvent>, target: RecordJoinTarget) {
+///
+/// On success the stored `last_stop` is rewritten to describe the joined file (E12) and the terminal
+/// event is re-emitted, so a shell that polls after the join shows the joined bytes/frames rather
+/// than the last segment's.
+fn join_finished_recording(shared: &Shared, target: RecordJoinTarget) {
+    let events = &shared.events;
     if !target.enabled {
         return;
     }
@@ -10757,10 +11452,23 @@ fn join_finished_recording(events: &Sender<EngineEvent>, target: RecordJoinTarge
     };
     match ferrous_output::join_recording_segments(&target.ffmpeg, &target.base, &mut progress) {
         Ok(Some(joined)) => {
+            // The file the user has is the joined one: replace the stored report's totals and
+            // re-emit its terminal event when the stop itself was clean (E12).
+            if let Some(report) = apply_joined_totals(&shared.outputs, false, &joined) {
+                if report.is_ok() {
+                    let _ = events.try_send(saved_event(
+                        format!("Recording saved: {}", joined.output.display()),
+                        &report,
+                    ));
+                }
+            }
             let _ = events.try_send(EngineEvent::Info(format!(
-                "Recording joined: {} ({} segments) — the originals were kept",
+                "Recording joined: {} ({} segments, {} frames, {}) — the stop report now describes \
+                 this file; the originals were kept",
                 joined.output.display(),
-                joined.segments.len()
+                joined.segments.len(),
+                joined.frames,
+                joined.bytes
             )));
         }
         Ok(None) => {}
@@ -10785,10 +11493,21 @@ fn join_finished_recording(events: &Sender<EngineEvent>, target: RecordJoinTarge
         };
         match ferrous_output::join_vertical_segments(&target.ffmpeg, &target.base, &mut progress) {
             Ok(Some(joined)) => {
+                if let Some(report) = apply_joined_totals(&shared.outputs, true, &joined) {
+                    if report.is_ok() {
+                        let _ = events.try_send(saved_event(
+                            format!("Vertical recording saved: {}", joined.output.display()),
+                            &report,
+                        ));
+                    }
+                }
                 let _ = events.try_send(EngineEvent::Info(format!(
-                    "Vertical recording joined: {} ({} segments) — the originals were kept",
+                    "Vertical recording joined: {} ({} segments, {} frames, {}) — the stop report \
+                     now describes this file; the originals were kept",
                     joined.output.display(),
-                    joined.segments.len()
+                    joined.segments.len(),
+                    joined.frames,
+                    joined.bytes
                 )));
             }
             Ok(None) => {}
@@ -11013,10 +11732,10 @@ fn supervise(shared: &Arc<Shared>, audio: &Arc<AudioEngine>) {
                 // the segments that were written are joined now, on a helper thread.
                 o.record_path = None;
                 if let Some(join) = o.record_base.take() {
-                    let events = shared.events.clone();
+                    let shared = Arc::clone(shared);
                     let _ = thread::Builder::new()
                         .name("recording-join".into())
-                        .spawn(move || join_finished_recording(&events, join));
+                        .spawn(move || join_finished_recording(&shared, join));
                 }
             }
             // Whether the main recording is recovering or done, its vertical companion cannot keep
@@ -11713,15 +12432,43 @@ mod preview_target_gate_tests {
 
 /// R1 of `docs/wip/perf/AUDIT-RENDER-PIPELINE.md`: the program ring's rate gate must gate the
 /// *composition* when the ring is the program picture's only consumer, and must never gate it away
-/// from any other consumer.
+/// from any other consumer. The counters it feeds are R11's honest `composes skipped` / `published`
+/// / `gated` triple.
 #[cfg(test)]
 mod program_ring_gate_tests {
-    use super::{ring_is_the_only_main_reason, MAIN_REASONS, MAIN_REASON_RING};
+    use super::{
+        ring_frame, ring_is_the_only_main_reason, RingFrame, RingInputs, MAIN_REASONS,
+        MAIN_REASON_RING,
+    };
 
     fn only(index: usize) -> [bool; MAIN_REASONS.len()] {
         let mut reasons = [false; MAIN_REASONS.len()];
         reasons[index] = true;
         reasons
+    }
+
+    /// A requested, live ring on a 60 Hz loop with the given rate, alone on the canvas.
+    fn loop_run(fps: u32, frames: u32) -> (u32, u32, u32, u32) {
+        let mut published = 0;
+        let mut gated = 0;
+        let mut skipped = 0;
+        let mut composed = 0;
+        for frame in 0..frames {
+            // `target_due`'s rule: `frame.is_multiple_of(fps.div_ceil(max_fps))`.
+            let due = frame.is_multiple_of(60u32.div_ceil(fps));
+            let f = ring_frame(RingInputs {
+                due,
+                live: true,
+                requested: true,
+                ring_is_the_only_reason: true,
+                can_reuse_last: true,
+            });
+            published += u32::from(f.published);
+            gated += u32::from(f.gated);
+            skipped += u32::from(f.skip_compose);
+            composed += u32::from(!f.skip_compose);
+        }
+        (published, gated, skipped, composed)
     }
 
     #[test]
@@ -11763,6 +12510,101 @@ mod program_ring_gate_tests {
                 "the ring with {name} must still compose every frame"
             );
         }
+    }
+
+    /// R1's measurement, as arithmetic the code itself runs: a 30 fps program ring on a 60 Hz loop
+    /// composes **30 of 60 frames**, publishes 30, suppresses 30, and skips exactly the suppressed
+    /// ones. That is the ratio the bench row has to show (`compose passes/frame` 0.50).
+    #[test]
+    fn a_30_fps_ring_in_a_60_hz_loop_composes_30_frames() {
+        let (published, gated, skipped, composed) = loop_run(30, 60);
+        assert_eq!(
+            (published, gated, skipped, composed),
+            (30, 30, 30, 30),
+            "published / gated / skipped / composed"
+        );
+        assert_eq!(
+            composed as f32 / published as f32,
+            1.0,
+            "one compose per published frame"
+        );
+        assert_eq!(
+            composed as f32 / 60.0,
+            0.5,
+            "compose passes/frame is the ring rate over the loop rate"
+        );
+    }
+
+    /// At the loop's own rate the gate is always due: every frame publishes and composes, nothing is
+    /// gated. This is the `light` baseline the 30 fps row is compared against.
+    #[test]
+    fn a_60_fps_ring_composes_every_frame() {
+        assert_eq!(loop_run(60, 60), (60, 0, 0, 60));
+    }
+
+    /// A live transition or an attached encoder in the reason list keeps every frame composed even
+    /// on the ring's not-due frames: the ring's publication is still suppressed, but the picture is
+    /// needed by somebody else (brief 7.9). `compose skips` must stay 0 and `ring gated` must not.
+    #[test]
+    fn a_transition_or_an_encoder_keeps_every_frame_while_the_ring_is_gated() {
+        for name in ["scene transition", "GPU encoder", "Ferrous Link output"] {
+            let i = MAIN_REASONS
+                .iter()
+                .position(|r| *r == name)
+                .expect("the reason exists");
+            let mut reasons = only(MAIN_REASON_RING);
+            reasons[i] = true;
+            let (mut gated, mut skipped, mut composed) = (0, 0, 0);
+            for frame in 0..60u32 {
+                let f = ring_frame(RingInputs {
+                    due: frame % 2 == 0,
+                    live: true,
+                    requested: true,
+                    ring_is_the_only_reason: ring_is_the_only_main_reason(reasons),
+                    can_reuse_last: true,
+                });
+                gated += u32::from(f.gated);
+                skipped += u32::from(f.skip_compose);
+                composed += u32::from(!f.skip_compose);
+            }
+            assert_eq!(skipped, 0, "{name}: no compose may be skipped");
+            assert_eq!(composed, 60, "{name}: every frame composes");
+            assert_eq!(gated, 30, "{name}: the ring is still gated to its rate");
+        }
+    }
+
+    /// Nothing requested: no publication, no gate, no skip. An idle canvas composes nothing and the
+    /// counters stay zero, so a still app cannot look busy in the pipe line.
+    #[test]
+    fn an_idle_loop_counts_nothing() {
+        assert_eq!(
+            ring_frame(RingInputs::default()),
+            RingFrame::default(),
+            "no request: no publish, no gate, no skip"
+        );
+        // Requested but not live yet (the first frames of a generation): still no skip.
+        let f = ring_frame(RingInputs {
+            due: false,
+            live: false,
+            requested: true,
+            ring_is_the_only_reason: true,
+            can_reuse_last: true,
+        });
+        assert!(f.gated && !f.published && !f.skip_compose);
+    }
+
+    /// The reused picture must be the canvas's own size: after a resize there is nothing to reuse,
+    /// so the frame composes even though the ring is alone and not due.
+    #[test]
+    fn a_resize_keeps_the_compose_until_a_picture_matches() {
+        let f = ring_frame(RingInputs {
+            due: false,
+            live: true,
+            requested: true,
+            ring_is_the_only_reason: true,
+            can_reuse_last: false,
+        });
+        assert!(f.gated && !f.published && !f.skip_compose);
     }
 }
 
@@ -12890,6 +13732,7 @@ mod idle_tests {
         }
         let mut warnings = NestWarnings::default();
         let mut path = Vec::new();
+        let no_overrides = ferrous_render::TransformOverrides::new();
         let a = compose_nested(
             &c.scenes[0],
             Some(&c),
@@ -12898,6 +13741,7 @@ mod idle_tests {
             0,
             &mut path,
             &mut warnings,
+            &no_overrides,
         );
         path.clear();
         let b = compose_nested(
@@ -12908,6 +13752,7 @@ mod idle_tests {
             0,
             &mut path,
             &mut warnings,
+            &no_overrides,
         );
         let worst = a
             .data
@@ -13072,6 +13917,7 @@ mod idle_tests {
                 0,
                 &mut Vec::new(),
                 &mut NestWarnings::default(),
+                &ferrous_render::TransformOverrides::new(),
             )
         };
         let filtered = compose(&nested, &mut ncache);
@@ -13135,6 +13981,7 @@ mod idle_tests {
                 0,
                 &mut Vec::new(),
                 &mut warnings,
+                &ferrous_render::TransformOverrides::new(),
             );
             match &first {
                 Some(f0) => assert_eq!(f.data, f0.data, "truncated paths render deterministically"),
@@ -13176,6 +14023,7 @@ mod idle_tests {
                 0,
                 &mut Vec::new(),
                 &mut warnings,
+                &ferrous_render::TransformOverrides::new(),
             )
         };
         let first = compose();
@@ -13240,6 +14088,274 @@ mod idle_tests {
             item_frame(&mut cache, &kept).is_none(),
             "the clone draws nothing, and no error channel exists for the layer"
         );
+    }
+
+    /// A 160x160 scene with one 64x64 solid block whose top-left corner is (8, 8) on the program
+    /// canvas. It needs no capture device: a `Color` source has its picture at once.
+    fn drag_fixture() -> (SceneCollection, u64) {
+        let mut c = SceneCollection::default();
+        c.scenes = vec![ferrous_core::Scene::new("A")];
+        let id = c.add_item_to(
+            0,
+            "block",
+            SourceConfig::Color {
+                bgra: [0, 0, 255, 255],
+                width: 64,
+                height: 64,
+            },
+        );
+        c.scenes[0]
+            .items
+            .iter_mut()
+            .find(|i| i.id == id)
+            .unwrap()
+            .transform = ferrous_core::Transform {
+            x: 8.0,
+            y: 8.0,
+            ..ferrous_core::Transform::default()
+        };
+        (c, id)
+    }
+
+    fn drag_cache(c: &SceneCollection) -> HashMap<u64, CachedSource> {
+        let env = test_env();
+        let mut cache = HashMap::new();
+        let shown = shown_items(c, 0, None, None, &[]);
+        sync_sources(&mut cache, c, &env, &shown);
+        for it in c.scenes[0].items.iter() {
+            for _ in 0..100 {
+                if item_frame(&mut cache, it).is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        cache
+    }
+
+    /// One program compose through the real layer path on a caller-owned renderer, so the memo and
+    /// the static prefix are the ones a second call sees.
+    fn compose_program(
+        c: &SceneCollection,
+        cache: &mut HashMap<u64, CachedSource>,
+        renderer: &mut Renderer,
+        overrides: &ferrous_render::TransformOverrides,
+    ) -> VideoFrame {
+        compose_nested(
+            &c.scenes[0],
+            Some(c),
+            cache,
+            renderer,
+            0,
+            &mut Vec::new(),
+            &mut NestWarnings::default(),
+            overrides,
+        )
+    }
+
+    fn px(f: &VideoFrame, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * f.width + x) * 4) as usize;
+        [f.data[i], f.data[i + 1], f.data[i + 2], f.data[i + 3]]
+    }
+
+    /// The gesture draws where the pointer is, the scene is not written, and clearing the override
+    /// gives back the same bytes. The last part is also the memo answer: both the scene memo and the
+    /// static prefix key on the composed layer set (which carries the transform), so the override
+    /// needs no bypass — a moved layer is a different key, and the scene's key is served again once
+    /// the override is gone. Were the key blind to the transform, this would come back as the
+    /// *moved* picture.
+    #[test]
+    fn a_drag_override_moves_the_picture_and_clearing_it_restores_the_scene() {
+        let (c, id) = drag_fixture();
+        let mut cache = drag_cache(&c);
+        let mut renderer = Renderer::new(160, 160, false).0;
+        let now = Instant::now();
+
+        let base = compose_program(
+            &c,
+            &mut cache,
+            &mut renderer,
+            &ferrous_render::TransformOverrides::new(),
+        );
+        let background = px(&base, 150, 150);
+        assert_ne!(px(&base, 12, 12), background, "the block is drawn at (8,8)");
+
+        let mut o = ferrous_render::TransformOverrides::new();
+        o.set(
+            CanvasTarget::Program,
+            id,
+            ferrous_core::Transform {
+                x: 88.0,
+                y: 8.0,
+                ..ferrous_core::Transform::default()
+            },
+            now,
+        );
+        let moved = compose_program(&c, &mut cache, &mut renderer, &o);
+        assert_eq!(
+            px(&moved, 92, 12),
+            px(&base, 12, 12),
+            "the picture is at the dragged place"
+        );
+        assert_eq!(px(&moved, 12, 12), background, "and no longer where it was");
+        assert_eq!(
+            c.scenes[0].items[0].transform.x, 8.0,
+            "the override never reaches the scene"
+        );
+
+        o.remove(CanvasTarget::Program, id);
+        let cleared = compose_program(&c, &mut cache, &mut renderer, &o);
+        assert_eq!(
+            cleared.data, base.data,
+            "clearing restores the scene's own picture, byte for byte"
+        );
+    }
+
+    /// The canvas in the entry is the one that moves: a program override leaves the vertical
+    /// picture alone, a vertical override leaves the program picture alone, and an entry for
+    /// another item changes nothing.
+    #[test]
+    fn an_override_only_moves_its_own_canvas_and_item() {
+        let (c, id) = drag_fixture();
+        let mut cache = drag_cache(&c);
+        let mut main = Renderer::new(160, 160, false).0;
+        let mut vert = Renderer::new(90, 160, false).0;
+        let (mw, mh) = (160u32, 160u32);
+        let (vw, vh) = (90u32, 160u32);
+        let now = Instant::now();
+        let no = || ferrous_render::TransformOverrides::new();
+
+        let vbase = compose_vertical(
+            &c.scenes[0],
+            &c,
+            &mut cache,
+            &mut vert,
+            (vw, vh),
+            (mw, mh),
+            &mut NestWarnings::default(),
+            &no(),
+        );
+        let pbase = compose_program(&c, &mut cache, &mut main, &no());
+
+        // Where the vertical layout puts the block, then 20 px right of that.
+        let auto = c.scenes[0]
+            .vertical_layout(&c.scenes[0].items[0], (vw, vh), (mw, mh))
+            .0;
+        let mut o = ferrous_render::TransformOverrides::new();
+        o.set(
+            CanvasTarget::Vertical,
+            id,
+            ferrous_core::Transform {
+                x: auto.x + 20.0,
+                ..auto
+            },
+            now,
+        );
+        let v = compose_vertical(
+            &c.scenes[0],
+            &c,
+            &mut cache,
+            &mut vert,
+            (vw, vh),
+            (mw, mh),
+            &mut NestWarnings::default(),
+            &o,
+        );
+        assert_ne!(v.data, vbase.data, "the vertical picture follows it");
+        assert_eq!(
+            compose_program(&c, &mut cache, &mut main, &o).data,
+            pbase.data,
+            "the program picture does not"
+        );
+
+        // A program override: the program picture moves, the vertical one does not.
+        let mut o = ferrous_render::TransformOverrides::new();
+        o.set(
+            CanvasTarget::Program,
+            id,
+            ferrous_core::Transform {
+                x: 88.0,
+                y: 8.0,
+                ..ferrous_core::Transform::default()
+            },
+            now,
+        );
+        assert_ne!(
+            compose_program(&c, &mut cache, &mut main, &o).data,
+            pbase.data,
+            "the program picture follows it"
+        );
+        assert_eq!(
+            compose_vertical(
+                &c.scenes[0],
+                &c,
+                &mut cache,
+                &mut vert,
+                (vw, vh),
+                (mw, mh),
+                &mut NestWarnings::default(),
+                &o,
+            )
+            .data,
+            vbase.data,
+            "the vertical picture does not"
+        );
+
+        // An entry for an item that is not in the scene: nothing moves.
+        let mut o = ferrous_render::TransformOverrides::new();
+        o.set(
+            CanvasTarget::Program,
+            id + 10_000,
+            ferrous_core::Transform {
+                x: 40.0,
+                y: 40.0,
+                ..ferrous_core::Transform::default()
+            },
+            now,
+        );
+        assert_eq!(
+            compose_program(&c, &mut cache, &mut main, &o).data,
+            pbase.data
+        );
+    }
+
+    /// The safety net the engine calls on a collection swap and on a device rebuild drops every
+    /// entry, so a gesture the shell never finished cannot keep a picture displaced.
+    #[test]
+    fn a_scene_change_drops_every_drag_override() {
+        let slot = Mutex::new(Arc::new(ferrous_render::TransformOverrides::new()));
+        {
+            let mut o = ferrous_render::TransformOverrides::new();
+            o.set(
+                CanvasTarget::Program,
+                1,
+                ferrous_core::Transform {
+                    x: 10.0,
+                    ..ferrous_core::Transform::default()
+                },
+                Instant::now(),
+            );
+            o.set(
+                CanvasTarget::Vertical,
+                1,
+                ferrous_core::Transform {
+                    y: 10.0,
+                    ..ferrous_core::Transform::default()
+                },
+                Instant::now(),
+            );
+            *slot.lock() = Arc::new(o);
+        }
+        assert_eq!(slot.lock().len(), 2);
+
+        clear_drag_overrides(&slot);
+        let after = slot.lock();
+        assert!(
+            after.is_empty(),
+            "no stale placement survives a scene change"
+        );
+        assert_eq!(after.get(CanvasTarget::Program, 1), None);
+        assert_eq!(after.get(CanvasTarget::Vertical, 1), None);
     }
 
     /// Slow sources start on a helper thread: the render thread's pass returns at once and a later
@@ -14360,7 +15476,8 @@ mod encoder_lease_tests {
             seen.fetch_add(1, Ordering::Relaxed);
             true
         });
-        let (stop, done) = spawn_packet_drain(attachment, sink, "test".into());
+        let (stop, done) =
+            spawn_packet_drain(attachment, sink, "test".into(), DropWatch::default());
         assert_eq!(hub.consumer_count(), 1);
 
         let packet = ferrous_render::ferrous_nvenc::Packet {
@@ -14403,6 +15520,353 @@ mod encoder_lease_tests {
             done.load(Ordering::Relaxed),
             "the drain reported the flush complete"
         );
+    }
+
+    /// E4: the consumer's dropped-packet count is what says a file has holes. The drain must publish
+    /// it into the output's stats — live per packet and once the stop protocol ends — so a stop
+    /// report built afterwards carries the exact count. A muxer that stalls (the sink blocks on its
+    /// first packet) makes the bounded queue refuse the rest; with capacity 2 and nine more packets
+    /// published, exactly seven are dropped.
+    #[test]
+    fn the_drain_publishes_the_consumers_dropped_packets_into_the_stats() {
+        let config = config();
+        let hub = Arc::new(ConsumerHub::new(config.clone(), None));
+        let consumer = hub
+            .attach(
+                &config,
+                AttachOptions::new()
+                    .with_queue_capacity(2)
+                    .with_overflow(OverflowPolicy::DropNewest),
+            )
+            .expect("consumer");
+        let attachment = ferrous_render::EncoderAttachment {
+            key: ferrous_render::EncoderGroupKey::bgra(64, 48),
+            config_hash: ConfigHash::of(&config).raw(),
+            stats: Arc::new(ferrous_render::ferrous_nvenc::Stats::default()),
+            consumer,
+            session_consumers: 1,
+            shared: false,
+            slot_shared: false,
+        };
+        let stats = Arc::new(ferrous_output::OutputStats::default());
+        let watch = DropWatch::default();
+        watch.attach(&stats);
+
+        // The sink takes one packet and then blocks, the way a slow disk would. The queue is what
+        // has to refuse the packets that arrive meanwhile.
+        let (gate_tx, gate_rx) = crossbeam_channel::bounded::<()>(1);
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded::<()>(1);
+        let mut first = true;
+        let sink: ferrous_render::ferrous_nvenc::Sink = Box::new(move |_p| {
+            if first {
+                first = false;
+                let _ = entered_tx.send(());
+                let _ = gate_rx.recv();
+            }
+            true
+        });
+        let (stop, done) = spawn_packet_drain(attachment, sink, "test".into(), watch.clone());
+        let packet = |pts: u64| ferrous_render::ferrous_nvenc::Packet {
+            data: &[1, 2, 3],
+            pts,
+            dts: pts as i64,
+            keyframe: pts == 0,
+        };
+        assert!(hub.publish(packet(0)));
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the drain took the first packet and blocked in the sink");
+        for pts in 1..=9 {
+            assert!(hub.publish(packet(pts)), "the queue must refuse, not close");
+        }
+        let expected = 7; // capacity 2 holds two; the other seven are the drop
+        let _ = gate_tx.send(());
+        drop(EncoderLease {
+            kind: EncoderKind::Record,
+            stop,
+            done: done.clone(),
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !done.load(Ordering::Relaxed) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(done.load(Ordering::Relaxed), "the drain ended");
+        assert_eq!(
+            stats.packets_dropped.load(Ordering::Relaxed),
+            expected,
+            "the drain must publish the consumer's count into the output's stats"
+        );
+        assert_eq!(
+            stats.failure(),
+            None,
+            "a slow muxer that drops packets is not a failure of its own"
+        );
+    }
+}
+
+#[cfg(test)]
+mod stop_notice_tests {
+    use super::*;
+
+    fn report(gap_note: Option<&str>) -> StopReport {
+        StopReport {
+            status: StopStatus::Stopped,
+            bytes_written: 4096,
+            bytes_piped: 8192,
+            frames_written: 120,
+            elapsed: Duration::from_secs(2),
+            drift_ms: Some(0.0),
+            audio_chunks_dropped: 0,
+            packets_dropped: gap_note.map_or(0, |_| 4),
+            gap_note: gap_note.map(str::to_string),
+            error: None,
+        }
+    }
+
+    /// E4 in the shell's notification channel: a stop that left a gapped file says "saved with
+    /// gaps" and names the count instead of a clean "saved". The wording still says saved, never
+    /// failed, and promises the file is kept.
+    #[test]
+    fn a_saved_output_with_gaps_says_so_instead_of_a_clean_saved() {
+        match saved_event("Recording saved: C:\\a.mkv".into(), &report(None)) {
+            EngineEvent::Info(text) => assert_eq!(text, "Recording saved: C:\\a.mkv"),
+            other => panic!("a clean stop is Info, got {other:?}"),
+        }
+        let gapped = report(Some(
+            "the disk could not keep up: 4 encoded packets were lost, so the file is valid but has a gap",
+        ));
+        match saved_event("Recording saved: C:\\a.mkv".into(), &gapped) {
+            EngineEvent::Error(text) => {
+                assert!(
+                    text.starts_with("Recording saved with gaps: C:\\a.mkv"),
+                    "{text}"
+                );
+                assert!(text.contains("4 encoded packets were lost"), "{text}");
+                assert!(text.contains("Nothing was truncated or deleted"), "{text}");
+                assert!(
+                    !text.contains("failed"),
+                    "a gapped file did not fail: {text}"
+                );
+            }
+            other => panic!("a gapped stop is surfaced as an error, got {other:?}"),
+        }
+        // A stream has no location: the sentence still reads.
+        match saved_event("Stream ended".into(), &gapped) {
+            EngineEvent::Error(text) => {
+                assert!(text.starts_with("Stream ended with gaps — "), "{text}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod joined_report_tests {
+    use super::*;
+    use std::process::Command;
+
+    fn have_ffmpeg() -> bool {
+        Command::new("ffmpeg").arg("-version").output().is_ok()
+            && Command::new("ffprobe").arg("-version").output().is_ok()
+    }
+
+    /// One Matroska segment with video and audio, the way `stop_recording` leaves one.
+    fn segment(path: &Path, seconds: f32) {
+        let ok = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=30",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine",
+                "-t",
+                &seconds.to_string(),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-c:a",
+                "aac",
+            ])
+            .arg(path)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "could not create {}", path.display());
+    }
+
+    fn video_packets(path: &Path) -> u64 {
+        let out = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-count_packets",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=nb_read_packets",
+                "-of",
+                "default=nw=1",
+            ])
+            .arg(path)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|l| l.strip_prefix("nb_read_packets="))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    }
+
+    fn last_segment_report(frames: u64, bytes: u64) -> StopReport {
+        StopReport {
+            status: StopStatus::Stopped,
+            bytes_written: bytes,
+            bytes_piped: bytes * 2,
+            frames_written: frames,
+            elapsed: Duration::from_secs(2),
+            drift_ms: Some(1.5),
+            audio_chunks_dropped: 2,
+            // E4: a gap on the last segment must survive the E12 rewrite.
+            packets_dropped: 5,
+            gap_note: Some("the disk could not keep up: 5 encoded packets were lost".into()),
+            error: None,
+        }
+    }
+
+    fn joined() -> ferrous_output::JoinOutcome {
+        ferrous_output::JoinOutcome {
+            output: PathBuf::from("recording (joined).mkv"),
+            segments: vec![PathBuf::from("a.mkv"), PathBuf::from("b.mkv")],
+            duration_secs: 72.5,
+            frames: 4_350,
+            bytes: 90_000_000,
+        }
+    }
+
+    /// E12: the report describes the joined file's totals, while every other field keeps its
+    /// meaning — the stop's status/error and E4's gap fields are not part of the file totals.
+    #[test]
+    fn a_joined_report_describes_the_joined_file_and_keeps_the_stop_meaning() {
+        let last = last_segment_report(150, 888_888);
+        let joined = joined();
+        let report = joined_stop_report(&last, &joined);
+        assert_eq!(report.bytes_written, 90_000_000);
+        assert_eq!(report.frames_written, 4_350);
+        assert_eq!(report.elapsed, Duration::from_secs_f64(72.5));
+        // Unchanged: how it ended, the input-side counter, the audio/drift readings and E4.
+        assert_eq!(report.status, StopStatus::Stopped);
+        assert_eq!(report.bytes_piped, 1_777_776);
+        assert_eq!(report.drift_ms, Some(1.5));
+        assert_eq!(report.audio_chunks_dropped, 2);
+        assert_eq!(report.packets_dropped, 5);
+        assert_eq!(
+            report.gap_note.as_deref(),
+            Some("the disk could not keep up: 5 encoded packets were lost")
+        );
+        assert!(report.error.is_none());
+        assert_eq!(
+            report.outcome(),
+            ferrous_output::StopOutcome::StoppedWithGaps
+        );
+    }
+
+    /// The stored terminal report (what a shell polls after the join) is the joined one — and the
+    /// vertical companion's slot is separate.
+    #[test]
+    fn the_stored_report_is_updated_to_the_joined_totals() {
+        let outputs = Mutex::new(Outputs {
+            record_last_stop: Some(last_segment_report(150, 888_888)),
+            record_vertical_last_stop: Some(last_segment_report(150, 111_111)),
+            ..Default::default()
+        });
+
+        let joined_main = joined();
+        let updated = apply_joined_totals(&outputs, false, &joined_main).expect("a main report");
+        assert_eq!(updated.bytes_written, 90_000_000);
+        assert_eq!(
+            outputs
+                .lock()
+                .record_last_stop
+                .as_ref()
+                .unwrap()
+                .frames_written,
+            4_350
+        );
+        assert_eq!(
+            outputs
+                .lock()
+                .record_vertical_last_stop
+                .as_ref()
+                .unwrap()
+                .bytes_written,
+            111_111,
+            "the main join must not touch the vertical slot"
+        );
+
+        let mut vertical = joined();
+        vertical.bytes = 40_000_000;
+        vertical.frames = 2_175;
+        let updated = apply_joined_totals(&outputs, true, &vertical).expect("a vertical report");
+        assert_eq!(updated.bytes_written, 40_000_000);
+        assert_eq!(updated.frames_written, 2_175);
+        assert_eq!(
+            outputs
+                .lock()
+                .record_last_stop
+                .as_ref()
+                .unwrap()
+                .bytes_written,
+            90_000_000
+        );
+    }
+
+    /// Constructed the way the existing join tests do: two real segments, a real concat join, then
+    /// the report rewrite. The joined bytes are the file on disk and the joined frames are every
+    /// video packet the segments held.
+    #[test]
+    fn a_real_join_reports_the_joined_bytes_and_frames_not_the_last_segment() {
+        if !have_ffmpeg() {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ferrous-e12-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("rec.mkv");
+        let recovered = dir.join("rec (recovered).mkv");
+        segment(&base, 1.2);
+        segment(&recovered, 1.0);
+        let expected_frames = video_packets(&base) + video_packets(&recovered);
+        let last_bytes = std::fs::metadata(&recovered).unwrap().len();
+        let last_frames = video_packets(&recovered);
+        let joined =
+            ferrous_output::join_recording_segments(Path::new("ffmpeg"), &base, &mut |_| {})
+                .expect("join succeeds")
+                .expect("two segments join");
+        assert_eq!(joined.frames, expected_frames, "every video packet is kept");
+        assert_eq!(
+            joined.bytes,
+            std::fs::metadata(&joined.output).unwrap().len(),
+            "the joined report's bytes are the joined file's size"
+        );
+        assert!(
+            joined.bytes > last_bytes && joined.frames > last_frames,
+            "the joined totals must exceed the last segment's ({joined:?})"
+        );
+
+        let report = joined_stop_report(&last_segment_report(last_frames, last_bytes), &joined);
+        assert_eq!(report.bytes_written, joined.bytes);
+        assert_eq!(report.frames_written, joined.frames);
+        assert!(report.elapsed.as_secs_f64() > 2.0);
+        assert_eq!(report.packets_dropped, 5, "E4's gap fields are untouched");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -14996,5 +16460,327 @@ mod capacity_tests {
         assert_eq!(corrected_preset("libx264", "ultrafast"), None);
         assert_eq!(corrected_preset("libx264", ""), None);
         assert_eq!(corrected_preset("not_an_encoder", "veryfast"), None);
+    }
+}
+
+/// C8/L9 (AUDIT-LINK-FULL §14.17): the Link GPU path's state as a shell sees it.
+#[cfg(test)]
+mod link_gpu_tests {
+    use super::*;
+    use ferrous_link::gpu_path::GpuPathStatus;
+
+    fn status(state: &'static str) -> GpuPathStatus {
+        GpuPathStatus {
+            adapter_luid: Some(7),
+            state,
+            ..Default::default()
+        }
+    }
+
+    /// A consumer's poll must not downgrade the path for the rest of the session: the engine keeps
+    /// its own intent, shows why, and re-asserts the adapter once the request is `GRACE` old.
+    #[test]
+    fn a_poll_is_a_request_for_pixels_not_the_setting_being_turned_off() {
+        let mut watch = LinkGpuWatch::default();
+        let t0 = Instant::now();
+        // Not cleared: nothing to do.
+        assert_eq!(watch.step(true, Some(7), Some(7), t0), None);
+        // A poll cleared the preference while the engine still wants it: it is honoured, not undone.
+        assert_eq!(watch.step(true, None, Some(7), t0), None);
+        assert_eq!(watch.requests, 1);
+        // The grace is a minimum, not a poll of the tick: nothing happens in the meantime.
+        assert_eq!(
+            watch.step(true, None, Some(7), t0 + LINK_GPU_REQUEST_GRACE / 2),
+            None
+        );
+        assert_eq!(watch.requests, 1, "one request, not one per tick");
+        // After the grace the engine's own choice is re-asserted once.
+        assert_eq!(
+            watch.step(true, None, Some(7), t0 + LINK_GPU_REQUEST_GRACE),
+            Some(7)
+        );
+        assert_eq!(watch.rearms, 1);
+        assert_eq!(
+            watch.step(true, Some(7), Some(7), t0 + LINK_GPU_REQUEST_GRACE),
+            None
+        );
+        assert_eq!(watch.rearms, 1, "and not again while the preference is on");
+    }
+
+    /// A poll that got a picture which is already in memory never clears anything, so the engine
+    /// never even sees a request.
+    #[test]
+    fn a_setting_that_is_off_clears_on_its_own_poll_and_is_never_re_asserted() {
+        let mut watch = LinkGpuWatch::default();
+        let t0 = Instant::now();
+        // The engine's intent is off: a cleared preference is not a request and stays cleared.
+        assert_eq!(watch.step(false, None, Some(7), t0), None);
+        assert_eq!(
+            watch.step(false, None, Some(7), t0 + LINK_GPU_REQUEST_GRACE * 2),
+            None
+        );
+        assert_eq!((watch.requests, watch.rearms), (0, 0));
+        // The same when the compositor has no adapter to offer.
+        assert_eq!(watch.step(true, None, None, t0), None);
+        assert_eq!((watch.requests, watch.rearms), (0, 0));
+    }
+
+    /// The aggregate: one decoder that gave up is never hidden by another that works.
+    #[test]
+    fn the_worst_decoder_state_is_what_the_status_shows() {
+        let watch = LinkGpuWatch::default();
+        let mut on = status("on");
+        on.on_gpu = 10;
+        on.direct = 10;
+        let mut cooling = status("cooling");
+        cooling.failures = 2;
+        cooling.consecutive_failures = 2;
+        cooling.retry_in_ms = 250;
+        cooling.last_error = Some("blit failed".into());
+        let st = link_gpu_state(true, Some(7), &watch, &[on.clone(), cooling]);
+        assert_eq!(st.state, "cooling");
+        assert_eq!(st.receivers, 2);
+        assert_eq!(st.failures, 2);
+        assert_eq!(st.retry_in_ms, 250);
+        assert_eq!(st.on_gpu, 10);
+        assert_eq!(st.direct, 10);
+        assert_eq!(st.last_error.as_deref(), Some("blit failed"));
+        // One gave-up decoder outranks everything.
+        let st = link_gpu_state(true, Some(7), &watch, &[status("on"), status("gave-up")]);
+        assert_eq!(st.state, "gave-up");
+        // Wanted, no decoder: nothing is on the GPU to describe.
+        let st = link_gpu_state(true, Some(7), &watch, &[]);
+        assert_eq!((st.state, st.enabled, st.receivers), ("off", true, 0));
+        // Wanted, decoders fine, but a consumer asked: the engine's own view (the preference is
+        // cleared while it wants it) is what the shell shows.
+        let mut asked = LinkGpuWatch::default();
+        asked.step(true, None, Some(7), Instant::now());
+        let st = link_gpu_state(true, Some(7), &asked, &[status("off")]);
+        assert_eq!(st.state, "cpu-requested");
+        let st = link_gpu_state(true, Some(7), &asked, &[status("on")]);
+        assert_eq!(st.state, "cpu-requested");
+        // The setting off is the only way to see "off" with a healthy decoder.
+        let st = link_gpu_state(false, Some(7), &watch, &[status("off")]);
+        assert_eq!((st.state, st.enabled), ("off", false));
+    }
+}
+
+/// AUDIT-LINK-FULL L14, engine side: a settings apply pairs the running senders with the configured
+/// Links and hot-applies what it can, so a quality change does not disconnect every viewer.
+#[cfg(test)]
+mod link_sync_tests {
+    use super::*;
+
+    fn video() -> ferrous_core::VideoSettings {
+        ferrous_core::VideoSettings {
+            base_width: 320,
+            base_height: 180,
+            fps: 30,
+            ..Default::default()
+        }
+    }
+
+    fn link_cfg(quality: u8) -> ferrous_core::LinkOutputSettings {
+        ferrous_core::LinkOutputSettings {
+            enabled: true,
+            name: "Engine hot apply".into(),
+            codec: ferrous_core::LinkCodec::Jpeg {
+                quality,
+                full_chroma: false,
+            },
+            ..Default::default()
+        }
+    }
+
+    /// One running Link, built exactly the way `sync_links` builds it (same sender config, same
+    /// cadence fields) but without the rest of the engine.
+    fn running(
+        cfg: &ferrous_core::LinkOutputSettings,
+        v: &ferrous_core::VideoSettings,
+    ) -> ActiveLink {
+        let sc = link_sender_config(cfg, v, Path::new("ffmpeg"));
+        let sender = Arc::new(ferrous_link::LinkSender::start(sc).expect("sender"));
+        ActiveLink {
+            cfg: cfg.clone(),
+            sender,
+            _encoder_lease: None,
+            fps: link_fps(cfg, v).max(1),
+            canvas_fps: v.fps.max(1),
+            last_due: u64::MAX,
+            audio_stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn quality(sender: &ferrous_link::LinkSender) -> u8 {
+        match sender.config().codec {
+            ferrous_core::LinkCodec::Jpeg { quality, .. } => quality,
+            other => panic!("expected a JPEG link, got {other:?}"),
+        }
+    }
+
+    fn frame(seed: u8) -> ferrous_core::VideoFrame {
+        let mut d = vec![0u8; 320 * 180 * 4];
+        for (i, px) in d.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px.copy_from_slice(&[seed, (i % 320) as u8, 200, 255]);
+        }
+        ferrous_core::VideoFrame::new(320, 180, d)
+    }
+
+    /// Push pictures for a while; true once the consumer has seen one.
+    fn pump(sender: &ferrous_link::LinkSender, r: &ferrous_link::LinkReceiver, n: usize) -> bool {
+        let mut seen = false;
+        for i in 0..n {
+            sender.push_frame(&frame(i as u8));
+            thread::sleep(Duration::from_millis(33));
+            seen |= r.latest_frame().is_some();
+        }
+        seen
+    }
+
+    /// The finding's headline: applying a quality change through the engine path leaves the receiver
+    /// connected and still showing pictures.
+    #[test]
+    fn a_quality_only_change_applies_without_a_reconnect() {
+        let v = video();
+        let cfg = link_cfg(92);
+        let mut link = running(&cfg, &v);
+        let r = ferrous_link::LinkReceiver::start(
+            &format!("127.0.0.1:{}", link.sender.port),
+            "",
+            PathBuf::from("ffmpeg"),
+            None,
+        );
+        assert!(
+            pump(&link.sender, &r, 30),
+            "the receiver never saw a picture"
+        );
+        assert_eq!(link.sender.stats.clients.load(Ordering::Relaxed), 1);
+
+        let mut next = cfg.clone();
+        next.codec = ferrous_core::LinkCodec::Jpeg {
+            quality: 60,
+            full_chroma: false,
+        };
+        assert!(
+            apply_link_settings(&mut link, &next, &v, Path::new("ffmpeg")).is_none(),
+            "a quality change must be hot"
+        );
+        assert_eq!(
+            quality(&link.sender),
+            60,
+            "the live sender took the new value"
+        );
+        assert_eq!(link.cfg, next, "the engine's copy follows it");
+
+        assert!(
+            pump(&link.sender, &r, 30),
+            "the receiver stopped getting pictures after the hot apply"
+        );
+        assert_eq!(
+            r.stats.reconnects.load(Ordering::Relaxed),
+            0,
+            "a hot apply must not reconnect anyone"
+        );
+        assert_eq!(
+            r.stats.unexpected_disconnects.load(Ordering::Relaxed),
+            0,
+            "a hot apply is not a dropped session"
+        );
+        assert_eq!(link.sender.stats.clients.load(Ordering::Relaxed), 1);
+    }
+
+    /// A codec or port change is still a rebuild, and a hot field travelling with it is not applied to
+    /// the sender that is about to be replaced.
+    #[test]
+    fn a_codec_or_port_change_still_restarts_and_is_not_half_applied() {
+        let v = video();
+        let cfg = link_cfg(92);
+        let mut link = running(&cfg, &v);
+
+        let mut codec = cfg.clone();
+        codec.codec = ferrous_core::LinkCodec::Lossless;
+        codec.audio = false;
+        assert!(
+            apply_link_settings(&mut link, &codec, &v, Path::new("ffmpeg")).is_some(),
+            "a codec change is a new session"
+        );
+        assert_eq!(
+            quality(&link.sender),
+            92,
+            "the audio flag was not leaked in"
+        );
+        assert!(link.sender.audio_enabled(), "nothing was half-applied");
+        assert_eq!(link.cfg, cfg, "the engine's copy did not move");
+
+        let mut port = cfg.clone();
+        port.port = 47_999;
+        port.codec = ferrous_core::LinkCodec::Jpeg {
+            quality: 61,
+            full_chroma: false,
+        };
+        assert!(
+            apply_link_settings(&mut link, &port, &v, Path::new("ffmpeg")).is_some(),
+            "a port change is a new listener"
+        );
+        assert_eq!(
+            quality(&link.sender),
+            92,
+            "the quality travelling with the port change was not half-applied"
+        );
+        assert_eq!(link.cfg, cfg);
+    }
+
+    /// The engine-owned fields: the target, the mixer track and the resolved frame rate each restart
+    /// the Link, with a reason naming the field.
+    #[test]
+    fn a_target_track_or_resolved_fps_change_restarts() {
+        let mut v = video();
+        let cfg = link_cfg(85);
+
+        let mut link = running(&cfg, &v);
+        let mut target = cfg.clone();
+        target.target = ferrous_core::LinkSourceTarget::Scene {
+            name: "Game".into(),
+        };
+        let reason = apply_link_settings(&mut link, &target, &v, Path::new("ffmpeg"))
+            .expect("a target change must restart");
+        assert!(reason.contains("target"), "{reason}");
+
+        let mut link = running(&cfg, &v);
+        let mut track = cfg.clone();
+        track.audio_track = 2;
+        let reason = apply_link_settings(&mut link, &track, &v, Path::new("ffmpeg"))
+            .expect("a track change must restart");
+        assert!(reason.contains("track"), "{reason}");
+
+        // 0 = the canvas rate, so a canvas fps change is a resolved fps change for the sender's Hello
+        // and the engine's cadence.
+        let mut link = running(&cfg, &v);
+        v.fps = 60;
+        let reason = apply_link_settings(&mut link, &cfg, &v, Path::new("ffmpeg"))
+            .expect("a resolved fps change must restart");
+        assert!(reason.contains("frame rate"), "{reason}");
+    }
+
+    /// An unchanged Link is left alone: the diff is empty, so the sender is not restarted and every
+    /// receiver stays connected.
+    #[test]
+    fn an_unchanged_link_is_left_alone() {
+        let v = video();
+        let cfg = link_cfg(85);
+        let mut link = running(&cfg, &v);
+        assert!(
+            apply_link_settings(&mut link, &cfg, &v, Path::new("ffmpeg")).is_none(),
+            "no settings changed: nothing to do"
+        );
+        assert_eq!(
+            link.sender.stats.clients.load(Ordering::Relaxed),
+            0,
+            "the test has no receiver; the sender was not restarted either"
+        );
+        // The sender is still the same one and still takes the same config: the apply above changed
+        // nothing, so the next apply is equally a no-op.
+        assert!(apply_link_settings(&mut link, &cfg, &v, Path::new("ffmpeg")).is_none());
+        assert_eq!(quality(&link.sender), 85);
     }
 }

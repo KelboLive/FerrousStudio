@@ -10,6 +10,7 @@ mod gpu;
 mod gpufx;
 mod health;
 pub mod matte;
+pub mod overrides;
 mod shared;
 pub mod transitions;
 mod usage;
@@ -29,6 +30,7 @@ pub use health::{
     classify_uncaptured, is_device_removal, DeviceHealth, DeviceOps, ErrorAction, ForceLoss,
     LossGuard, LossKind, LossReport, RebuildPlan, RebuildPolicy,
 };
+pub use overrides::TransformOverrides;
 #[cfg(windows)]
 pub use shared::RING_SIZE;
 pub use shared::{SharedPreview, SharedPreviewFormat, SharedPreviewLifetime, MAX_CONSUMERS};

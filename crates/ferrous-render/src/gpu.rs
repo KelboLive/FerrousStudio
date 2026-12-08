@@ -220,6 +220,12 @@ struct TileSheet {
 /// `video_processor_blits`, `encoder_dropped_frames`, `frame_repeats`, `repeat_copies`,
 /// `idle_holds` and `skipped_frames` come from the encoder side (the conversion rings and the
 /// encoder threads), so they trail the render thread by a frame or two.
+///
+/// Three program-canvas counters answer "what did one frame actually cost" (R11): `compose_passes`
+/// counts submissions (kept under that name because every `pipeline-budget` baseline keys on it),
+/// `compose_draws` counts frames that really drew, and `compose_skips` counts frames the ring's rate
+/// gate served from the previous picture. `ring_publishes` / `ring_gated` split the ring's own
+/// frames into "a slot was handed out" and "the rate gate suppressed it".
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PipelineCounters {
     /// Render passes over the canvas (one per `record`, so a pipelined prime counts two submits;
@@ -229,6 +235,11 @@ pub struct PipelineCounters {
     /// with no damaged tiles, and the copy-out half of a pipeline prime, are submissions only. A
     /// transition counts its two scene pictures and the mix (R11).
     pub compose_draws: u64,
+    /// Program-canvas frames the ring's rate gate served from the previous picture instead of
+    /// composing (R1). Counted by the render loop, because the gate is the loop's decision, not the
+    /// compositor's — [`Self::compose_draws`] falls by the same amount, which is what makes R1's win
+    /// visible in the one line a reviewer reads.
+    pub compose_skips: u64,
     /// Full-screen filter passes (`GpuFilter`s run over a layer), one per filter.
     pub filter_passes: u64,
     /// Filter parameter buffers created (R4). Steady state: 0 — the groups share one buffer behind
@@ -289,14 +300,29 @@ pub struct PipelineCounters {
     /// Ring publications that copied the canvas into the slot (R2b).
     pub publication_copies: u64,
     /// Ring publications whose slot already held the picture (same content generation), so the
-    /// copy was skipped (R2b). A skip is only ever taken when the slot's bytes are proven current.
+    /// **copy** was skipped (R2b) — a publication still happened. Printed as `reused`, not
+    /// `skipped`, because "skipped publication" means the other thing
+    /// ([`Self::ring_gated`]). A skip is only ever taken when the slot's bytes are proven current.
     pub publication_skips: u64,
+    /// Program-ring publications: frames the target was due and live, so a slot was handed to its
+    /// consumers. A publication that reused its slot ([`Self::publication_skips`]) counts here too;
+    /// the two are different questions (did it publish / did it copy).
+    pub ring_publishes: u64,
+    /// Program-ring frames the rate gate suppressed: the ring is requested but this is not one of
+    /// its due frames, so nothing was published. [`Self::compose_skips`] is the part of these that
+    /// also skipped the composition (the ring was the program picture's only consumer); the rest
+    /// were composed for another consumer that needed the frame.
+    pub ring_gated: u64,
     /// Preview pipelines compiled (R6): one per target format for the compositor's life.
     pub preview_pipelines_created: u64,
     /// Growable buffers that had to (re)allocate: 0 on a steady frame (R8, the counter).
     pub scratch_growths: u64,
     /// Preview textures allocated: one per preview size the pass is asked for.
     pub preview_targets_created: u64,
+    /// Preview passes that **cleared** their target before drawing: the dead fill this change takes
+    /// away (0.52 MB per preview frame at 480x270, 0.92 MB at 640x360). Zero after it, because the
+    /// quad covers every texel (`PREVIEW_CLEAR`); a non-zero reading means a clear crept back in.
+    pub preview_clears: u64,
     /// Layer quads drawn into the canvas (the cached prefix counts as one). Offscreen prefix
     /// precompose draws are not included; compare with `compose_passes` to see the work saved.
     /// In tile mode a layer that overlaps several damaged tiles is counted once per tile.
@@ -356,9 +382,14 @@ pub struct PipelineCounters {
     /// Total of all five terms above (encoder slots + NVENC NV12 pool + spare pools + the canvas
     /// targets + the prefix/filter caches). This is the number `pipeline-budget` gates on.
     pub vram_bytes: u64,
-    /// Encoder stat sweeps (`poll_encoder_stats` calls): work, not a gauge. One per frame; it used
-    /// to run twice per encoding frame (the encode tick and the counter take).
+    /// Encoder stat sweeps (`poll_encoder_stats` calls): work, not a gauge. One per frame **while a
+    /// group is attached** and 0 when none is (R9: an idle compositor used to sweep the empty list
+    /// every frame); it used to run twice per encoding frame (the encode tick and the counter take).
     pub encoder_polls: u64,
+    /// VRAM pool walks (`vram_estimate`'s loops over the encoder groups, the spare pools and the
+    /// NV12 read-back buffers). 0 on an idle compositor: with no group, no NV12 target and no spare
+    /// buffer the three terms are zero by construction, so the walk is skipped (R9).
+    pub vram_walks: u64,
     /// Canvas size the compositor is composing at this instant (gauge).
     pub compose_width: u32,
     pub compose_height: u32,
@@ -383,6 +414,7 @@ impl PipelineCounters {
     pub fn add_work(&mut self, other: &Self) {
         self.compose_passes += other.compose_passes;
         self.compose_draws += other.compose_draws;
+        self.compose_skips += other.compose_skips;
         self.filter_passes += other.filter_passes;
         self.filter_buffers_created += other.filter_buffers_created;
         self.filter_bind_groups_created += other.filter_bind_groups_created;
@@ -407,9 +439,12 @@ impl PipelineCounters {
         self.prefix_reallocations += other.prefix_reallocations;
         self.publication_copies += other.publication_copies;
         self.publication_skips += other.publication_skips;
+        self.ring_publishes += other.ring_publishes;
+        self.ring_gated += other.ring_gated;
         self.scratch_growths += other.scratch_growths;
         self.preview_pipelines_created += other.preview_pipelines_created;
         self.preview_targets_created += other.preview_targets_created;
+        self.preview_clears += other.preview_clears;
         self.layer_draws += other.layer_draws;
         self.damage_tile_frames += other.damage_tile_frames;
         self.damage_tiles_drawn += other.damage_tiles_drawn;
@@ -421,6 +456,7 @@ impl PipelineCounters {
         self.encoder_dropped_frames += other.encoder_dropped_frames;
         self.encoder_direct_composes += other.encoder_direct_composes;
         self.encoder_polls += other.encoder_polls;
+        self.vram_walks += other.vram_walks;
     }
 
     /// Adds another sample's work into this one. Gauges take `other`'s value: they describe an
@@ -450,6 +486,7 @@ impl PipelineCounters {
         Self {
             compose_passes: self.compose_passes.saturating_sub(before.compose_passes),
             compose_draws: self.compose_draws.saturating_sub(before.compose_draws),
+            compose_skips: self.compose_skips.saturating_sub(before.compose_skips),
             filter_passes: self.filter_passes.saturating_sub(before.filter_passes),
             filter_buffers_created: self
                 .filter_buffers_created
@@ -480,6 +517,7 @@ impl PipelineCounters {
                 .encoder_direct_composes
                 .saturating_sub(before.encoder_direct_composes),
             encoder_polls: self.encoder_polls.saturating_sub(before.encoder_polls),
+            vram_walks: self.vram_walks.saturating_sub(before.vram_walks),
             readbacks: self.readbacks.saturating_sub(before.readbacks),
             bgra_readbacks: self.bgra_readbacks.saturating_sub(before.bgra_readbacks),
             timestamp_resolves: self
@@ -505,6 +543,8 @@ impl PipelineCounters {
             publication_skips: self
                 .publication_skips
                 .saturating_sub(before.publication_skips),
+            ring_publishes: self.ring_publishes.saturating_sub(before.ring_publishes),
+            ring_gated: self.ring_gated.saturating_sub(before.ring_gated),
             scratch_growths: self.scratch_growths.saturating_sub(before.scratch_growths),
             preview_pipelines_created: self
                 .preview_pipelines_created
@@ -512,6 +552,7 @@ impl PipelineCounters {
             preview_targets_created: self
                 .preview_targets_created
                 .saturating_sub(before.preview_targets_created),
+            preview_clears: self.preview_clears.saturating_sub(before.preview_clears),
             layer_draws: self.layer_draws.saturating_sub(before.layer_draws),
             damage_tile_frames: self
                 .damage_tile_frames
@@ -538,10 +579,10 @@ impl PipelineCounters {
         let per = |v: u64| v as f64 / n;
         let mb = |v: u64| v as f64 / (1024.0 * 1024.0);
         format!(
-            "compose {}x{}, compose passes {:.2} ({} draws), layer draws {:.2}, filter passes {:.2}, filter resources {} buffers / {} binds / {} writes, mask uploads {}, nv12 filter {}, nv12 passes {:.2}, source nv12 {:.2}, canvas copies {:.2}, \
+            "compose {}x{}, compose passes {:.2} ({:.2} draws), layer draws {:.2}, filter passes {:.2}, filter resources {} buffers / {} binds / {} writes, mask uploads {}, nv12 filter {}, nv12 passes {:.2}, source nv12 {:.2}, canvas copies {:.2}, \
              slot copies {:.2} ({} groups, {} consumers, {} conversions, {} dropped, {} direct), repeat copies {:.2}, \
              readbacks {:.2} (bgra {:.2}), ts resolves {:.2}, ts reads {:.2}, vp blits {:.2}, encode submits {:.2}, repeats {:.2}, idle {:.2}, skipped {:.2}, \
-             prefix hits {:.2} ({} layers), misses {:.2}, builds {:.2} ({} reallocations), publication copies {}, skipped {}, preview pipelines {}, preview targets {}, encoder polls {:.2}, scratch growths {}, \
+             prefix hits {:.2} ({} layers), misses {:.2}, builds {:.2} ({} reallocations), publication copies {}, reused {}, program ring {} published, {} gated, {} composes skipped, preview pipelines {}, preview targets {}, preview clears {:.2}, encoder polls {:.2}, vram walks {:.2}, scratch growths {}, \
              damage {:.2} tiles/frame over {} frames ({:.2}% of {} tiles), fallbacks {:.2}, \
              sessions {}, vram {:.0} MB (encoder {:.0} / nv12 {:.0} / spare {:.0}) + canvas {:.0} MB, cache {:.0} MB",
             self.compose_width,
@@ -581,9 +622,14 @@ impl PipelineCounters {
             self.prefix_reallocations,
             self.publication_copies,
             self.publication_skips,
+            self.ring_publishes,
+            self.ring_gated,
+            self.compose_skips,
             self.preview_pipelines_created,
             self.preview_targets_created,
+            per(self.preview_clears),
             per(self.encoder_polls),
+            per(self.vram_walks),
             self.scratch_growths,
             if self.damage_tile_frames > 0 {
                 self.damage_tiles_drawn
@@ -2432,6 +2478,11 @@ impl GpuCompositor {
     /// and a later one in `take_pipeline_counters` don't count the same picture twice.
     #[cfg(windows)]
     fn poll_encoder_stats(&mut self) {
+        // R9: nothing attached, nothing to sweep. Both callers (the counter take, and the periodic
+        // log tick every 300 frames) reach this with an empty list on an idle compositor.
+        if self.encoders.is_empty() {
+            return;
+        }
         self.pipe.encoder_polls += 1;
         use std::sync::atomic::Ordering::Relaxed;
         for g in &mut self.encoders {
@@ -4606,6 +4657,9 @@ impl GpuCompositor {
             self.poll_encoder_stats();
             self.retain_live_encoder_groups();
         }
+        // Before the take: the estimate bumps `vram_walks` in `self.pipe`, so the walk must be counted
+        // into the interval it belongs to (R9).
+        let (encoder, nv12, spare, canvas_vram, cache_vram) = self.vram_estimate();
         let mut out = std::mem::take(&mut self.pipe);
         // R8: the per-frame scratch's growths belong to this interval, like the pass counters.
         out.scratch_growths = std::mem::take(&mut self.scratch.growths);
@@ -4625,7 +4679,6 @@ impl GpuCompositor {
                 .map(|s| s.session.consumer_count() as u64)
                 .sum();
         }
-        let (encoder, nv12, spare, canvas_vram, cache_vram) = self.vram_estimate();
         out.vram_encoder_bytes = encoder;
         out.vram_nv12_bytes = nv12;
         out.vram_spare_bytes = spare;
@@ -4657,10 +4710,21 @@ impl GpuCompositor {
     ///
     /// The estimate assumes one mip, BGRA8 for the canvases and target pools, and R8 for a luma
     /// mask. Live source textures and LUT 3D textures are not counted.
-    fn vram_estimate(&self) -> (u64, u64, u64, u64, u64) {
-        // Zero while the canvas is released (R14), so the gauge and the pipeline budget see the
-        // saving a vertical-only or idle landscape session gets.
-        let canvas = self.canvas_texture_bytes();
+    /// Whether anything the pool walk counts can be non-zero: an encoder group, an NV12 target (and
+    /// its read-back buffers), or a spare conversion buffer. `Vec::is_empty`/`Option::is_some` on
+    /// three fields — the R9 gate: an idle compositor pays these three checks, not the walk.
+    fn pools_attached(&self) -> bool {
+        #[cfg(windows)]
+        let encoders = !self.encoders.is_empty();
+        #[cfg(not(windows))]
+        let encoders = false;
+        encoders || self.nv12.is_some() || !self.spare.is_empty() || !self.spare_yuv.is_empty()
+    }
+
+    /// The pools' share of [`Self::vram_estimate`]: encoder slots and NV12 rings, the compositor's
+    /// NV12 targets and read-back buffers, and the spare conversion buffers. Three loops, so it is
+    /// only called when [`Self::pools_attached`] (R9); with all three empty every term is zero.
+    fn vram_pools(&self, canvas: u64) -> (u64, u64, u64) {
         #[cfg(windows)]
         let mut encoder = 0u64;
         #[cfg(windows)]
@@ -4705,6 +4769,22 @@ impl GpuCompositor {
                 + u64::from(w) * u64::from(h)
                 + u64::from(w) * u64::from(h) / 2;
         }
+
+        (encoder, nv12, spare)
+    }
+
+    fn vram_estimate(&mut self) -> (u64, u64, u64, u64, u64) {
+        // Zero while the canvas is released (R14), so the gauge and the pipeline budget see the
+        // saving a vertical-only or idle landscape session gets.
+        let canvas = self.canvas_texture_bytes();
+        // R9: the three pool terms are zero when nothing is attached, and finding that out is the
+        // `pools_attached` check; the walk itself is skipped (and counted as not taken).
+        let (encoder, nv12, spare) = if self.pools_attached() {
+            self.pipe.vram_walks += 1;
+            self.vram_pools(canvas)
+        } else {
+            (0, 0, 0)
+        };
 
         // R9: the compositor's own canvas-shaped targets. The persistent canvas always exists; the
         // preview target only while a CPU preview was asked for; a transition keeps its two scratch
@@ -7245,10 +7325,8 @@ impl GpuCompositor {
         if let (true, Some((pw, ph))) = (self.on_window, preview) {
             // Drawn where the window reads it: the queue orders this against the window's own drawing.
             self.ensure_preview_pass(pw, ph);
-            self.preview_pass
-                .as_ref()
-                .expect("made above")
-                .draw(&mut enc);
+            let pass = self.preview_pass.as_ref().expect("made above");
+            draw_preview(&mut self.pipe, pass, &mut enc);
             self.preview_drawn = true;
         }
         let preview = preview.filter(|_| !self.on_window);
@@ -7269,10 +7347,9 @@ impl GpuCompositor {
                 ));
             }
             let (buf, ..) = s.preview.as_ref().expect("made above");
-            self.preview_pass
-                .as_ref()
-                .expect("made above")
-                .encode(&mut enc, buf, row);
+            let pass = self.preview_pass.as_ref().expect("made above");
+            draw_preview(&mut self.pipe, pass, &mut enc);
+            pass.copy_out(&mut enc, buf, row);
         }
         if tint {
             // The output has the tint; put the persistent canvas back to the correct picture.
@@ -8421,6 +8498,42 @@ impl PreviewPipeline {
     }
 }
 
+/// Whether the preview pass still clears its render target before drawing.
+///
+/// It does not, and the clear was dead fill: the pass is one 4-vertex triangle strip whose corners
+/// are the clip-space corners (`PREVIEW_SHADER`), drawn with no scissor and no viewport override, so
+/// every pixel centre of the target is inside one of its two triangles at any target size. At the
+/// dock's preview sizes that fill is 0.23 MB (320x180), 0.52 MB (480x270) and 0.92 MB (640x360) per
+/// preview frame, all of it overwritten by the quad. This is the same finding as R10's NV12 clear
+/// (`the_nv12_encode_overwrites_every_texel_of_both_planes`).
+///
+/// The default is *off* — no clear — because the coverage is proved unconditionally, not per machine:
+/// `the_preview_quad_covers_every_pixel_centre_at_every_size` is pure geometry (no device, always
+/// runs) and `the_preview_pass_overwrites_every_texel_at_every_dock_size` proves it on a real adapter
+/// with a sentinel fill at the three dock sizes. A named flag rather than a deleted line keeps the
+/// old behaviour one edit away, and the `preview_clears` counter makes a re-added clear visible: the
+/// only way to read it non-zero is to turn this on or to add a second clear to the pass.
+const PREVIEW_CLEAR: bool = false;
+
+/// The preview pass's load op: `Load` unless [`PREVIEW_CLEAR`] asks for the old clear. The **one**
+/// place the decision exists, so the counter and the pass cannot disagree.
+fn preview_load_op(clear: bool) -> wgpu::LoadOp<wgpu::Color> {
+    if clear {
+        wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+    } else {
+        wgpu::LoadOp::Load
+    }
+}
+
+/// Draws the frame's preview pass and counts the target's clear when [`preview_load_op`] chose one.
+fn draw_preview(pipe: &mut PipelineCounters, pass: &PreviewPass, enc: &mut wgpu::CommandEncoder) {
+    let load = preview_load_op(PREVIEW_CLEAR);
+    if matches!(load, wgpu::LoadOp::Clear(_)) {
+        pipe.preview_clears += 1;
+    }
+    pass.draw(enc, load);
+}
+
 impl PreviewPass {
     /// A pass at `w x h` on the shared pipeline: only the texture, its view and the bind group that
     /// samples the canvas are per size.
@@ -8443,9 +8556,11 @@ impl PreviewPass {
             dimension: wgpu::TextureDimension::D2,
             format: pipeline.format,
             // Sampled by the window when the compositor shares its device, as plain RGBA8 like egui's
-            // own textures.
+            // own textures. `COPY_DST` lets a fill (the coverage tests' sentinel, a debug dump) put a
+            // known picture in the target; it costs no memory or GPU time.
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
@@ -8476,8 +8591,8 @@ impl PreviewPass {
         }
     }
 
-    fn encode(&self, enc: &mut wgpu::CommandEncoder, buf: &wgpu::Buffer, row: u32) {
-        self.draw(enc);
+    /// Copies the drawn preview out to `buf` (the CPU read-back path's half of [`Self::draw`]).
+    fn copy_out(&self, enc: &mut wgpu::CommandEncoder, buf: &wgpu::Buffer, row: u32) {
         enc.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.tex,
@@ -8501,7 +8616,10 @@ impl PreviewPass {
         );
     }
 
-    fn draw(&self, enc: &mut wgpu::CommandEncoder) {
+    /// Draws the downscaled picture. `load` is [`preview_load_op`]`(PREVIEW_CLEAR)` in production;
+    /// the coverage tests drive both load ops through this one function so the old and new paths are
+    /// the same code.
+    fn draw(&self, enc: &mut wgpu::CommandEncoder, load: wgpu::LoadOp<wgpu::Color>) {
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("preview"),
@@ -8510,7 +8628,9 @@ impl PreviewPass {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        // The quad is the whole target, so `Load` is exact and the clear was dead
+                        // fill; `load` is `Load` unless the flag or a test asks for the old one.
+                        load,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -9342,6 +9462,32 @@ mod tests {
             c.prefix_reallocations, 0,
             "a rebuild at the same size reuses the texture"
         );
+        // Pixels and VRAM across the rebuilds: every rebuild frame is byte-identical to the same
+        // layers composed with no prefix at all (a second compositor), and the prefix texture's VRAM
+        // term does not grow across them (R5's contract).
+        let Some(mut plain) = gpu(64, 48) else { return };
+        plain.prefix_enabled = false;
+        plain.damage_enabled = false;
+        let first_cache = g.take_pipeline_counters().vram_cache_bytes;
+        assert!(first_cache > 0, "the prefix texture is counted");
+        for i in 0..8 {
+            let layers: &[Layer<'_>] = if i % 2 == 0 { &three } else { &four };
+            let got = g.compose(layers);
+            let want = plain.compose(layers);
+            assert_eq!(
+                got.data, want.data,
+                "rebuild frame {i} differs from the same layers with no prefix"
+            );
+            let c = g.take_pipeline_counters();
+            assert_eq!(
+                c.vram_cache_bytes, first_cache,
+                "the prefix texture's VRAM grew at frame {i}"
+            );
+            assert_eq!(
+                c.prefix_reallocations, 0,
+                "a rebuild allocated a texture at frame {i}"
+            );
+        }
         // A canvas resize is the one case that needs a new texture: exactly one.
         g.reconfigure(96, 64).expect("resize");
         let _ = g.compose(&three);
@@ -9483,6 +9629,242 @@ mod tests {
         );
     }
 
+    /// R3's parity proof (`CLAUDE.md`: a transition is a pixel path, so a change to it needs
+    /// evidence): the same frames with the mask uploaded every frame (id 0 — the old path, and still
+    /// the matte's path) and with it uploaded once (a stable version — what the engine passes for a
+    /// luma wipe) are **byte-identical**. Two compositors, so the paths never share a mask texture:
+    /// the first frame uploads both ways, frames 2..8 skip the upload only on the new one.
+    #[test]
+    fn skipping_a_mask_upload_leaves_every_transition_frame_identical() {
+        let (w, h) = (160u32, 90u32);
+        let (Some(mut old), Some(mut new)) = (gpu(w, h), gpu(w, h)) else {
+            return;
+        };
+        let a = text_scene(w, h, 3);
+        let b = VideoFrame::solid(w, h, [20, 200, 90, 255]);
+        // Exactly what the engine hands the pass: the cached luma map and its version, and (for the
+        // matte) a mask rebuilt per frame, which production identifies with id 0.
+        let (luma, luma_version) = crate::transitions::luma_map_versioned("linear-h", None, w, h);
+        let matte: Vec<u8> = (0..w * h).map(|i| ((i % w) * 255 / w) as u8).collect();
+        let cases: [(&str, TransitionKind, &[u8], u64); 2] = [
+            (
+                "luma wipe",
+                TransitionKind::Luma {
+                    wipe: "linear-h".into(),
+                    image: None,
+                    softness: 0.1,
+                    invert: false,
+                },
+                &luma,
+                luma_version,
+            ),
+            (
+                "matte",
+                TransitionKind::Matte {
+                    path: std::path::PathBuf::new(),
+                    layout: ferrous_core::scene::MatteLayout::Luma,
+                    invert: false,
+                },
+                &matte,
+                0xA11CE,
+            ),
+        ];
+        for (name, kind, mask, version) in cases {
+            let (mut uploaded_old, mut uploaded_new) = (0u64, 0u64);
+            for step in 0..8 {
+                let p = (step as f32 + 1.0) / 9.0;
+                let o = old
+                    .compose_transition(
+                        &[layer(&a)],
+                        &[layer(&b)],
+                        &kind,
+                        p,
+                        Some((w, h, 0, mask)),
+                        &[],
+                        Vec::new(),
+                        false,
+                    )
+                    .expect("the every-frame path composes");
+                uploaded_old += old.take_pipeline_counters().mask_uploads;
+                let n = new
+                    .compose_transition(
+                        &[layer(&a)],
+                        &[layer(&b)],
+                        &kind,
+                        p,
+                        Some((w, h, version, mask)),
+                        &[],
+                        Vec::new(),
+                        false,
+                    )
+                    .expect("the version-keyed path composes");
+                uploaded_new += new.take_pipeline_counters().mask_uploads;
+                assert_eq!(
+                    o.data, n.data,
+                    "{name}: frame {step} at p={p} is not byte-identical"
+                );
+            }
+            assert_eq!(uploaded_old, 8, "{name}: the old path uploads every frame");
+            assert_eq!(
+                uploaded_new, 1,
+                "{name}: the version-keyed path uploads once"
+            );
+        }
+    }
+
+    /// R8's parity and truncation: a compositor that has grown its scratch on a 5-layer scene must
+    /// draw **exactly** the current scene after a change to 2 layers — a reused vector that was not
+    /// truncated would keep a stale layer on screen — and a warmed compositor's picture is
+    /// byte-identical to a cold one's for the same layers.
+    #[test]
+    fn a_reused_compose_scratch_draws_exactly_the_current_scene() {
+        let Some(mut warm) = gpu(64, 48) else { return };
+        let Some(mut cold) = gpu(64, 48) else { return };
+        let frames: Vec<VideoFrame> = (0..5)
+            .map(|i| VideoFrame::solid(16, 16, [30 + i * 40, 200 - i * 30, 60 + i * 25, 255]))
+            .collect();
+        let place = |i: usize| Layer {
+            frame: &frames[i],
+            transform: Transform {
+                x: 4.0 + 10.0 * i as f32,
+                y: 6.0,
+                ..Transform::default()
+            },
+            filters: &[],
+        };
+        let big: Vec<Layer<'_>> = (0..5).map(place).collect();
+        let small: Vec<Layer<'_>> = (0..2).map(place).collect();
+
+        // Grow the scratch on the 5-layer scene, then change to two layers.
+        let _ = warm.compose(&big);
+        let _ = warm.take_pipeline_counters();
+        let got = warm.compose(&small);
+        let want = cold.compose(&small);
+        assert_eq!(
+            got.data, want.data,
+            "a reused compose scratch kept a layer the scene no longer has"
+        );
+        let c = warm.take_pipeline_counters();
+        assert_eq!(c.layer_draws, 2, "only the two current layers were drawn");
+
+        // The big scene again, on the same warmed scratch: identical to a cold compositor's.
+        let a = warm.compose(&big);
+        let b = cold.compose(&big);
+        assert_eq!(a.data, b.data, "a reused scratch changed the picture");
+    }
+
+    /// R6's parity and cost: a preview resize reuses the pipeline, draws the same pixels a fresh pass
+    /// at that size draws, and the resize costs a texture (no compile). The compile it skips is
+    /// measured for the report.
+    #[test]
+    fn a_preview_resize_reuses_the_pipeline_and_draws_the_same_pixels() {
+        let Some(mut g) = gpu(320, 240) else { return };
+        let Some(mut fresh) = gpu(320, 240) else {
+            return;
+        };
+        let frame = varied(320, 240);
+        let layers = [layer(&frame)];
+
+        g.set_preview_width(Some(320));
+        let _ = g.compose(&layers);
+        let first = g.take_pipeline_counters();
+        assert_eq!(
+            first.preview_pipelines_created, 1,
+            "the first preview compiles the one pipeline"
+        );
+        g.set_preview_width(Some(240));
+        let _ = g.compose(&layers);
+        let (w, h) = g.preview_size().expect("a preview target");
+        let after_resize = read_preview(&g, w, h);
+
+        fresh.set_preview_width(Some(240));
+        let _ = fresh.compose(&layers);
+        let (fw, fh) = fresh.preview_size().expect("a preview target");
+        assert_eq!((fw, fh), (w, h), "the two passes are the same size");
+        let fresh_pixels = read_preview(&fresh, fw, fh);
+        assert_eq!(
+            after_resize, fresh_pixels,
+            "a resized preview differs from a fresh pass at the new size"
+        );
+
+        let c = g.take_pipeline_counters();
+        assert_eq!(
+            c.preview_pipelines_created, 0,
+            "the resize compiled nothing"
+        );
+        assert_eq!(c.preview_targets_created, 1, "the resize's new texture");
+
+        // What a size change costs now (a texture + a bind group) vs what it used to pay (a pipeline
+        // compile). Apples to apples: `ensure_preview_pass` is the resize path exactly.
+        let t = std::time::Instant::now();
+        for i in 0..8u32 {
+            g.ensure_preview_pass(200 + i * 8, 150 + i * 6);
+        }
+        let resize_ms = t.elapsed().as_secs_f64() * 1000.0 / 8.0;
+        let device = &g.device;
+        let t = std::time::Instant::now();
+        for _ in 0..8 {
+            let _ = PreviewPipeline::new(device, wgpu::TextureFormat::Rgba8Unorm);
+        }
+        let compile_ms = t.elapsed().as_secs_f64() * 1000.0 / 8.0;
+        eprintln!(
+            "preview: size change {resize_ms:.3} ms (texture + bind group) vs {compile_ms:.3} ms \
+             per pipeline compile (the work it no longer does)"
+        );
+        assert!(
+            resize_ms < compile_ms.max(0.5),
+            "a resize should be a texture, not a compile: {resize_ms:.3} vs {compile_ms:.3} ms"
+        );
+    }
+
+    /// R13's still-open half, tested on the compositor: an **auxiliary** composition on the same
+    /// compositor costs the next program frame its one compose (it overwrote the canvas — A4's cost)
+    /// but **not** a second one or a prefix rebuild, and the program picture is byte-identical.
+    #[test]
+    fn an_aux_compose_costs_the_program_frame_one_compose_not_two() {
+        let Some(mut g) = gpu(64, 48) else { return };
+        let Some(mut cold) = gpu(64, 48) else { return };
+        let bg = varied(64, 48);
+        let box_ = VideoFrame::solid(8, 8, [30, 90, 200, 255]);
+        let program = [
+            layer(&bg),
+            Layer {
+                frame: &box_,
+                transform: Transform {
+                    x: 8.0,
+                    ..Transform::default()
+                },
+                filters: &[],
+            },
+        ];
+        // Two identical program frames: the second draws nothing (tile mode / prefix reuse).
+        let _ = g.compose(&program);
+        let steady = g.compose(&program);
+        let c = g.take_pipeline_counters();
+        assert_eq!(
+            c.compose_draws, 1,
+            "the second identical program frame drew nothing: {c:?}"
+        );
+        let want = cold.compose(&program);
+        assert_eq!(steady.data, want.data, "the steady program picture");
+
+        // An auxiliary composition of a different picture, on this compositor, then a program frame.
+        let _ = g.compose(&[layer(&box_)]);
+        let aux = g.take_pipeline_counters();
+        assert_eq!(aux.compose_draws, 1, "the aux compose is one draw: {aux:?}");
+        let after = g.compose(&program);
+        let c = g.take_pipeline_counters();
+        assert_eq!(
+            c.compose_draws, 1,
+            "the aux compose cost the program frame more than one compose: {c:?}"
+        );
+        assert_eq!(c.prefix_builds, 0, "no prefix rebuild was forced: {c:?}");
+        assert_eq!(
+            after.data, want.data,
+            "the program picture after an aux compose is not the program's"
+        );
+    }
+
     #[test]
     fn a_cut_never_makes_the_mix_pipeline() {
         let Some(mut g) = gpu(64, 48) else { return };
@@ -9603,6 +9985,228 @@ mod tests {
         assert!(
             uv_worst <= 2,
             "the UV plane is not the block average: {uv_worst}"
+        );
+    }
+
+    /// R11 (preview): the preview pass is one triangle strip at the clip-space corners, so its quad
+    /// covers every pixel centre of the target and the `LoadOp::Clear` was dead fill. This is the
+    /// geometry half of the proof and it needs no device, so it always runs: for every preview size
+    /// the dock can ask for, every pixel centre of the target maps inside one of the strip's two
+    /// triangles. The rasteriser's top-left rule then fills each of them exactly once (the two
+    /// triangles share only an edge, and for even-sized targets no pixel centre lands on it).
+    #[test]
+    fn the_preview_quad_covers_every_pixel_centre_at_every_size() {
+        // `PREVIEW_SHADER`'s `vs`: i = 0..4 -> (x, y) in {0,1}^2 -> clip space, top-left origin.
+        let corner = |i: u32| {
+            let x = (i & 1) as f32;
+            let y = ((i >> 1) & 1) as f32;
+            (x * 2.0 - 1.0, 1.0 - y * 2.0)
+        };
+        let v: Vec<(f32, f32)> = (0..4).map(corner).collect();
+        assert_eq!(
+            v,
+            vec![(-1.0, 1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)],
+            "the strip's corners are the clip-space corners"
+        );
+
+        // The strip's two triangles: (v0, v1, v2) and (v2, v1, v3).
+        let tris = [(v[0], v[1], v[2]), (v[2], v[1], v[3])];
+        let edge = |a: (f32, f32), b: (f32, f32), p: (f32, f32)| {
+            (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0)
+        };
+        // Inside or on: all three edge functions agree in sign (or are zero), whichever way the
+        // triangle wound. `cull_mode` is `None`, so winding does not matter to the rasteriser.
+        let covers = |p: (f32, f32)| {
+            tris.iter().any(|(a, b, c)| {
+                let (e0, e1, e2) = (edge(*a, *b, p), edge(*b, *c, p), edge(*c, *a, p));
+                (e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0) || (e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0)
+            })
+        };
+
+        // The dock's sizes (`fit()` and the preview width cap), the vertical pane's, and an odd one
+        // to show the argument is not about the tested sizes.
+        for (w, h) in [
+            (320u32, 180u32),
+            (480, 270),
+            (640, 360),
+            (1080, 1920),
+            (1279, 721),
+        ] {
+            for y in 0..h {
+                for x in 0..w {
+                    let p = (
+                        2.0 * (x as f32 + 0.5) / w as f32 - 1.0,
+                        1.0 - 2.0 * (y as f32 + 0.5) / h as f32,
+                    );
+                    assert!(
+                        covers(p),
+                        "pixel centre ({x}, {y}) of {w}x{h} is outside the quad: NDC {p:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Pre-fills the preview target with `rgba` (it carries `COPY_DST` for exactly this).
+    fn fill_preview(g: &GpuCompositor, w: u32, h: u32, rgba: [u8; 4]) {
+        let pass = g.preview_pass.as_ref().expect("a preview target");
+        let data = rgba.repeat((w * h) as usize);
+        g.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &pass.tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    /// Draws the preview pass standalone, with the old (`preview_load_op(true)`) or new load op.
+    fn draw_preview_pass(g: &GpuCompositor, clear: bool) {
+        let pass = g.preview_pass.as_ref().expect("a preview target");
+        let mut enc = g
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        pass.draw(&mut enc, preview_load_op(clear));
+        g.queue.submit([enc.finish()]);
+    }
+
+    /// The preview target's pixels, row padding stripped.
+    fn read_preview(g: &GpuCompositor, w: u32, h: u32) -> Vec<u8> {
+        let pass = g.preview_pass.as_ref().expect("a preview target");
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let row = (w * 4).div_ceil(align) * align;
+        let buffer = g.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("preview readback"),
+            size: u64::from(row) * u64::from(h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = g
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &pass.tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        g.queue.submit([enc.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = g.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(5)),
+        });
+        rx.recv().expect("the map callback ran").expect("mapped");
+        let mapped = buffer
+            .slice(..)
+            .get_mapped_range()
+            .expect("the preview pixels");
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h as usize {
+            out.extend_from_slice(&mapped[y * row as usize..y * row as usize + (w * 4) as usize]);
+        }
+        drop(mapped);
+        buffer.unmap();
+        out
+    }
+
+    /// The preview pass's coverage proof on a real adapter, at the dock's three preview sizes: fill
+    /// the target with a value the output cannot contain, draw, and require every texel to be the
+    /// picture. The sentinel's alpha byte is `0x00`, which the fragment shader can never emit (it
+    /// returns `vec4(c.rgb, 1.0)`), and its RGB bytes (`0xDE, 0xAD, 0xBE`) are not the solid test
+    /// picture's (`0x1E, 0xDC, 0x3C`), so a single missed texel is visible byte-wise.
+    ///
+    /// The same frame is then drawn the old way (over the sentinel, with the clear) and the new way
+    /// (over the sentinel, `LoadOp::Load`): the two read-backs must be identical, and equal to the
+    /// picture.
+    #[test]
+    fn the_preview_pass_overwrites_every_texel_at_every_dock_size() {
+        // A 640x360 canvas gives exactly the dock's 320x180, 480x270 and 640x360 preview sizes
+        // (`preview_size` keeps the canvas aspect).
+        let (cw, ch) = (640u32, 360u32);
+        let Some(mut g) = gpu(cw, ch) else { return };
+        // BGRA [30, 220, 60, 255] -> the preview's RGBA is [60, 220, 30, 255].
+        let solid = VideoFrame::solid(cw, ch, [30, 220, 60, 255]);
+        let expect = [60u8, 220, 30, 255];
+        let sentinel = [0xDEu8, 0xAD, 0xBE, 0x00];
+
+        for pw in [320u32, 480, 640] {
+            g.set_preview_width(Some(pw));
+            let _ = g.compose_into(&[layer(&solid)], Vec::new(), false);
+            let (w, h) = g.preview_size().expect("a preview target");
+            assert_eq!(
+                (w, h),
+                (pw, ch * pw / cw),
+                "the preview target keeps the canvas aspect"
+            );
+
+            fill_preview(&g, w, h, sentinel);
+            draw_preview_pass(&g, true);
+            let cleared = read_preview(&g, w, h);
+
+            fill_preview(&g, w, h, sentinel);
+            draw_preview_pass(&g, false);
+            let loaded = read_preview(&g, w, h);
+
+            assert_eq!(
+                loaded, cleared,
+                "{w}x{h}: Load and Clear must produce the same preview"
+            );
+            assert!(
+                !cleared.as_chunks::<4>().0.contains(&sentinel),
+                "{w}x{h}: the clear path left the sentinel"
+            );
+            for (i, px) in loaded.as_chunks::<4>().0.iter().enumerate() {
+                assert_eq!(
+                    *px, expect,
+                    "{w}x{h}: texel {i} is not the picture (the quad missed it)"
+                );
+            }
+        }
+
+        // The production passes above went through `PREVIEW_CLEAR` (off): no clear was issued.
+        let counters = g.take_pipeline_counters();
+        assert_eq!(
+            counters.preview_clears, 0,
+            "the preview pass must not clear its target"
+        );
+        assert_eq!(
+            counters.preview_targets_created, 3,
+            "one target per preview size"
+        );
+        assert_eq!(
+            counters.preview_pipelines_created, 1,
+            "one pipeline for all three sizes (R6: it does not depend on the size)"
         );
     }
 
@@ -11184,20 +11788,61 @@ mod tests {
         );
     }
 
-    /// R9: the encode tick used to poll every session and the counter take polled them again, so an
-    /// encoding frame walked every encoder twice. The take is the one that reports, so it polls; the
-    /// tick only drops dead groups.
+    /// R9: with nothing attached the compositor polls no encoder and walks no pool. The terms it
+    /// still reports are exact (the canvas and the caches), because those are `Option` reads.
     #[test]
-    fn the_encoder_poll_runs_once_per_counter_take() {
+    fn an_idle_compositor_polls_no_encoder_and_walks_no_vram() {
         let Some(mut g) = gpu(64, 48) else { return };
-        g.encoders_tick(1);
+        // The shape an idle app has: a frame, no output, no encoder, no NV12 consumer.
+        let frame = VideoFrame::solid(64, 48, [10, 20, 30, 255]);
+        let _ = g.compose(&[layer(&frame)]);
+        g.encoders_tick(300); // the periodic log tick: nothing to sweep
         let c = g.take_pipeline_counters();
+        assert_eq!(c.encoder_polls, 0, "no group is attached: nothing to poll");
+        assert_eq!(c.vram_walks, 0, "no pool holds anything: no walk");
         assert_eq!(
-            c.encoder_polls, 1,
-            "one sweep per frame: the take, not the tick plus the take"
+            c.vram_bytes,
+            c.vram_canvas_bytes + c.vram_cache_bytes,
+            "the gauge is still exact: canvas + caches, no pools"
         );
+        assert!(c.vram_canvas_bytes > 0, "the canvas is counted");
         let c = g.take_pipeline_counters();
-        assert_eq!(c.encoder_polls, 1, "each take polls exactly once");
+        assert_eq!((c.encoder_polls, c.vram_walks), (0, 0), "and per take");
+    }
+
+    /// R9, the other side: when a pool is attached the walk runs once per take, so the gauge stays
+    /// honest. An NV12 target is the one attachment a test can make without NVENC.
+    #[test]
+    fn a_vram_walk_runs_once_per_take_when_a_pool_is_attached() {
+        let Some(mut g) = gpu(64, 48) else { return };
+        let frame = VideoFrame::solid(64, 48, [10, 20, 30, 255]);
+        let _ = g.compose_into(&[layer(&frame)], Vec::new(), true);
+        let c = g.take_pipeline_counters();
+        assert_eq!(c.vram_walks, 1, "one walk for the take");
+        assert!(c.vram_nv12_bytes > 0, "the NV12 targets are counted");
+        let c = g.take_pipeline_counters();
+        assert_eq!(c.vram_walks, 1, "one per take, not one per frame");
+    }
+
+    /// What the walk costs when it does run (R9's "say what it costs"): ten thousand estimates on a
+    /// compositor with a pool attached. The number goes to `--nocapture`; the assertion only stops it
+    /// from turning into a millisecond-scale scan.
+    #[test]
+    fn the_vram_walk_costs_microseconds() {
+        let Some(mut g) = gpu(64, 48) else { return };
+        let frame = VideoFrame::solid(64, 48, [10, 20, 30, 255]);
+        let _ = g.compose_into(&[layer(&frame)], Vec::new(), true);
+        let n = 10_000u32;
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            let _ = g.vram_estimate();
+        }
+        let per_call = t.elapsed().as_secs_f64() * 1e6 / f64::from(n);
+        eprintln!("vram walk: {per_call:.3} µs per call with a pool attached");
+        assert!(
+            per_call < 50.0,
+            "the walk costs {per_call:.3} µs: it must stay a walk, not a scan"
+        );
     }
 
     /// R11: `compose passes` counts submissions (one per `record`), not compositions. A still tile
@@ -11275,7 +11920,7 @@ mod tests {
     fn the_summary_keeps_the_pipeline_budget_anchors() {
         let line = PipelineCounters::default().summary(1);
         assert!(
-            line.contains("compose passes 0.00 (0 draws),"),
+            line.contains("compose passes 0.00 (0.00 draws),"),
             "compose passes keeps its number first: {line}"
         );
         assert!(
@@ -11287,6 +11932,91 @@ mod tests {
             "the new VRAM terms come after the split, outside its parentheses: {line}"
         );
         assert!(line.contains("encoder polls 0.00"), "{line}");
+    }
+
+    /// R11: the line a reviewer reads must say what each number counts. `compose passes` is
+    /// submissions (kept for the `pipeline-budget` baselines), `draws` are frames that really drew,
+    /// `program ring published` are publications, `gated` are the rate gate's suppressed frames and
+    /// `composes skipped` are the frames served from the previous picture — and `publication ...
+    /// reused` is no longer printed as `skipped`, which read as "no publication".
+    #[test]
+    fn the_summary_says_composed_from_published_from_skipped() {
+        let mut c = PipelineCounters {
+            compose_passes: 60,
+            compose_draws: 30,
+            compose_skips: 30,
+            ring_publishes: 30,
+            ring_gated: 30,
+            publication_copies: 25,
+            publication_skips: 5,
+            ..PipelineCounters::default()
+        };
+        let line = c.summary(60);
+        assert!(
+            line.contains("compose passes 1.00 (0.50 draws),"),
+            "`compose passes` keeps its number first and its draws per frame: {line}"
+        );
+        assert!(
+            line.contains("publication copies 25, reused 5,"),
+            "a publication without a copy is `reused`, never `skipped`: {line}"
+        );
+        assert!(
+            line.contains("program ring 30 published, 30 gated, 30 composes skipped,"),
+            "{line}"
+        );
+        // The delta keeps them apart too: they answer different questions.
+        c = PipelineCounters {
+            compose_passes: 120,
+            compose_draws: 90,
+            compose_skips: 30,
+            ring_publishes: 90,
+            ring_gated: 90,
+            ..PipelineCounters::default()
+        };
+        let before = PipelineCounters {
+            compose_passes: 60,
+            compose_draws: 60,
+            compose_skips: 0,
+            ring_publishes: 60,
+            ring_gated: 60,
+            ..PipelineCounters::default()
+        };
+        let d = c.since(&before);
+        assert_eq!(
+            (
+                d.compose_draws,
+                d.compose_skips,
+                d.ring_publishes,
+                d.ring_gated
+            ),
+            (30, 30, 30, 30),
+            "a 30 fps ring over 60 frames: 30 composed, 30 skipped, 30 published"
+        );
+    }
+
+    /// R11's "an idle scene composes nothing": the memo serves an identical layer set without
+    /// beginning a pass, so a steady canvas reads 0 draws (and the loop adds 0 skips: these are not
+    /// the same number — a memo hit is not the ring's rate gate).
+    #[test]
+    fn an_unchanged_scene_costs_no_compose_draw() {
+        let mut r = Renderer::new(64, 48, true).0;
+        if !r.is_gpu() {
+            eprintln!("no GPU adapter; skipping");
+            return;
+        }
+        let frame = VideoFrame::solid(64, 48, [10, 20, 30, 255]);
+        let _ = r.compose(&[layer(&frame)]);
+        let first = r.take_pipeline_counters();
+        assert!(
+            first.compose_draws + first.compose_passes > 0,
+            "the first frame draws"
+        );
+        let _ = r.compose(&[layer(&frame)]);
+        let second = r.take_pipeline_counters();
+        assert_eq!(second.compose_draws, 0, "an unchanged scene draws nothing");
+        assert_eq!(second.compose_passes, 0, "and submits nothing");
+        assert_eq!(second.compose_skips, 0, "a memo hit is not a gated frame");
+        assert_eq!(second.ring_publishes + second.ring_gated, 0);
     }
 
     #[test]

@@ -1291,11 +1291,19 @@ fn recording_starts_from_another_thread() {
     );
 }
 
-/// A settings apply that would restart the renderer/audio is refused while an output is live: the
-/// output's encoder is attached to the running compositor, so it must not outlive it. Applies that
-/// leave the pipeline alone still go through, and the same apply succeeds once the output stopped.
+/// An apply with an output live is **in place** where it can be, and refused only where it would
+/// restart the render thread under the output. The old contract was "any video change restarts the
+/// renderer, so it is refused"; **R7/R7f changed that** (`AUDIT-RENDER-PIPELINE.md` R7): fps and the
+/// canvas are applied by the running loop on the same device, all-or-nothing and deferred while an
+/// in-process encoder or a shared ring pins the old surface. The intent of this test is unchanged and
+/// is what it still asserts: an apply must never pull the compositor out from under a live output.
+///
+/// So the split is now: a canvas/fps change applies (the recording survives, no device rebuild); a
+/// `renderer`/`gpu_preview` change — the fields that really pick the device or its owner
+/// (`video_change_path`) — and an audio-device change (the loop owns its mixer) are still refused; a
+/// non-pipeline apply still goes live; and every refused apply succeeds after the stop.
 #[test]
-fn pipeline_apply_is_refused_with_a_live_output() {
+fn an_apply_under_a_live_output_is_in_place_unless_it_restarts_the_renderer() {
     if !have_ffmpeg() {
         return;
     }
@@ -1313,14 +1321,56 @@ fn pipeline_apply_is_refused_with_a_live_output() {
     );
     let mut engine = Engine::start(settings.clone(), scenes);
     engine.start_recording().expect("start recording");
+    let baseline = engine.status();
+    assert!(engine.is_recording());
 
-    // A video change would restart the render thread under the recording.
-    let mut pipeline = settings.clone();
-    pipeline.video.base_width = 128;
-    pipeline.video.output_width = 128;
+    // --- A canvas change applies in place (R7/R7f): not refused, same device, recording alive. -----
+    let mut canvas = settings.clone();
+    canvas.video.base_width = 128;
+    canvas.video.base_height = 128;
+    canvas.video.output_width = 128;
+    canvas.video.output_height = 128;
+    engine
+        .apply_settings(canvas)
+        .expect("a canvas change under a live output is applied, not refused (R7)");
+    assert!(
+        engine.is_recording(),
+        "the recording survived the in-place change"
+    );
+    let now = engine.status();
+    assert_eq!(
+        now.gpu_epoch, baseline.gpu_epoch,
+        "no device rebuild: the compositor was never pulled out from under the output"
+    );
+    assert_eq!(now.renderer, baseline.renderer, "same renderer");
+    // Nothing pins the old canvas here (no in-process encoder, no shared ring), so the loop applies it
+    // at its next frame boundary rather than deferring it. The *applied size* is not observable through
+    // the public status on the CPU renderer (`PipelineCounters` are GPU-only), so this asserts the
+    // contract's observables — accepted, no rebuild, the recording keeps writing — and the applied/
+    // deferred decision itself is pinned by the engine's unit tests:
+    // `settings_change_tests::a_generation_bump_is_applied_once` and
+    // `a_refused_canvas_resize_defers_and_is_retried` (the deferral: same generation, applied once the
+    // pinning surface goes).
+    assert!(
+        baseline.gpu_epoch == now.gpu_epoch,
+        "the canvas change rebuilt the device instead of applying in place"
+    );
+    // And the recording keeps writing under the applied change.
+    let frames0 = engine.status().recording.frames_written;
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(
+        engine.status().recording.frames_written > frames0,
+        "the recording kept writing through the in-place canvas change"
+    );
+
+    // --- A change that really restarts the renderer is still refused. -------------------------------
+    // `gpu_preview` is a `Rebuild` field (`video_change_path`): it changes the device's owner, so the
+    // loop must be re-spawned — refused while the output's encoder is attached to it.
+    let mut restart = settings.clone();
+    restart.video.gpu_preview = true;
     let error = engine
-        .apply_settings(pipeline.clone())
-        .expect_err("a pipeline apply is refused while recording");
+        .apply_settings(restart.clone())
+        .expect_err("a renderer-restarting apply is refused while recording");
     assert!(
         format!("{error:#}").contains("stop recording before changing video or audio devices"),
         "{error:#}"
@@ -1329,8 +1379,26 @@ fn pipeline_apply_is_refused_with_a_live_output() {
         engine.is_recording(),
         "the refused apply kept the recording alive"
     );
+    let frames1 = engine.status().recording.frames_written;
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        engine.status().recording.frames_written > frames1,
+        "the recording kept writing after the refusal"
+    );
 
-    // Only the pipeline is guarded: an apply that keeps it leaves the recording running.
+    // --- An audio-device change is still refused (the loop owns the mixer it was handed). ----------
+    let mut audio = settings.clone();
+    audio.audio.mic_enabled = true;
+    let error = engine
+        .apply_settings(audio)
+        .expect_err("an audio-device change is refused while recording");
+    assert!(
+        format!("{error:#}").contains("stop recording before changing video or audio devices"),
+        "{error:#}"
+    );
+    assert!(engine.is_recording(), "the recording survived the refusal");
+
+    // --- Only the pipeline is guarded: an apply that keeps it leaves the recording running. ---------
     let mut live = settings.clone();
     live.record.audio_bitrate_kbps += 32;
     engine
@@ -1340,6 +1408,6 @@ fn pipeline_apply_is_refused_with_a_live_output() {
     drop(engine.stop_recording());
     // The recording leaves the engine as soon as the stop is taken, so the retry applies now.
     engine
-        .apply_settings(pipeline)
-        .expect("the apply succeeds after the output stopped");
+        .apply_settings(restart)
+        .expect("the refused apply succeeds after the output stopped");
 }
