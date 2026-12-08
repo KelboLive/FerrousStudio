@@ -87,7 +87,12 @@ not by type size, and a narrow button shrinks to `TYPE_MICRO` before it would cl
 
 `TextStyle` mapping in the global style: `Small` = 11 UI, `Body` = 12 UI, `Button` = 12 UI,
 `Heading` = 15 Display, `Monospace` = 12 Mono, `caption`/`dock` = 11 UI, `display` = 26 Display (the
-brand mark only). `theme::label()` is 11. Numbers that update are mono (`font_mono`), so columns do
+brand mark only). `theme::label()` is 11.
+
+**Mono is a column face, not a value face.** At one size its cap and x-height are larger than the UI
+face's, so it may only sit beside UI text where the digits line up in a column (mixer readouts, Stats
+values) or stand alone. A flowing row — the status bar, a chip, a caption — uses the UI face for its
+figures too, or states the size difference deliberately. Numbers that update are mono (`font_mono`), so columns do
 not jitter.
 
 ## 4. States
@@ -171,14 +176,21 @@ network · encoder**. The per-output encoder health (`stream`, `rec`) stays as i
   face changes (UI for words, mono for figures so columns do not jitter). A status bar is one line to
   scan, not a type hierarchy: emphasis is **colour** — `muted` for labels, `text` for values, `warn`
   for a non-zero `lagged`/`dropped`, `faint` for `offline`, the loudness verdict's own tone.
-- **One baseline, on the ink.** egui lays widgets out by box, so centring a 12 pt number next to an
-  11 pt unit aligns their middles, not their baselines — that is what made `60.0` float against `fps`.
-  The bar is painted instead: one y from `theme::ink_baseline_in(ui, bar, font)` and every token drawn
-  with `Align2::LEFT_BOTTOM` at it (`status_token`), which returns the next x, so a group is a chain of
-  tokens, never a row of widgets. `ink_baseline_in` centres the *glyph band* (cap top to descender
-  bottom) rather than the line box: a font's ascent carries headroom above the capitals, so box
-  centring leaves the text visibly low in a tall row. Measured at 100 %: ink 10 px above / 9 px below
-  in the 30 px bar (it was 14 / 6 before).
+- **One size, one face, one baseline on the ink.** Every token — label, number, unit — is
+  `TYPE_MICRO` in the **UI face**. Mono does not belong in this bar: at one point size its cap and
+  x-height are visibly larger than the UI face's, so a mono figure outgrows the word beside it (and
+  two faces cannot share an ink band). Mono earns its place only where digits must line up in a
+  column — the mixer readouts and the Stats values — not in a flowing row.
+  egui lays widgets out by box, so the bar is painted: one y from `theme::ink_baseline_in(ui, bar, font)`
+  and every token drawn with `Align2::LEFT_BOTTOM` at it (`status_token`), which returns the next x, so
+  a group is a chain of tokens, never a row of widgets. `ink_baseline_in` centres the *glyph band*
+  (cap top to descender bottom) rather than the line box: a font's ascent carries headroom above the
+  capitals, so box centring leaves the text visibly low in a tall row. Measured at 100 %: ink 10 px
+  above / 9 px below in the 30 px bar (it was 14 / 6 before), and `fps` and `60.0` now have the same
+  ink height (8 pt) and the same rows.
+- **The loudness verdict says its unit.** `12 LU under target` / `12 LU over target` / `on target` /
+  `no reading yet`; the integrated reading (`-26.0 LUFS` against the target) is in the hover, where
+  there is room to name it. Never two bare numbers on one line.
 - **One rhythm**, in one function used by both the measurement and the paint (`status_gap_before`):
   4 pt between a label and its value, **12 pt between groups with the 4 pt dot centred in it — 4 pt of
   clearance on each side** (the dot adds no width beyond that gap). Its vertical middle is the tokens'
@@ -239,13 +251,21 @@ The scene tile decorations (`●` live, `⇄` transition) stay inside the row te
 colours. The empty-sources chooser keeps its six affordance tiles (removing it would remove the
 add-source path); only its fills and type move to the tokens.
 
-### 6.8 Mixer strip height (`app.rs`)
+### 6.8 Mixer strips: height and width (`app.rs`)
 
-The vertical mixer's strip card takes the dock body's height and lets `mixer::strip` shrink the rack into
-it; the only floor is `MIXER_STRIP_MIN_H` (108 pt), below which the name, readout and M/S row would
-collide. It used to have a 240 pt *minimum*, which made the card taller than a short dock, so the dock
-clipped the card's bottom and the `0.0 dB` readout went first. The horizontal strip row sizes by width
-and is unaffected.
+**Height.** The vertical strip card takes the dock body's height and lets `mixer::strip` shrink the
+rack into it; the only floor is `MIXER_STRIP_MIN_H` (108 pt), below which the name, readout and M/S row
+would collide. It used to have a 240 pt *minimum*, which made the card taller than a short dock, so
+the dock clipped the card's bottom and the `0.0 dB` readout went first.
+
+**Width.** The cards divide the dock (minus the group headers and the `SPACE_XS` gaps between
+elements) into equal shares, clamped to the strip's own floor (`mixer::STRIP_MIN_W` inside its own
+range, `strip_width` decides) and a **140 pt ceiling**; the leftover is split into equal margins, so
+the group is **centred** rather than packed left. The rule is one function, `mixer_strip_row(available,
+strips, headers_w, slots) -> (card, leading)`, tested for 1..=8 strips: three strips in a wide dock are
+capped and centred (`mixer-wide-3.png`), six fill the width exactly (`mixer-wide-6.png`), and a dock
+too narrow for the floor keeps the floor and scrolls. The horizontal layout stacks full-width rows
+inside the dock's own width, so the same rule holds there with no divisor and no dead column.
 
 ### 6.9 Simple mode
 
@@ -299,11 +319,13 @@ and the chrome around it have been captured and iterated on (crops in `docs/scre
 
 | Crop | What it shows |
 |---|---|
-| `status-bar-before.png` / `status-bar-after.png` | the bar before this baseline pass (`app-now.png`) and after it: one size, one ink-centred baseline, 12 pt group gaps with 4 pt around each dot, the encoder flush right |
+| `status-bar-before.png` / `status-bar-after.png` | the bar before this pass (`app-now.png`) and after it: one size, one face, one ink-centred baseline, 12 pt group gaps with 4 pt around each dot, the encoder flush right |
 | `status-bar-after-right.png` | the right end: the leading dot has air, `network` + `encoder`, the encoder's last glyph on the bar's right inset |
 | `top-bar-after.png` | the 13 pt title, the 11 pt version chip and the 12 pt menus on one baseline, and the frameless menu labels |
 | `tab-strip-after.png` | the tab bar on the 12 pt gutter, its title inset, the close column and the accent underline under the selected tab |
-| `mixer-short-after.png` | a vertical mixer strip in a short dock (client 741 pt tall): the card fills the body and the `0.0 dB` readout is still inside it |
+| `mixer-wide-3.png` | three strips in a wide dock: cards capped at 140 pt, group centred, no dead column to the right |
+| `mixer-wide-6.png` | six strips in the same dock: equal shares filling the width, names ellipsised |
+| `mixer-short-after.png` | a vertical strip in a short dock (client 741 pt tall): the card fills the body and the `0.0 dB` readout is still inside it |
 
 Still to confirm by eye:
 

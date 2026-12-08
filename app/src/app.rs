@@ -28,6 +28,46 @@ const GOXLR_MISSES_BEFORE_BACKOFF: u32 = 20;
 /// is drawn in, or the dock clips its bottom (the `0.0 dB` readout) first.
 const MIXER_STRIP_MIN_H: f32 = 108.0;
 
+/// The widest a vertical mixer strip card is allowed to grow when the dock has
+/// room to spare. Past this the card is mostly air (the fader, scale and meter
+/// columns are fixed), so the extra width goes to the margins and the group is
+/// centred instead.
+const MIXER_STRIP_MAX_W: f32 = 140.0;
+
+/// How a row of vertical mixer strips divides `available`:
+/// `(card_width, leading_space)`.
+///
+/// Every card gets an equal share of what the headers and gaps leave, clamped to
+/// `mixer::STRIP_MIN_W`..`MIXER_STRIP_MAX_W`; whatever is left over is split
+/// evenly, so a dock wider than the cards need shows the group **centred**
+/// rather than packed against the left edge (which read as an unfinished layout).
+/// A dock too narrow for the floor returns the floor and no lead, and the
+/// horizontal scroll bar takes over.
+///
+/// `headers_w` is the summed width of the group headers in the row and `slots`
+/// the number of elements (headers + cards) that take a `SPACE_XS` gap between
+/// them.
+fn mixer_strip_row(available: f32, strips: usize, headers_w: f32, slots: usize) -> (f32, f32) {
+    if strips == 0 || !available.is_finite() {
+        return (0.0, 0.0);
+    }
+    let gaps = slots.saturating_sub(1) as f32 * theme::SPACE_XS;
+    let room = (available - headers_w - gaps).max(0.0);
+    let share = room / strips as f32;
+    let card = if share > crate::mixer::STRIP_MAX_W {
+        // Room to spare: let the card grow past the strip's own maximum (the
+        // fader, scale and meter columns then sit in more air), but not past the
+        // cap - beyond that the extra width is just margin between cards.
+        share.min(MIXER_STRIP_MAX_W)
+    } else {
+        // Inside the strip's own range, let the mixer normalise it (its floor and
+        // its maximum are its business).
+        crate::mixer::strip_width(share)
+    };
+    let used = card * strips as f32 + headers_w + gaps;
+    (card, ((available - used) / 2.0).max(0.0))
+}
+
 /// The window's frame cap, shared with the threads that wake the UI (the engine's preview
 /// frames).
 ///
@@ -1892,16 +1932,15 @@ impl FerrousApp {
             bar.top() + 0.5,
             Stroke::new(1.0, theme::line_soft()),
         );
-        // One size, one baseline for the whole bar (docs/UI-POLISH.md §6.4).
-        // Every token — label, number, unit — is TYPE_MICRO and is painted
-        // bottom-aligned to one y, so a mono digit and a UI word cannot drift
-        // apart. Emphasis is colour, never size: a status bar is one line to
-        // scan, not a type hierarchy.
-        let fonts = StatusFonts {
-            ui: theme::font_ui(theme::TYPE_MICRO),
-            mono: theme::font_mono(theme::TYPE_MICRO),
-        };
-        let baseline = theme::ink_baseline_in(ui, bar, &fonts.ui);
+        // One size, one baseline, one **face** for the whole bar
+        // (docs/UI-POLISH.md §6.4). Every token — label, number, unit — is
+        // TYPE_MICRO in the UI face, painted bottom-aligned to one y, so a digit
+        // cannot outgrow the word beside it: at one size the mono face's cap and
+        // x-height are visibly larger than the UI face's. There is nothing to
+        // align tabularly in a flowing row; figures that must line up are in the
+        // mixer and the Stats docks, where mono keeps its place.
+        let font = theme::font_ui(theme::TYPE_MICRO);
+        let baseline = theme::ink_baseline_in(ui, bar, &font);
         let mid = bar.center().y;
 
         // Grouped by meaning: GPU · fps · render · lagged · stream/rec ·
@@ -1910,7 +1949,7 @@ impl FerrousApp {
         let mut row = |c: StatusCell| head.push(c);
         row(StatusCell::label("GPU").group());
         // `st.renderer` already reads "GPU: RTX …": the label above is the label.
-        row(StatusCell::word(
+        row(StatusCell::value(
             st.renderer
                 .strip_prefix("GPU: ")
                 .unwrap_or(&st.renderer)
@@ -1970,7 +2009,7 @@ impl FerrousApp {
         // link/encoder pair as well. Measured from the width the fixed groups
         // actually take, so the decision is about the room that is really left.
         let head_line = StatusLine {
-            fonts: &fonts,
+            font: &font,
             baseline,
             mid,
             cells: &head,
@@ -1992,17 +2031,28 @@ impl FerrousApp {
                 target,
                 mixer.loudness_clock_ms(),
             );
-            let text = verdict.text();
-            let short = text.strip_prefix("Loudness: ").unwrap_or(&text).to_string();
-            let ink = match verdict.state {
-                crate::mixer::loudness::LoudnessState::OnTarget => theme::ok(),
-                crate::mixer::loudness::LoudnessState::Quiet => theme::accent(),
-                crate::mixer::loudness::LoudnessState::Loud => theme::warn(),
-                crate::mixer::loudness::LoudnessState::Unknown => theme::muted(),
+            // The verdict in words with its unit, never a bare second number: the
+            // reading itself goes in the hover, where there is room to name it.
+            use crate::mixer::loudness::LoudnessState;
+            let short = match verdict.state {
+                LoudnessState::Unknown => "no reading yet".to_string(),
+                LoudnessState::OnTarget => "on target".to_string(),
+                LoudnessState::Quiet => format!("{} LU under target", loudness_lu(verdict.delta)),
+                LoudnessState::Loud => format!("{} LU over target", loudness_lu(verdict.delta)),
             };
+            let ink = match verdict.state {
+                LoudnessState::OnTarget => theme::ok(),
+                LoudnessState::Quiet => theme::accent(),
+                LoudnessState::Loud => theme::warn(),
+                LoudnessState::Unknown => theme::muted(),
+            };
+            let reading = verdict.integrated.map_or_else(
+                || "no reading".to_string(),
+                |lufs| format!("{lufs:.1} LUFS"),
+            );
             health.push(StatusCell::label("loudness").group());
-            health.push(StatusCell::word(short, ink).tip(format!(
-                "Master loudness against the {target} LUFS target. The Audio Mixer has the meter, the target chip and the exact numbers."
+            health.push(StatusCell::value(short.clone(), ink).tip(format!(
+                "Integrated {reading} against a {target} LUFS target ({short}). The Audio Mixer has the meter, the target chip and the exact numbers."
             )));
             let dropped = st.recording.frames_skipped + st.streaming.frames_skipped;
             health.push(StatusCell::label("dropped").group());
@@ -2036,7 +2086,7 @@ impl FerrousApp {
                 tail.push(StatusCell::label("network").group().tip(
                     "The stream dropped and is recovering. The encoder keeps running while it retries.",
                 ));
-                tail.push(StatusCell::word("reconnecting".into(), theme::warn()));
+                tail.push(StatusCell::value("reconnecting".into(), theme::warn()));
             } else if st.streaming.active {
                 let slow = st.streaming.speed > 0.0 && st.streaming.speed < 0.97;
                 tail.push(StatusCell::label("network").group().tip(format!(
@@ -2054,7 +2104,7 @@ impl FerrousApp {
                         .group()
                         .tip("Not streaming. The live bitrate appears here while you are on air."),
                 );
-                tail.push(StatusCell::word("offline".into(), theme::faint()));
+                tail.push(StatusCell::value("offline".into(), theme::faint()));
             }
             let encoder = if st.streaming.active {
                 self.settings.stream.encoder.encoder.clone()
@@ -2072,7 +2122,7 @@ impl FerrousApp {
         head_line.draw(ui, bar.left());
         if !health.is_empty() {
             StatusLine {
-                fonts: &fonts,
+                font: &font,
                 baseline,
                 mid,
                 cells: &health,
@@ -2083,7 +2133,7 @@ impl FerrousApp {
         }
         if !tail.is_empty() {
             let tail_line = StatusLine {
-                fonts: &fonts,
+                font: &font,
                 baseline,
                 mid,
                 cells: &tail,
@@ -5096,6 +5146,25 @@ impl FerrousApp {
                 }
             };
             if vertical {
+                // Equal shares of the dock, capped at MIXER_STRIP_MAX_W, with the
+                // leftover split into margins so the group is centred: three
+                // strips in a wide dock read as a row, not as a packed corner.
+                let mut strips = 0usize;
+                let mut headers = 0usize;
+                let mut headers_w = 0.0f32;
+                for (group, members) in &rows {
+                    if let Some(name) = group {
+                        headers += 1;
+                        let collapsed = collapsed_groups.iter().any(|g| g == name);
+                        headers_w += if collapsed { 40.0 } else { 10.0 };
+                        if collapsed {
+                            continue;
+                        }
+                    }
+                    strips += members.len();
+                }
+                let (card_w, lead) =
+                    mixer_strip_row(ui.available_width(), strips, headers_w, headers + strips);
                 egui::ScrollArea::horizontal().show(ui, |ui| {
                     ui.horizontal_top(|ui| {
                         // The strip card takes the dock body's height and lets the
@@ -5104,9 +5173,15 @@ impl FerrousApp {
                         // bottom - the `0.0 dB` readout went first. 108 is the
                         // shortest height `mixer::strip` lays out cleanly.
                         let h = ui.available_height().max(MIXER_STRIP_MIN_H);
+                        ui.add_space(lead);
+                        let mut first = true;
                         for (group, members) in &rows {
                             if let Some(name) = group {
                                 let collapsed = collapsed_groups.iter().any(|g| g == name);
+                                if !first {
+                                    ui.add_space(theme::SPACE_XS);
+                                }
+                                first = false;
                                 let (rect, _) = ui.allocate_exact_size(
                                     Vec2::new(if collapsed { 40.0 } else { 10.0 }, h),
                                     egui::Sense::hover(),
@@ -5125,8 +5200,12 @@ impl FerrousApp {
                             }
                             for ch in members {
                                 let st = self.strips.get_mut(&ch.id).unwrap();
+                                if !first {
+                                    ui.add_space(theme::SPACE_XS);
+                                }
+                                first = false;
                                 let (rect, _) = ui.allocate_exact_size(
-                                    Vec2::new(mixer::strip_width(86.0), h),
+                                    Vec2::new(card_w, h),
                                     egui::Sense::hover(),
                                 );
                                 let mute_t = ui.ctx().animate_bool_with_time(
@@ -5180,12 +5259,14 @@ impl FerrousApp {
                                         &mut start_rename,
                                     )
                                 });
-                                ui.add_space(4.0);
                             }
                         }
                     });
                 });
             } else {
+                // The horizontal layout stacks full-width rows (name, meter, fader,
+                // readout) inside the dock's own width, so the same rule holds
+                // without a divisor: no fixed 86 pt card and no dead column.
                 for (group, members) in &rows {
                     if let Some(name) = group {
                         let collapsed = collapsed_groups.iter().any(|g| g == name);
@@ -9393,70 +9474,38 @@ fn status_detail(room: f32) -> StatusDetail {
     }
 }
 
-/// One cell of the status bar: a group's name or one of its values.
+/// Whole LU, never 0 while off target (the ±1 LU band covers that).
+fn loudness_lu(delta: f32) -> i32 {
+    delta.abs().round().max(1.0) as i32
+}
+
+/// One cell of the status bar: a group's name or one of its values. One face and
+/// one size for all of them — see the note in `status_bar`.
 struct StatusCell {
     text: String,
     ink: Color32,
-    font: StatusFont,
     /// This cell starts a group: a faint dot is drawn before it (except the first).
     group_start: bool,
     tip: Option<String>,
 }
 
-/// The two faces of the bar. Size is one for both (`TYPE_MICRO`): the mono face
-/// is for figures, not for emphasis.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StatusFont {
-    /// A word: a group's name, or a state in words (the renderer, the link).
-    Ui,
-    /// A number, in mono so columns stop jittering.
-    Mono,
-}
-
-/// The bar's two fonts at the one size it uses.
-struct StatusFonts {
-    ui: egui::FontId,
-    mono: egui::FontId,
-}
-
-impl StatusFonts {
-    fn of(&self, c: &StatusCell) -> &egui::FontId {
-        match c.font {
-            StatusFont::Ui => &self.ui,
-            StatusFont::Mono => &self.mono,
-        }
-    }
-}
-
 impl StatusCell {
+    /// A group's name, in the muted ink.
     fn label(text: &str) -> Self {
         Self {
             text: text.to_string(),
             ink: theme::muted(),
-            font: StatusFont::Ui,
             group_start: false,
             tip: None,
         }
     }
 
-    /// A figure, in mono, in the ink the caller means.
+    /// A value: a figure or a word that is data (the renderer, the verdict, the
+    /// link state), in the ink the caller means.
     fn value(text: String, ink: Color32) -> Self {
         Self {
             text,
             ink,
-            font: StatusFont::Mono,
-            group_start: false,
-            tip: None,
-        }
-    }
-
-    /// A word that is data (the renderer, the loudness verdict, the link state):
-    /// UI face, the caller's ink.
-    fn word(text: String, ink: Color32) -> Self {
-        Self {
-            text,
-            ink,
-            font: StatusFont::Ui,
             group_start: false,
             tip: None,
         }
@@ -9489,8 +9538,7 @@ fn status_gap_before(cells: &[StatusCell], i: usize, leading_dot: bool) -> f32 {
 }
 
 /// Paints one status token with its line box on the bar's baseline and returns
-/// the x just after it. `LEFT_BOTTOM` is the whole point: every token ends on
-/// the same line, which centring widgets cannot do across two fonts.
+/// the x just after it. `LEFT_BOTTOM` is what puts every token on one line.
 fn status_token(
     ui: &egui::Ui,
     x: f32,
@@ -9517,18 +9565,18 @@ fn status_dot(ui: &egui::Ui, centre: egui::Pos2) {
         .circle_filled(centre, theme::SPACE_XS / 2.0, theme::faint());
 }
 
-fn status_token_width(ui: &egui::Ui, fonts: &StatusFonts, c: &StatusCell) -> f32 {
+fn status_token_width(ui: &egui::Ui, font: &egui::FontId, c: &StatusCell) -> f32 {
     ui.ctx().fonts_mut(|f| {
-        f.layout_no_wrap(c.text.clone(), fonts.of(c).clone(), c.ink)
+        f.layout_no_wrap(c.text.clone(), font.clone(), c.ink)
             .size()
             .x
     })
 }
 
-/// One run of cells and the bar state it is painted with: one size, one
+/// One run of cells and the bar state it is painted with: one face, one
 /// baseline, one vertical middle, and whether it opens with a separator.
 struct StatusLine<'a> {
-    fonts: &'a StatusFonts,
+    font: &'a egui::FontId,
     baseline: f32,
     mid: f32,
     cells: &'a [StatusCell],
@@ -9543,7 +9591,7 @@ impl StatusLine<'_> {
         let mut w = 0.0;
         for (i, c) in self.cells.iter().enumerate() {
             w += status_gap_before(self.cells, i, self.leading_dot);
-            w += status_token_width(ui, self.fonts, c);
+            w += status_token_width(ui, self.font, c);
         }
         w
     }
@@ -9553,12 +9601,12 @@ impl StatusLine<'_> {
         for (i, c) in self.cells.iter().enumerate() {
             let gap = status_gap_before(self.cells, i, self.leading_dot);
             if gap > 0.0 && c.group_start {
-                // The dot lives inside the 8 pt gap, so it adds no width.
+                // The dot lives inside the 12 pt gap, so it adds no width.
                 status_dot(ui, egui::pos2(x + gap / 2.0, self.mid));
             }
             x += gap;
             let left = x;
-            x = status_token(ui, x, self.baseline, &c.text, self.fonts.of(c), c.ink);
+            x = status_token(ui, x, self.baseline, &c.text, self.font, c.ink);
             if let Some(tip) = &c.tip {
                 let r = egui::Rect::from_min_max(
                     egui::pos2(left, self.mid - theme::SPACE_S),
@@ -10330,9 +10378,9 @@ fn capture_limit_ui_dxgi(ui: &mut egui::Ui, max_fps: &mut u32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        fmt_bytes, hotkey_event, needs_preview_repaint, pointer_need, press_start,
+        fmt_bytes, hotkey_event, mixer_strip_row, needs_preview_repaint, pointer_need, press_start,
         scene_can_animate, status_detail, status_gap_before, stop_summary, write_commit,
-        HotkeyEvent, PointerNeed, PressStart, StatusCell, StatusDetail, StatusFonts,
+        HotkeyEvent, PointerNeed, PressStart, StatusCell, StatusDetail, MIXER_STRIP_MAX_W,
         STATUS_FULL_MIN, STATUS_SESSION_MIN,
     };
     use crate::canvas_drag;
@@ -10410,14 +10458,61 @@ mod tests {
             (between - crate::theme::SPACE_XS) / 2.0,
             crate::theme::SPACE_XS
         );
-        // Every token is one size (micro) and only the face changes.
-        let fonts = StatusFonts {
-            ui: crate::theme::font_ui(crate::theme::TYPE_MICRO),
-            mono: crate::theme::font_mono(crate::theme::TYPE_MICRO),
-        };
-        assert_eq!(fonts.of(&cells[0]).size, crate::theme::TYPE_MICRO);
-        assert_eq!(fonts.of(&cells[1]).size, crate::theme::TYPE_MICRO);
-        assert_ne!(fonts.of(&cells[0]).family, fonts.of(&cells[1]).family);
+        // The whole bar is one face (UI), one size, one baseline: at one size the
+        // mono face's cap and x-height are visibly larger, so a mono figure
+        // outgrows the word beside it. Nothing in a flowing row needs tabular
+        // figures; the mixer and Stats docks keep mono where digits line up.
+        let font = crate::theme::font_ui(crate::theme::TYPE_MICRO);
+        assert_eq!(font.size, crate::theme::TYPE_MICRO);
+        assert_eq!(
+            font.family,
+            crate::fonts::family(crate::fonts::UI),
+            "the bar uses the UI face for labels and figures alike"
+        );
+    }
+
+    /// The strip row divides the dock evenly, caps the card, and centres the
+    /// group when there is room to spare; a narrow dock keeps the floor and
+    /// scrolls.
+    #[test]
+    fn mixer_strips_share_the_dock_and_centre_the_group() {
+        // The reported case: three strips in a ~660 pt dock.
+        let (card, lead) = mixer_strip_row(660.0, 3, 0.0, 3);
+        assert_eq!(card, MIXER_STRIP_MAX_W);
+        let used = 3.0 * card + 2.0 * crate::theme::SPACE_XS;
+        assert!((lead - (660.0 - used) / 2.0).abs() < 1e-3, "{lead}");
+        assert!(lead > 0.0);
+
+        // 1..=8 strips: never wider than the cap, never narrower than the floor
+        // while the dock has room, and the row never overflows the dock.
+        for n in 1..=8usize {
+            let (card, lead) = mixer_strip_row(1200.0, n, 0.0, n);
+            assert!(
+                (crate::mixer::STRIP_MIN_W..=MIXER_STRIP_MAX_W).contains(&card),
+                "n={n} card={card}"
+            );
+            let used = card * n as f32 + (n - 1) as f32 * crate::theme::SPACE_XS;
+            assert!(used <= 1200.0 + 1e-3, "n={n} used={used}");
+            assert!(
+                (lead - (1200.0 - used) / 2.0).abs() < 1e-3,
+                "n={n} lead={lead}"
+            );
+        }
+
+        // A group header takes its width out of the share, not off the cards
+        // (measured where the share is inside the strip's own range, so the cap
+        // does not hide the difference).
+        let (with_header, _) = mixer_strip_row(200.0, 2, 10.0, 3);
+        let (without, _) = mixer_strip_row(200.0, 2, 0.0, 2);
+        assert!(with_header < without, "{with_header} vs {without}");
+
+        // A narrow dock: the floor, no lead, and the scroll bar takes over.
+        let (card, lead) = mixer_strip_row(300.0, 6, 0.0, 6);
+        assert_eq!(card, crate::mixer::STRIP_MIN_W);
+        assert_eq!(lead, 0.0);
+
+        // Nothing to divide.
+        assert_eq!(mixer_strip_row(500.0, 0, 0.0, 0), (0.0, 0.0));
     }
 
     /// The status bar drops its advanced groups in two measured steps, and a
