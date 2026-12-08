@@ -104,15 +104,22 @@ Polished only:
 
 ## 5. Master / loudness block
 
-- The verdict owns a fixed 16 pt row. `Loudness: no reading yet` and `Loudness: on target (+0.4 LU)`
-  share one baseline, and the first reading cannot push the limiter row down (one line, ellipsised
-  only if a dock were ever narrower than the sentence).
+- The verdict owns a fixed 16 pt row. `Loudness: no reading yet` and
+  `Loudness: 12 LU under target  (reading -12.3 LU)` share one baseline, and the first reading cannot
+  push the limiter row down. The sentence carries one unit — `N LU under target` / `N LU over target`
+  — and the parenthetical is the signed reading in LU; `on target` and `no reading yet` are unchanged.
+  When the dock is too narrow for the parenthetical (226 pt at the narrowest dock: the full line is
+  252 pt, the sentence 153 pt at 12 pt), the parenthetical is dropped rather than cut, so a number is
+  never shown in half; the hover and Details still carry it.
 - The peaks chip is right-aligned to the block edge, the same edge as the target chip (it used to sit
   at the left end of its own row).
-- The `LIMITER` row is 20 pt tall (the same key height as the strip controls) with the label and the
-  `-3.2 dB` value in mono `TYPE_MICRO`, the 4 pt well with its warn→live fill and 1 pt `line_soft()`
-  edge at the bottom, and `SPACE_S` (8 pt) above it — the same rhythm as the verdict, chips and
-  Details. Fraction, ramp, ceiling text and the demand-driven 33 ms repaint are unchanged.
+- The `LIMITER` row is 20 pt tall (the same key height as the strip controls) with `LIMITER` and the
+  `-3.2 dB` value together at the **left** in mono `TYPE_MICRO`, 8 pt apart, the 4 pt well with its
+  warn→live fill and 1 pt `line_soft()` edge below, and `SPACE_S` (8 pt) above it — the same rhythm as
+  the verdict, chips and Details. The value is the *current* reduction, so it sits where the bar
+  starts filling; right-aligning it to the dock edge (the previous placement) made it read as the
+  gauge's 12 dB end and, on a wide dock, left it hundreds of points from its label. Fraction, ramp,
+  ceiling text and the demand-driven 33 ms repaint are unchanged.
 - Loudness meter, target band and notch: geometry untouched apart from the token radius on its well.
 
 ## 6. Channel header

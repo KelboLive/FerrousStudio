@@ -22,10 +22,10 @@
 //!   readout. Fixed rows and columns are what line every strip's fader up and keep
 //!   the scale from reflowing while a meter moves;
 //! - [`master_loudness`] draws the master's plain-language loudness verdict
-//!   (`Loudness: on target`, `… too quiet`, `… too loud`, `no reading yet`),
-//!   the ±1 LU target band with its notch, the target chip, the peaks warning
-//!   and the limiter row; the raw INT/TP/LRA numbers live behind its `Details`
-//!   header.
+//!   (`Loudness: on target`, `Loudness: 12 LU under target`, `… over target`,
+//!   `no reading yet`), the ±1 LU target band with its notch, the target chip, the
+//!   peaks warning and the limiter row; the raw INT/TP/LRA numbers live behind its
+//!   `Details` header.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -1137,9 +1137,10 @@ pub fn limiter_needs_frame(previous: f32, current: f32) -> bool {
     (previous - current).abs() > LIMITER_WAKE_STEP_DB
 }
 
-/// The master limiter row: `LIMITER` and the current reduction on one line, a 4 px well with the
-/// lit warn→live part below. `master_loudness_with` calls it under the loudness verdict; the classic
-/// shell has no separate master fader row, so this is the master block's limiter row.
+/// The master limiter row: `LIMITER` and the current reduction together on one line,
+/// a 4 px well with the lit warn→live part below. `master_loudness_with` calls it under
+/// the loudness verdict; the classic shell has no separate master fader row, so this is
+/// the master block's limiter row.
 ///
 /// The row is 20 pt tall - the same key height as the strip's controls - and sits 8 pt under the
 /// block above it. Only the well and the type were polished; the fraction, the ramp and the
@@ -1151,12 +1152,13 @@ fn limiter_row(ui: &mut egui::Ui, reduction_db: f32, threshold_db: f32) {
         Sense::hover(),
     );
     let p = ui.painter_at(rect.expand(1.0));
+    let font = theme::font_mono(theme::TYPE_MICRO);
     let label_colour = theme::faint();
     p.text(
         rect.left_top(),
         Align2::LEFT_TOP,
         "LIMITER",
-        theme::font_mono(theme::TYPE_MICRO),
+        font.clone(),
         label_colour,
     );
     let value = if reduction < 0.05 {
@@ -1164,11 +1166,19 @@ fn limiter_row(ui: &mut egui::Ui, reduction_db: f32, threshold_db: f32) {
     } else {
         format!("-{reduction:.1} dB")
     };
+    // The value is the *current* reduction, so it sits beside its label where the bar
+    // starts filling - not at the dock's right edge, where it reads as the gauge's
+    // 12 dB end and, on a wide dock, floats hundreds of points away from the label.
+    // The well stays full width: the bar is the row's scale, the pair is its header.
+    let label_w = p
+        .layout_no_wrap("LIMITER".to_owned(), font.clone(), label_colour)
+        .size()
+        .x;
     p.text(
-        rect.right_top(),
-        Align2::RIGHT_TOP,
+        Pos2::new(rect.left() + label_w + GAP_S, rect.top()),
+        Align2::LEFT_TOP,
         value,
-        theme::font_mono(theme::TYPE_MICRO),
+        font,
         if reduction >= 0.05 {
             theme::warn()
         } else {
@@ -1368,18 +1378,44 @@ pub mod loudness {
     }
 
     impl LoudnessVerdict {
+        /// One sentence, one unit: `Loudness: 12 LU under target`. The old
+        /// `Loudness: 12 too quiet` left the number unitless and read as a fragment.
         pub fn text(self) -> String {
             match self.state {
                 LoudnessState::Unknown => "Loudness: no reading yet".into(),
                 LoudnessState::OnTarget => "Loudness: on target".into(),
-                LoudnessState::Quiet => format!("Loudness: {} too quiet", self.magnitude()),
-                LoudnessState::Loud => format!("Loudness: {} too loud", self.magnitude()),
+                LoudnessState::Quiet => {
+                    format!("Loudness: {} LU under target", self.magnitude())
+                }
+                LoudnessState::Loud => format!("Loudness: {} LU over target", self.magnitude()),
             }
         }
 
         /// Whole LU, never 0 while off target (the band covers ±1).
         fn magnitude(self) -> i32 {
             self.delta.abs().round().max(1.0) as i32
+        }
+    }
+
+    /// The verdict line as the master block draws it: the sentence, then the reading
+    /// in one unit. The parenthetical is added only when it fits `max_w` whole, so a
+    /// narrow dock drops the optional number instead of cutting one in half; `measure`
+    /// is the row's own text measurement. `Unknown` never gets a parenthetical, so the
+    /// fixed row never invents a number.
+    pub fn verdict_line(
+        verdict: &LoudnessVerdict,
+        max_w: f32,
+        measure: impl Fn(&str) -> f32,
+    ) -> String {
+        let sentence = verdict.text();
+        if verdict.state == LoudnessState::Unknown {
+            return sentence;
+        }
+        let with_reading = format!("{sentence}  (reading {:+.1} LU)", verdict.delta);
+        if measure(&with_reading) <= max_w {
+            with_reading
+        } else {
+            sentence
         }
     }
 
@@ -1667,23 +1703,19 @@ pub mod loudness {
                 }
             });
         });
-        // The verdict owns a fixed 16 pt row, so `no reading yet` and `on target
-        // (+0.0 LU)` sit on the same baseline and the first reading cannot push the
-        // limiter row down. One line, ellipsised if a dock is ever narrow enough to need it.
-        let mut line = verdict.text().to_string();
-        if verdict.state != LoudnessState::Unknown {
-            line.push_str(&format!("  ({:+.1} LU)", verdict.delta));
-        }
+        // The verdict owns a fixed 16 pt row, so `no reading yet` and the sentence sit
+        // on the same baseline and the first reading cannot push the limiter row down.
+        // The optional reading is dropped rather than cut when the dock is too narrow.
         let width = ui.available_width();
         let colour = loudness_colour(verdict.state);
-        let galley = wrapped(
-            ui,
-            &line,
-            theme::font_ui(theme::TYPE_BODY),
-            colour,
-            width,
-            1,
-        );
+        let font = theme::font_ui(theme::TYPE_BODY);
+        let line = verdict_line(&verdict, width, |s| {
+            ui.painter()
+                .layout_no_wrap(s.to_owned(), font.clone(), colour)
+                .size()
+                .x
+        });
+        let galley = wrapped(ui, &line, font, colour, width, 1);
         let (row, _) = ui.allocate_exact_size(Vec2::new(width, STRIP_DB_H), Sense::hover());
         ui.painter().galley(
             Pos2::new(row.left(), row.center().y - galley.size().y * 0.5),
@@ -3062,13 +3094,13 @@ mod tests {
         let s = reading(Some(-26.0), None, None);
         let v = loudness_verdict(Some(&s), -14, 2_000);
         assert_eq!(v.state, LoudnessState::Quiet);
-        assert_eq!(v.text(), "Loudness: 12 too quiet");
+        assert_eq!(v.text(), "Loudness: 12 LU under target");
         assert!((v.delta + 12.0).abs() < 1e-4);
 
         let s = reading(Some(-9.0), None, None);
         let v = loudness_verdict(Some(&s), -14, 2_000);
         assert_eq!(v.state, LoudnessState::Loud);
-        assert_eq!(v.text(), "Loudness: 5 too loud");
+        assert_eq!(v.text(), "Loudness: 5 LU over target");
 
         // Just inside/outside the ±1 LU band.
         let band = reading(Some(-15.0), None, None);
@@ -3099,6 +3131,50 @@ mod tests {
         assert_eq!(
             loudness_verdict(Some(&s), -14, 1_000 + LOUDNESS_FRESH_MS).state,
             LoudnessState::Loud
+        );
+    }
+
+    #[test]
+    fn the_verdict_line_is_one_sentence_with_one_unit() {
+        // The drawn line: the sentence, then the reading in LU. No bare numbers and
+        // no second unit; Unknown never gets a parenthetical.
+        let roomy = |_: &str| 0.0;
+        let quiet = loudness_verdict(Some(&reading(Some(-26.3), None, None)), -14, 2_000);
+        assert_eq!(
+            verdict_line(&quiet, 300.0, roomy),
+            "Loudness: 12 LU under target  (reading -12.3 LU)"
+        );
+        let loud = loudness_verdict(Some(&reading(Some(-9.0), None, None)), -14, 2_000);
+        assert_eq!(
+            verdict_line(&loud, 300.0, roomy),
+            "Loudness: 5 LU over target  (reading +5.0 LU)"
+        );
+        let on_target = loudness_verdict(Some(&reading(Some(-14.0), None, None)), -14, 2_000);
+        assert_eq!(
+            verdict_line(&on_target, 300.0, roomy),
+            "Loudness: on target  (reading +0.0 LU)"
+        );
+        let unknown = loudness_verdict(None, -14, 2_000);
+        assert_eq!(
+            verdict_line(&unknown, 300.0, roomy),
+            "Loudness: no reading yet"
+        );
+
+        // A row too narrow for the parenthetical keeps the sentence whole instead of
+        // drawing half a number: the sentence is 153 pt, the full line 252 pt at 12 pt.
+        let tight = |s: &str| if s.contains("reading") { 252.4 } else { 153.1 };
+        assert_eq!(
+            verdict_line(&quiet, 226.0, tight),
+            "Loudness: 12 LU under target"
+        );
+        assert_eq!(
+            verdict_line(&quiet, 253.0, tight),
+            "Loudness: 12 LU under target  (reading -12.3 LU)"
+        );
+        // Unknown stays the sentence even when the row is wide.
+        assert_eq!(
+            verdict_line(&unknown, 900.0, tight),
+            "Loudness: no reading yet"
         );
     }
 
