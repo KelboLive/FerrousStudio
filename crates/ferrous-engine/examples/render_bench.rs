@@ -10,6 +10,8 @@
 //!   bench used to hard-code), so a caller can control what `tools/bench-all.ps1 -WarmupSec` means.
 //! - `--json <path>`: also write the same rows as machine-readable JSON (schema
 //!   `ferrous.render-bench`, version 1). The human lines below are unchanged: `tools/` parses them.
+//! - `FERROUS_BENCH_BASE=2560x1440`: builds the layout rows on this canvas instead of the row's own
+//!   size (1080p, or 4K for the `4k`/`encode4k*` rows), so one row can be priced at two resolutions.
 //!
 //! light: 1080p60 canvas, a moving full-screen source (stand-in for game
 //!        capture), a scaled overlay, text, preview on.
@@ -584,6 +586,18 @@ fn main() {
         .filter(|v: &u32| (16..=4096).contains(v))
         .unwrap_or(if uhd { 960 } else { 480 });
     let (base_w, base_h) = if uhd { (3840, 2160) } else { (1920, 1080) };
+    // `FERROUS_BENCH_BASE=2560x1440` overrides the canvas the layout rows are built on, so the
+    // same row can be priced at a second resolution without a second row. The 4K rows keep their
+    // own size unless this is set, and nothing else changes shape.
+    let (base_w, base_h) = std::env::var("FERROUS_BENCH_BASE")
+        .ok()
+        .and_then(|v| {
+            let (w, h) = v.split_once('x')?;
+            let (w, h): (u32, u32) = (w.parse().ok()?, h.parse().ok()?);
+            (w >= 16 && h >= 16 && w % 2 == 0 && h % 2 == 0).then_some((w, h))
+        })
+        .unwrap_or((base_w, base_h));
+
     let mut settings = Settings::default();
     settings.video = VideoSettings {
         base_width: base_w,

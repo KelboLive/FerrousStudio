@@ -7,6 +7,30 @@ logs and the measurement reports they cite.
 
 ## Status
 
+### Batch of 2026-12-09 — the CPU source copy (`AUDIT-CPU` #16)
+
+**Where the ~1.7 ms actually is.** Reading the paths (and verifying the copies-per-frame table
+rather than trusting it) gives one answer per kind, and the headline is not the WGC path:
+
+| source kind | render-thread cost of one composed frame's source | copies |
+|---|---|---|
+| WGC display/window/game (SDR, GPU compositor) | `latest_gpu_frame` = a mutex + an `Arc` bump; the compositor imports the API surface's shared texture (0 copies). Hardware test: 3/3 accepted frames published held, `copies 0`, poll p50 **0 µs** / p99 **1 µs** at 2560x1440 | **0** |
+| DXGI display (SDR, copy path) | the capture thread `CopyResource`s into a shared ring; the compositor imports it, so this thread pays nothing (that lane measured the publication at 0.067–0.072 ms/frame incl. submit, `399670f`) | 1, off-thread |
+| MF media (GPU) / MF camera | conversion/readback on the capture thread; compositor converts NV12 on the GPU | 0 on-thread |
+| Colour / Image / Text | `Arc` bump, texture cached by identity | 0 |
+| FFmpeg, browser, OBS, plugin, media-CPU | the picture is made on the source's own thread, so the render thread pays only the upload (`write_texture`: one staging memcpy + one GPU copy) | 1 upload |
+| **Test pattern** | **the upload *and* a whole-frame clone** — `bars.clone()` allocated a fresh 8.29 MB buffer (first touch) and copied into it every poll, on the render thread, because this source has no worker thread | 1 clone + 1 upload |
+
+So the ~1.7 ms is: for every CPU-resident picture, one upload (which no CPU source can avoid — the
+pixels are in system memory); and, for the test pattern only, a clone that was *larger* than the
+upload because it also allocated a full frame per poll. The WGC path needed nothing: it is already
+zero-copy, and the DXGI held default is a separate decision (`perf/dxgi-held-default` @ `399670f`,
+saves copy-engine traffic, not 3D).
+
+| Landed | Commit / doc | Result |
+|---|---|---|
+| The test pattern paints into a pooled buffer and no longer clones | this commit (`crates/ferrous-capture/src/basic.rs`) | `TestPatternSource` keeps a `FramePool` of BGRA buffers and a per-buffer sweep position: a recycled buffer is repaired only where the sweep left it and painted where the sweep is now (two `width/40` strips, **0.41 MB at 1080p / 0.74 MB at 1440p** instead of a full frame), and a consumer that still holds a frame makes the pool allocate a second buffer rather than paint under it. `render_bench ring` (60 fps, one consumer, no preview readback; before/after binaries differ only in `basic.rs`): **1080p 1.80 → 0.82 ms** `sources + compose` (work mean 1.81 → 0.83, p95 2.07 → 1.05), **1440p 2.86 → 1.09 ms** (p95 3.08 → 1.30), **4K `encode4kheavy` 6.01 → 2.13 ms** (work mean 6.10 → 2.22). The saving is proportional to frame area at both sizes (8.29/0.98, 14.75/1.77, 33.18/3.88 MB per ms ≈ **8.5 GB/s**), i.e. it is the clone. `gpu busy` is unchanged (1080p 2.72 → 2.60 ms/s, compose 1.63 → 1.44; 4K compose 4.84 → 4.87, preview 18.0 → 17.4) — a CPU copy removal should not move a GPU term. Sources 9/15/33 MB and 17/29/80 MB VRAM are identical before and after. **Parity:** byte-identical to the old clone-and-repaint algorithm over 120 polls across the sweep's wrap with the pool rotating (`crates/ferrous-capture/src/basic.rs`), and the same picture composed through the real CPU compositor from a fresh buffer and a recycled one gives an identical canvas (`crates/ferrous-engine/src/lib.rs`, `source_copy_tests`). No pixel-producing code changed. OBS's host bridge also reuses one read buffer instead of `vec![0u8; n]` per frame (a 1080p zeroing for nothing). Bench: `FERROUS_BENCH_BASE=WxH` prices a layout row at a second resolution. Runs were **contended** (other lanes' builds); the quoted pairs are the runs with 0 lagged frames, and the two contended `before` runs read 2.76 and 3.52 ms at 1080p. Not done: the upload cannot be removed for a CPU-resident source (`wgpu` offers no persistent upload mapping), and the `sources + compose` stage is still one timer — splitting `sources` from `compose` in `FRAME_STAGES` is the instrument this wants next. |
+
 ### Batch of 2026-12-07 — preview C1/C2, studio A1/B4, loudness, stream health, platform shell
 
 | Landed | Commit / doc | Result |
