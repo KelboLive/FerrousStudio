@@ -9,9 +9,7 @@
 
 use std::time::{Duration, Instant};
 
-use ferrous_core::{
-    AudioSettings, RendererMode, SceneCollection, Settings, SourceConfig, VideoSettings,
-};
+use ferrous_core::{RendererMode, SceneCollection, Settings, SourceConfig, VideoSettings};
 use ferrous_engine::Engine;
 
 const CYCLES: usize = 50;
@@ -100,28 +98,24 @@ mod sys {
 }
 
 fn settings() -> Settings {
-    Settings {
-        video: VideoSettings {
-            base_width: 320,
-            base_height: 180,
-            output_width: 320,
-            output_height: 180,
-            fps: 30,
-            renderer: RendererMode::Cpu,
-            vertical: None,
-            conversion: ferrous_core::ConversionMode::Ferrous,
-            gpu_priority: false,
-            zero_copy_encoding: false,
-            gpu_preview: false,
-            gpu_link_frames: false,
-        },
-        audio: AudioSettings {
-            desktop_enabled: false,
-            mic_enabled: false,
-            ..Default::default()
-        },
-        ..Default::default()
-    }
+    let mut s = Settings::default();
+    s.video = VideoSettings {
+        base_width: 320,
+        base_height: 180,
+        output_width: 320,
+        output_height: 180,
+        fps: 30,
+        renderer: RendererMode::Cpu,
+        vertical: None,
+        conversion: ferrous_core::ConversionMode::Ferrous,
+        gpu_priority: false,
+        zero_copy_encoding: false,
+        gpu_preview: false,
+        gpu_link_frames: false,
+    };
+    s.audio.desktop_enabled = false;
+    s.audio.mic_enabled = false;
+    s
 }
 
 fn with_source() -> SceneCollection {
