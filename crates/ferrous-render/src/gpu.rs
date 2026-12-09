@@ -13201,6 +13201,66 @@ mod tests {
         );
     }
 
+    /// The occlusion cull's saving, measured where it is paid: two layers never fuse, so `G` filtered
+    /// 1080p layers in one frame cost `G` chain passes, one per layer - exactly the passes the cull
+    /// removes when a provably opaque layer above covers all of them. Run with:
+    /// `cargo test -p ferrous-render --lib -- --ignored --nocapture occlusion_cull_pass_cost`
+    #[test]
+    #[ignore = "GPU timing evidence; run explicitly with --ignored --nocapture"]
+    fn occlusion_cull_pass_cost() {
+        use crate::filters::GpuFilter;
+        let Some(mut g) = gpu(1920, 1080) else { return };
+        let f = varied(1920, 1080);
+        let key = g.texture_for(&f, None);
+        let src = g.view_for(key);
+        // One fused group per layer: the fused step a filtered layer pays every frame.
+        let chain = [GpuFilter::ColorCorrection {
+            gamma: 0.2,
+            contrast: 0.1,
+            brightness: 0.05,
+            saturation: 0.3,
+            hue_shift: 25.0,
+            opacity: 0.9,
+        }];
+        let mut fx = Fx::new(&g.device, &g.queue, false);
+        let mut bench = |fx: &mut Fx, layers: usize| -> f32 {
+            let frames = 200u32;
+            let run = |fx: &mut Fx, g: &mut GpuCompositor| {
+                fx.begin_frame(&[]);
+                let mut enc = g
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+                for _ in 0..layers {
+                    let _ = fx.run(&g.device, &g.queue, &mut enc, &src, (1920, 1080), &chain);
+                }
+                g.queue.submit([enc.finish()]);
+            };
+            for _ in 0..20 {
+                run(fx, &mut g);
+            }
+            let _ = g.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_secs(30)),
+            });
+            let start = std::time::Instant::now();
+            for _ in 0..frames {
+                run(fx, &mut g);
+            }
+            let _ = g.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_secs(30)),
+            });
+            start.elapsed().as_secs_f32() * 1000.0 / frames as f32
+        };
+        for layers in [0usize, 1, 3, 6] {
+            let ms = bench(&mut fx, layers);
+            eprintln!(
+                "{layers} filtered 1080p layer(s) in one frame: {ms:.3} ms/frame ({:.3} ms/s at 60 fps)",
+                ms * 60.0
+            );
+        }
+    }
+
     /// R4 of `docs/wip/perf/AUDIT-RENDER-PIPELINE.md`: the filter parameters of a frame live in one
     /// shared buffer (a dynamic offset per group), and a bind group is created only for a texture
     /// set the cache has not seen. A steady frame therefore creates **nothing** and writes

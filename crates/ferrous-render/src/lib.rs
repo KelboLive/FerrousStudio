@@ -60,6 +60,9 @@ pub struct Renderer {
     base: (u32, u32),
     memo: Memo,
     pool: FramePool,
+    /// Which source pictures are proved fully opaque, for the occlusion half of the cull (see
+    /// [`OpaqueMemo`]): a cover that stands still is scanned once, not every frame.
+    opaque: OpaqueMemo,
     /// Read the GPU result a frame late instead of waiting for it.
     pipelined: bool,
     /// Have the GPU also produce the NV12 picture for encoders.
@@ -203,28 +206,146 @@ fn layer_contributes(layer: &Layer<'_>, canvas: (u32, u32)) -> bool {
     x1 > x0 && y1 > y0
 }
 
-/// The layers of `layers` that can paint a pixel on `canvas`, in order (see [`layer_contributes`]).
+/// The canvas rectangle a `draw` of `layer` covers, clipped to a `canvas`-sized picture:
+/// `(x0, y0, x1, y1)` with the exact corners `Compositor::draw` rounds to whole pixels (`floor` of
+/// the top-left, `ceil` of the bottom-right). Keeping them unrounded lets a cover be asked to reach
+/// past a pixel the layer only clips a corner of.
 ///
-/// The result is a subsequence of the input, so the picture is unchanged: the dropped layers would
-/// have drawn nothing over it. Callers keep their own z-order and memo keys: the kept list depends
-/// only on the frames' sizes, the transforms, whether a layer has filters, and the canvas, all of
-/// which are part of the memo key.
-fn cull_layers<'a>(layers: &[Layer<'a>], canvas: (u32, u32)) -> Vec<Layer<'a>> {
-    layers
-        .iter()
-        .filter(|l| layer_contributes(l, canvas))
-        .map(|l| Layer {
-            frame: l.frame,
-            transform: l.transform,
-            filters: l.filters,
-        })
-        .collect()
+/// `None` when the box is not a bound on what the layer paints: a **rotated** quad turns outside its
+/// unrotated box, non-finite geometry is left to the shader, and a zero size paints nothing.
+/// A **filtered** layer is *not* excluded on this path: every filter pass is a full-screen triangle
+/// into a target of the layer's own size (`gpufx.rs`, `run`), so the final texture has the layer's
+/// dimensions and the composite maps exactly this box onto the canvas - a filter changes the pixels
+/// inside the box, never the box's extent. (That is why [`layer_contributes`]'s offscreen proof keeps
+/// filtered layers but the occlusion proof does not need to.)
+fn painted_box(layer: &Layer<'_>, canvas: (u32, u32)) -> Option<(f32, f32, f32, f32)> {
+    let t = &layer.transform;
+    if t.is_rotated() {
+        return None;
+    }
+    let [cl, ct, cr, cb] = t.crop;
+    let src_w = layer.frame.width.saturating_sub(cl.saturating_add(cr));
+    let src_h = layer.frame.height.saturating_sub(ct.saturating_add(cb));
+    if src_w == 0 || src_h == 0 || t.scale_x <= 0.0 || t.scale_y <= 0.0 {
+        return None;
+    }
+    let dst_w = src_w as f32 * t.scale_x;
+    let dst_h = src_h as f32 * t.scale_y;
+    if !(t.x.is_finite() && t.y.is_finite() && dst_w.is_finite() && dst_h.is_finite()) {
+        return None;
+    }
+    Some((
+        t.x.max(0.0).min(canvas.0 as f32),
+        t.y.max(0.0).min(canvas.1 as f32),
+        (t.x + dst_w).max(0.0).min(canvas.0 as f32),
+        (t.y + dst_h).max(0.0).min(canvas.1 as f32),
+    ))
+}
+
+/// Remembers which source pictures are provably fully opaque (alpha 255 everywhere), so a cover that
+/// stands still is proved once instead of every frame.
+///
+/// The key is the buffer itself (`Arc::ptr_eq`), which is sound because a frame's `data` is never
+/// written in place - a changed picture is a new `Arc` (`VideoFrame`) - and the entry holds a clone,
+/// so an address cannot be reused by a different picture while its verdict is cached. Bounded, so a
+/// scene full of covers cannot grow it.
+#[derive(Default)]
+struct OpaqueMemo {
+    /// Most recently used first.
+    entries: Vec<(std::sync::Arc<Vec<u8>>, bool)>,
+}
+
+impl OpaqueMemo {
+    const KEEP: usize = 8;
+
+    /// Whether every pixel of `frame` is opaque, so drawing it at opacity 1 with the `Normal` blend
+    /// replaces what is under it. `false` whenever that cannot be proved from the frame alone.
+    fn is_opaque(&mut self, frame: &VideoFrame) -> bool {
+        // NV12 has no alpha channel at all: the compositor's conversion writes alpha 255 for every
+        // pixel, so a decoded video layer is opaque by construction.
+        if frame.src_nv12.is_some() {
+            return true;
+        }
+        // A shared GPU texture has no CPU pixels to inspect, and reading it back to prove the alpha
+        // would cost a submit, a stall and 8 MB - far more than this cull saves. Never an occluder.
+        if frame.gpu.is_some() || frame.data.is_empty() {
+            return false;
+        }
+        if let Some(i) = self
+            .entries
+            .iter()
+            .position(|(buf, _)| std::sync::Arc::ptr_eq(buf, &frame.data))
+        {
+            let entry = self.entries.remove(i);
+            let opaque = entry.1;
+            self.entries.insert(0, entry);
+            return opaque;
+        }
+        // The same scan, in the same shape, as `Compositor::covers_opaquely` for the bottom layer.
+        let opaque = frame
+            .data
+            .par_chunks(1 << 16)
+            .all(|c| c.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+        if self.entries.len() >= Self::KEEP {
+            self.entries.pop();
+        }
+        self.entries.insert(0, (frame.data.clone(), opaque));
+        opaque
+    }
+}
+
+/// Whether `above` provably paints every pixel `below` can paint, and paints them opaque.
+///
+/// Each term is a proof read off the code, and all of them are required:
+///
+/// - **`Normal`, opacity 1**: the only composite branch that replaces the destination with the
+///   source. `Multiply`, `Darken`, `Screen`, `Additive`... mix with what is under them (and fade
+///   towards white at alpha 1), so they hide nothing. The shader multiplies the coverage by
+///   `opacity`, so anything below 1 lets the layer through.
+/// - **no filters on `above`**: a filter pass can change the alpha it emits (a chroma key or a
+///   background-removal matte sets it), so the source frame's alpha says nothing about the
+///   *filtered* picture's.
+/// - **an unrotated box for both layers** (`painted_box`): a rotated quad turns outside its
+///   unrotated box, and the rotated rasteriser softens the pixels along its edges.
+/// - **`above`'s quad reaches past every canvas pixel `below` touches**, rounded outward: a pixel the
+///   cover only clips a corner of would still show the layer under it. Covering the whole canvas is
+///   the common case; covering the covered layer's own box is enough.
+/// - **an opaque source picture** (`OpaqueMemo`): the composite samples only inside the cover's own
+///   source rectangle, which is what the scan proves opaque.
+///
+/// Anything not proved here is kept: a missing layer is a visible bug, while a drawn invisible one
+/// is only the cost this pass exists to remove.
+fn occludes(
+    above: &Layer<'_>,
+    below: &Layer<'_>,
+    canvas: (u32, u32),
+    opaque: &mut OpaqueMemo,
+) -> bool {
+    let t = &above.transform;
+    if t.blend != ferrous_core::BlendMode::Normal || t.opacity < 1.0 || !above.filters.is_empty() {
+        return false;
+    }
+    let (Some((ax0, ay0, ax1, ay1)), Some((bx0, by0, bx1, by1))) =
+        (painted_box(above, canvas), painted_box(below, canvas))
+    else {
+        return false;
+    };
+    let (cx0, cy0, cx1, cy1) = (bx0.floor(), by0.floor(), bx1.ceil(), by1.ceil());
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return false;
+    }
+    if !(ax0 <= cx0 && ay0 <= cy0 && ax1 >= cx1 && ay1 >= cy1) {
+        return false;
+    }
+    opaque.is_opaque(above.frame)
 }
 
 /// `FERROUS_NO_LAYER_CULL=1` hands every layer to the backend, as builds before the cull did.
 ///
-/// The cull only removes layers that paint nothing, so this is not a user setting: it exists for
-/// A/B measurement and for bisecting a "my source disappeared" report without a rebuild.
+/// The cull only removes layers that provably paint nothing visible (see [`layer_contributes`] and
+/// [`occludes`]), so this is not a user setting: it exists for A/B measurement and for bisecting a
+/// "my source disappeared" report without a rebuild. One switch for both proofs, so an A/B run turns
+/// the whole cull off and the numbers are comparable with a build that has neither.
 fn layer_cull_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| match std::env::var_os("FERROUS_NO_LAYER_CULL") {
@@ -233,21 +354,67 @@ fn layer_cull_enabled() -> bool {
     })
 }
 
+/// The layers of `layers` that reach the backend, in order, and one tick per input layer saying
+/// whether it is one of them.
+///
+/// Two proofs drop a layer, and either says the picture cannot change:
+///
+/// - [`layer_contributes`]: it would paint nothing at all;
+/// - [`occludes`]: a provably opaque layer above it covers everything it could paint, so it would
+///   upload a frame, run its filter chain and draw a quad to be painted over.
+///
+/// The result is a subsequence of the input, so the picture (and its z-order) is unchanged. Callers
+/// keep their own memo keys: the kept list depends only on the frames (their sizes, and whether a
+/// cover's alpha is opaque), the transforms, whether a layer has filters, and the canvas - all of
+/// which are part of the memo key.
+fn cull_layers<'a>(
+    layers: &[Layer<'a>],
+    canvas: (u32, u32),
+    opaque: &mut OpaqueMemo,
+) -> (Vec<Layer<'a>>, Vec<bool>) {
+    let mut keep = vec![true; layers.len()];
+    for i in 0..layers.len() {
+        if !layer_contributes(&layers[i], canvas) {
+            keep[i] = false;
+            continue;
+        }
+        // The first provable cover above is enough. A cover that is itself hidden still counts: the
+        // layer that hides it covers this one's box too (the containment is transitive).
+        keep[i] = !(i + 1..layers.len()).any(|j| occludes(&layers[j], &layers[i], canvas, opaque));
+    }
+    let drawn = layers
+        .iter()
+        .zip(&keep)
+        .filter(|(_, &drawn)| drawn)
+        .map(|(l, _)| Layer {
+            frame: l.frame,
+            transform: l.transform,
+            filters: l.filters,
+        })
+        .collect();
+    (drawn, keep)
+}
+
+/// Whether [`cull_layers`] would drop anything: the cheap gate in front of it, so a scene with
+/// nothing to remove allocates no vectors. The transform tests come first, so a cover's alpha is
+/// only scanned after its box has already been proved to cover.
+fn anything_culled(layers: &[Layer<'_>], canvas: (u32, u32), opaque: &mut OpaqueMemo) -> bool {
+    if layers.iter().any(|l| !layer_contributes(l, canvas)) {
+        return true;
+    }
+    (1..layers.len()).any(|j| (0..j).any(|i| occludes(&layers[j], &layers[i], canvas, opaque)))
+}
+
 /// Expands timings measured for the culled (drawn) layers back to one entry per input layer, zero
 /// for the culled ones, so `Composed`'s vectors stay aligned with the caller's layers.
-fn expand_ms(all: &[Layer<'_>], canvas: (u32, u32), ms: Vec<f32>) -> Vec<f32> {
-    if ms.len() == all.len() {
+fn expand_ms(keep: Option<&[bool]>, ms: Vec<f32>) -> Vec<f32> {
+    let Some(keep) = keep else { return ms };
+    if keep.len() == ms.len() {
         return ms;
     }
     let mut ms = ms.into_iter();
-    all.iter()
-        .map(|l| {
-            if layer_contributes(l, canvas) {
-                ms.next().unwrap_or(0.0)
-            } else {
-                0.0
-            }
-        })
+    keep.iter()
+        .map(|&drawn| if drawn { ms.next().unwrap_or(0.0) } else { 0.0 })
         .collect()
 }
 
@@ -311,6 +478,7 @@ impl Renderer {
             base: (width, height),
             memo: Memo::default(),
             pool: FramePool::default(),
+            opaque: OpaqueMemo::default(),
             pipelined: false,
             nv12: false,
             bgra: true,
@@ -1009,10 +1177,12 @@ impl Renderer {
         let gpu = matches!(self.backend, Backend::Gpu(_));
         self.memoized = false;
         let canvas = self.size();
-        // Drop layers that cannot paint a pixel before the backend sees them: no upload, no filter
-        // pass, no draw, and a hidden live source no longer defeats the memo. `drawn` is a
-        // subsequence of `layers`, so the picture (and its z-order) is unchanged, and every input
-        // that can change the cull is part of the key used everywhere below.
+        // Drop layers that cannot paint a pixel, and layers a provably opaque layer above covers
+        // completely, before the backend sees them: no upload, no filter pass, no draw, and a
+        // hidden live source no longer defeats the memo (`occludes` has the proof; anything it
+        // cannot prove is kept). `drawn` is a subsequence of `layers`, so the picture (and its
+        // z-order) is unchanged, and every input that can change the cull is part of the key used
+        // everywhere below.
         //
         // Not while sprites are drawn: a `Sprite::after` is an index into this list, so dropping a
         // layer would move the cursor to another layer's z-order (and a sprite whose index no
@@ -1020,9 +1190,13 @@ impl Renderer {
         // anyway, so there is nothing for the cull to win there.
         let culled = (layer_cull_enabled()
             && sprites.is_empty()
-            && layers.iter().any(|l| !layer_contributes(l, canvas)))
-        .then(|| cull_layers(layers, canvas));
-        let drawn = culled.as_deref().unwrap_or(layers);
+            && anything_culled(layers, canvas, &mut self.opaque))
+        .then(|| cull_layers(layers, canvas, &mut self.opaque));
+        let keep = culled.as_ref().map(|(_, keep)| keep.as_slice());
+        let drawn = culled
+            .as_ref()
+            .map(|(drawn, _)| drawn.as_slice())
+            .unwrap_or(layers);
         // A preview on the window's own device is the texture drawn by the last real composition:
         // an unchanged scene can reuse it as-is, so a memo hit is allowed once one exists. A
         // read-back preview needs the picture itself, hence the BGRA requirement below.
@@ -1077,7 +1251,7 @@ impl Renderer {
                 let (frame, cpu_ms) = c.compose_timed_with_sprites(&plain, sprites, &mut self.pool);
                 Composed {
                     frame,
-                    cpu_ms: expand_ms(layers, canvas, cpu_ms),
+                    cpu_ms: expand_ms(keep, cpu_ms),
                     gpu_ms: Vec::new(),
                     gpu_total_ms: None,
                 }
@@ -1138,15 +1312,9 @@ impl Renderer {
                 let total_area: f32 = areas.iter().sum::<f32>().max(1.0);
                 let gpu_total = g.last_gpu_ms();
                 let share = |a: &f32| a / total_area;
-                let cpu_ms = expand_ms(
-                    layers,
-                    canvas,
-                    areas.iter().map(|a| wall * share(a)).collect(),
-                );
+                let cpu_ms = expand_ms(keep, areas.iter().map(|a| wall * share(a)).collect());
                 let gpu_ms = gpu_total
-                    .map(|g| {
-                        expand_ms(layers, canvas, areas.iter().map(|a| g * share(a)).collect())
-                    })
+                    .map(|g| expand_ms(keep, areas.iter().map(|a| g * share(a)).collect()))
                     .unwrap_or_default();
                 Composed {
                     frame,
@@ -1176,12 +1344,16 @@ impl Renderer {
     /// Composes onto a transparent canvas (for nested scenes, which must
     /// let what's beneath show through). Always on the CPU path.
     pub fn compose_transparent(&mut self, layers: &[Layer<'_>]) -> VideoFrame {
-        // Same cull as `compose_timed`: nothing that cannot paint a pixel on this canvas reaches
-        // the compositor, and the memo is keyed on exactly the layers that are drawn.
+        // Same cull as `compose_timed_sprites`: nothing that cannot paint a pixel on this canvas, or
+        // that a provably opaque layer above covers, reaches the compositor, and the memo is keyed
+        // on exactly the layers that are drawn.
         let (w, h) = self.size();
-        let culled = (layer_cull_enabled() && layers.iter().any(|l| !layer_contributes(l, (w, h))))
-            .then(|| cull_layers(layers, (w, h)));
-        let layers = culled.as_deref().unwrap_or(layers);
+        let culled = (layer_cull_enabled() && anything_culled(layers, (w, h), &mut self.opaque))
+            .then(|| cull_layers(layers, (w, h), &mut self.opaque));
+        let layers = culled
+            .as_ref()
+            .map(|(drawn, _)| drawn.as_slice())
+            .unwrap_or(layers);
         if let Some(frame) = self.memo.get(true, layers) {
             return frame;
         }
@@ -2396,6 +2568,7 @@ mod tests {
         use crate::filters::GpuFilter;
         let canvas = (64u32, 48u32);
         let f = VideoFrame::solid(32, 24, [255, 0, 0, 255]);
+        let mut opaque = OpaqueMemo::default();
         let one = |x: f32, y: f32, t: Transform| Layer {
             frame: &f,
             transform: Transform { x, y, ..t },
@@ -2413,7 +2586,9 @@ mod tests {
             let l = one(x, y, Transform::default());
             assert!(!layer_contributes(&l, canvas), "offscreen at {x},{y}");
             assert!(
-                cull_layers(std::slice::from_ref(&l), canvas).is_empty(),
+                cull_layers(std::slice::from_ref(&l), canvas, &mut opaque)
+                    .0
+                    .is_empty(),
                 "culled at {x},{y}"
             );
         }
@@ -2493,7 +2668,7 @@ mod tests {
         );
         let b = one(5.0, 6.0, Transform::default());
         let mixed = [off, a, hidden, filtered, rotated, b];
-        let kept = cull_layers(&mixed, canvas);
+        let kept = cull_layers(&mixed, canvas, &mut opaque).0;
         let order: Vec<(f32, f32)> = kept
             .iter()
             .map(|l| (l.transform.x, l.transform.y))
@@ -2652,6 +2827,7 @@ mod tests {
         let backdrop = VideoFrame::solid(w, h, [30, 60, 90, 255]);
         let red = VideoFrame::solid(24, 18, [0, 0, 255, 255]);
         let blue = VideoFrame::solid(20, 16, [255, 0, 0, 255]);
+        let mut opaque = OpaqueMemo::default();
 
         let plain = |layers: &[Layer<'_>]| Compositor::new(w, h).compose(layers).data.to_vec();
         let through = |layers: &[Layer<'_>]| {
@@ -2808,7 +2984,7 @@ mod tests {
             return;
         };
         let mixed = [base, offscreen, clear, partly, spun_off, spun_on];
-        let visible = cull_layers(&mixed, (w, h));
+        let visible = cull_layers(&mixed, (w, h), &mut opaque).0;
         assert_eq!(
             visible.len(),
             4,
@@ -2868,7 +3044,9 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            cull_layers(&layers, (w, h)).len(),
+            cull_layers(&layers, (w, h), &mut OpaqueMemo::default())
+                .0
+                .len(),
             10,
             "half the layers must be culled"
         );
@@ -3712,5 +3890,518 @@ mod tests {
         assert!((p[2] as i32 - 55).abs() <= 1, "{p:?}");
         // Outside the cursor the desktop is untouched.
         assert_eq!(at(0, 0), [60, 120, 200, 255]);
+    }
+
+    /// The occlusion predicate accepts only what is provable from the code, and each refusal below
+    /// is a shape that would show a missing layer if it were dropped.
+    #[test]
+    fn occlusion_keeps_exactly_what_a_provable_cover_hides() {
+        use crate::filters::GpuFilter;
+        let canvas = (160u32, 120u32);
+        let cover = VideoFrame::solid(160, 120, [10, 20, 30, 255]);
+        let small = VideoFrame::solid(40, 30, [0, 0, 255, 255]);
+        fn full<'a>(frame: &'a VideoFrame) -> Layer<'a> {
+            Layer {
+                frame,
+                transform: Transform::default(),
+                filters: &[],
+            }
+        }
+        fn at<'a>(frame: &'a VideoFrame, x: f32, y: f32) -> Layer<'a> {
+            Layer {
+                frame,
+                transform: Transform {
+                    x,
+                    y,
+                    ..Default::default()
+                },
+                filters: &[],
+            }
+        }
+        let mut opaque = OpaqueMemo::default();
+        let keep =
+            |layers: &[Layer<'_>], opaque: &mut OpaqueMemo| cull_layers(layers, canvas, opaque).1;
+
+        // A full-canvas opaque `Normal` cover: the layer under it is invisible, so it goes.
+        let below = at(&small, 10.0, 10.0);
+        assert!(occludes(&full(&cover), &below, canvas, &mut opaque));
+        assert_eq!(keep(&[below, full(&cover)], &mut opaque), vec![false, true]);
+
+        // A cover that only reaches over part of the layer: kept.
+        let partial_cover = VideoFrame::solid(100, 80, [10, 20, 30, 255]);
+        let stuck_out = at(&small, 90.0, 10.0);
+        assert!(!occludes(
+            &full(&partial_cover),
+            &stuck_out,
+            canvas,
+            &mut opaque
+        ));
+        assert_eq!(
+            keep(&[stuck_out, full(&partial_cover)], &mut opaque),
+            vec![true, true]
+        );
+        // ... and the same layer under a cover sized to its own box is hidden, no full canvas needed.
+        let tight_cover = VideoFrame::solid(130, 50, [1, 2, 3, 255]);
+        assert!(occludes(
+            &at(&tight_cover, 0.0, 0.0),
+            &stuck_out,
+            canvas,
+            &mut opaque
+        ));
+        // One pixel short of its right edge is not.
+        let narrow_cover = VideoFrame::solid(129, 50, [1, 2, 3, 255]);
+        assert!(!occludes(
+            &at(&narrow_cover, 0.0, 0.0),
+            &stuck_out,
+            canvas,
+            &mut opaque
+        ));
+
+        // One non-opaque pixel anywhere in the cover: not provable, kept.
+        let mut translucent = vec![0u8; 160 * 120 * 4];
+        for p in translucent.as_chunks_mut::<4>().0.iter_mut() {
+            p.copy_from_slice(&[10, 20, 30, 255]);
+        }
+        translucent[(119 * 160 + 159) * 4 + 3] = 254;
+        let alpha_cover = VideoFrame::new(160, 120, translucent);
+        assert!(!occludes(&full(&alpha_cover), &below, canvas, &mut opaque));
+        assert_eq!(
+            keep(&[below, full(&alpha_cover)], &mut opaque),
+            vec![true, true]
+        );
+
+        // A filtered cover can emit its own alpha (a chroma key, a matte): kept.
+        let scroll = GpuFilter::Scroll { dx: 1.0, dy: 0.0 };
+        let filtered_cover = Layer {
+            frame: &cover,
+            transform: Transform::default(),
+            filters: std::slice::from_ref(&scroll),
+        };
+        assert!(!occludes(&filtered_cover, &below, canvas, &mut opaque));
+
+        // Blend modes other than `Normal` mix with what is under them: kept.
+        for blend in [
+            ferrous_core::BlendMode::Multiply,
+            ferrous_core::BlendMode::Darken,
+            ferrous_core::BlendMode::Screen,
+            ferrous_core::BlendMode::Additive,
+            ferrous_core::BlendMode::Subtract,
+            ferrous_core::BlendMode::Lighten,
+        ] {
+            let blend_cover = Layer {
+                frame: &cover,
+                transform: Transform {
+                    blend,
+                    ..Default::default()
+                },
+                filters: &[],
+            };
+            assert!(
+                !occludes(&blend_cover, &below, canvas, &mut opaque),
+                "{blend:?}"
+            );
+        }
+        // ... and a cover that is not fully opaque.
+        let faint = Layer {
+            frame: &cover,
+            transform: Transform {
+                opacity: 0.999,
+                ..Default::default()
+            },
+            filters: &[],
+        };
+        assert!(!occludes(&faint, &below, canvas, &mut opaque));
+
+        // A rotated cover (whose quad turns outside its box) or a rotated covered layer (whose quad
+        // is not its box either): kept.
+        let spun_cover = Layer {
+            frame: &cover,
+            transform: Transform {
+                rotation: 1.0,
+                ..Default::default()
+            },
+            filters: &[],
+        };
+        assert!(!occludes(&spun_cover, &below, canvas, &mut opaque));
+        let spun_below = Layer {
+            frame: &small,
+            transform: Transform {
+                x: 10.0,
+                y: 10.0,
+                rotation: 90.0,
+                ..Default::default()
+            },
+            filters: &[],
+        };
+        assert!(!occludes(&full(&cover), &spun_below, canvas, &mut opaque));
+
+        // Sub-pixel edges: the cover must reach past the covered layer's edge rounded *outward*.
+        // Flush at the same fractional x, the cover only half-covers the boundary pixel.
+        let flush = at(&small, 10.5, 10.0);
+        let same_edge = Layer {
+            frame: &cover,
+            transform: Transform {
+                x: 10.5,
+                ..Default::default()
+            },
+            filters: &[],
+        };
+        assert!(
+            !occludes(&same_edge, &flush, canvas, &mut opaque),
+            "flush is not a cover"
+        );
+        // One canvas pixel further out (the covered layer's floor), it is.
+        let one_pixel_out = Layer {
+            frame: &cover,
+            transform: Transform {
+                x: 10.0,
+                ..Default::default()
+            },
+            filters: &[],
+        };
+        assert!(occludes(&one_pixel_out, &flush, canvas, &mut opaque));
+
+        // A covered layer with a filter plan *is* culled: every pass writes a target of the layer's
+        // own size, so the plan changes the pixels in the box, never the box.
+        let filtered_below = Layer {
+            frame: &small,
+            transform: Transform {
+                x: 10.0,
+                y: 10.0,
+                ..Default::default()
+            },
+            filters: std::slice::from_ref(&scroll),
+        };
+        assert!(occludes(
+            &full(&cover),
+            &filtered_below,
+            canvas,
+            &mut opaque
+        ));
+        assert_eq!(
+            keep(&[filtered_below, full(&cover)], &mut opaque),
+            vec![false, true]
+        );
+
+        // An NV12-only picture has no alpha channel at all, so it is opaque by construction.
+        let nv12 = VideoFrame::from_nv12(
+            160,
+            120,
+            std::sync::Arc::new(vec![128u8; 160 * 120 * 3 / 2]),
+        );
+        assert!(occludes(&full(&nv12), &below, canvas, &mut opaque));
+        // A shared GPU texture has no CPU pixels to prove, so it is never an occluder.
+        let shared = VideoFrame::from_gpu(
+            160,
+            120,
+            ferrous_core::frame::SharedFrame {
+                id: 1,
+                seq: 1,
+                handle: 0,
+                luid: 0,
+                guard: std::sync::Arc::new(()),
+                fence: None,
+            },
+        );
+        assert!(!occludes(&full(&shared), &below, canvas, &mut opaque));
+
+        // Three layers: the cover two above hides the bottom one, and the middle one stays.
+        let middle = at(&small, 12.0, 12.0);
+        let bottom = at(&small, 14.0, 14.0);
+        assert_eq!(
+            keep(&[bottom, middle, full(&cover)], &mut opaque),
+            vec![false, false, true],
+            "both small layers are under the cover"
+        );
+    }
+
+    /// The parity contract for the occlusion cull: every shape is composed twice, once with the
+    /// layers the cull keeps and once with the full list (what builds before this did), byte for
+    /// byte - on the CPU through the renderer and on the device.
+    #[test]
+    fn the_occlusion_cull_is_invisible_for_every_case() {
+        use crate::filters::GpuFilter;
+        let (w, h) = (160u32, 120u32);
+        let backdrop = VideoFrame::solid(w, h, [30, 60, 90, 255]);
+        let cover = VideoFrame::solid(w, h, [10, 20, 30, 255]);
+        let small = VideoFrame::solid(40, 30, [0, 0, 255, 255]);
+        let mut translucent = vec![0u8; (w * h * 4) as usize];
+        for p in translucent.as_chunks_mut::<4>().0.iter_mut() {
+            p.copy_from_slice(&[10, 20, 30, 255]);
+        }
+        translucent[3] = 0; // one transparent pixel in the corner
+        let alpha_cover = VideoFrame::new(w, h, translucent);
+        let partial_cover = VideoFrame::solid(100, 80, [10, 20, 30, 255]);
+        let scroll = GpuFilter::Scroll { dx: 1.0, dy: 0.0 };
+
+        fn layer<'a>(frame: &'a VideoFrame, transform: Transform) -> Layer<'a> {
+            Layer {
+                frame,
+                transform,
+                filters: &[],
+            }
+        }
+        let base = layer(&backdrop, Transform::default());
+        fn at<'a>(frame: &'a VideoFrame, x: f32, y: f32) -> Layer<'a> {
+            layer(
+                frame,
+                Transform {
+                    x,
+                    y,
+                    ..Default::default()
+                },
+            )
+        }
+        // The five shapes the cull must meet. `culled` counts what must go.
+        let cases: Vec<(&str, Vec<Layer<'_>>, usize)> = vec![
+            // (a) fully covered: the layer *and* the backdrop under it go, and the picture is the
+            // cover's.
+            (
+                "fully covered",
+                vec![
+                    base,
+                    at(&small, 10.0, 10.0),
+                    layer(&cover, Transform::default()),
+                ],
+                2,
+            ),
+            // (b) partly covered: the layer sticks out of the cover, so it must stay.
+            (
+                "partly covered",
+                vec![
+                    base,
+                    at(&small, 90.0, 10.0),
+                    layer(&partial_cover, Transform::default()),
+                ],
+                0,
+            ),
+            // (c) a cover with a transparent pixel: nothing is provably hidden.
+            (
+                "alpha cover",
+                vec![
+                    base,
+                    at(&small, 10.0, 10.0),
+                    layer(&alpha_cover, Transform::default()),
+                ],
+                0,
+            ),
+            // (d) a filtered cover: it can change the alpha it emits.
+            (
+                "filtered cover",
+                vec![
+                    base,
+                    at(&small, 10.0, 10.0),
+                    Layer {
+                        frame: &cover,
+                        transform: Transform::default(),
+                        filters: std::slice::from_ref(&scroll),
+                    },
+                ],
+                0,
+            ),
+            // (e) fully covered flush at a fractional edge: the cover reaches the outward-rounded
+            // box, so the boundary pixel really is replaced.
+            (
+                "covered, fractional edge",
+                vec![
+                    base,
+                    at(&small, 10.5, 10.0),
+                    layer(
+                        &cover,
+                        Transform {
+                            x: 10.0,
+                            ..Default::default()
+                        },
+                    ),
+                ],
+                1,
+            ),
+        ];
+
+        let mut opaque = OpaqueMemo::default();
+        let plain = |layers: &[Layer<'_>]| Compositor::new(w, h).compose(layers).data.to_vec();
+        for (name, layers, expected_culls) in &cases {
+            let keep = cull_layers(layers, (w, h), &mut opaque).1;
+            assert_eq!(
+                keep.iter().filter(|&&k| !k).count(),
+                *expected_culls,
+                "{name}: cull decision"
+            );
+            let drawn: Vec<Layer<'_>> = layers
+                .iter()
+                .zip(&keep)
+                .filter(|(_, &drawn)| drawn)
+                .map(|(l, _)| Layer {
+                    frame: l.frame,
+                    transform: l.transform,
+                    filters: l.filters,
+                })
+                .collect();
+            let (mut r, _) = Renderer::new(w, h, false);
+            assert_eq!(
+                r.compose(&drawn).data.as_slice(),
+                plain(layers).as_slice(),
+                "{name}: the cull changed the CPU picture"
+            );
+        }
+
+        // (f) a covered layer with a sprite: a `Sprite::after` indexes the layer list, so a
+        // sprite-bearing composition is never culled - and its picture is unchanged.
+        let sprite_frame = VideoFrame::solid(8, 8, [255, 255, 255, 255]);
+        let sprites = [Sprite {
+            after: 1,
+            frame: sprite_frame,
+            transform: Transform {
+                x: 40.0,
+                y: 40.0,
+                ..Default::default()
+            },
+            invert: false,
+        }];
+        let sprite_scene = [
+            base,
+            at(&small, 10.0, 10.0),
+            layer(&cover, Transform::default()),
+        ];
+        let (mut r, _) = Renderer::new(w, h, false);
+        let with_cull = r.compose_timed_sprites(&sprite_scene, &sprites).frame;
+        let reference = Compositor::new(w, h)
+            .compose_timed_with_sprites(&sprite_scene, &sprites, &mut FramePool::default())
+            .0;
+        assert_eq!(
+            with_cull.data.as_slice(),
+            reference.data.as_slice(),
+            "a sprite composition changed"
+        );
+
+        // The device: the full list and the culled list must produce the same bytes (a missing GPU
+        // is a skip, like every other device test here).
+        let Ok(mut gpu) = GpuCompositor::new(w, h) else {
+            eprintln!("no GPU; skipping the device half");
+            return;
+        };
+        for (name, layers, expected_culls) in &cases {
+            if *expected_culls == 0 {
+                continue;
+            }
+            let keep = cull_layers(layers, (w, h), &mut opaque).1;
+            let drawn: Vec<Layer<'_>> = layers
+                .iter()
+                .zip(&keep)
+                .filter(|(_, &drawn)| drawn)
+                .map(|(l, _)| Layer {
+                    frame: l.frame,
+                    transform: l.transform,
+                    filters: l.filters,
+                })
+                .collect();
+            assert_eq!(
+                gpu.compose(layers).data.as_slice(),
+                gpu.compose(&drawn).data.as_slice(),
+                "{name}: the cull changed the GPU picture"
+            );
+        }
+    }
+
+    /// A covered live source no longer defeats the memo: its picture cannot reach the canvas, so
+    /// the composition key is the cover alone and a still scene is not redrawn for it.
+    #[test]
+    fn a_covered_live_source_no_longer_defeats_the_memo() {
+        let (w, h) = (64u32, 48u32);
+        let cover = VideoFrame::solid(w, h, [10, 20, 30, 255]);
+        let red = VideoFrame::solid(32, 24, [0, 0, 255, 255]);
+        let green = VideoFrame::solid(32, 24, [0, 255, 0, 255]);
+        let place = Transform {
+            x: 8.0,
+            y: 8.0,
+            ..Default::default()
+        };
+        let lid = Transform::default();
+        let (mut r, _) = Renderer::new(w, h, false);
+        let first = r.compose(&[
+            Layer {
+                frame: &red,
+                transform: place,
+                filters: &[],
+            },
+            Layer {
+                frame: &cover,
+                transform: lid,
+                filters: &[],
+            },
+        ]);
+        let second = r.compose(&[
+            Layer {
+                frame: &green,
+                transform: place,
+                filters: &[],
+            },
+            Layer {
+                frame: &cover,
+                transform: lid,
+                filters: &[],
+            },
+        ]);
+        assert!(
+            r.last_was_memoized(),
+            "the covered live frame forced a redraw"
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&first.data, &second.data),
+            "the picture is the cover's, unchanged"
+        );
+    }
+
+    /// Evidence for the cull's proof cost: the alpha scan a cover pays, cold (a new picture, as a
+    /// live capture hands over) and cached (a still one). Run with:
+    /// `cargo test -p ferrous-render --lib -- --ignored --nocapture occluded_cover_proof_cost`
+    #[test]
+    #[ignore = "timing evidence; run explicitly with --ignored --nocapture"]
+    fn occluded_cover_proof_cost() {
+        fn picture(w: u32, h: u32, opaque: bool) -> VideoFrame {
+            let mut d = vec![0u8; (w * h * 4) as usize];
+            for p in d.as_chunks_mut::<4>().0.iter_mut() {
+                p.copy_from_slice(&[9, 9, 9, 255]);
+            }
+            if !opaque {
+                d[3] = 0;
+            }
+            VideoFrame::new(w, h, d)
+        }
+        let (w, h) = (1920u32, 1080u32);
+        let frames: Vec<VideoFrame> = (0..30).map(|_| picture(w, h, true)).collect();
+        let mut memo = OpaqueMemo::default();
+        let mut cold = Vec::new();
+        let mut opaque_hits = 0;
+        for f in &frames {
+            // A fresh buffer every time: the memo cannot help, which is a live capture's case.
+            let mut fresh = OpaqueMemo::default();
+            let t = std::time::Instant::now();
+            opaque_hits += usize::from(fresh.is_opaque(f));
+            cold.push(t.elapsed().as_secs_f32() * 1000.0);
+            memo.is_opaque(f);
+        }
+        assert_eq!(opaque_hits, frames.len());
+        let t = std::time::Instant::now();
+        for _ in 0..frames.len() {
+            let _ = memo.is_opaque(&frames[0]);
+        }
+        let cached = t.elapsed().as_secs_f32() * 1000.0 / frames.len() as f32;
+        cold.sort_by(f32::total_cmp);
+        eprintln!(
+            "1080p cover alpha proof: cold {:.3} ms/picture (median {:.3}), cached {:.4} ms/picture",
+            cold.iter().sum::<f32>() / cold.len() as f32,
+            cold[cold.len() / 2],
+            cached
+        );
+        // A transparent cover is rejected early: the one pixel that fails is the first.
+        let clear = picture(w, h, false);
+        let mut fresh = OpaqueMemo::default();
+        let t = std::time::Instant::now();
+        assert!(!fresh.is_opaque(&clear));
+        eprintln!(
+            "1080p cover alpha proof: rejected (first pixel transparent) {:.4} ms",
+            t.elapsed().as_secs_f32() * 1000.0
+        );
     }
 }

@@ -1,0 +1,265 @@
+occl rows, 2026-12-09, second batch (machine idle: light/static/filters sd 0.19-0.20 just before). render_bench 5 gpu occl --warmup 4, dev profile, sequential, one process at a time.
+
+=== n1-color-cullon ===
+GPU occl     | GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12) | frame interval 16.67 ms (sd 0.20, p99 17.1, max 17.2), >25ms: 0 | work mean 3.23 p95 3.88 p99 4.09 max 4.20 ms | lagged 0
+    sources + compose  mean   3.13 ms  p99   3.96  max   4.08
+    vertical canvas    mean   0.00 ms  p99   0.00  max   0.00
+    outputs            mean   0.00 ms  p99   0.00  max   0.00
+    Ferrous Link       mean   0.00 ms  p99   0.00  max   0.00
+    previews           mean   0.10 ms  p99   0.16  max   0.17
+    housekeeping       mean   0.00 ms  p99   0.01  max   0.01
+    compose GPU        mean   0.01 ms  p95   0.01  max   0.01
+    pipe/frame: compose 1280x720, compose passes 1.00 (1.00 draws), layer draws 2.00, filter passes 1.00, filter resources 0 buffers / 0 binds / 0 writes, mask uploads 0, nv12 filter bilinear, nv12 passes 0.00, source nv12 0.00, canvas copies 0.00, slot copies 0.00 (0 groups, 0 consumers, 0 conversions, 0 dropped, 0 direct), repeat copies 0.00, readbacks 1.00 (bgra 0.00), ts resolves 3.00, ts reads 1.00, vp blits 0.00, encode submits 0.00, repeats 0.00, idle 0.00, skipped 0.00, prefix hits 1.00 (1 layers), misses 0.00, builds 0.00 (0 reallocations), publication copies 0, reused 0, program ring 0 published, 0 gated, 0 composes skipped, preview pipelines 0, preview targets 0, preview clears 0.00, encoder polls 0.00, vram walks 0.00, scratch growths 0, damage 0.00 tiles/frame over 0 frames (0.00% of 920 tiles), fallbacks 1.00, sessions 0, vram 19 MB (encoder 0 / nv12 0 / spare 0) + canvas 7 MB, cache 4 MB, sources 8 MB, layer bind groups created 303
+
+=== n1-color-culloff ===
+GPU occl     | GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12) | frame interval 18.16 ms (sd 12.09, p99 58.9, max 165.9), >25ms: 26 | work mean 11.16 p95 23.44 p99 58.91 max 165.90 ms | lagged 23
+    sources + compose  mean  10.76 ms  p99  58.65  max 165.45
+    vertical canvas    mean   0.00 ms  p99   0.00  max   0.00
+    outputs            mean   0.00 ms  p99   0.00  max   0.00
+    Ferrous Link       mean   0.00 ms  p99   0.00  max   0.00
+    previews           mean   0.39 ms  p99   3.92  max   8.40
+    housekeeping       mean   0.00 ms  p99   0.01  max   0.01
+    compose GPU        mean   0.04 ms  p95   0.04  max   0.37
+    pipe/frame: compose 1280x720, compose passes 1.00 (1.00 draws), layer draws 3.00, filter passes 2.00, filter resources 0 buffers / 0 binds / 0 writes, mask uploads 0, nv12 filter bilinear, nv12 passes 0.00, source nv12 0.00, canvas copies 0.00, slot copies 0.00 (0 groups, 0 consumers, 0 conversions, 0 dropped, 0 direct), repeat copies 0.00, readbacks 1.00 (bgra 0.00), ts resolves 3.00, ts reads 1.00, vp blits 0.00, encode submits 0.00, repeats 0.00, idle 0.00, skipped 0.00, prefix hits 0.00 (0 layers), misses 1.00, builds 0.00 (0 reallocations), publication copies 0, reused 0, program ring 0 published, 0 gated, 0 composes skipped, preview pipelines 0, preview targets 0, preview clears 0.00, encoder polls 0.00, vram walks 0.00, scratch growths 0, damage 0.00 tiles/frame over 0 frames (0.00% of 920 tiles), fallbacks 1.00, sessions 0, vram 31 MB (encoder 0 / nv12 0 / spare 0) + canvas 7 MB, cache 8 MB, sources 16 MB, layer bind groups created 560
+
+=== n3-color-cullon ===
+GPU occl     | GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12) | frame interval 17.45 ms (sd 7.84, p99 39.8, max 121.4), >25ms: 14 | work mean 11.03 p95 23.11 p99 39.70 max 121.43 ms | lagged 13
+    sources + compose  mean  10.84 ms  p99  38.52  max 121.30
+    vertical canvas    mean   0.00 ms  p99   0.00  max   0.02
+    outputs            mean   0.00 ms  p99   0.00  max   0.25
+    Ferrous Link       mean   0.00 ms  p99   0.00  max   0.00
+    previews           mean   0.20 ms  p99   1.60  max  13.03
+    housekeeping       mean   0.00 ms  p99   0.01  max   0.02
+    compose GPU        mean   0.01 ms  p95   0.01  max   0.02
+    pipe/frame: compose 1280x720, compose passes 1.00 (1.00 draws), layer draws 2.00, filter passes 1.00, filter resources 0 buffers / 0 binds / 0 writes, mask uploads 0, nv12 filter bilinear, nv12 passes 0.00, source nv12 0.00, canvas copies 0.00, slot copies 0.00 (0 groups, 0 consumers, 0 conversions, 0 dropped, 0 direct), repeat copies 0.00, readbacks 1.00 (bgra 0.00), ts resolves 3.00, ts reads 1.00, vp blits 0.00, encode submits 0.00, repeats 0.00, idle 0.00, skipped 0.00, prefix hits 1.00 (1 layers), misses 0.00, builds 0.00 (0 reallocations), publication copies 0, reused 0, program ring 0 published, 0 gated, 0 composes skipped, preview pipelines 0, preview targets 0, preview clears 0.00, encoder polls 0.00, vram walks 0.00, scratch growths 0, damage 0.00 tiles/frame over 0 frames (0.00% of 920 tiles), fallbacks 1.00, sessions 0, vram 19 MB (encoder 0 / nv12 0 / spare 0) + canvas 7 MB, cache 4 MB, sources 8 MB, layer bind groups created 229
+
+=== n3-color-culloff ===
+GPU occl     | GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12) | frame interval 16.67 ms (sd 0.18, p99 17.1, max 17.2), >25ms: 0 | work mean 7.61 p95 11.09 p99 13.15 max 16.70 ms | lagged 0
+    sources + compose  mean   7.48 ms  p99  12.90  max  16.44
+    vertical canvas    mean   0.00 ms  p99   0.00  max   0.00
+    outputs            mean   0.00 ms  p99   0.00  max   0.00
+    Ferrous Link       mean   0.00 ms  p99   0.00  max   0.00
+    previews           mean   0.13 ms  p99   0.41  max   0.49
+    housekeeping       mean   0.00 ms  p99   0.01  max   0.01
+    compose GPU        mean   0.07 ms  p95   0.07  max   0.07
+    pipe/frame: compose 1280x720, compose passes 1.00 (1.00 draws), layer draws 5.00, filter passes 4.00, filter resources 0 buffers / 0 binds / 0 writes, mask uploads 0, nv12 filter bilinear, nv12 passes 0.00, source nv12 0.00, canvas copies 0.00, slot copies 0.00 (0 groups, 0 consumers, 0 conversions, 0 dropped, 0 direct), repeat copies 0.00, readbacks 1.00 (bgra 0.00), ts resolves 3.00, ts reads 1.00, vp blits 0.00, encode submits 0.00, repeats 0.00, idle 0.00, skipped 0.00, prefix hits 0.00 (0 layers), misses 1.00, builds 0.00 (0 reallocations), publication copies 0, reused 0, program ring 0 published, 0 gated, 0 composes skipped, preview pipelines 0, preview targets 0, preview clears 0.00, encoder polls 0.00, vram walks 0.00, scratch growths 0, damage 0.00 tiles/frame over 0 frames (0.00% of 920 tiles), fallbacks 1.00, sessions 0, vram 63 MB (encoder 0 / nv12 0 / spare 0) + canvas 7 MB, cache 24 MB, sources 32 MB, layer bind groups created 1208
+
+=== n6-color-cullon ===
+GPU occl     | GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12) | frame interval 17.26 ms (sd 1.61, p99 23.2, max 23.6), >25ms: 0 | work mean 15.07 p95 20.98 p99 23.22 max 23.57 ms | lagged 6
+    sources + compose  mean  14.82 ms  p99  22.95  max  23.14
+    vertical canvas    mean   0.00 ms  p99   0.00  max   0.00
+    outputs            mean   0.00 ms  p99   0.00  max   0.00
+    Ferrous Link       mean   0.00 ms  p99   0.00  max   0.00
+    previews           mean   0.24 ms  p99   0.45  max   1.85
+    housekeeping       mean   0.00 ms  p99   0.01  max   0.02
+    compose GPU        mean   0.01 ms  p95   0.01  max   0.01
+    pipe/frame: compose 1280x720, compose passes 1.00 (1.00 draws), layer draws 2.00, filter passes 1.00, filter resources 0 buffers / 0 binds / 0 writes, mask uploads 0, nv12 filter bilinear, nv12 passes 0.00, source nv12 0.00, canvas copies 0.00, slot copies 0.00 (0 groups, 0 consumers, 0 conversions, 0 dropped, 0 direct), repeat copies 0.00, readbacks 1.00 (bgra 0.00), ts resolves 3.00, ts reads 1.00, vp blits 0.00, encode submits 0.00, repeats 0.00, idle 0.00, skipped 0.00, prefix hits 1.00 (1 layers), misses 0.00, builds 0.00 (0 reallocations), publication copies 0, reused 0, program ring 0 published, 0 gated, 0 composes skipped, preview pipelines 0, preview targets 0, preview clears 0.00, encoder polls 0.00, vram walks 0.00, scratch growths 0, damage 0.00 tiles/frame over 0 frames (0.00% of 920 tiles), fallbacks 1.00, sessions 0, vram 19 MB (encoder 0 / nv12 0 / spare 0) + canvas 7 MB, cache 4 MB, sources 8 MB, layer bind groups created 296
+
+=== n6-color-culloff ===
+GPU occl     | GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12) | frame interval 29.33 ms (sd 31.73, p99 160.4, max 287.2), >25ms: 74 | work mean 28.81 p95 85.76 p99 160.41 max 287.22 ms | lagged 145
+    sources + compose  mean  28.63 ms  p99 160.39  max 287.09
+    vertical canvas    mean   0.00 ms  p99   0.00  max   0.00
+    outputs            mean   0.00 ms  p99   0.00  max   0.00
+    Ferrous Link       mean   0.00 ms  p99   0.00  max   0.00
+    previews           mean   0.18 ms  p99   0.65  max   1.53
+    housekeeping       mean   0.00 ms  p99   0.01  max   0.73
+    compose GPU        mean   0.11 ms  p95   0.11  max   0.12
+    pipe/frame: compose 1280x720, compose passes 1.01 (1.01 draws), layer draws 8.05, filter passes 7.00, filter resources 0 buffers / 0 binds / 0 writes, mask uploads 0, nv12 filter bilinear, nv12 passes 0.00, source nv12 0.00, canvas copies 0.00, slot copies 0.00 (0 groups, 0 consumers, 0 conversions, 0 dropped, 0 direct), repeat copies 0.00, readbacks 1.01 (bgra 0.00), ts resolves 3.02, ts reads 1.00, vp blits 0.00, encode submits 0.00, repeats 0.00, idle 0.00, skipped 0.00, prefix hits 0.00 (0 layers), misses 1.00, builds 0.00 (0 reallocations), publication copies 0, reused 0, program ring 0 published, 0 gated, 0 composes skipped, preview pipelines 0, preview targets 0, preview clears 0.00, encoder polls 0.00, vram walks 0.00, scratch growths 0, damage 0.00 tiles/frame over 0 frames (0.00% of 920 tiles), fallbacks 1.00, sessions 0, vram 110 MB (encoder 0 / nv12 0 / spare 0) + canvas 7 MB, cache 48 MB, sources 56 MB, layer bind groups created 1029
+
+=== n1-pattern-cullon ===
+GPU occl     | GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12) | frame interval 16.67 ms (sd 0.17, p99 17.1, max 17.2), >25ms: 0 | work mean 5.65 p95 7.04 p99 7.50 max 8.23 ms | lagged 0
+    sources + compose  mean   5.53 ms  p99   7.36  max   8.12
+    vertical canvas    mean   0.00 ms  p99   0.00  max   0.00
+    outputs            mean   0.00 ms  p99   0.00  max   0.00
+    Ferrous Link       mean   0.00 ms  p99   0.00  max   0.00
+    previews           mean   0.12 ms  p99   0.19  max   0.33
+    housekeeping       mean   0.00 ms  p99   0.01  max   0.02
+    compose GPU        mean   0.02 ms  p95   0.02  max   0.02
+    pipe/frame: compose 1280x720, compose passes 1.00 (1.00 draws), layer draws 2.00, filter passes 1.00, filter resources 0 buffers / 0 binds / 0 writes, mask uploads 0, nv12 filter bilinear, nv12 passes 0.00, source nv12 0.00, canvas copies 0.00, slot copies 0.00 (0 groups, 0 consumers, 0 conversions, 0 dropped, 0 direct), repeat copies 0.00, readbacks 1.00 (bgra 0.00), ts resolves 3.00, ts reads 1.00, vp blits 0.00, encode submits 0.00, repeats 0.00, idle 0.00, skipped 0.00, prefix hits 0.00 (0 layers), misses 1.00, builds 0.00 (0 reallocations), publication copies 0, reused 0, program ring 0 published, 0 gated, 0 composes skipped, preview pipelines 0, preview targets 0, preview clears 0.00, encoder polls 0.00, vram walks 0.00, scratch growths 0, damage 0.00 tiles/frame over 0 frames (0.00% of 920 tiles), fallbacks 1.00, sessions 0, vram 15 MB (encoder 0 / nv12 0 / spare 0) + canvas 7 MB, cache 0 MB, sources 8 MB, layer bind groups created 302
+
+=== n1-pattern-culloff ===
+GPU occl     | GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12) | frame interval 16.67 ms (sd 0.20, p99 17.1, max 17.2), >25ms: 0 | work mean 4.87 p95 5.61 p99 5.90 max 6.19 ms | lagged 0
+    sources + compose  mean   4.76 ms  p99   5.73  max   6.00
+    vertical canvas    mean   0.00 ms  p99   0.00  max   0.00
+    outputs            mean   0.00 ms  p99   0.00  max   0.00
+    Ferrous Link       mean   0.00 ms  p99   0.00  max   0.00
+    previews           mean   0.11 ms  p99   0.19  max   0.30
+    housekeeping       mean   0.00 ms  p99   0.01  max   0.01
+    compose GPU        mean   0.04 ms  p95   0.04  max   0.27
+    pipe/frame: compose 1280x720, compose passes 1.00 (1.00 draws), layer draws 3.00, filter passes 2.00, filter resources 0 buffers / 0 binds / 0 writes, mask uploads 0, nv12 filter bilinear, nv12 passes 0.00, source nv12 0.00, canvas copies 0.00, slot copies 0.00 (0 groups, 0 consumers, 0 conversions, 0 dropped, 0 direct), repeat copies 0.00, readbacks 1.00 (bgra 0.00), ts resolves 3.00, ts reads 1.00, vp blits 0.00, encode submits 0.00, repeats 0.00, idle 0.00, skipped 0.00, prefix hits 0.00 (0 layers), misses 1.00, builds 0.00 (0 reallocations), publication copies 0, reused 0, program ring 0 published, 0 gated, 0 composes skipped, preview pipelines 0, preview targets 0, preview clears 0.00, encoder polls 0.00, vram walks 0.00, scratch growths 0, damage 0.00 tiles/frame over 0 frames (0.00% of 920 tiles), fallbacks 1.00, sessions 0, vram 31 MB (encoder 0 / nv12 0 / spare 0) + canvas 7 MB, cache 8 MB, sources 16 MB, layer bind groups created 604
+
+=== n3-pattern-cullon ===
+GPU occl     | GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12) | frame interval 16.82 ms (sd 2.56, p99 32.5, max 38.9), >25ms: 5 | work mean 8.08 p95 11.24 p99 32.53 max 38.91 ms | lagged 2
+    sources + compose  mean   7.96 ms  p99  32.39  max  38.79
+    vertical canvas    mean   0.00 ms  p99   0.00  max   0.00
+    outputs            mean   0.00 ms  p99   0.00  max   0.00
+    Ferrous Link       mean   0.00 ms  p99   0.00  max   0.00
+    previews           mean   0.12 ms  p99   0.21  max   0.56
+    housekeeping       mean   0.00 ms  p99   0.01  max   0.02
+    compose GPU        mean   0.02 ms  p95   0.02  max   0.02
+    pipe/frame: compose 1280x720, compose passes 1.00 (1.00 draws), layer draws 2.00, filter passes 1.00, filter resources 0 buffers / 0 binds / 0 writes, mask uploads 0, nv12 filter bilinear, nv12 passes 0.00, source nv12 0.00, canvas copies 0.00, slot copies 0.00 (0 groups, 0 consumers, 0 conversions, 0 dropped, 0 direct), repeat copies 0.00, readbacks 1.00 (bgra 0.00), ts resolves 3.00, ts reads 1.00, vp blits 0.00, encode submits 0.00, repeats 0.00, idle 0.00, skipped 0.00, prefix hits 0.00 (0 layers), misses 1.00, builds 0.00 (0 reallocations), publication copies 0, reused 0, program ring 0 published, 0 gated, 0 composes skipped, preview pipelines 0, preview targets 0, preview clears 0.00, encoder polls 0.00, vram walks 0.00, scratch growths 0, damage 0.00 tiles/frame over 0 frames (0.00% of 920 tiles), fallbacks 1.00, sessions 0, vram 15 MB (encoder 0 / nv12 0 / spare 0) + canvas 7 MB, cache 0 MB, sources 8 MB, layer bind groups created 303
+
+=== n3-pattern-culloff ===
+GPU occl     | GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12) | frame interval 16.67 ms (sd 0.19, p99 17.1, max 17.1), >25ms: 0 | work mean 8.01 p95 10.57 p99 11.08 max 14.04 ms | lagged 0
+    sources + compose  mean   7.90 ms  p99  10.94  max  13.58
+    vertical canvas    mean   0.00 ms  p99   0.00  max   0.00
+    outputs            mean   0.00 ms  p99   0.00  max   0.00
+    Ferrous Link       mean   0.00 ms  p99   0.00  max   0.00
+    previews           mean   0.11 ms  p99   0.16  max   0.46
+    housekeeping       mean   0.00 ms  p99   0.01  max   0.02
+    compose GPU        mean   0.07 ms  p95   0.07  max   0.07
+    pipe/frame: compose 1280x720, compose passes 1.00 (1.00 draws), layer draws 5.00, filter passes 4.00, filter resources 0 buffers / 0 binds / 0 writes, mask uploads 0, nv12 filter bilinear, nv12 passes 0.00, source nv12 0.00, canvas copies 0.00, slot copies 0.00 (0 groups, 0 consumers, 0 conversions, 0 dropped, 0 direct), repeat copies 0.00, readbacks 1.00 (bgra 0.00), ts resolves 3.00, ts reads 1.00, vp blits 0.00, encode submits 0.00, repeats 0.00, idle 0.00, skipped 0.00, prefix hits 0.00 (0 layers), misses 1.00, builds 0.00 (0 reallocations), publication copies 0, reused 0, program ring 0 published, 0 gated, 0 composes skipped, preview pipelines 0, preview targets 0, preview clears 0.00, encoder polls 0.00, vram walks 0.00, scratch growths 0, damage 0.00 tiles/frame over 0 frames (0.00% of 920 tiles), fallbacks 1.00, sessions 0, vram 63 MB (encoder 0 / nv12 0 / spare 0) + canvas 7 MB, cache 24 MB, sources 32 MB, layer bind groups created 1212
+
+=== n6-pattern-cullon ===
+GPU occl     | GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12) | frame interval 16.67 ms (sd 0.19, p99 17.1, max 17.1), >25ms: 0 | work mean 10.47 p95 11.74 p99 12.47 max 13.39 ms | lagged 0
+    sources + compose  mean  10.35 ms  p99  12.34  max  13.20
+    vertical canvas    mean   0.00 ms  p99   0.00  max   0.00
+    outputs            mean   0.00 ms  p99   0.00  max   0.00
+    Ferrous Link       mean   0.00 ms  p99   0.00  max   0.00
+    previews           mean   0.12 ms  p99   0.21  max   0.28
+    housekeeping       mean   0.00 ms  p99   0.01  max   0.02
+    compose GPU        mean   0.02 ms  p95   0.02  max   0.02
+    pipe/frame: compose 1280x720, compose passes 1.00 (1.00 draws), layer draws 2.00, filter passes 1.00, filter resources 0 buffers / 0 binds / 0 writes, mask uploads 0, nv12 filter bilinear, nv12 passes 0.00, source nv12 0.00, canvas copies 0.00, slot copies 0.00 (0 groups, 0 consumers, 0 conversions, 0 dropped, 0 direct), repeat copies 0.00, readbacks 1.00 (bgra 0.00), ts resolves 3.00, ts reads 1.00, vp blits 0.00, encode submits 0.00, repeats 0.00, idle 0.00, skipped 0.00, prefix hits 0.00 (0 layers), misses 1.00, builds 0.00 (0 reallocations), publication copies 0, reused 0, program ring 0 published, 0 gated, 0 composes skipped, preview pipelines 0, preview targets 0, preview clears 0.00, encoder polls 0.00, vram walks 0.00, scratch growths 0, damage 0.00 tiles/frame over 0 frames (0.00% of 920 tiles), fallbacks 1.00, sessions 0, vram 15 MB (encoder 0 / nv12 0 / spare 0) + canvas 7 MB, cache 0 MB, sources 8 MB, layer bind groups created 302
+
+=== n6-pattern-culloff ===
+GPU occl     | GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12) | frame interval 16.67 ms (sd 0.21, p99 17.1, max 17.3), >25ms: 0 | work mean 12.27 p95 13.93 p99 15.45 max 16.34 ms | lagged 0
+    sources + compose  mean  12.17 ms  p99  15.31  max  16.17
+    vertical canvas    mean   0.00 ms  p99   0.00  max   0.00
+    outputs            mean   0.00 ms  p99   0.00  max   0.00
+    Ferrous Link       mean   0.00 ms  p99   0.00  max   0.00
+    previews           mean   0.09 ms  p99   0.15  max   0.18
+    housekeeping       mean   0.00 ms  p99   0.01  max   0.01
+    compose GPU        mean   0.10 ms  p95   0.11  max   0.11
+    pipe/frame: compose 1280x720, compose passes 1.00 (1.00 draws), layer draws 8.00, filter passes 7.00, filter resources 0 buffers / 0 binds / 0 writes, mask uploads 0, nv12 filter bilinear, nv12 passes 0.00, source nv12 0.00, canvas copies 0.00, slot copies 0.00 (0 groups, 0 consumers, 0 conversions, 0 dropped, 0 direct), repeat copies 0.00, readbacks 1.00 (bgra 0.00), ts resolves 3.00, ts reads 1.00, vp blits 0.00, encode submits 0.00, repeats 0.00, idle 0.00, skipped 0.00, prefix hits 0.00 (0 layers), misses 1.00, builds 0.00 (0 reallocations), publication copies 0, reused 0, program ring 0 published, 0 gated, 0 composes skipped, preview pipelines 0, preview targets 0, preview clears 0.00, encoder polls 0.00, vram walks 0.00, scratch growths 0, damage 0.00 tiles/frame over 0 frames (0.00% of 920 tiles), fallbacks 1.00, sessions 0, vram 110 MB (encoder 0 / nv12 0 / spare 0) + canvas 7 MB, cache 48 MB, sources 56 MB, layer bind groups created 2121
+
+=== n6-none-cullon ===
+GPU occl     | GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12) | frame interval 16.67 ms (sd 0.21, p99 17.1, max 17.2), >25ms: 0 | work mean 10.86 p95 13.17 p99 13.84 max 14.39 ms | lagged 0
+    sources + compose  mean  10.77 ms  p99  13.67  max  14.26
+    vertical canvas    mean   0.00 ms  p99   0.00  max   0.00
+    outputs            mean   0.00 ms  p99   0.00  max   0.00
+    Ferrous Link       mean   0.00 ms  p99   0.00  max   0.00
+    previews           mean   0.09 ms  p99   0.17  max   0.19
+    housekeeping       mean   0.00 ms  p99   0.01  max   0.01
+    compose GPU        mean   0.12 ms  p95   0.43  max   0.65
+    pipe/frame: compose 1280x720, compose passes 1.00 (1.00 draws), layer draws 7.00, filter passes 7.00, filter resources 0 buffers / 0 binds / 0 writes, mask uploads 0, nv12 filter bilinear, nv12 passes 0.00, source nv12 0.00, canvas copies 0.00, slot copies 0.00 (0 groups, 0 consumers, 0 conversions, 0 dropped, 0 direct), repeat copies 0.00, readbacks 1.00 (bgra 0.00), ts resolves 3.00, ts reads 1.00, vp blits 0.00, encode submits 0.00, repeats 0.00, idle 0.00, skipped 0.00, prefix hits 0.00 (0 layers), misses 1.00, builds 0.00 (0 reallocations), publication copies 0, reused 0, program ring 0 published, 0 gated, 0 composes skipped, preview pipelines 0, preview targets 0, preview clears 0.00, encoder polls 0.00, vram walks 0.00, scratch growths 0, damage 0.00 tiles/frame over 0 frames (0.00% of 920 tiles), fallbacks 1.00, sessions 0, vram 102 MB (encoder 0 / nv12 0 / spare 0) + canvas 7 MB, cache 48 MB, sources 48 MB, layer bind groups created 2114
+
+=== n6-none-culloff ===
+GPU occl     | GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12) | frame interval 16.67 ms (sd 0.21, p99 17.1, max 17.4), >25ms: 0 | work mean 11.09 p95 13.43 p99 13.83 max 14.04 ms | lagged 0
+    sources + compose  mean  10.99 ms  p99  13.68  max  13.87
+    vertical canvas    mean   0.00 ms  p99   0.00  max   0.02
+    outputs            mean   0.00 ms  p99   0.00  max   0.00
+    Ferrous Link       mean   0.00 ms  p99   0.00  max   0.00
+    previews           mean   0.09 ms  p99   0.19  max   0.21
+    housekeeping       mean   0.00 ms  p99   0.01  max   0.01
+    compose GPU        mean   0.09 ms  p95   0.09  max   0.55
+    pipe/frame: compose 1280x720, compose passes 1.00 (1.00 draws), layer draws 7.00, filter passes 7.00, filter resources 0 buffers / 0 binds / 0 writes, mask uploads 0, nv12 filter bilinear, nv12 passes 0.00, source nv12 0.00, canvas copies 0.00, slot copies 0.00 (0 groups, 0 consumers, 0 conversions, 0 dropped, 0 direct), repeat copies 0.00, readbacks 1.00 (bgra 0.00), ts resolves 3.00, ts reads 1.00, vp blits 0.00, encode submits 0.00, repeats 0.00, idle 0.00, skipped 0.00, prefix hits 0.00 (0 layers), misses 1.00, builds 0.00 (0 reallocations), publication copies 0, reused 0, program ring 0 published, 0 gated, 0 composes skipped, preview pipelines 0, preview targets 0, preview clears 0.00, encoder polls 0.00, vram walks 0.00, scratch growths 0, damage 0.00 tiles/frame over 0 frames (0.00% of 920 tiles), fallbacks 1.00, sessions 0, vram 102 MB (encoder 0 / nv12 0 / spare 0) + canvas 7 MB, cache 48 MB, sources 48 MB, layer bind groups created 2121
+
+=== n1-color-culloff (retry 1, sd 0.2) ===
+GPU occl     | GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12) | frame interval 16.67 ms (sd 0.20, p99 17.2, max 17.2), >25ms: 0 | work mean 3.77 p95 4.56 p99 5.50 max 6.90 ms | lagged 0
+    sources + compose  mean   3.67 ms  p99   5.39  max   6.75
+    vertical canvas    mean   0.00 ms  p99   0.00  max   0.01
+    outputs            mean   0.00 ms  p99   0.00  max   0.00
+    Ferrous Link       mean   0.00 ms  p99   0.00  max   0.00
+    previews           mean   0.10 ms  p99   0.17  max   0.37
+    housekeeping       mean   0.00 ms  p99   0.01  max   0.01
+    compose GPU        mean   0.04 ms  p95   0.04  max   0.04
+    pipe/frame: compose 1280x720, compose passes 1.00 (1.00 draws), layer draws 3.00, filter passes 2.00, filter resources 0 buffers / 0 binds / 0 writes, mask uploads 0, nv12 filter bilinear, nv12 passes 0.00, source nv12 0.00, canvas copies 0.00, slot copies 0.00 (0 groups, 0 consumers, 0 conversions, 0 dropped, 0 direct), repeat copies 0.00, readbacks 1.00 (bgra 0.00), ts resolves 3.00, ts reads 1.00, vp blits 0.00, encode submits 0.00, repeats 0.00, idle 0.00, skipped 0.00, prefix hits 0.00 (0 layers), misses 1.00, builds 0.00 (0 reallocations), publication copies 0, reused 0, program ring 0 published, 0 gated, 0 composes skipped, preview pipelines 0, preview targets 0, preview clears 0.00, encoder polls 0.00, vram walks 0.00, scratch growths 0, damage 0.00 tiles/frame over 0 frames (0.00% of 920 tiles), fallbacks 1.00, sessions 0, vram 31 MB (encoder 0 / nv12 0 / spare 0) + canvas 7 MB, cache 8 MB, sources 16 MB, layer bind groups created 606
+
+=== n3-color-cullon (retry 1, sd 0.2) ===
+GPU occl     | GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12) | frame interval 16.67 ms (sd 0.20, p99 17.1, max 17.3), >25ms: 0 | work mean 5.62 p95 7.35 p99 8.10 max 9.49 ms | lagged 0
+    sources + compose  mean   5.53 ms  p99   7.99  max   9.17
+    vertical canvas    mean   0.00 ms  p99   0.00  max   0.00
+    outputs            mean   0.00 ms  p99   0.00  max   0.00
+    Ferrous Link       mean   0.00 ms  p99   0.00  max   0.00
+    previews           mean   0.08 ms  p99   0.13  max   0.40
+    housekeeping       mean   0.00 ms  p99   0.01  max   0.01
+    compose GPU        mean   0.01 ms  p95   0.01  max   0.01
+    pipe/frame: compose 1280x720, compose passes 1.00 (1.00 draws), layer draws 2.00, filter passes 1.00, filter resources 0 buffers / 0 binds / 0 writes, mask uploads 0, nv12 filter bilinear, nv12 passes 0.00, source nv12 0.00, canvas copies 0.00, slot copies 0.00 (0 groups, 0 consumers, 0 conversions, 0 dropped, 0 direct), repeat copies 0.00, readbacks 1.00 (bgra 0.00), ts resolves 3.00, ts reads 1.00, vp blits 0.00, encode submits 0.00, repeats 0.00, idle 0.00, skipped 0.00, prefix hits 1.00 (1 layers), misses 0.00, builds 0.00 (0 reallocations), publication copies 0, reused 0, program ring 0 published, 0 gated, 0 composes skipped, preview pipelines 0, preview targets 0, preview clears 0.00, encoder polls 0.00, vram walks 0.00, scratch growths 0, damage 0.00 tiles/frame over 0 frames (0.00% of 920 tiles), fallbacks 1.00, sessions 0, vram 19 MB (encoder 0 / nv12 0 / spare 0) + canvas 7 MB, cache 4 MB, sources 8 MB, layer bind groups created 302
+
+=== n6-color-cullon (retry 1, sd 0.2) ===
+GPU occl     | GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12) | frame interval 16.67 ms (sd 0.20, p99 17.1, max 17.3), >25ms: 0 | work mean 9.22 p95 11.94 p99 13.79 max 14.38 ms | lagged 0
+    sources + compose  mean   9.12 ms  p99  13.67  max  14.22
+    vertical canvas    mean   0.00 ms  p99   0.00  max   0.00
+    outputs            mean   0.00 ms  p99   0.00  max   0.00
+    Ferrous Link       mean   0.00 ms  p99   0.00  max   0.00
+    previews           mean   0.10 ms  p99   0.18  max   0.20
+    housekeeping       mean   0.00 ms  p99   0.01  max   0.02
+    compose GPU        mean   0.01 ms  p95   0.01  max   0.01
+    pipe/frame: compose 1280x720, compose passes 1.00 (1.00 draws), layer draws 2.00, filter passes 1.00, filter resources 0 buffers / 0 binds / 0 writes, mask uploads 0, nv12 filter bilinear, nv12 passes 0.00, source nv12 0.00, canvas copies 0.00, slot copies 0.00 (0 groups, 0 consumers, 0 conversions, 0 dropped, 0 direct), repeat copies 0.00, readbacks 1.00 (bgra 0.00), ts resolves 3.00, ts reads 1.00, vp blits 0.00, encode submits 0.00, repeats 0.00, idle 0.00, skipped 0.00, prefix hits 1.00 (1 layers), misses 0.00, builds 0.00 (0 reallocations), publication copies 0, reused 0, program ring 0 published, 0 gated, 0 composes skipped, preview pipelines 0, preview targets 0, preview clears 0.00, encoder polls 0.00, vram walks 0.00, scratch growths 0, damage 0.00 tiles/frame over 0 frames (0.00% of 920 tiles), fallbacks 1.00, sessions 0, vram 19 MB (encoder 0 / nv12 0 / spare 0) + canvas 7 MB, cache 4 MB, sources 8 MB, layer bind groups created 302
+
+=== n6-color-culloff (retry 1, sd 0.2) ===
+GPU occl     | GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12) | frame interval 16.67 ms (sd 0.20, p99 17.1, max 17.2), >25ms: 0 | work mean 12.12 p95 15.40 p99 16.33 max 16.91 ms | lagged 0
+    sources + compose  mean  12.01 ms  p99  16.21  max  16.73
+    vertical canvas    mean   0.00 ms  p99   0.00  max   0.00
+    outputs            mean   0.00 ms  p99   0.00  max   0.00
+    Ferrous Link       mean   0.00 ms  p99   0.00  max   0.00
+    previews           mean   0.11 ms  p99   0.18  max   0.24
+    housekeeping       mean   0.00 ms  p99   0.01  max   0.02
+    compose GPU        mean   0.10 ms  p95   0.11  max   0.11
+    pipe/frame: compose 1280x720, compose passes 1.00 (1.00 draws), layer draws 8.00, filter passes 7.00, filter resources 0 buffers / 0 binds / 0 writes, mask uploads 0, nv12 filter bilinear, nv12 passes 0.00, source nv12 0.00, canvas copies 0.00, slot copies 0.00 (0 groups, 0 consumers, 0 conversions, 0 dropped, 0 direct), repeat copies 0.00, readbacks 1.00 (bgra 0.00), ts resolves 3.00, ts reads 1.00, vp blits 0.00, encode submits 0.00, repeats 0.00, idle 0.00, skipped 0.00, prefix hits 0.00 (0 layers), misses 1.00, builds 0.00 (0 reallocations), publication copies 0, reused 0, program ring 0 published, 0 gated, 0 composes skipped, preview pipelines 0, preview targets 0, preview clears 0.00, encoder polls 0.00, vram walks 0.00, scratch growths 0, damage 0.00 tiles/frame over 0 frames (0.00% of 920 tiles), fallbacks 1.00, sessions 0, vram 110 MB (encoder 0 / nv12 0 / spare 0) + canvas 7 MB, cache 48 MB, sources 56 MB, layer bind groups created 2121
+
+=== n3-pattern-cullon (retry 1, sd 0.21) ===
+GPU occl     | GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12) | frame interval 16.67 ms (sd 0.21, p99 17.1, max 17.4), >25ms: 0 | work mean 10.51 p95 12.71 p99 13.18 max 13.58 ms | lagged 0
+    sources + compose  mean  10.32 ms  p99  12.93  max  13.30
+    vertical canvas    mean   0.00 ms  p99   0.00  max   0.00
+    outputs            mean   0.00 ms  p99   0.00  max   0.01
+    Ferrous Link       mean   0.00 ms  p99   0.00  max   0.00
+    previews           mean   0.19 ms  p99   0.38  max   0.44
+    housekeeping       mean   0.00 ms  p99   0.01  max   0.01
+    compose GPU        mean   0.02 ms  p95   0.02  max   0.02
+    pipe/frame: compose 1280x720, compose passes 1.00 (1.00 draws), layer draws 2.00, filter passes 1.00, filter resources 0 buffers / 0 binds / 0 writes, mask uploads 0, nv12 filter bilinear, nv12 passes 0.00, source nv12 0.00, canvas copies 0.00, slot copies 0.00 (0 groups, 0 consumers, 0 conversions, 0 dropped, 0 direct), repeat copies 0.00, readbacks 1.00 (bgra 0.00), ts resolves 3.00, ts reads 1.00, vp blits 0.00, encode submits 0.00, repeats 0.00, idle 0.00, skipped 0.00, prefix hits 0.00 (0 layers), misses 1.00, builds 0.00 (0 reallocations), publication copies 0, reused 0, program ring 0 published, 0 gated, 0 composes skipped, preview pipelines 0, preview targets 0, preview clears 0.00, encoder polls 0.00, vram walks 0.00, scratch growths 0, damage 0.00 tiles/frame over 0 frames (0.00% of 920 tiles), fallbacks 1.00, sessions 0, vram 15 MB (encoder 0 / nv12 0 / spare 0) + canvas 7 MB, cache 0 MB, sources 8 MB, layer bind groups created 302
+
+=== n3-none-cullon (exclusion) ===
+GPU occl     | GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12) | frame interval 16.67 ms (sd 0.19, p99 17.1, max 17.1), >25ms: 0 | work mean 6.63 p95 8.41 p99 8.96 max 9.50 ms | lagged 0
+    sources + compose  mean   6.48 ms  p99   8.67  max   9.22
+    vertical canvas    mean   0.00 ms  p99   0.00  max   0.00
+    outputs            mean   0.00 ms  p99   0.00  max   0.00
+    Ferrous Link       mean   0.00 ms  p99   0.00  max   0.00
+    previews           mean   0.15 ms  p99   0.43  max   0.53
+    housekeeping       mean   0.00 ms  p99   0.01  max   0.01
+    compose GPU        mean   0.05 ms  p95   0.05  max   0.05
+    pipe/frame: compose 1280x720, compose passes 1.00 (1.00 draws), layer draws 4.00, filter passes 4.00, filter resources 0 buffers / 0 binds / 0 writes, mask uploads 0, nv12 filter bilinear, nv12 passes 0.00, source nv12 0.00, canvas copies 0.00, slot copies 0.00 (0 groups, 0 consumers, 0 conversions, 0 dropped, 0 direct), repeat copies 0.00, readbacks 1.00 (bgra 0.00), ts resolves 3.00, ts reads 1.00, vp blits 0.00, encode submits 0.00, repeats 0.00, idle 0.00, skipped 0.00, prefix hits 0.00 (0 layers), misses 1.00, builds 0.00 (0 reallocations), publication copies 0, reused 0, program ring 0 published, 0 gated, 0 composes skipped, preview pipelines 0, preview targets 0, preview clears 0.00, encoder polls 0.00, vram walks 0.00, scratch growths 0, damage 0.00 tiles/frame over 0 frames (0.00% of 920 tiles), fallbacks 1.00, sessions 0, vram 55 MB (encoder 0 / nv12 0 / spare 0) + canvas 7 MB, cache 24 MB, sources 24 MB, layer bind groups created 1212
+
+=== n3-half-cullon (exclusion) ===
+GPU occl     | GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12) | frame interval 16.67 ms (sd 0.18, p99 17.1, max 17.2), >25ms: 0 | work mean 6.61 p95 8.24 p99 9.22 max 9.95 ms | lagged 0
+    sources + compose  mean   6.48 ms  p99   9.00  max   9.40
+    vertical canvas    mean   0.00 ms  p99   0.00  max   0.00
+    outputs            mean   0.00 ms  p99   0.00  max   0.00
+    Ferrous Link       mean   0.00 ms  p99   0.00  max   0.00
+    previews           mean   0.13 ms  p99   0.39  max   0.54
+    housekeeping       mean   0.00 ms  p99   0.01  max   0.01
+    compose GPU        mean   0.05 ms  p95   0.05  max   0.06
+    pipe/frame: compose 1280x720, compose passes 1.00 (1.00 draws), layer draws 5.00, filter passes 4.00, filter resources 0 buffers / 0 binds / 0 writes, mask uploads 0, nv12 filter bilinear, nv12 passes 0.00, source nv12 0.00, canvas copies 0.00, slot copies 0.00 (0 groups, 0 consumers, 0 conversions, 0 dropped, 0 direct), repeat copies 0.00, readbacks 1.00 (bgra 0.00), ts resolves 3.00, ts reads 1.00, vp blits 0.00, encode submits 0.00, repeats 0.00, idle 0.00, skipped 0.00, prefix hits 0.00 (0 layers), misses 1.00, builds 0.00 (0 reallocations), publication copies 0, reused 0, program ring 0 published, 0 gated, 0 composes skipped, preview pipelines 0, preview targets 0, preview clears 0.00, encoder polls 0.00, vram walks 0.00, scratch growths 0, damage 0.00 tiles/frame over 0 frames (0.00% of 920 tiles), fallbacks 1.00, sessions 0, vram 57 MB (encoder 0 / nv12 0 / spare 0) + canvas 7 MB, cache 24 MB, sources 26 MB, layer bind groups created 1208
+
+=== n3-alpha-cullon (exclusion) ===
+GPU occl     | GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12) | frame interval 16.67 ms (sd 0.19, p99 17.1, max 17.1), >25ms: 0 | work mean 7.58 p95 9.89 p99 10.79 max 11.22 ms | lagged 0
+    sources + compose  mean   7.42 ms  p99  10.42  max  11.01
+    vertical canvas    mean   0.00 ms  p99   0.00  max   0.00
+    outputs            mean   0.00 ms  p99   0.00  max   0.00
+    Ferrous Link       mean   0.00 ms  p99   0.00  max   0.00
+    previews           mean   0.15 ms  p99   0.38  max   0.46
+    housekeeping       mean   0.00 ms  p99   0.01  max   0.01
+    compose GPU        mean   0.07 ms  p95   0.07  max   0.07
+    pipe/frame: compose 1280x720, compose passes 1.00 (1.00 draws), layer draws 5.00, filter passes 4.00, filter resources 0 buffers / 0 binds / 0 writes, mask uploads 0, nv12 filter bilinear, nv12 passes 0.00, source nv12 0.00, canvas copies 0.00, slot copies 0.00 (0 groups, 0 consumers, 0 conversions, 0 dropped, 0 direct), repeat copies 0.00, readbacks 1.00 (bgra 0.00), ts resolves 3.00, ts reads 1.00, vp blits 0.00, encode submits 0.00, repeats 0.00, idle 0.00, skipped 0.00, prefix hits 0.00 (0 layers), misses 1.00, builds 0.00 (0 reallocations), publication copies 0, reused 0, program ring 0 published, 0 gated, 0 composes skipped, preview pipelines 0, preview targets 0, preview clears 0.00, encoder polls 0.00, vram walks 0.00, scratch growths 0, damage 0.00 tiles/frame over 0 frames (0.00% of 920 tiles), fallbacks 1.00, sessions 0, vram 63 MB (encoder 0 / nv12 0 / spare 0) + canvas 7 MB, cache 24 MB, sources 32 MB, layer bind groups created 1208
+
+=== n3-multiply-cullon (exclusion) ===
+GPU occl     | GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12) | frame interval 16.67 ms (sd 0.19, p99 17.1, max 17.1), >25ms: 0 | work mean 7.69 p95 9.90 p99 11.77 max 12.22 ms | lagged 0
+    sources + compose  mean   7.56 ms  p99  11.45  max  11.83
+    vertical canvas    mean   0.00 ms  p99   0.00  max   0.00
+    outputs            mean   0.00 ms  p99   0.00  max   0.00
+    Ferrous Link       mean   0.00 ms  p99   0.00  max   0.00
+    previews           mean   0.14 ms  p99   0.38  max   0.40
+    housekeeping       mean   0.00 ms  p99   0.01  max   0.01
+    compose GPU        mean   0.07 ms  p95   0.08  max   0.08
+    pipe/frame: compose 1280x720, compose passes 1.00 (1.00 draws), layer draws 5.00, filter passes 4.00, filter resources 0 buffers / 0 binds / 0 writes, mask uploads 0, nv12 filter bilinear, nv12 passes 0.00, source nv12 0.00, canvas copies 0.00, slot copies 0.00 (0 groups, 0 consumers, 0 conversions, 0 dropped, 0 direct), repeat copies 0.00, readbacks 1.00 (bgra 0.00), ts resolves 3.00, ts reads 1.00, vp blits 0.00, encode submits 0.00, repeats 0.00, idle 0.00, skipped 0.00, prefix hits 0.00 (0 layers), misses 1.00, builds 0.00 (0 reallocations), publication copies 0, reused 0, program ring 0 published, 0 gated, 0 composes skipped, preview pipelines 0, preview targets 0, preview clears 0.00, encoder polls 0.00, vram walks 0.00, scratch growths 0, damage 0.00 tiles/frame over 0 frames (0.00% of 920 tiles), fallbacks 1.00, sessions 0, vram 63 MB (encoder 0 / nv12 0 / spare 0) + canvas 7 MB, cache 24 MB, sources 32 MB, layer bind groups created 1212
+
+=== n3-pattern-multiply-cullon (exclusion) ===
+GPU occl     | GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12) | frame interval 16.67 ms (sd 0.21, p99 17.2, max 17.2), >25ms: 0 | work mean 7.47 p95 8.96 p99 9.44 max 10.03 ms | lagged 0
+    sources + compose  mean   7.37 ms  p99   9.31  max   9.84
+    vertical canvas    mean   0.00 ms  p99   0.00  max   0.00
+    outputs            mean   0.00 ms  p99   0.00  max   0.00
+    Ferrous Link       mean   0.00 ms  p99   0.00  max   0.00
+    previews           mean   0.09 ms  p99   0.17  max   0.21
+    housekeeping       mean   0.00 ms  p99   0.01  max   0.01
+    compose GPU        mean   0.07 ms  p95   0.07  max   0.07
+    pipe/frame: compose 1280x720, compose passes 1.00 (1.00 draws), layer draws 5.00, filter passes 4.00, filter resources 0 buffers / 0 binds / 0 writes, mask uploads 0, nv12 filter bilinear, nv12 passes 0.00, source nv12 0.00, canvas copies 0.00, slot copies 0.00 (0 groups, 0 consumers, 0 conversions, 0 dropped, 0 direct), repeat copies 0.00, readbacks 1.00 (bgra 0.00), ts resolves 3.00, ts reads 1.00, vp blits 0.00, encode submits 0.00, repeats 0.00, idle 0.00, skipped 0.00, prefix hits 0.00 (0 layers), misses 1.00, builds 0.00 (0 reallocations), publication copies 0, reused 0, program ring 0 published, 0 gated, 0 composes skipped, preview pipelines 0, preview targets 0, preview clears 0.00, encoder polls 0.00, vram walks 0.00, scratch growths 0, damage 0.00 tiles/frame over 0 frames (0.00% of 920 tiles), fallbacks 1.00, sessions 0, vram 63 MB (encoder 0 / nv12 0 / spare 0) + canvas 7 MB, cache 24 MB, sources 32 MB, layer bind groups created 1216

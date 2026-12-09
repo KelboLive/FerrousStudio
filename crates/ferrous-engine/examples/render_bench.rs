@@ -26,8 +26,16 @@
 //!        chroma key, LUT) on the moving box, so `filter passes` is a steady 3 per frame.
 //!        A filtered dynamic layer is deliberately not damage-tile safe, so this scene
 //!        full-composes each frame (the filters are the point here, not the tiles).
-//! filters-ab: FILTERS-AB's row. The `light` program layout, plus one filtered item in a second
-//!        scene that only the preview target composes: the item alone, through the pane's staged
+//! occl: the occlusion cull's row. `FERROUS_BENCH_OCCLUDED_LAYERS` (default 1) full-canvas
+//!        TestPattern layers, each with a real filter chain (so each is a chain pass every frame),
+//!        all of them under one provably opaque full-canvas cover, plus one small moving TestPattern
+//!        box above the cover so the frame is composed every tick (a still picture would be served
+//!        from the memo, which is a different win). `FERROUS_BENCH_OCCLUDER=color|pattern|none`
+//!        picks the cover: `color` is one still opaque frame (the alpha proof is scanned once and
+//!        memoised), `pattern` is a live one (new buffer every frame, so the proof scans every
+//!        frame - the cost side of the cull), `none` is the no-cover control. Runs A/B with
+//!        `FERROUS_NO_LAYER_CULL=1` on the same binary.
+//! filters-ab: FILTERS-AB's row. The `light` program layout, plus one filtered item in a second//!        scene that only the preview target composes: the item alone, through the pane's staged
 //!        chain (`B`) or with no chain at all (`A`), at 30 fps into the preview ring with one
 //!        consumer held. `FERROUS_BENCH_AB=off|original|filtered` picks the state (default
 //!        `filtered`); `FERROUS_BENCH_AB_HOLD=0` enables the ring and the request but holds no
@@ -173,7 +181,7 @@ fn print_usage() {
         "usage: render_bench [secs] [cpu|gpu] [scene] [--warmup <sec>] [--json <path>]\n\
          \n\
          scenes: light static filters heavy 4k encode encode4k encode4kfile encode4kheavy encodeheavy encode-mixed studio projector1 projector2 projector3\n\
-         \x20       projector-idle multiview filters-ab ring luma prefix (default light)\n\
+         \x20       projector-idle multiview filters-ab ring luma prefix occl (default light)\n\
          --warmup <sec>  seconds slept before the counters are read (default 3)\n\
          --json <path>   also write the rows as JSON (ferrous.render-bench v1)"
     );
@@ -543,6 +551,8 @@ fn main() {
     // was paid at).
     let prefix_row = scene == "prefix";
     let filtered = scene == "filters";
+    // The occlusion cull's row: N full-canvas filtered layers under one provably opaque cover.
+    let occl = scene == "occl";
     // FILTERS-AB's row: one filtered item in its own scene, compared through the preview target.
     let ab = scene == "filters-ab";
     let encode = matches!(
@@ -729,7 +739,140 @@ fn main() {
     let mut movers: Vec<u64> = Vec::new();
     // The `prefix` row hides and shows this item every frame (the prefix plan's bottom layer).
     let mut prefix_bottom: Option<u64> = None;
-    if static_mix {
+    if occl {
+        // The occlusion cull's row. Bottom-up: N full-canvas filtered layers (each a dynamic
+        // TestPattern, so every one runs its chain every frame and none is prefix-baked), one
+        // provably opaque full-canvas cover above them all, and one small moving box above the cover
+        // so the frame is still composed every tick.
+        let lut = std::env::temp_dir().join("ferrous-render-bench-lut.cube");
+        if let Err(e) = write_identity_lut(&lut) {
+            eprintln!("occl bench: could not write the LUT ({e}); using two filters");
+        }
+        let n: usize = std::env::var("FERROUS_BENCH_OCCLUDED_LAYERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|v: &usize| (1..=32).contains(v))
+            .unwrap_or(1);
+        for i in 0..n {
+            let id = scenes.add_item(
+                format!("Filtered {}", i + 1),
+                SourceConfig::TestPattern {
+                    width: base_w,
+                    height: base_h,
+                },
+            );
+            if let Some(item) = scenes
+                .current_scene_mut()
+                .items
+                .iter_mut()
+                .find(|item| item.id == id)
+            {
+                item.video_filters = filtered_chain(&lut, 0.05);
+            }
+        }
+        let cover = std::env::var("FERROUS_BENCH_OCCLUDER").unwrap_or_else(|_| "color".into());
+        // The cover's own id and the transform tweaks the exclusion rows need.
+        let mut cover_id = None;
+        match cover.as_str() {
+            // No cover: the control (nothing can be culled).
+            "none" => {}
+            // A cover that only reaches over the top-left quarter: the layers stick out, so nothing
+            // is provably hidden and the row must be counter-identical to `none`.
+            "half" => {
+                cover_id = Some(scenes.add_item(
+                    "Cover",
+                    SourceConfig::Color {
+                        bgra: [18, 22, 30, 255],
+                        width: base_w / 2,
+                        height: base_h / 2,
+                    },
+                ));
+            }
+            // A full-canvas cover with one alpha byte below 255: not provably opaque, kept.
+            "alpha" => {
+                cover_id = Some(scenes.add_item(
+                    "Cover",
+                    SourceConfig::Color {
+                        bgra: [18, 22, 30, 254],
+                        width: base_w,
+                        height: base_h,
+                    },
+                ));
+            }
+            // A full-canvas opaque cover with `Multiply`: mixes with what is under it, kept.
+            "multiply" | "pattern-multiply" => {
+                cover_id = Some(scenes.add_item(
+                    "Cover",
+                    if cover.starts_with("pattern") {
+                        SourceConfig::TestPattern {
+                            width: base_w,
+                            height: base_h,
+                        }
+                    } else {
+                        SourceConfig::Color {
+                            bgra: [18, 22, 30, 255],
+                            width: base_w,
+                            height: base_h,
+                        }
+                    },
+                ));
+            }
+            "pattern" => {
+                // A live, opaque cover: a new buffer every frame, so the alpha proof is a scan
+                // per frame (the cull's own cost, for the A/B).
+                cover_id = Some(scenes.add_item(
+                    "Cover",
+                    SourceConfig::TestPattern {
+                        width: base_w,
+                        height: base_h,
+                    },
+                ));
+            }
+            _ => {
+                // One still opaque frame: the proof is scanned once and memoised.
+                cover_id = Some(scenes.add_item(
+                    "Cover",
+                    SourceConfig::Color {
+                        bgra: [18, 22, 30, 255],
+                        width: base_w,
+                        height: base_h,
+                    },
+                ));
+            }
+        }
+        if cover.contains("multiply") {
+            if let Some(item) = cover_id.and_then(|id| {
+                scenes
+                    .current_scene_mut()
+                    .items
+                    .iter_mut()
+                    .find(|item| item.id == id)
+            }) {
+                item.transform.blend = ferrous_core::BlendMode::Multiply;
+            }
+        }
+        let hud = scenes.add_item(
+            "Hud",
+            SourceConfig::TestPattern {
+                width: 320,
+                height: 180,
+            },
+        );
+        // A filtered overlay on top of the cover: it keeps the frame a full compose (a filtered
+        // layer is not damage-tile safe), so `layer draws` stays one draw per layer and the
+        // composite's whole cost is paid and measured in both halves of the A/B.
+        if let Some(item) = scenes
+            .current_scene_mut()
+            .items
+            .iter_mut()
+            .find(|item| item.id == hud)
+        {
+            item.video_filters = filtered_chain(&lut, 0.05);
+        }
+        let (x, y) = box_position(0.0, (base_w, base_h));
+        place(&mut scenes, hud, x, y);
+        movers.push(hud);
+    } else if static_mix {
         // Bottom-up: a still full-canvas colour (the prefix's main layer), a still colour strip,
         // a still text overlay, then the only thing that changes: the small box.
         let bg = scenes.add_item(
@@ -1407,7 +1550,7 @@ fn main() {
             engine.set_scenes(&scenes);
             std::thread::sleep(Duration::from_millis(16));
         }
-    } else if static_mix {
+    } else if static_mix || occl {
         // Push the box's new position like the UI does (a scene update per tick); the box's own
         // TestPattern animation makes each dynamic frame new even between updates.
         let start = Instant::now();
