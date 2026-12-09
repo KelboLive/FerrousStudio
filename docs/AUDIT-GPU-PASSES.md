@@ -267,4 +267,16 @@ sprite-only compose/copy path in `ferrous-render`, which another lane owns and w
 The alternative — caching the composed canvas and drawing the cursor into a ring slot — is a new
 pass, so `GPU-BUDGET.md` would require a measured product decision. Not attempted.
 
+## 7. Engine split: which passes could leave the 3D engine
+
+The inventory above is a single-engine view: every pass it lists is a `wgpu`/D3D12 render pass, and
+`wgpu` records all of them (and its copies) on one **DIRECT** queue, so Windows counts them all as
+`engtype_3D`. The one part of the tree already off that engine is the D3D11 **video processor** in
+`ferrous-nvenc`. Whether the rest — starting with the **NV12 pass** that feeds FFmpeg outputs and the
+JPEG Link — could move there is answered in [`PERF-3D-ENGINE.md`](PERF-3D-ENGINE.md): the two NV12
+render passes are **0.0023 ms/frame at 1080p (0.14 ms/s)**, while the read-back they feed
+(3.11 MB/frame of plane copy plus a CPU memcpy, because the consumer is a byte buffer) survives any
+engine change — so the move is a **no-go**; the per-pass table, the ranked candidates (NV12 encode,
+source-NV12 ingest, preview scale) and the blockers are there.
+
 
