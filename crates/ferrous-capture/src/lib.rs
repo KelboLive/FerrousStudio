@@ -36,6 +36,8 @@ pub use basic::{ColorSource, ImageSource, TestPatternSource};
 #[cfg(windows)]
 pub use cursor::{CursorImage, CursorOverlay};
 #[cfg(windows)]
+mod gpu_convert;
+#[cfg(windows)]
 mod mfcam;
 #[cfg(windows)]
 mod mfmedia;
@@ -696,6 +698,24 @@ pub fn list_cameras() -> Vec<CameraInfo> {
     #[cfg(not(windows))]
     {
         Vec::new()
+    }
+}
+
+/// Tests that create a D3D11 device or start Media Foundation (both spawn driver/platform threads
+/// that outlive the call) take this lock, and so do the tests that count the process's threads: the
+/// count is process-wide, so a GPU test running alongside the count would look like a leak.
+#[cfg(test)]
+pub(crate) mod gpu_test_lock {
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+
+    fn lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    /// Serialises GPU tests with the thread-count tests (a panic in an earlier holder is ignored).
+    pub(crate) fn serial() -> MutexGuard<'static, ()> {
+        lock().lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 

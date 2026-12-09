@@ -192,6 +192,8 @@ mod tests {
     #[test]
     fn a_start_past_its_bound_is_kept_then_reaped() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        // A GPU/media test running alongside would add driver threads to the process-wide count.
+        let _gpu = crate::gpu_test_lock::serial();
         reap_stuck_captures();
         let threads_before = process_threads();
         let total_before = stuck_captures();
