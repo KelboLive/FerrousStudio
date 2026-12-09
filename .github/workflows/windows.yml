@@ -2,7 +2,11 @@ name: Windows build
 
 on:
   push:
-    branches: [main]
+    # `ui/modern-shell` is the branch that ships: the classic egui app, 1.1.x, and the 1.1.6 release.
+    # `main` is the older 1.1.4 lineage and does not contain it. Without this line the shipping
+    # branch was only ever checked on the machine it was written on - the 88-commit merge of
+    # 2026-12-09 ran here and nowhere else.
+    branches: [main, ui/modern-shell]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
