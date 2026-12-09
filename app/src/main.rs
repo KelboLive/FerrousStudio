@@ -21,6 +21,7 @@ mod helper;
 mod history;
 mod hotkeys;
 mod icons;
+mod job;
 mod layout;
 mod mixer;
 mod obs_import;
@@ -78,6 +79,11 @@ fn main() -> eframe::Result {
         }
         logger.init();
     }
+    // Before anything spawns a helper: every child (FFmpeg, obs-host, the browser, the VST3
+    // scanner) joins this job and is ended by Windows when Ferrous exits, a crash included. A
+    // browser dock adds its own job on top; job objects nest, and either one ending the process
+    // is enough.
+    job::install_kill_on_exit();
     crash::install_panic_hook();
     #[cfg(windows)]
     crash::install_native_crash_log();
