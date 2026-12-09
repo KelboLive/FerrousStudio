@@ -20,8 +20,8 @@ transitions, nested scenes as textures, one NV12 conversion fanned out to encode
 This document is the small stuff: work that is done per frame, per pass, per draw or per fragment
 and that can be removed without a pixel moving.
 
-**Numbers:** the measured baselines are the existing harness ([OBS-WINS.md](OBS-WINS.md),
-[STREAM-PATH.md](STREAM-PATH.md) §4.1) on the reference machine (RTX 4070 Ti SUPER, D3D12,
+**Numbers:** the measured baselines are the existing harness (`OBS-WINS.md`,
+`STREAM-PATH.md` §4.1) on the reference machine (RTX 4070 Ti SUPER, D3D12,
 `--release`). Anything marked `est.` is an estimate from bytes moved and pass counts, not a
 measurement. I could not re-run the harness in this worktree (`tract-linalg`'s build script fails on
 a missing file in this registry cache), so no number here is newly measured.

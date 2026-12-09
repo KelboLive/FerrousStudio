@@ -14,8 +14,8 @@
 
 This document specifies a "Low GPU / Streaming" mode for Ferrous Studio: a policy that keeps the
 game's GPU headroom while streaming or recording **without changing the encoded picture beyond what
-the user already chose**. It is based on the measurements in [`OBS-WINS.md`](OBS-WINS.md) and
-[`STREAM-PATH.md`](STREAM-PATH.md). There is no `docs/GPU-COST-AUDIT.md` in this tree; the stage
+the user already chose**. It is based on the measurements in `OBS-WINS.md` and
+`STREAM-PATH.md`. There is no `docs/GPU-COST-AUDIT.md` in this tree; the stage
 costs below come from those two reports.
 
 The machine behind the numbers is an RTX 4070 Ti SUPER (16 GB), Windows 11, D3D12, release build.

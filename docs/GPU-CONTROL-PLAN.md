@@ -25,15 +25,15 @@ resolved, and states one order to fix things in.
 
 | Doc | What it is | Numbers in it |
 |---|---|---|
-| [GPU-COST-AUDIT.md](GPU-COST-AUDIT.md) | Per-stage GPU cost of this branch, measured with two new harnesses | **The authority for per-frame cost.** `[M]` at 1080p/1440p/4K |
+| `GPU-COST-AUDIT.md` | Per-stage GPU cost of this branch, measured with two new harnesses | **The authority for per-frame cost.** `[M]` at 1080p/1440p/4K |
 | [OBS-GPU-CATALOG.md](OBS-GPU-CATALOG.md) | Itemised OBS 31 mechanisms, Ferrous status, ranked adoption list | `[E]` mostly; the encoder-bandwidth arithmetic |
 | [WINDOWS-GPU-SCHEDULING.md](WINDOWS-GPU-SCHEDULING.md) | Windows/NVIDIA scheduling, capture, measurement traps | `[M]` for PDH vs NVML; `[D]`/`[I]` for settings |
 | [LOW-GPU-MODE.md](LOW-GPU-MODE.md) | Design of the Low GPU / Streaming preset and adaptive policy | `[E]` model built on the *older* read-back numbers |
-| [SOURCE-GPU-COST.md](SOURCE-GPU-COST.md) | Source-by-source CPU/GPU/copy cost map | `[M]` CPU micro-benchmarks, `[E]` GPU |
+| `SOURCE-GPU-COST.md` | Source-by-source CPU/GPU/copy cost map | `[M]` CPU micro-benchmarks, `[E]` GPU |
 | [RENDERER-MICRO-AUDIT.md](RENDERER-MICRO-AUDIT.md) | Pass/draw/alloc-level micro-wins that do not move a pixel | all `[E]` (its harness would not build that day) |
 | [TEXTURE-FIRST-STAGE1.md](TEXTURE-FIRST-STAGE1.md) | Implementation plan for the canvas ring + `tex` payload | design; stage 1 is perf-neutral by construction |
 | [TEXTURE-FIRST-FRAME.md](TEXTURE-FIRST-FRAME.md) | The parent design: picture-as-texture, stages 1–6 | design |
-| [OBS-RENDERING.md](OBS-RENDERING.md), [STREAM-PATH.md](STREAM-PATH.md), [OBS-WINS.md](OBS-WINS.md) | How OBS works; NVENC settings matrix; before/after renderer probes | `[M]` encode/quality; read-back numbers on the **synchronous** probe |
+| [OBS-RENDERING.md](OBS-RENDERING.md), `STREAM-PATH.md`, `OBS-WINS.md` | How OBS works; NVENC settings matrix; before/after renderer probes | `[M]` encode/quality; read-back numbers on the **synchronous** probe |
 
 **Tags used below:** `[M]` measured on this machine (the harness is named), `[E]` estimated from bytes ×
 a measured bandwidth or from pass counts, `[D]` documented by Microsoft/NVIDIA/OBS, `[C]` verified in this
