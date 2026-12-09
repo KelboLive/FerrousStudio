@@ -16,6 +16,20 @@ fn have_ffmpeg() -> bool {
         && Command::new("ffmpeg").arg("-version").output().is_ok()
 }
 
+/// A free loopback port for a test's own listener.
+///
+/// The e2e tests used to hard-code one (19355 for the RTMP listener), so a rerun while the previous
+/// run's ffmpeg still held it failed to bind - a gate failure with no relation to the code under test.
+/// Binding `:0` and letting the OS choose removes that class of failure; the window between the drop
+/// and the child's bind is a test-only race and far narrower than a fixed port.
+fn free_tcp_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("a free loopback port")
+        .local_addr()
+        .expect("the bound address")
+        .port()
+}
+
 /// Poll until `f` returns something. The engine's first frame (and a source's first measured size)
 /// can take longer than a fixed sleep on a loaded CI runner, so wait for it rather than unwrapping.
 fn wait_for<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
@@ -1024,20 +1038,12 @@ fn vertical_destination_with_session_key() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let received = dir.join("received.flv");
+    let port = free_tcp_port();
+    let listen_url = format!("rtmp://127.0.0.1:{port}/live/secret-session-key");
     let mut server = Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-y",
-            "-listen",
-            "1",
-            "-timeout",
-            "20",
-            "-i",
-            "rtmp://127.0.0.1:19355/live/secret-session-key",
-            "-c",
-            "copy",
-        ])
+        .args(["-v", "error", "-y", "-listen", "1", "-timeout", "20", "-i"])
+        .arg(&listen_url)
+        .args(["-c", "copy"])
         .arg(&received)
         .spawn()
         .unwrap();
@@ -1083,7 +1089,7 @@ fn vertical_destination_with_session_key() {
     keys.insert(
         "TikTok LIVE".to_string(),
         (
-            "rtmp://127.0.0.1:19355/live".to_string(),
+            format!("rtmp://127.0.0.1:{port}/live"),
             "secret-session-key".to_string(),
         ),
     );
