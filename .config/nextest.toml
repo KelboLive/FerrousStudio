@@ -9,10 +9,25 @@ fail-fast = false
 # starved the headless-browser test; one at a time is both faster and steadier.
 [test-groups]
 link-e2e = { max-threads = 1 }
+# These spawn real encoders, force device loss and restart outputs: each is timing-sensitive and
+# was measured failing only when the full suite ran 66 binaries at once (all seven pass serially;
+# `ten_forced_losses` alone takes ~70 s). One at a time is steadier and not slower overall: the
+# group overlaps with everything else.
+output-e2e = { max-threads = 1 }
 
 [[profile.ci.overrides]]
 filter = 'binary(link_e2e)'
 test-group = 'link-e2e'
+
+[[profile.ci.overrides]]
+filter = 'binary(device_loss_output_e2e) or binary(output_recovery_e2e) or binary(record_e2e)'
+test-group = 'output-e2e'
+
+# The shared-preview ring test drives the compositor's GPU queue; sharing a runner with every other
+# GPU and encoder test made it read a slot another test had just used.
+[[profile.ci.overrides]]
+filter = 'test(gpu::shared_preview_tests)'
+threads-required = "num-cpus"
 
 # The headless browser has to paint its first frame; sharing a two-core runner with the encoding
 # tests made it miss a 90 s deadline once. Give it the whole runner.
