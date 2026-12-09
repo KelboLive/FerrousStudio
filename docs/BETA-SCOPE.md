@@ -5,6 +5,14 @@
 the accessibility/DPI pass + package/soak* — with what is actually in the tree. It is the scope
 authority for the release note and for `RELEASE-CHECKLIST.md` Phase 0.5.
 
+> **Status (2026-12-09): the Qt half of this scope is gone.** The Qt shell was frozen at
+> `qt-dogfood-2026-12-08-b2` (`df857c8`) and removed from the tree on `cleanup/remove-qt`
+> (`baabbad`); the classic egui app is the product. The rows whose evidence is a Qt path or a
+> `--verify` case (7, 17, and 27–32 among them) describe that frozen build and are historical. The
+> record is the tag; the current release documents are [`BETA-NOTES.md`](BETA-NOTES.md) and
+> [`BETA-READINESS.md`](BETA-READINESS.md). The scope rule below — post-beta features must not gate
+> the release — still holds.
+
 The rule this page enforces: **the post-beta features must not gate the release.** They may be present
 in the build (several are), but no gate, no hash and no sign-off line may depend on them, and the
 release note may describe only what the tree does.

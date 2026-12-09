@@ -125,6 +125,13 @@ quality tests. The built-in benchmark and the exact-pixel Link tests are the fir
 
 ## GPU usage and diagnostics
 
+> **Read with [`GPU-BUDGET.md`](GPU-BUDGET.md) §6/§6.1 (2026-12-09).** The `GPU Engine` percentages
+> in this section are *scheduled* time, not utilisation: measured at ~5x the driver's figure on this
+> box, unstable between runs, and able to exceed 100 % for one instance. They are a lead ("that
+> engine was occupied"), never the app's share of the card; the real figures are the Stats dock's
+> `GPU` row, `gpu busy` in `FERROUS_PERF_LOG`, and `nvidia-smi`. The 19–23 % reading at the end of
+> this section is one such reading and is kept as recorded.
+
 The **Stats** dock's **GPU engines** row breaks down Ferrous Studio's own GPU use by engine, from
 the same Windows "GPU Engine" counters Task Manager reads. Task Manager's single **GPU** figure is
 the busiest engine, not a sum across engines, and it covers every process on the card. This row

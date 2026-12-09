@@ -5,6 +5,13 @@ working tree on 2026-12-08. Four commits, each pure motion, each gated on
 `cargo test -p ferrous` (399 tests today) and `cargo check -p ferrous`. No release build, no app
 launch.
 
+> **Status (2026-12-09): landed.** `app/src/settings_ui.rs` no longer exists — it is
+> `app/src/settings_ui/` (`rail.rs`, `home.rs`, `a11y.rs`, `capability.rs`, `encoder.rs`,
+> `controls.rs`, `output.rs`, `pending.rs`, `search.rs`, `tabs.rs`, `widgets.rs`) — and
+> `app/src/app/mod.rs` went from 6,375 lines to 2,608, with `dock.rs`, `menus.rs`, `mixer.rs`,
+> `mixer_dock.rs`, `properties.rs`, `soundboard.rs`, `shell_widgets.rs` and the rest of the children.
+> The "measured now" figures and line ranges below are the 2026-12-08 plan, kept as the record.
+
 Measured now (the brief's numbers are from an earlier state; HEAD is 5,995 / 8,002 lines):
 
 | file | working tree now | HEAD | briefed |

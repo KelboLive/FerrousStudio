@@ -3,6 +3,13 @@
 Status: design, 2026-12-03. First milestone is M1 (crash recovery, no GPU work).
 Read with `BEYOND-OBS.md` B10 and `PIPELINE-REBUILD-BRIEF.md` §7.
 
+> **Status (2026-12-09): M1–M3 landed; M4 is the only milestone still design-only.** M1's backoff
+> state machine is `crates/ferrous-capture/src/obs.rs` (`State::Backoff`), M2's rebuild is
+> `publish_device_loss`/`rebuild_compositors` in `crates/ferrous-engine/src/lib.rs`, and M3's
+> segment recovery is `recovered_recording_path` (`crates/ferrous-output/src/recovery.rs`). The M1
+> and M3 results are recorded below; M2's are in `DEVICE-OWNERSHIP.md` §10–§12. M4 (shared-texture
+> plugin frames) has no code — `BEYOND-OBS.md` B6/D7 still calls it open.
+
 ## Premise correction
 
 The OBS plugin host is **already out-of-process**: `ferrous-obs::Host::spawn` launches

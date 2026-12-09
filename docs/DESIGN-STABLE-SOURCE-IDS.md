@@ -6,6 +6,15 @@ changes in `crates/ferrous-core/src/scene.rs`, `crates/ferrous-ffi/src/scenes.rs
 `crates/ferrous-engine/src/lib.rs` are committed too, but the engine still has uncommitted edits
 from another agent. Line numbers were re-checked against the working tree while writing; engine
 lines can move again until that work lands.
+
+> **Status (2026-12-09): landed for displays and windows; the camera arm is written but not wired.**
+> The stored identity is `DisplayId`/`WindowId` in `crates/ferrous-core/src/source_id.rs`, the
+> resolution order and refusal rule are `pick_display`/`pick_window` in
+> `crates/ferrous-capture/src/resolve.rs` (called from `screen.rs` and `wgc.rs`), and the round trip
+> is covered by `stable_source_ids_round_trip_and_legacy_documents_still_load` in
+> `crates/ferrous-core/src/scene.rs`. `pick_camera` exists but has no caller outside its own tests,
+> so camera identity is not yet used by the live path.
+
 **Scope:** KI-27 — a saved display, window, camera or audio source identifies its device by position
 or by a display name, so a monitor reorder, a window retitle or a camera rename can silently point a
 source at a different device. This note records today's resolution paths, the identity to store,

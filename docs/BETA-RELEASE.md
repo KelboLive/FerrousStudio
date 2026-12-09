@@ -4,6 +4,12 @@ Operational page for putting the Qt shell (`ferrous_qt.exe`) in front of beta us
 written for the owner: what goes out, in what order to check it, what to publish, what to say, and
 what to do when a build is bad. It does not replace the deep documents it cites.
 
+> **Status (2026-12-09): historical — the Qt shell is removed.** The shell described here was frozen
+> at `qt-dogfood-2026-12-08-b2` (`df857c8`) and removed on `cleanup/remove-qt` (`baabbad`). The
+> classic egui app is what ships. Keep this page as the record of the Qt beta plan; the live release
+> documents are [`BETA-NOTES.md`](BETA-NOTES.md), [`BETA-READINESS.md`](BETA-READINESS.md) and
+> [`PACKAGING.md`](PACKAGING.md). Nothing below is rewritten.
+
 Companions: [QT-PACKAGING.md](QT-PACKAGING.md) (payload), [QT-INSTALLER.md](QT-INSTALLER.md)
 (installer), [VALIDATION.md](VALIDATION.md) (validation day), [QT-CI.md](QT-CI.md) (the CI job),
 [KNOWN-ISSUES.md](KNOWN-ISSUES.md) (the page testers read and quote), [USER-GUIDE.md](USER-GUIDE.md)

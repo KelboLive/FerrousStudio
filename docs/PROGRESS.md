@@ -7,6 +7,13 @@ Verification environment: Linux build host with a software Vulkan driver (lavapi
 Windows-only code paths (Windows Graphics Capture, DirectShow devices, WASAPI) can't run here; they're
 called out as **Windows-untested** and are covered by the GitHub Actions Windows build.
 
+> **Historical (2026-12-09).** This is the work log through the 1.1.0/1.1.1 releases; it stops at
+> **1.1.1 (2026-12-01)** and its "not yet"/"deferred" notes describe that tree, not HEAD. The live
+> log is [`REBUILD-PROGRESS.md`](REBUILD-PROGRESS.md); the current backlog is
+> [`AUDIT-SUMMARY.md`](AUDIT-SUMMARY.md). Nothing below is edited — it is the record of what was
+> built and how it was verified in that era (Linux host, lavapipe), including the items that have
+> since landed.
+
 **Summary (end of this pass):** all 8 roadmap priorities, the README's to-do list and 6 requested
 additions are done. There are 126 automated tests (unit plus end-to-end through real FFmpeg,
 sockets, Vulkan, Chrome, a real VST3 plugin and the real libobs), all passing, and the source is

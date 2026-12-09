@@ -4,6 +4,12 @@ One ordered list for cutting a Qt beta (`ferrous_qt.exe`) from this repository. 
 command, the pass line to read, the evidence to keep, and whether that evidence already exists. It
 does not replace the binding documents it cites:
 
+> **Status (2026-12-09): historical — the Qt shell is removed.** Frozen at
+> `qt-dogfood-2026-12-08-b2` (`df857c8`) and removed on `cleanup/remove-qt` (`baabbad`); several
+> documents linked below (`QT-*`, `BENCH-AUTOMATION.md`) are deleted there. Do not cut a Qt beta from
+> this list. The classic app's release path is [`BETA-NOTES.md`](BETA-NOTES.md) +
+> [`PACKAGING.md`](PACKAGING.md) (`tools/package-app.ps1`).
+
 - [BETA-RELEASE.md](BETA-RELEASE.md) — process, beta scope (§1.1/§1.2), soft freeze (§1.3), signing
   decision (§4), go/no-go (§5.2).
 - [QT-PACKAGING.md](QT-PACKAGING.md) — payload, audit, installer mechanics.

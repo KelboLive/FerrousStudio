@@ -202,6 +202,11 @@ loading state.
 
 **Where:** `ui-qt/main.cpp`, `enginebridge.cpp`, `PreviewPanel.qml`.
 
+> **Historical (2026-12-09).** The Qt shell was frozen at `qt-dogfood-2026-12-08-b2` and removed on
+> `cleanup/remove-qt` (`baabbad`); this section describes a shell that is not part of the product. The
+> egui shell's launch/idle budget is S1–S11 above. The U14/C3 number it records as owed went with
+> the shell.
+
 Already good: D3D11 RHI explicitly, Basic style, `GlassBackdrop` paints once into a Canvas texture,
 `[startup]` timings for window shown / first frame / ENGINE_STARTED, async engine start.
 

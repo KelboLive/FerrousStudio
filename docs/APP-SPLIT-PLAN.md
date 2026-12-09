@@ -7,6 +7,14 @@ app launch (owner away, no desktop).
 `app.rs` today: **11,476 lines / 483 KB**, four lanes queue on it, and every edit relinks the 70 MB
 binary. Build discipline: `docs/BUILD-DISCIPLINE.md`.
 
+> **Status (2026-12-09): landed.** `app/src/app.rs` is gone; `app/src/app/mod.rs` is 2,608 lines and
+> all eight children exist — `preview.rs` (`FerrousApp::canvas_pane`, `:848`), `controls.rs`
+> (`stop_summary`, `:28`), `status.rs` (`status_bar`, `:456`), `dialogs.rs`, `scenes.rs`
+> (`scenes_dock`, `:68`), `sources.rs`, `multiview.rs` (`sync_multiview`, `:12`) and `commands.rs`
+> (`palette_items`, `:12`). A second pass (`APP-SPLIT-PLAN-2.md`) then took `dock.rs`, `menus.rs`,
+> the mixer, properties and soundboard out too (26 children in all). The line ranges and "today"
+> figures below are the pre-split plan, kept as the record.
+
 ## Shape of the change
 
 - Move `app/src/app.rs` to `app/src/app/mod.rs` (a Rust 2018 module directory). `main.rs` keeps

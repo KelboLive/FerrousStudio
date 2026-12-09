@@ -9,6 +9,15 @@ desktop build with optimized codegen, not a release installer.
 
 Status tags: **fixed** = on this branch; **open** = still to do, grouped by priority at the end.
 
+> **Superseded as the status/backlog page (2026-12-09) by [`AUDIT-SUMMARY.md`](AUDIT-SUMMARY.md) and
+> its sources** (the 2026-12-08/09 audit: `AUDIT-CPU`, `AUDIT-GPU-PASSES`, `AUDIT-VRAM`,
+> `HUNT-PRESENT`, …). The numbers below are the 1.1.1 baseline and stay as recorded. Read them with
+> one caveat: they were taken with `\GPU Engine(*)\Utilization Percentage`, which
+> [`GPU-BUDGET.md`](GPU-BUDGET.md) §6/§6.1 now records as **~5x inflated and unstable, and able to
+> exceed 100 %** for a single instance (a 3D instance was seen at 164.12 %) — it counts context
+> *scheduled* time, not utilisation. Judge the app by `gpu busy` and `nvidia-smi`. The "Open" list
+> below is not the current queue; the live list is `AUDIT-SUMMARY.md` §6.
+
 > **See also:** [`PIPELINE-REBUILD-BRIEF.md`](PIPELINE-REBUILD-BRIEF.md) turns the OBS pipeline
 > audit into a rebuild backlog (encoder sharing, the canvas→encoder copy, GPU media frames, browser
 > frames, compose-at-output-resolution, and the render-side overhead items listed here). When a task

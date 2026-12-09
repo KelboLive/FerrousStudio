@@ -4,6 +4,14 @@ Status: **design note; stage 1 is on branch `m2/stage1` (see §9), the rest is p
 were read from the tree at `b7b2f13`; everything under "Design" is a proposal for the stages in
 "Stages and acceptance".
 
+> **Status (2026-12-09): stages 1–4 landed.** The rebuild path is in the engine —
+> `publish_device_loss` (`crates/ferrous-engine/src/lib.rs:9399`), `rebuild_compositors` (`:9511`)
+> and the `EngineStatus` fields `gpu_recovering`/`gpu_resets` (`:1342`/`:1344`) — with the
+> zero-copy/output-survival test `crates/ferrous-engine/tests/device_loss_output_e2e.rs`. Stage 5
+> (the Qt banner) went with the shell, and §9's follow-ups (`GetDeviceRemovedReason`, NVENC error
+> classification) are still open — no symbol for them in the tree. §9–§12 below are the branch
+> records for those stages, kept as written.
+
 ## 1. What the tree does today *(verified)*
 
 1. **`WINDOW_DEVICE` is egui-only.** `ferrous_render::share_window_device` has exactly one caller,

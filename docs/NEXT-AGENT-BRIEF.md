@@ -4,6 +4,12 @@
 already has mockups, without touching the engine and without inventing anything. Everything here is checked against the
 tree at `2c71b88`; if a line disagrees with the code, the code wins and this page gets fixed.
 
+> **Superseded (2026-12-09) — the work it hands off no longer exists.** This page starts the Qt UI
+> refresh. The Qt shell was frozen at `qt-dogfood-2026-12-08-b2` (`df857c8`) and removed on
+> `cleanup/remove-qt` (`baabbad`), so the files it names (`Theme.qml`, the `Ferrous*.qml` controls,
+> `ui-qt\build`, `--verify`) are not part of the product; do not start waves 1–4. The live queue is
+> `AUDIT-SUMMARY.md` §6 with `REBUILD-PROGRESS.md` for context.
+
 **Read first, in order:** `docs/mockups/README.md` (the rules and which page is canonical), `docs/UI-REDESIGN-COVERAGE.md`
 (what is designed, what is not), `docs/GPU-BUDGET.md` and `docs/STARTUP-UI-BUDGET.md` (binding limits),
 `docs/PIPELINE-REBUILD-BRIEF.md` §7 (invariants), `docs/BETA-RELEASE.md` §1 (scope).
