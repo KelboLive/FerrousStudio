@@ -1,12 +1,16 @@
 //! Text source, rasterised with fontdue.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use ferrous_core::scene::TextAlign;
 use ferrous_core::VideoFrame;
 use fontdue::layout::{CoordinateSystem, HorizontalAlign, Layout, LayoutSettings, TextStyle};
 use fontdue::{Font, FontSettings};
+use parking_lot::Mutex;
 
 use crate::Source;
 
@@ -156,12 +160,18 @@ pub fn render_text(font: &Font, text: &str, st: &TextStyleConfig) -> VideoFrame 
     VideoFrame::new(w, h, data)
 }
 
+/// How often a text file is re-read. One second matches the old in-loop check; the difference is
+/// that the read now happens on the watcher thread, not on the render thread.
+const RELOAD_EVERY: Duration = Duration::from_secs(1);
+
 pub struct TextSource {
     font: Font,
     style: TextStyleConfig,
-    text: String,
-    from_file: Option<PathBuf>,
-    last_check: Instant,
+    /// The text `frame` was rendered from. Shared as an `Arc` so the watcher can hand over a new
+    /// string and the render thread only compares pointers instead of whole strings.
+    text: Arc<str>,
+    /// Re-reads the file off the render thread; `None` for fixed text.
+    watcher: Option<TextWatcher>,
     frame: VideoFrame,
     /// Advances only when the text (and so the picture) actually changes.
     serial: u64,
@@ -179,17 +189,21 @@ impl TextSource {
         let bytes = std::fs::read(&path)?;
         let font = Font::from_bytes(bytes, FontSettings::default())
             .map_err(|e| anyhow::anyhow!("bad font {}: {e}", path.display()))?;
-        let text = match &from_file {
-            Some(p) => std::fs::read_to_string(p).unwrap_or_default(),
-            None => text.to_string(),
+        // The initial read is on the constructing thread: the source is not on screen yet, and the
+        // first frame must already be the file's contents.
+        let text: Arc<str> = match &from_file {
+            Some(p) => std::fs::read_to_string(p).unwrap_or_default().into(),
+            None => text.into(),
         };
+        let watcher = from_file
+            .as_ref()
+            .map(|p| TextWatcher::start(p.clone(), Arc::clone(&text)));
         let frame = render_text(&font, &text, &style);
         Ok(Self {
             font,
             style,
             text,
-            from_file,
-            last_check: Instant::now(),
+            watcher,
             frame,
             serial: 0,
         })
@@ -198,16 +212,12 @@ impl TextSource {
 
 impl Source for TextSource {
     fn latest_frame(&mut self) -> Option<VideoFrame> {
-        if let Some(p) = &self.from_file {
-            if self.last_check.elapsed() >= Duration::from_secs(1) {
-                self.last_check = Instant::now();
-                if let Ok(t) = std::fs::read_to_string(p) {
-                    if t != self.text {
-                        self.text = t;
-                        self.frame = render_text(&self.font, &self.text, &self.style);
-                        self.serial += 1;
-                    }
-                }
+        if let Some(w) = &self.watcher {
+            let text = w.latest();
+            if !Arc::ptr_eq(&text, &self.text) {
+                self.text = text;
+                self.frame = render_text(&self.font, &self.text, &self.style);
+                self.serial += 1;
             }
         }
         Some(self.frame.clone())
@@ -215,6 +225,63 @@ impl Source for TextSource {
 
     fn frame_serial(&self) -> Option<u64> {
         Some(self.serial)
+    }
+}
+
+/// Re-reads a text file on its own thread and publishes the newest contents, so the render thread
+/// never touches the disk. A file on a slow or scanned volume can take tens of milliseconds to
+/// read, and the old in-loop check did it on the render thread once a second.
+struct TextWatcher {
+    /// Newest file contents; replaced (as a new `Arc`) only when they differ, so the render thread
+    /// can tell "unchanged" by a pointer comparison.
+    latest: Arc<Mutex<Arc<str>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl TextWatcher {
+    fn start(path: PathBuf, initial: Arc<str>) -> Self {
+        let latest = Arc::new(Mutex::new(initial));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (shared, stopped) = (Arc::clone(&latest), Arc::clone(&stop));
+        let thread = thread::Builder::new()
+            .name("text-watch".into())
+            .spawn(move || {
+                while !stopped.load(Ordering::Relaxed) {
+                    thread::sleep(RELOAD_EVERY);
+                    if stopped.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Ok(next) = std::fs::read_to_string(&path) else {
+                        // A missing or unreadable file keeps the last good text, as before: a
+                        // source is not supposed to blank itself while an editor holds the file.
+                        continue;
+                    };
+                    let mut slot = shared.lock();
+                    if **slot != *next {
+                        *slot = next.into();
+                    }
+                }
+            });
+        Self {
+            latest,
+            stop,
+            thread: thread.ok(),
+        }
+    }
+
+    /// The newest contents the watcher has published. Takes a short lock, never the disk.
+    fn latest(&self) -> Arc<str> {
+        Arc::clone(&self.latest.lock())
+    }
+}
+
+impl Drop for TextWatcher {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
 }
 
@@ -270,5 +337,36 @@ mod tests {
         st.wrap_width = 120;
         let wrapped = render_text(&font, "Hello there wide world", &st);
         assert!(wrapped.width <= 120 + 8 && wrapped.height > f.height);
+    }
+
+    #[test]
+    fn the_watcher_reloads_off_the_source_and_republishes_only_on_change() {
+        let dir = std::env::temp_dir().join(format!("ferrous-text-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lower-third.txt");
+        std::fs::write(&path, "one").unwrap();
+        let initial: Arc<str> = "one".into();
+        let w = TextWatcher::start(path.clone(), Arc::clone(&initial));
+        // Unchanged file: the same allocation comes back, so the source can compare pointers and
+        // skip the re-rasterise.
+        assert!(Arc::ptr_eq(&w.latest(), &initial));
+
+        std::fs::write(&path, "two").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        let mut newest = w.latest();
+        while &*newest != "two" && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            newest = w.latest();
+        }
+        assert_eq!(&*newest, "two", "the watcher picked up the edit");
+        assert!(
+            !Arc::ptr_eq(&newest, &initial),
+            "a change is a new allocation, not a rewrite of the old one"
+        );
+        // A file that disappears keeps the last good text.
+        std::fs::remove_file(&path).unwrap();
+        std::thread::sleep(RELOAD_EVERY + Duration::from_millis(300));
+        assert_eq!(&*w.latest(), "two");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
