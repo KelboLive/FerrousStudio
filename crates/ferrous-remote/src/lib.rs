@@ -23,6 +23,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use crossbeam_channel::{Receiver, Sender};
 use parking_lot::Mutex;
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde_json::{json, Value};
@@ -296,7 +297,7 @@ fn read_certs(path: &Path) -> anyhow::Result<Vec<CertificateDer<'static>>> {
             path.display()
         )
     })?;
-    let certs = rustls_pemfile::certs(&mut pem.as_slice())
+    let certs = CertificateDer::pem_slice_iter(&pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| {
             anyhow::anyhow!(
@@ -320,14 +321,18 @@ fn read_key(path: &Path) -> anyhow::Result<PrivateKeyDer<'static>> {
             path.display()
         )
     })?;
-    rustls_pemfile::private_key(&mut pem.as_slice())
-        .map_err(|e| anyhow::anyhow!("TLS key file {} is not valid PEM: {e}", path.display()))?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "TLS key file {} contains no private key (PKCS#8, PKCS#1 or SEC1 PEM)",
-                path.display()
-            )
-        })
+    let mut keys = PrivateKeyDer::pem_slice_iter(&pem);
+    match keys.next() {
+        Some(Ok(key)) => Ok(key),
+        Some(Err(e)) => Err(anyhow::anyhow!(
+            "TLS key file {} is not valid PEM: {e}",
+            path.display()
+        )),
+        None => Err(anyhow::anyhow!(
+            "TLS key file {} contains no private key (PKCS#8, PKCS#1 or SEC1 PEM)",
+            path.display()
+        )),
+    }
 }
 
 /// Reads the certificate chain and key and builds the rustls server configuration.
