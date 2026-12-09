@@ -2,7 +2,7 @@
 
 **Status: synthesis, 2026-12-09.** Docs only. No build, no app launch, no source change.
 This document does not re-derive anything: every number is quoted from the named audit and can be
-re-checked there. It merges the twenty documents listed in §6 (nineteen findings reports plus the
+re-checked there. It merges the twenty documents listed in §7 (nineteen findings reports plus the
 open-decisions sheet) into one ranked backlog, one "do not bother" list, and one verification debt.
 
 ---
@@ -72,29 +72,30 @@ Status vocabulary:
 | 9 | **E2: 4K canvas behind a 1080p encoder** | GPU/VRAM | old **6.85 ms/s, 31.6 MB/frame, 174 MB** → **4.39 ms/s, 7.9 MB, 80 MB** | high | fixed+verified | `AUDIT-GPU-PASSES` #1 | compose at output size |
 | 10 | egui A/B requested a preview ring it cannot draw | GPU sizing | **2.25× pixels** at 1080p (9× at 4K), **23.7 MB** ring, base pinned | high | fixed-unverified | `HUNT-SHARED-RING` §0/§6 | `SHELL_DRAWS_THE_PREVIEW_RING = false` |
 | 11 | Continuous sources cannot report "unchanged" | idle GPU | one still WGC/media/browser/Link source forces a compose every tick (WGC measured **4 frames/60 s**) | high | fixed-unverified (WGC, MF media, browser, Link; camera/FFmpeg/OBS/plugin stay `None`) | `AUDIT-CAPTURE` F1, §12 | publish serial per source |
-| 12 | VRAM gauge blind to the source-texture cache | memory honesty | 8×4K: gauge **+0.0 MB**, process **+256.1 MiB**; worst **253 MB** | high | fixed+verified | `AUDIT-VRAM` V1 | sixth term `vram_sources_bytes` |
-| 13 | Link receiver per-worker `FramePool`s survive idle | memory | **133–200 MB typical**, **398 MB ceiling @1080p**, 708 @1440p; test released **30 pics**; 248.8 MB scaled to 1080p | high | fixed+verified | `HUNT-RSS` rank 1, §12 | release pools on the C5 idle edge |
+| 12 | VRAM gauge blind to the source-texture cache (and not gated) | memory/gate | 8×4K: gauge **+0.0 MB**, process **+256.1 MiB**; worst **253 MB**; gate limit **+10 % or +2 MB** per scene | high | fixed+verified (gauge test; gate seen to fail) | `AUDIT-VRAM` V1, `PIPELINE-BUDGET.md` §VRAM gate | sixth term `vram_sources_bytes`; gate `vramMB` per scene |
+| 13 | Link receiver per-worker `FramePool`s survive idle | memory | **217.9 MB released at 1080p** = 190.8 BGRA + 24.9 planar + 2.21 bodies; 398 MB pool ceiling; **162 lib + 19 e2e tests** | high | fixed+verified | `HUNT-RSS` rank 1, §12 | release every pool on the C5 idle edge |
 | 14 | Link sender JPEG scratch survives idle | memory | **87 / 155 / 348 MB** @1080p/1440p/4K (14 workers) | high | planned | `HUNT-RSS` rank 2, §13 | release after 1 s with no job |
 | 15 | Vertical canvas composited with no consumer | GPU | **0.76 ms/frame ≈ 22.8 ms/s**; 3.4 ms/frame and 22 MB total measured when off | high | fixed-unverified (unit tests pass; isolated A/B row not built) | `AUDIT-GPU-PASSES` §5 | `vertical_demanded()` gate |
 | 16 | CPU sources clone + upload the whole frame | CPU | **~1.7 ms of the 2.6 ms/composition**; ~3.3 ms at 4K | high | planned | `AUDIT-CPU` §6.3 row 1 | pooled staging buffer or GPU-resident source |
 | 17 | WGC leaked ~10 handles per source open/close | handles | **392 → 891 (+499, 9.98/cycle)** → **1.00/cycle** after fix | high | fixed+verified (1/session residual) | `AUDIT-HANDLES` R1 | pump `ShutdownQueueAsync` to completion |
 | 18 | Timed-out/stuck capture starts dropped their `JoinHandle` | handles/threads | +1 thread + its D3D device/duplication/session per stuck start; DXGI added a helper thread | high | fixed+verified | `AUDIT-HANDLES` R2/R3 §7 | bounded join, then keep + count in `capture::stuck` |
-| 19 | Rebuilt compositor restarted preview generation at 1 | correctness | frozen preview after a settings change/device rebuild | high | fixed+verified (187 render tests, 165 engine) | `HUNT-PRESENT` P0/§13 | process-wide monotonic `AtomicU64` id |
+| 19 | Rebuilt compositor restarted preview generation at 1 | correctness | frozen preview after a settings change/device rebuild | high | fixed+verified (187 render tests, 165 engine; slot clear has no dedicated test) | `HUNT-PRESENT` P0/§13 | process-wide monotonic `AtomicU64` id; clear the slots when the compositor cannot produce |
 | 20 | Save serialises + fsyncs on the UI thread | UI stall | **2.6 ms/496 items**, **1.0 ms** Settings; ×10–100 with AV/slow disk | medium | planned | `AUDIT-PERSISTENCE` P1 | writer thread; reuse the clone already needed |
 | 21 | Undo kept 100 full collection snapshots | memory | **50.8 MB** at 499 items/100 steps → **0.48 MB** COW; 32 MB cap | medium | fixed+verified (117 core + 7 history tests) | `HUNT-UNDO` §0, `AUDIT-PERSISTENCE` P3 | COW `Arc<Scene>` snapshots + byte cap |
 | 22 | Collection deep-compared twice per frame | CPU | **12 µs/frame @496 items**, 0.7–7 ms/s at 5,000 | medium | planned | `AUDIT-PERSISTENCE` P2 | one edit-generation counter |
 | 23 | Quit can hold the process 17.5 s after the window closes | shutdown | **17.5 s** + an unbounded render join (was 51 s) | medium | needs owner (recommend keep 17.5 s) | `AUDIT-PERSISTENCE` P5, `DECISIONS-OPEN` #6 | bound `render.join()`; report it |
 | 24 | Spare and Fx pools bounded by count, not bytes | VRAM | spare **265 → 66.4 MB**, Fx **398 → 132 MB**, 1080p unchanged | medium | fixed+verified (harness; two unit tests removed) | `AUDIT-VRAM` V2/V3 §6.2 | 64 MiB / 160 MiB byte caps |
 | 25 | Two BGRA readback slots always allocated and uncounted | memory | **16.6 / 29.5 / 66.4 MB** @1080p/1440p/4K | medium-high | planned | `HUNT-RSS` rank 3 | allocate on first `set_bgra(true)`; count them |
+| 25b | Capture `FramePool` per CPU-read source keeps 7 BGRA pictures | memory | **58 / 103 / 232 MB** per source @1080p/1440p/4K (staging + 6 pool); buffers stay after idle | medium | planned | `HUNT-RSS` rank 4, §13.5 | clear on the same 1 s idle edge |
 | 26 | Freed textures never lower process VRAM | memory | **173.0 → 429.1 MiB** and stays; every 50-cycle class **0.0 KiB/cycle** | medium | declined (wgpu/DX12 allocator policy) | `AUDIT-VRAM` V4 | none in-app; avoid allocating sizes not kept |
 | 27 | 4K hardware Link holds 133 MB of ring | VRAM | **4 × 33.18 MB = 132.7 MB** per link; 265 MB for two | low | declined (bounded; keep 4 + clamp) | `AUDIT-VRAM` V5, `DECISIONS-OPEN` #10 | keep the slot clamp |
 | 28 | NVENC sink ran while the bitstream was locked | correctness | one **12.5 KB copy (~1.4 µs)** instead of holding a driver buffer across foreign code | medium | fixed+verified (82 nvenc, 93 output, 165 engine) | `AUDIT-OUTPUT` O1 | copy before the sink |
 | 29 | Every packet copied once more per output | CPU/alloc | 1 alloc + 1 copy/packet/output; **~5.6 µs at 4 outputs** | medium | fixed+verified | `AUDIT-OUTPUT` O2 | `Arc<[u8]>` packet, clone the Arc |
-| 30 | `es_mux` allocated a PES buffer per packet | CPU/alloc | **1.27 → 1.06 µs/packet** at 12.5 KB; **68.2 → 15.7 µs** at 200 KB | low-medium | fixed+verified | `AUDIT-OUTPUT` O3 | reusable PES + stack adaptation field |
+| 30 | `es_mux` allocated a PES buffer per packet | CPU/alloc | **0.89–1.04 vs 1.14–1.18 µs/packet** at 12.5 KB; **13.76–13.92 vs 15.6–51.7 µs** at 200 KB | low-medium | fixed+verified (96 output tests) | `AUDIT-OUTPUT` O3 §12 | reusable PES + stack adaptation field |
 | 31 | Replay status walked the directory every poll | I/O | ~**3,000 `metadata` calls/s → ~25** for a 50-file ring | low-medium | fixed+verified | `AUDIT-OUTPUT` O5 | cache one walk per 2 s |
 | 32 | Replay/stop housekeeping (O6–O8) | VRAM/CPU/leak | **33 MB** spare in the 4K baseline; **20–40 ms/segment** ffprobe (≈1,200 probes for 2 h); 1 `PathBuf`/clip forever | low | planned | `AUDIT-OUTPUT` O6–O8 | release spare on detach; probe once; prune `CLAIMED` |
 | 33 | Matte/tract is 38.6 % of the binary | build/size | **28.26 of 69.91 MiB**; model alone **5.88 MiB** | medium | needs owner (recommend sidecar now) | `HUNT-BINARY-STARTUP` §1.6, `DECISIONS-OPEN` #2 | model sidecar (5.88), optional component later |
-| 34 | Cold start waits on process → window | startup | **405 of 461 ms (88 %)**; app work **56 ms**; Vulkan initialised then discarded | high | planned | `HUNT-BINARY-STARTUP` §2.3 | restrict wgpu to DX12 (est. 20–100 ms); defer `prewarm_ffmpeg` |
+| 34 | Cold start waits on process → window | startup | **pre-fix: 405 of 461 ms (88 %)**; app work **56 ms**; Vulkan initialised then discarded | high | fixed+verified (439 app tests; bin clippy) | `HUNT-BINARY-STARTUP` §2.3 | DX12-only instance with probe/fallback; FFmpeg probes after the first frame |
 | 35 | Media/camera pay a second conversion when any CPU consumer exists | GPU bytes | **~91 MB GPU + 58 MB CPU/frame at 4K**; one conversion is needed, two are not | high | planned | `AUDIT-CAPTURE` F2 | publish one conversion for the actual consumer |
 | 36 | Nested scenes force every contained source onto the CPU | GPU/CPU | full F2 figure at 4K **per frame**, even with no filter | high | planned | `AUDIT-CAPTURE` F3 | compose nested result on GPU at depth > 0 |
 | 37 | DXGI default is 1 full-frame copy, and `copies` omits the readback | bytes/honesty | **8.29 MB × 60 = 497.7 MB/s** at 1080p; +1 staging +rows when read back | high (honesty) | planned | `AUDIT-CAPTURE` F4 | keep the copy; count the readback copy |
@@ -104,7 +105,7 @@ Status vocabulary:
 | 41 | FFmpeg fallback is BGRA through the pipe | bytes | **1.99 GB/s vs 0.75 GB/s** for NV12 at 4K60 | medium-low | planned (fallback only) | `AUDIT-CAPTURE` F8 | NV12 pipe |
 | 42 | WGC has no 60 Hz capture ceiling (DXGI does) | capture rate | up to **240/s** on a 240 Hz display vs DXGI's 60/s; HDR+CPU adds 1 copy | low-medium | needs owner | `AUDIT-CAPTURE` F9 | cap WGC at 60 unique/s or document the difference |
 | 43 | Media `gpu_failed` latched for the session | lifetime | one transient error permanently downgrades a 4K source to 2×3.11 MB + `to_bgra` | low-medium | planned | `AUDIT-CAPTURE` F10 | retry/retire instead of latching |
-| 44 | Tooltip re-armed a 60 Hz repaint while the pointer moved | UI GPU | **60 fps** vs the 30 fps cap; ~**96 ms/s (~9.6 % 3D)**; pointer gate already cut 20.1 % → 4.9 % | medium | fixed-unverified (vendor patch compiles; app suite had 2 unrelated failures) | `HUNT-VENDOR` #1, `HUNT-PRESENT` P1 | wait the tooltip delay, not 16.7 ms |
+| 44 | Tooltip re-armed a 60 Hz repaint while the pointer moved | UI GPU | **60 fps** vs the 30 fps cap; ~**96 ms/s (~9.6 % 3D)**; pointer gate already cut 20.1 % → 4.9 % | medium | fixed+verified (`cargo check -p egui`; 439 app tests) | `HUNT-VENDOR` #1, `HUNT-PRESENT` P1 | wait the tooltip delay, not 16.7 ms |
 | 45 | Merge gate takes 15.5 min | build/gate | **931.3 s**; 21 suites **830.4 s (89 %)**; nested builds **226.8 s (24 %)** | high | planned | `HUNT-TESTS` §0/§5 | missing-only nested builds, engine without audio, bound preflight (→ ~550–600 s) |
 | 46 | Wall-clock assertions make the gate flaky | build/gate | **12 candidates; 3 fixed (2 verified, 1 unverified); 9 open** (e.g. start < 1,500 ms, RTT < 200 ms) | high | partial | `HUNT-TESTS` §2 | assert counters/events, keep budgets in benches |
 | 47 | Fixed RTMP port 19355 collides between runs | gate | second listener cannot bind → **hard failure** | high | planned | `HUNT-TESTS` §2 | bind `:0` like the reconnect test already does |
@@ -112,7 +113,7 @@ Status vocabulary:
 | 49 | Action label shrank by a fraction of a point per frame | UI text | only continuous font size in the app; rubber-bands below ~125 pt | medium | fixed+verified (432 app tests) | `AUDIT-TEXT-SCALING` B | integer-size ramp + elide |
 | 50 | Preview picture drawn at a fractional scale | UI text | texture size ≠ pane size; 64 px steps on the CPU path | low-medium | fixed-unverified (geometry only; screen claim owed) | `AUDIT-TEXT-SCALING` A | snap the destination rect to whole pixels |
 | 51 | Status-bar tokens snap origins independently | UI text | up to **1 px** tremble per gap during resize | low | declined (cosmetic; glyphs stay crisp) | `AUDIT-TEXT-SCALING` C | none |
-| 52 | Settings cost table says live changes need a restart | copy/correctness | tells a live streamer to stop for a change `video_apply` applies in place; 57+14 config tests | medium | fixed+verified (code); egui panel routed | `HUNT-INCONSISTENCIES` #1/#2 | `Live`/`NextSession` per field + tests |
+| 52 | Settings cost table says live changes need a restart | copy/correctness | tells a live streamer to stop for a change `video_apply` applies in place; **439 app tests**, 57+14 config tests | medium | fixed+verified (app + schema; dead assertion removed) | `HUNT-INCONSISTENCIES` #1/#2 | `Live`/`NextSession` per field + tests |
 | 53 | User guide says settings/scenes do not persist | docs | contradicts the 1 s/2 s profile store and its own table | medium | fixed+verified (doc) | `HUNT-INCONSISTENCIES` #4 | describe the profile store |
 | 54 | Decimal and binary byte units disagree | copy | **1 GiB reads 1.07 GB** in the status bar vs 1.0 GB in Stats; `kB` vs `KB` | low | planned | `HUNT-INCONSISTENCIES` #17 | one 1024 convention + verify case |
 | 55 | Remote answers a stopped request with 500 (= `OutputRunning`) | protocol | a Stream Deck client can read "busy" as "already streaming" | medium | needs owner | `HUNT-INCONSISTENCIES` #24 | use 205, or document 500 as an extension |
@@ -127,15 +128,19 @@ Status vocabulary:
 | 64 | A moving cursor forces a full compose | GPU | **~4.2 ms/s** estimated at 1080p; still cursor **0** | info | declined (correct behaviour) | `AUDIT-GPU-PASSES` §6 | none; a sprite-only compose is a new pass |
 | 65 | D3D12 + driver stack dominates RSS | memory | **89.4 MB** CPU-only vs **450.8 MB** GPU at 720p (**+361 MB**); ~250 MB driver images | info | declined (cost of D3D12) | `HUNT-RSS` §0, §6 | none short of leaving D3D12 |
 
-**Rows: 65. Fixed+verified: 19 (#1, 2, 3, 9, 12, 13, 17, 18, 19, 21, 24, 28, 29, 30, 31, 49, 52,
-53, 56).** Fixed-unverified: 5 (#10, 11, 15, 44, 50). Partial: 1 (#46). Declined: 9. Needs owner: 4.
-The rest are planned.
+**Rows: 66. Fixed+verified: 21 (#1, 2, 3, 9, 12, 13, 17, 18, 19, 21, 24, 28, 29, 30, 31, 34, 44,
+49, 52, 53, 56).** Fixed-unverified: 4 (#10, 11, 15, 50). Partial: 1 (#46). Declined: 9. Needs owner:
+4. The remaining 27 are planned.
 
 > Status notes that matter. #1–#3 are "verified" by the ring tests; a real device session is still
 > owed (`AUDIT-AUDIO` §0). #24's byte caps are code-complete and harness-exercised, but the two unit
 > tests written for them were removed when another lane rewrote the eviction path (`AUDIT-VRAM` §6.2).
 > #11 covers WGC, MF media, browser and Link; MF camera, FFmpeg, OBS, in-process plugin and TestPattern
-> deliberately remain always-changing (`AUDIT-CAPTURE` §12).
+> deliberately remain always-changing (`AUDIT-CAPTURE` §12). The `ReceiverStats` blocker that stopped
+> the capture suite has cleared with the receiver round, but a quiet-tree capture run and the
+> paused/looping media case are still owed. #19's slot clear landed with no dedicated test. #30 (O3)
+> is landed and verified; `AUDIT-OUTPUT` §0 still carries an older duplicate O3 row — §12 is the
+> verified record.
 
 ---
 
@@ -146,19 +151,19 @@ The rest are planned.
 #61 transition mix, #62 multiview, #63 preview repaint, #64 cursor. The first three are sizing
 mistakes; the rest are necessary or product trades.
 
-**Memory.** #12 gauge (done), #13 receiver pools (done), #14 sender scratch, #24 pool byte caps
-(done), #25 BGRA slots, #26 4K floor, #27 Link ring, #32 output pools. #21 undo (done) and #65 D3D12
-are the app-data and platform halves.
+**Memory.** #12 gauge + VRAM gate (done), #13 receiver pools round 2 (done), #14 sender scratch,
+#24 pool byte caps (done), #25 render readback slots, #25b capture pools per source, #26 4K floor,
+#27 Link ring, #32 output pools. #21 undo (done) and #65 D3D12 are the app-data and platform halves.
 
 **CPU.** #5, #6 audio thread, #16 source copies, #20 save fsync, #22 per-frame compare, #29–#31 packet
 and mux path (done), #37–#41 capture conversions/allocs, #57–#59 idle UI/FFmpeg work.
 
 **Correctness / lifetime.** #1–#3 audio RT (done), #4 error logging, #17/#18 handles (done),
-#19 preview generation (done), #23 quit bound, #28 NVENC lock (done), #43 media latch, #48 red
-handle tests.
+#19 preview generation and slot clear (generation verified, clear untested), #23 quit bound, #28 NVENC
+lock (done), #43 media latch, #48 red handle tests.
 
-**Build / gate.** #45 gate time, #46 clock flakes, #47 RTMP port, #48 red suites, #33 binary size,
-#34 cold start, #56 dead code/deps.
+**Build / gate.** #12 VRAM gate (done; the gate is also a build/gate item), #45 gate time, #46 clock
+flakes, #47 RTMP port, #48 red suites, #33 binary size, #34 cold start (done), #56 dead code/deps.
 
 **Docs / copy.** #52 settings copy (done), #53 persistence guide (done), #54 units, #55 remote code.
 `HUNT-INCONSISTENCIES` also records 11 smaller open rows (schema version, Qt inventory, palette
@@ -266,13 +271,16 @@ Each line is a measured "no action" or "looks bad, is fine". The number is the w
 |---|---|---|
 | NVENC O1 / O2 / O3 / O5 | `cargo test -p ferrous-nvenc`, `-p ferrous-output`, `-p ferrous-engine --lib` | **82–96 output, 82–83 nvenc, 165 engine**, clippy `-D warnings` clean |
 | VRAM gauge V1 | `cargo test -p ferrous-render --lib` | **184 passed**; `the_vram_gauge_counts_every_live_source_texture` |
+| VRAM gate | `pwsh -File tools/pipeline-budget.ps1` | **seen to fail** on a +1-canvas VRAM rise; limit **+10 % or +2 MB** per scene |
 | Audio F1–F3 | `cargo test -p ferrous-audio`, ring tests | ring tests pass; **real device session still owed** |
 | WGC handle R1 + R2/R3 | `cargo test -p ferrous-capture` | **116 + 1 + 2 passed**, clippy/fmt clean |
-| Receiver idle pools | `cargo test -p ferrous-link` | **157 unit + 17 e2e**, clippy/fmt clean; the e2e frees **30 pics / 6.9 MB** at 320×180 |
+| Receiver idle pools, round 2 | `cargo test -p ferrous-link` | **162 unit + 19 e2e**, clippy/fmt clean; **217.9 MB** released at 1080p |
 | Preview generation P0 | `cargo test -p ferrous-render --lib`, `-p ferrous-engine --lib` | **187 + 165 passed**; test fails on the old constant |
-| Undo COW | `cargo test -p ferrous-core`, `cargo test -p ferrous history::` | **117 core + 7 history**; full app 436 passed / 2 lane-owned failures |
-| Text scaling B; A geometry test | `cargo test -p ferrous` | **432 passed, 0 failed**; 3 new tests |
-| Settings `Live`/`NextSession` | `cargo test -p ferrous-config-ffi`, workspace check | **57 + 14 passed**, clippy clean |
+| Undo COW | `cargo test -p ferrous-core`, `cargo test -p ferrous history::` | **117 core + 7 history**; current app suite **439** |
+| Text scaling B; A geometry test | `cargo test -p ferrous` | **432 passed, 0 failed** at the fix; current suite **439** |
+| Cold start DX12 + deferred probes | `cargo check`, `cargo test -p ferrous`, bin clippy | **439 app tests**, clippy clean; the 20–100 ms saving itself is not re-measured |
+| Tooltip repaint delay | `cargo check -p egui`, `cargo test -p ferrous` | check passes; **439 app tests** (the two bare-`Context` font failures repaired) |
+| Settings `Live`/`NextSession` + copy | `cargo test -p ferrous`, `-p ferrous-config-ffi`, workspace check | **439 app + 57 + 14 config**, clippy clean; dead assertion removed |
 | Dead code / deps | workspace check + per-crate clippy, `ferrous-core` tests | **115 core passed**; `unused_crate_dependencies` silent |
 | E2, spare/Fx caps (harness) | `render_bench`, `vram_cycles` | E2 measured; caps **0.0 KiB/cycle** |
 
@@ -281,9 +289,9 @@ Each line is a measured "no action" or "looks bad, is fine". The number is the w
 | Fix | Owed check |
 |---|---|
 | egui A/B no longer requests a ring | `cargo test -p ferrous` on a quiet tree; one launch with the A/B toggle on showing `compose 1280x720 … publication copies 0` |
-| WGC/MF-media/browser/Link `frame_serial` | The new WGC unit test + capture suite are blocked by another lane's `ferrous-link` `ReceiverStats` errors; a paused/looping media case and a still-window/cursor hardware case are still owed |
+| WGC/MF-media/browser/Link `frame_serial` | The `ReceiverStats` blocker has cleared with the receiver round; a quiet-tree capture run, a paused/looping media case and a still-window/cursor hardware case are still owed |
 | Vertical demand | `FERROUS_BENCH_VERTICAL_PREVIEW=0` isolated A/B row was never built; dock-open / vertical-output resume tests not run |
-| Tooltip delay patch | `cargo check -p egui` passes; full app suite had 2 unrelated `settings_diff` failures; no hover A/B |
+| Preview slot clear | Landed with #19 (non-window compositor and render-loop exit); no dedicated test proves the shell falls back on a Gpu→CPU switch |
 | Preview pixel snap | Geometry test passes; the "shimmer reduced" claim needs a screen |
 | `record_e2e` vertical-preview poll | Compiles; the suite could not be re-run while `ferrous-audio`/`ferrous-link` were mid-edit |
 
@@ -305,12 +313,13 @@ suites:
 - the WGC serial test, the capture suite and the media/browser/Link serial cases (#11);
 - `vertical_demand_tests` and the dock/output resume cases (#15);
 - `a_shell_that_cannot_draw_the_ring_says_so` (#10);
-- the receiver idle-release e2e and the sender release once it lands (#13/#14);
-- the preview-generation test (#19), the VRAM gauge test (#12), the pool byte-cap assertions once
-  re-added (#24);
+- the receiver idle-release e2e (**162 + 19**) and the sender release once it lands (#13/#14);
+- the preview-generation test and the new slot-clear path (#19), the VRAM gauge test (#12), the
+  `pipeline-budget` VRAM gate, and the pool byte-cap assertions once re-added (#24);
 - the audio ring tests plus a real device session (#1–#3);
-- the `Live`/`NextSession` schema test (#52), the undo history tests (#21), the three text-scaling
-  tests (#49/#50);
+- the 439-test app suite and the bin check, which are the verification for the DX12 probe/fallback,
+  the deferred FFmpeg probes, the tooltip delay, the settings copy and the dead-assertion removal
+  (#34, #44, #52), plus the undo history tests (#21) and the three text-scaling tests (#49/#50);
 - the repaired `record_e2e` vertical case (#4 above), and the two red `handle_cycles` suites (#48)
   either green or explicitly ignored with the leak linked.
 
@@ -334,7 +343,27 @@ by this summary.
 
 ---
 
-## 6. Sources merged
+## 6. The next three (after the late landings)
+
+The cold-start DX12 work (#34), the tooltip delay (#44) and the stale-preview clear (part of #19) are
+landed and are no longer next moves. The remaining highest-value open rows are:
+
+1. **#16 — stop cloning and uploading the source frame.** **~1.7 ms of every 2.6 ms** CPU-source
+   composition; ~3.3 ms at 4K (`AUDIT-CPU` §6.3). The largest addressable CPU cost, and the fix is
+   source-side (a pooled staging buffer or a GPU-resident source), not another compositor pass.
+2. **#14 — release the Link sender's JPEG scratch on idle.** **87 / 155 / 348 MB** at
+   1080p/1440p/4K while a static Link runs; the design is written (`HUNT-RSS` §13) and the receiver's
+   equivalent is now verified.
+3. **#25b — trim the per-source capture `FramePool` on the same idle edge.** **58 / 103 / 232 MB per
+   CPU-read source** (staging + six pictures); it is unblocked, unlike #25.
+
+The next two after those: **#25** (the two always-allocated BGRA render readback slots, **16.6 / 29.5 /
+66.4 MB**; lazy design written but blocked on `ferrous-render/src/gpu.rs`) and **#35** (one media/camera
+conversion when a CPU consumer exists: **~91 MB GPU + 58 MB CPU/frame at 4K**).
+
+---
+
+## 7. Sources merged
 
 `AUDIT-GPU-PASSES.md`, `AUDIT-VRAM.md`, `AUDIT-CPU.md`, `AUDIT-CAPTURE.md`, `AUDIT-OUTPUT.md`,
 `AUDIT-AUDIO.md`, `AUDIT-HANDLES.md`, `AUDIT-PERSISTENCE.md`, `AUDIT-TEXT-SCALING.md`,
