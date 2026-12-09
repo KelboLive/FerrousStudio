@@ -1226,13 +1226,22 @@ impl Renderer {
     }
 
     /// The last submission's segment spans in milliseconds, once:
-    /// `[copy+restore, read-back copy, preview, encoder feed]`.
+    /// `[copy+restore, read-back copy, NV12 conversion, preview, encoder feed]`.
     ///
     /// `take_perf_total_ms` spans the whole submission; these say where that time went, so the perf
     /// log's `other` bucket stops being a residual.
     pub fn take_perf_segments_ms(&mut self) -> Option<[f32; gpu::SEGMENTS]> {
         match &mut self.backend {
             Backend::Gpu(g) => g.take_perf_segments_ms(),
+            Backend::Cpu(_) => None,
+        }
+    }
+
+    /// GPU milliseconds of the preview pass's own render pass, once (for the perf log). `None` when
+    /// the pass did not run, collection is off, or the adapter has no timestamps.
+    pub fn take_preview_perf_ms(&mut self) -> Option<f32> {
+        match &mut self.backend {
+            Backend::Gpu(g) => g.take_preview_perf_ms(),
             Backend::Cpu(_) => None,
         }
     }
