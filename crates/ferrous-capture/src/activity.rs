@@ -145,27 +145,71 @@ mod tests {
     use std::sync::Arc;
     use std::time::Instant;
 
+    use ferrous_core::VideoFrame;
+
     /// The target behaviour in one place: a hidden source's video work stops, an audio-monitored one
     /// keeps audio while its video stops, and a re-show resumes promptly. The counters model a
     /// capture thread's per-tick copies and audio callbacks; the gate is the same object the DXGI,
     /// WGC, camera and media paths use.
+    ///
+    /// It also carries the CPU read-back pool (AUDIT-SUMMARY #25b): the worker owns the same
+    /// [`crate::pool::CpuPool`] the DXGI and WGC read-backs use, fills it the way a producing source
+    /// does, and hands its spares back on the 1 s idle edge. The resume must reuse the kept picture
+    /// (no allocation) and continue with the next frame (no restart, no lost picture).
     #[test]
     fn hidden_source_stops_video_while_audio_only_keeps_audio() {
+        /// 4x4 BGRA: one picture, the same shape (not size) the real pools hold.
+        const PICTURE: usize = 64;
         let gate = Arc::new(ActivityGate::new());
         let copies = Arc::new(AtomicU64::new(0));
         let audio = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
+        // The pool's state as the worker leaves it: pictures held, pictures handed back on the idle
+        // edge, and whether the frame right after a resume had to allocate.
+        let pool_pictures = Arc::new(AtomicU64::new(0));
+        let pool_released = Arc::new(AtomicU64::new(0));
+        let resume_fresh = Arc::new(AtomicU64::new(0));
         let worker = {
             let (gate, copies, audio, stop) =
                 (gate.clone(), copies.clone(), audio.clone(), stop.clone());
+            let (pool_pictures, pool_released, resume_fresh) = (
+                pool_pictures.clone(),
+                pool_released.clone(),
+                resume_fresh.clone(),
+            );
             std::thread::spawn(move || {
+                let mut pool = crate::pool::CpuPool::default();
+                // The consumers a real source feeds (compositor, encoders, previews): they hold a few
+                // pictures, which is why the pool's steady state is several buffers, not one.
+                let mut held: std::collections::VecDeque<VideoFrame> = Default::default();
+                let mut was_video = true;
                 while !stop.load(Ordering::Relaxed) {
                     if gate.video() {
+                        let resume = !was_video;
+                        let (buf, fresh) = pool.take(PICTURE);
+                        if resume {
+                            resume_fresh.store(u64::from(fresh), Ordering::Relaxed);
+                        }
+                        let frame = VideoFrame::new(4, 4, buf);
+                        pool.track(&frame);
+                        held.push_back(frame);
+                        if held.len() > 5 {
+                            held.pop_front();
+                        }
                         copies.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        // A hidden source's picture slot is cleared (`set_activity`) and the pool
+                        // gives its spares back once nothing has read a picture for a second.
+                        held.clear();
+                        if let Some((pictures, _)) = pool.trim_if_idle(Instant::now()) {
+                            pool_released.fetch_add(pictures as u64, Ordering::Relaxed);
+                        }
                     }
                     if gate.audio() {
                         audio.fetch_add(1, Ordering::Relaxed);
                     }
+                    pool_pictures.store(pool.retained_pictures() as u64, Ordering::Relaxed);
+                    was_video = gate.video();
                     std::thread::sleep(Duration::from_millis(1));
                 }
             })
@@ -175,12 +219,18 @@ mod tests {
         std::thread::sleep(Duration::from_millis(40));
         let visible_copies = copies.load(Ordering::Relaxed);
         assert!(visible_copies > 0, "video runs while visible");
+        let pool_before = pool_pictures.load(Ordering::Relaxed);
+        assert!(
+            pool_before > 1,
+            "a producing source's pool holds several pictures ({pool_before})"
+        );
 
         // Hidden but audio-monitored: video stops, audio keeps going.
         gate.set(SourceActivity::AUDIO_ONLY);
         std::thread::sleep(Duration::from_millis(30));
         let copies_at_hide = copies.load(Ordering::Relaxed);
         let audio_at_hide = audio.load(Ordering::Relaxed);
+        let pool_at_hide = pool_pictures.load(Ordering::Relaxed);
         std::thread::sleep(Duration::from_millis(40));
         let copies_after = copies.load(Ordering::Relaxed);
         let audio_after = audio.load(Ordering::Relaxed);
@@ -192,8 +242,26 @@ mod tests {
             audio_after > audio_at_hide,
             "audio-only source keeps audio ({audio_at_hide} -> {audio_after})"
         );
+        // Still inside the 1 s edge: nothing has been handed back yet.
+        assert_eq!(pool_released.load(Ordering::Relaxed), 0);
+        assert_eq!(pool_pictures.load(Ordering::Relaxed), pool_at_hide);
 
-        // Re-show: video resumes promptly.
+        // Past the edge: every spare picture is handed back and one is kept.
+        std::thread::sleep(Duration::from_millis(1_150));
+        let released = pool_released.load(Ordering::Relaxed);
+        assert_eq!(
+            released,
+            pool_at_hide - 1,
+            "every spare picture goes back, the working set stays"
+        );
+        assert_eq!(
+            pool_pictures.load(Ordering::Relaxed),
+            1,
+            "an idle source holds one picture, not a pool of them"
+        );
+
+        // Re-show: video resumes promptly, reusing the kept picture (no allocation) and continuing
+        // the same frame sequence (no restart, no lost picture).
         let started = Instant::now();
         gate.set(SourceActivity::VISIBLE);
         while copies.load(Ordering::Relaxed) == copies_after {
@@ -203,9 +271,19 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(1));
         }
+        assert_eq!(
+            resume_fresh.load(Ordering::Relaxed),
+            0,
+            "the first frame after the trim must reuse the kept picture, not allocate"
+        );
+        assert!(
+            copies.load(Ordering::Relaxed) > copies_after,
+            "the resume delivers the next frame: none was dropped while idle"
+        );
         println!(
             "activity gate: {visible_copies} copies before hide, {copies_after} after 40 ms hidden, \
-             resumed in {:?}; audio ticks {audio_at_hide} -> {audio_after}",
+             resumed in {:?}; audio ticks {audio_at_hide} -> {audio_after}; pool {pool_before} -> 1 \
+             pictures ({released} released)",
             started.elapsed()
         );
 

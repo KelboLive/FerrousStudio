@@ -222,6 +222,26 @@ impl FramePool {
         self.handed_out.iter().map(|a| a.len()).sum()
     }
 
+    /// Drops every picture beyond `keep`, oldest first, and returns `(pictures, bytes)` that **only
+    /// this pool** was keeping alive (the same accounting as [`Self::clear`]: a buffer a consumer
+    /// still holds is forgotten, not freed).
+    ///
+    /// `keep` is the working set the next frame actually needs, so an idle trim that leaves it pays
+    /// no allocation when the source resumes; [`Self::clear`] is the destroy-everything form for a
+    /// release that will reallocate anyway.
+    pub fn trim(&mut self, keep: usize) -> (usize, usize) {
+        let mut pictures = 0;
+        let mut bytes = 0;
+        while self.handed_out.len() > keep {
+            let a = self.handed_out.remove(0);
+            if Arc::strong_count(&a) == 1 {
+                pictures += 1;
+                bytes += a.len();
+            }
+        }
+        (pictures, bytes)
+    }
+
     /// Drops every picture this pool holds. Returns `(pictures, bytes)` that **only this pool** was
     /// keeping alive, i.e. the memory the call actually releases: a buffer a consumer still
     /// references stays alive (and is simply forgotten by the pool, so it is not reused later).
@@ -306,5 +326,46 @@ mod tests {
             1,
             "the guard is released with the last frame clone"
         );
+    }
+
+    /// An idle trim keeps the working set: the newest `keep` pictures stay for the next frame, the
+    /// rest are handed back, and a picture a consumer still holds is only forgotten.
+    #[test]
+    fn a_trim_keeps_the_working_set_and_counts_only_what_it_frees() {
+        let mut pool = FramePool::default();
+        let bufs: Vec<Arc<Vec<u8>>> = (0..6u8).map(|i| Arc::new(vec![i; 64])).collect();
+        for b in &bufs {
+            pool.track_buffer(b);
+        }
+        // The consumer let go of them (the engine drops the picture when the next one replaces it).
+        drop(bufs);
+        assert_eq!(pool.retained_buffers(), 6);
+        assert_eq!(pool.retained_bytes(), 6 * 64);
+
+        // Nothing beyond the working set to release yet.
+        assert_eq!(pool.trim(6), (0, 0));
+
+        // Five are only the pool's: they go back, with exact bytes.
+        let (pictures, bytes) = pool.trim(1);
+        assert_eq!((pictures, bytes), (5, 5 * 64));
+        assert_eq!(pool.retained_buffers(), 1);
+        assert_eq!(pool.retained_bytes(), 64);
+        // The one that stays is the newest, so the next frame reuses the most recent memory.
+        assert_eq!(*pool.take(64).0, vec![5u8; 64]);
+
+        // A picture a consumer still holds is not freed by the pool, only forgotten.
+        let held = Arc::new(vec![9u8; 64]);
+        pool.track_buffer(&held);
+        pool.track_buffer(&Arc::new(vec![7u8; 64]));
+        let (pictures, bytes) = pool.trim(0);
+        assert_eq!(
+            (pictures, bytes),
+            (1, 64),
+            "the 7 stays alive in the caller's hand"
+        );
+        assert_eq!(pool.retained_buffers(), 0);
+        assert_eq!(held[0], 9, "the consumer's picture is untouched");
+        // Trimming an empty pool is a no-op, not an allocation.
+        assert_eq!(pool.trim(1), (0, 0));
     }
 }

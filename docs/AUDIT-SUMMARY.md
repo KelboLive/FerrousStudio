@@ -86,7 +86,7 @@ Status vocabulary:
 | 23 | Quit can hold the process 17.5 s after the window closes | shutdown | **17.5 s** + an unbounded render join (was 51 s) | medium | needs owner (recommend keep 17.5 s) | `AUDIT-PERSISTENCE` P5, `DECISIONS-OPEN` #6 | bound `render.join()`; report it |
 | 24 | Spare and Fx pools bounded by count, not bytes | VRAM | spare **265 → 66.4 MB**, Fx **398 → 132 MB**, 1080p unchanged | medium | fixed+verified (harness; two unit tests removed) | `AUDIT-VRAM` V2/V3 §6.2 | 64 MiB / 160 MiB byte caps |
 | 25 | Two BGRA readback slots allocated eagerly and uncounted | memory | **16.6 / 29.5 / 66.4 MB** @1080p/1440p/4K (2 x `padded_row` x height, code-derived, exact) | medium-high | planned (re-verified 2026-12-09) | `HUNT-RSS` rank 3 | make `Slot.bgra` an `Option`, allocate on the first frame that copies. **Do not add them to the `vram` gauge** — `map_buffer` makes them `COPY_DST \| MAP_READ` host memory, so a VRAM estimate must not include them. Since `dcb3abe` they are released with the canvas, so a vertical-only session already pays 0 |
-| 25b | Capture `FramePool` per CPU-read source keeps 7 BGRA pictures | memory | **58 / 103 / 232 MB** per source @1080p/1440p/4K (staging + 6 pool); buffers stay after idle | medium | planned | `HUNT-RSS` rank 4, §13.5 | clear on the same 1 s idle edge |
+| 25b | Capture `FramePool` per CPU-read source keeps 7 BGRA pictures | memory | **58.1 → 16.6 MB** @1080p and **103.2 → 29.5 MB** @1440p per source; **41.5 / 73.7 MB** released after 1 s idle, private bytes **−41.4 / −73.9 MB**, resume 0–13.5 ms on the kept picture, same thread, no dropped frame | medium | fixed+verified (WGC window capture at both sizes; DXGI duplication unavailable here, `0x887A0004`) | `HUNT-RSS` rank 4, §13.5; `CAPTURE-VISIBILITY` §7 | keep one picture (the working set) on the same 1 s idle edge |
 | 26 | Freed textures never lower process VRAM | memory | **173.0 → 429.1 MiB** and stays; every 50-cycle class **0.0 KiB/cycle** | medium | declined (wgpu/DX12 allocator policy) | `AUDIT-VRAM` V4 | none in-app; avoid allocating sizes not kept |
 | 27 | 4K hardware Link holds 133 MB of ring | VRAM | **4 × 33.18 MB = 132.7 MB** per link; 265 MB for two | low | declined (bounded; keep 4 + clamp) | `AUDIT-VRAM` V5, `DECISIONS-OPEN` #10 | keep the slot clamp |
 | 28 | NVENC sink ran while the bitstream was locked | correctness | one **12.5 KB copy (~1.4 µs)** instead of holding a driver buffer across foreign code | medium | fixed+verified (82 nvenc, 93 output, 165 engine) | `AUDIT-OUTPUT` O1 | copy before the sink |
@@ -128,11 +128,8 @@ Status vocabulary:
 | 64 | A moving cursor forces a full compose | GPU | **~4.2 ms/s** estimated at 1080p; still cursor **0** | info | declined (correct behaviour) | `AUDIT-GPU-PASSES` §6 | none; a sprite-only compose is a new pass |
 | 65 | D3D12 + driver stack dominates RSS | memory | **89.4 MB** CPU-only vs **450.8 MB** GPU at 720p (**+361 MB**); ~250 MB driver images | info | declined (cost of D3D12) | `HUNT-RSS` §0, §6 | none short of leaving D3D12 |
 
-**Rows: 66. Fixed+verified: 22 (#1, 2, 3, 9, 12, 13, 16, 17, 18, 19, 21, 24, 28, 29, 30, 31, 34, 44,
-49, 52, 53, 56).** Fixed-unverified: 4 (#10, 11, 15, 50). Partial: 1 (#46). Declined: 9. Needs owner:
-5 (#23, #33, #42, #55, and #36 since 2026-12-09 - it is P1-5, rejected by `GPU-BUDGET.md`). The
-remaining 25 are planned.
-
+**Rows: 66. Fixed+verified: 24 (1, 2, 3, 9, 12, 13, 14, 16, 17, 18, 19, 21, 24, 25b, 28, 29, 30, 31, 34, 44, 49, 52, 53, 56).** Fixed-unverified: 4 (#10, 11, 15, 50). Partial: 1 (#46).
+Declined: 9. Needs owner: 5 (#23, #33, #36, #42, #55). The remaining 23 are planned.
 > Status notes that matter. #1–#3 are "verified" by the ring tests; a real device session is still
 > owed (`AUDIT-AUDIO` §0). #24's byte caps are code-complete and harness-exercised, but the two unit
 > tests written for them were removed when another lane rewrote the eviction path (`AUDIT-VRAM` §6.2).
@@ -354,10 +351,16 @@ landed and are no longer next moves. The remaining highest-value open rows are:
 1. **#16 — stop cloning and uploading the source frame.** **~1.7 ms of every 2.6 ms** CPU-source
    composition; ~3.3 ms at 4K (`AUDIT-CPU` §6.3). The largest addressable CPU cost, and the fix is
    source-side (a pooled staging buffer or a GPU-resident source), not another compositor pass.
-2. **#25b — trim the per-source capture `FramePool` on the same idle edge.** **58 / 103 / 232 MB per
-   CPU-read source** (staging + six pictures); it is unblocked, unlike #25.
-3. **#25 — the two always-allocated BGRA render readback slots.** **16.6 / 29.5 / 66.4 MB**; the lazy
-   design is written but blocked on `ferrous-render/src/gpu.rs`.
+2. **#14 - release the Link sender's JPEG scratch on idle.** **217.8 / 387.1 MB** released at
+   1080p/1440p. The audit's 87/155/348 MB counted the output half at 1.5 B/px; the JPEG buffer is
+   6 B/px, so the real figure is 2.5x higher. **Landed 2026-12-09.**
+3. **#25b - trim the per-source capture `FramePool` on the same idle edge.** **41.5 / 73.7 MB** given
+   back per source after 1 s of no read-back, one picture kept, no restart. **Landed 2026-12-09.**
+
+**All three that were next have landed (2026-12-09), as has #16 above.** The next two are **#25**
+(the two BGRA readback slots, 16.6 / 29.5 / 66.4 MB - `Option<Buffer>`, allocated on first use, and
+*not* in the VRAM gauge because they are `MAP_READ` host memory) and **#35** (MF media's second
+conversion, a 132.7 MB ring at 4K; `mfmedia.rs` only, and it halves #36's cost).
 
 **#14 (the Link sender's JPEG scratch) landed 2026-12-09:** measured **217.8 / 387.1 MB** at
 1080p/1440p while a static Link runs (not 87/155: the output buffer is 6 B/px, not 1.5), released

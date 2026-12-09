@@ -59,7 +59,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context as _};
-use ferrous_core::{FramePool, VideoFrame};
+use ferrous_core::VideoFrame;
 use parking_lot::Mutex;
 use windows::core::Interface;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE};
@@ -96,6 +96,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use crate::cursor::{CursorOverlay, CursorSource};
 use crate::gpu_ring::{HeldError, HeldRing, Rejected, Ring, SurfaceHold, DXGI_HOLD_LIMIT};
 use crate::hdr::ToneMapper;
+use crate::pool::{mb, CpuPool};
 
 /// The acquisition rate. 60 is the capture standard; a higher canvas keeps 60 unique desktop images
 /// per second and repeats them, which is what a 60 fps stream needs.
@@ -279,6 +280,14 @@ struct Shared {
     activity: crate::ActivityGate,
     epoch: Instant,
     stats_on: bool,
+    /// The CPU read-back pool, observable (AUDIT-SUMMARY #25b): what it holds now (`pool_*`, a
+    /// gauge refreshed on each idle edge and stats line) and what the idle edge has given back
+    /// (`idle_*`, cumulative). Relaxed atomics: a diagnostic, not synchronisation.
+    pool_pictures: AtomicU64,
+    pool_bytes: AtomicU64,
+    idle_trims: AtomicU64,
+    idle_pictures: AtomicU64,
+    idle_bytes: AtomicU64,
 }
 
 impl Shared {
@@ -300,6 +309,11 @@ impl Shared {
             activity: crate::ActivityGate::new(),
             epoch: Instant::now(),
             stats_on,
+            pool_pictures: AtomicU64::new(0),
+            pool_bytes: AtomicU64::new(0),
+            idle_trims: AtomicU64::new(0),
+            idle_pictures: AtomicU64::new(0),
+            idle_bytes: AtomicU64::new(0),
         }
     }
 
@@ -386,6 +400,14 @@ struct Stats {
     hold_max_us: u64,
     tone_mapped: u64,
     tonemap_us: u64,
+    /// Idle hand-backs of the CPU read-back pool (AUDIT-SUMMARY #25b): episodes that released, the
+    /// pictures and the bytes they gave back.
+    idle_trims: u64,
+    idle_pictures: u64,
+    idle_bytes: u64,
+    /// The pool's current size, refreshed when a line is logged (a gauge, not a counter).
+    cpu_pool_pictures: u64,
+    cpu_pool_bytes: u64,
     last_publish: Option<Instant>,
     max_gap_us: u64,
     last_log: Option<Instant>,
@@ -437,6 +459,20 @@ fn stats_line(size: (u32, u32), s: &Stats, elapsed: Duration, hdr: bool) -> Stri
     }
     if s.max_gap_us > 0 {
         line.push_str(&format!(", max gap {:.1} ms", s.max_gap_us as f64 / 1000.0));
+    }
+    // The CPU read-back pool: what an idle source holds now, and what the idle edge gave back.
+    line.push_str(&format!(
+        ", cpu pool {} pics / {:.1} MB",
+        s.cpu_pool_pictures,
+        mb(s.cpu_pool_bytes as usize)
+    ));
+    if s.idle_trims > 0 {
+        line.push_str(&format!(
+            ", idle released {} pics ({:.1} MB) in {}",
+            s.idle_pictures,
+            mb(s.idle_bytes as usize),
+            s.idle_trims
+        ));
     }
     line.push_str(&format!(", path {path}"));
     line
@@ -992,15 +1028,37 @@ fn create_device(
 
 struct Readback {
     staging: Option<(u32, u32, ID3D11Texture2D)>,
-    pool: FramePool,
+    /// The BGRA pictures the read-back recycles. It hands its spares back after
+    /// [`crate::pool::IDLE_AFTER`] of no read-back; the staging texture stays (it is the mechanism,
+    /// one picture, and the first resumed frame needs it).
+    pool: CpuPool,
 }
 
 impl Readback {
     fn new() -> Self {
         Self {
             staging: None,
-            pool: FramePool::default(),
+            pool: CpuPool::default(),
         }
+    }
+
+    /// The pictures this read-back is holding right now, for the stats line and the idle tests.
+    fn retained_pictures(&self) -> usize {
+        self.pool.retained_pictures()
+    }
+
+    /// Bytes of the pictures above, plus the staging texture (one picture) when it exists.
+    fn retained_bytes(&self) -> usize {
+        let staging = self
+            .staging
+            .as_ref()
+            .map_or(0, |(w, h, _)| *w as usize * *h as usize * 4);
+        self.pool.retained_bytes() + staging
+    }
+
+    /// Gives the spare pictures back on the app's 1 s idle edge (AUDIT-SUMMARY #25b).
+    fn trim_if_idle(&mut self, now: Instant) -> Option<(usize, usize)> {
+        self.pool.trim_if_idle(now)
     }
 
     fn frame(
@@ -1186,6 +1244,73 @@ fn run(
     }
 
     while !stop.load(Ordering::Relaxed) {
+        // An idle source gives its spare CPU pictures back (AUDIT-SUMMARY #25b). This runs whether
+        // or not a frame arrived, so a static desktop (timeouts, no picture) still reaches the edge.
+        // The pool keeps the one picture the next frame reuses, so the resume allocates nothing and
+        // the session is untouched: no restart, no device change, no dropped frame.
+        if let Some((pictures, bytes)) = readback.trim_if_idle(Instant::now()) {
+            shared.idle_trims.fetch_add(1, Ordering::Relaxed);
+            shared
+                .idle_pictures
+                .fetch_add(pictures as u64, Ordering::Relaxed);
+            shared.idle_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+            shared
+                .pool_pictures
+                .store(readback.retained_pictures() as u64, Ordering::Relaxed);
+            shared
+                .pool_bytes
+                .store(readback.retained_bytes() as u64, Ordering::Relaxed);
+            log::info!(
+                "dxgi capture: CPU read-back idle, released {pictures} pictures ({:.1} MB); {} kept",
+                mb(bytes),
+                readback.retained_pictures()
+            );
+        }
+        // Logged before the hidden park below, so an idle source still reports what it holds: the
+        // pool gauge is the point of #25b.
+        if let Some(last) = stats.last_log {
+            let elapsed = last.elapsed();
+            if elapsed >= STATS_INTERVAL {
+                stats.last_log = Some(Instant::now());
+                // The held surface's longest wait belongs to this interval, so it is taken here,
+                // where the line is built, and not in the acquire loop below.
+                if let Some(h) = held.as_mut() {
+                    stats.hold_max_us = stats.hold_max_us.max(h.take_max_hold().as_micros() as u64);
+                }
+                stats.cpu_pool_pictures = readback.retained_pictures() as u64;
+                stats.cpu_pool_bytes = readback.retained_bytes() as u64;
+                stats.idle_trims = shared.idle_trims.load(Ordering::Relaxed);
+                stats.idle_pictures = shared.idle_pictures.load(Ordering::Relaxed);
+                stats.idle_bytes = shared.idle_bytes.load(Ordering::Relaxed);
+                log::info!(
+                    "{}",
+                    stats_line(
+                        (session.width, session.height),
+                        &stats,
+                        elapsed,
+                        session.hdr()
+                    )
+                );
+                stats.acquired = 0;
+                stats.published = 0;
+                stats.dropped = 0;
+                stats.timeouts = 0;
+                stats.lost = 0;
+                stats.pointer_only = 0;
+                stats.gpu_path = 0;
+                stats.held_path = 0;
+                stats.cpu_path = 0;
+                stats.copies = 0;
+                stats.held_stalls = 0;
+                stats.held_forced = 0;
+                stats.fallbacks = 0;
+                stats.held_max = 0;
+                stats.tone_mapped = 0;
+                stats.tonemap_us = 0;
+                stats.max_gap_us = 0;
+                stats.hold_max_us = 0;
+            }
+        }
         // Video work follows visibility (AUDIT-CAPTURE finding 5). A hidden source does not acquire,
         // does not copy and holds no picture: the duplication stays open so a re-show needs no
         // device rebuild, but the next acquire after the resume takes a fresh desktop image
@@ -1588,35 +1713,6 @@ fn run(
                 }
             }
         }
-
-        if let Some(last) = stats.last_log {
-            let elapsed = last.elapsed();
-            if elapsed >= STATS_INTERVAL {
-                if let Some(h) = held.as_mut() {
-                    stats.hold_max_us = stats.hold_max_us.max(h.take_max_hold().as_micros() as u64);
-                }
-                stats.last_log = Some(Instant::now());
-                log::info!("{}", stats_line((w, h), &stats, elapsed, session.hdr()));
-                stats.acquired = 0;
-                stats.published = 0;
-                stats.dropped = 0;
-                stats.timeouts = 0;
-                stats.lost = 0;
-                stats.pointer_only = 0;
-                stats.gpu_path = 0;
-                stats.held_path = 0;
-                stats.cpu_path = 0;
-                stats.copies = 0;
-                stats.held_stalls = 0;
-                stats.held_forced = 0;
-                stats.fallbacks = 0;
-                stats.held_max = 0;
-                stats.hold_max_us = 0;
-                stats.tone_mapped = 0;
-                stats.tonemap_us = 0;
-                stats.max_gap_us = 0;
-            }
-        }
     }
     let _ = session.release();
     shared.alive.store(false, Ordering::Relaxed);
@@ -1633,6 +1729,19 @@ pub struct DxgiDisplaySource {
 }
 
 impl DxgiDisplaySource {
+    /// The CPU read-back pool for the idle-trim evidence (AUDIT-SUMMARY #25b):
+    /// `(pictures now, bytes now, trim episodes, pictures released, bytes released)`.
+    #[cfg(test)]
+    fn cpu_pool(&self) -> (u64, u64, u64, u64, u64) {
+        (
+            self.shared.pool_pictures.load(Ordering::Relaxed),
+            self.shared.pool_bytes.load(Ordering::Relaxed),
+            self.shared.idle_trims.load(Ordering::Relaxed),
+            self.shared.idle_pictures.load(Ordering::Relaxed),
+            self.shared.idle_bytes.load(Ordering::Relaxed),
+        )
+    }
+
     /// The last pointer report the duplication sent, including one that carried no new desktop
     /// image. Kept for a cursor overlay that moves without a compose; nothing in the capture path
     /// draws from it (the baked-in cursor reads the OS position directly), so the position is
@@ -2295,7 +2404,231 @@ mod tests {
         if pictures == 0 {
             // Informative, not a failure: this desktop did not present at all while nothing changed,
             // which is the case the cursor caveat in the module docs describes.
-            eprintln!("dxgi: no picture in 1 s — the desktop did not present unchanged");
+            eprintln!("dxgi: no picture in 1 s - the desktop did not present unchanged");
         }
+    }
+
+    /// The DXGI half of the idle-trim evidence (AUDIT-SUMMARY #25b), on the real desktop at its own
+    /// resolution: warmed like an engine polls it, hidden for 60 s (the capture thread parked, the
+    /// desktop left alone), then resumed. Asserts the pool's exact pictures and bytes, the process
+    /// private bytes, that the resume costs one acquire interval, and that nothing restarted.
+    ///
+    /// `POOL_WARM_MS` / `POOL_IDLE_MS` shorten the phases (`800/1500` is a smoke run).
+    #[test]
+    #[ignore = "needs a Windows desktop and a GPU; run with --ignored --nocapture"]
+    fn an_idle_dxgi_source_gives_its_cpu_pool_back_and_resumes_without_a_restart() {
+        use crate::pool::probe::{capture_logs, phase_ms, private_bytes};
+        use crate::Source;
+        use std::collections::VecDeque;
+        use windows::Win32::Foundation::{COLORREF, RECT};
+        use windows::Win32::Graphics::Gdi::{
+            CreateSolidBrush, DeleteObject, FillRect, GetDC, ReleaseDC,
+        };
+
+        let warm = Duration::from_millis(phase_ms("POOL_WARM_MS", 3_000));
+        let idle = Duration::from_millis(phase_ms("POOL_IDLE_MS", 60_000));
+
+        // Animate a small rectangle on the desktop so it really presents: a still desktop carries no
+        // new picture at all (AcquireNextFrame returns timeouts), and the pool would stay empty.
+        let stop_motion = Arc::new(AtomicBool::new(false));
+        let motion_flag = stop_motion.clone();
+        let paint = |color: u32, rect: RECT| {
+            // SAFETY: the desktop DC; every handle is released before returning.
+            unsafe {
+                let dc = GetDC(None);
+                let brush = CreateSolidBrush(COLORREF(color));
+                FillRect(dc, &rect, brush);
+                let _ = DeleteObject(brush.into());
+                ReleaseDC(None, dc);
+            }
+        };
+        let motion = std::thread::spawn(move || {
+            let mut i = 0i32;
+            while !motion_flag.load(Ordering::Relaxed) {
+                paint(
+                    if i % 2 == 0 { 0x00FF_00FF } else { 0x0000_FFFF },
+                    RECT {
+                        left: 8,
+                        top: 8,
+                        right: 40 + (i % 20),
+                        bottom: 40,
+                    },
+                );
+                i += 1;
+                std::thread::sleep(Duration::from_millis(8));
+            }
+        });
+
+        capture_logs();
+        crate::set_gpu_capture(false);
+        let mut source = match DxgiDisplaySource::monitor(0, None, false, 60, 0) {
+            Ok(s) => s,
+            Err(e) => {
+                // A remote/headless session has no desktop duplication (0x887A0004). The trim is the
+                // same `CpuPool` the WGC read-back measured; this test is the DXGI half.
+                stop_motion.store(true, Ordering::Relaxed);
+                let _ = motion.join();
+                println!("dxgi desktop duplication unavailable ({e:#}); skipping");
+                return;
+            }
+        };
+
+        // Warm: poll like the engine and hold the last few pictures, which is what fills the pool.
+        let mut held: VecDeque<VideoFrame> = Default::default();
+        let started = Instant::now();
+        let mut pre = None;
+        while started.elapsed() < warm {
+            if let Some(picture) = source.latest_frame() {
+                held.push_back(picture.clone());
+                while held.len() > 5 {
+                    held.pop_front();
+                }
+                pre = Some(picture);
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        let pre = pre.expect("a warmed DXGI source delivers a picture");
+        let size = (pre.width, pre.height);
+        let row = size.0 as usize * 4;
+        assert_eq!(pre.data.len(), row * size.1 as usize);
+        let pixel =
+            |frame: &VideoFrame, x: usize, y: usize, ch: usize| frame.data[y * row + x * 4 + ch];
+
+        let (before_pictures, before_bytes, ..) = source.cpu_pool();
+        let before_private = private_bytes();
+        println!(
+            "[dxgi {}x{}] warmed: pool {before_pictures} pics / {:.1} MB, private {:.1} MB",
+            size.0,
+            size.1,
+            crate::pool::mb(before_bytes as usize),
+            crate::pool::mb(before_private as usize)
+        );
+        assert!(
+            before_pictures >= 2,
+            "a producing source's pool holds several pictures ({before_pictures})"
+        );
+
+        // Hide: the capture thread parks, the engine's clones go, the desktop stops changing.
+        source.set_activity(crate::SourceActivity::HIDDEN);
+        held.clear();
+        stop_motion.store(true, Ordering::Relaxed);
+        let _ = motion.join();
+        // One last desktop change, so the resumed picture is provably the *current* desktop and not
+        // whatever was on screen before the pause.
+        paint(
+            0x00E0_E0E0,
+            RECT {
+                left: 0,
+                top: 0,
+                right: size.0 as i32,
+                bottom: size.1 as i32,
+            },
+        );
+        std::thread::sleep(Duration::from_millis(400));
+        let control = source.cpu_pool();
+        assert_eq!(control.2, 0, "no trim inside the idle edge");
+        assert_eq!(control.0, before_pictures, "the pool is untouched");
+
+        std::thread::sleep(idle.saturating_sub(Duration::from_millis(400)));
+        let (after_pictures, after_bytes, trims, released, released_bytes) = source.cpu_pool();
+        let after_private = private_bytes();
+        println!(
+            "[dxgi {}x{}] {:.0} s hidden: pool {after_pictures} pics / {:.1} MB (staging included), \
+             released {released} pics ({:.1} MB) in {trims}, private {:.1} MB",
+            size.0,
+            size.1,
+            idle.as_secs_f64(),
+            crate::pool::mb(after_bytes as usize),
+            crate::pool::mb(released_bytes as usize),
+            crate::pool::mb(after_private as usize)
+        );
+        assert_eq!(trims, 1, "exactly one idle trim episode");
+        assert_eq!(after_pictures, 1, "an idle source holds one picture");
+        assert_eq!(released, before_pictures - 1, "the working set stays");
+        let picture_bytes = u64::from(size.0) * u64::from(size.1) * 4;
+        assert_eq!(
+            released_bytes,
+            (before_pictures - 1) * picture_bytes,
+            "the bytes are exactly the pictures"
+        );
+        assert_eq!(
+            after_bytes,
+            2 * picture_bytes,
+            "one kept picture plus the staging texture"
+        );
+        println!(
+            "[dxgi {}x{}] private bytes: {:.1} MB before, {:.1} MB idle ({:+.1} MB)",
+            size.0,
+            size.1,
+            crate::pool::mb(before_private as usize),
+            crate::pool::mb(after_private as usize),
+            (after_private as f64 - before_private as f64) / 1e6
+        );
+
+        // Resume: the desktop presents again and `reset_picture` makes the first acquire
+        // unconditional, so the picture is a fresh desktop image, not the pre-hide one.
+        let resumed_at = Instant::now();
+        source.set_activity(crate::SourceActivity::VISIBLE);
+        let mut resumed = None;
+        while resumed.is_none() {
+            resumed = source.latest_frame();
+            assert!(
+                resumed_at.elapsed() < Duration::from_secs(2),
+                "no picture after the resume"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let resume = resumed_at.elapsed();
+        let first = resumed.expect("checked above");
+        println!(
+            "[dxgi {}x{}] resumed in {:.1} ms; pixel before {:?} after {:?}; alive {}",
+            size.0,
+            size.1,
+            resume.as_secs_f64() * 1000.0,
+            [
+                pixel(&pre, 20, 20, 0),
+                pixel(&pre, 20, 20, 1),
+                pixel(&pre, 20, 20, 2)
+            ],
+            [
+                pixel(&first, 20, 20, 0),
+                pixel(&first, 20, 20, 1),
+                pixel(&first, 20, 20, 2)
+            ],
+            source.is_alive()
+        );
+        assert_eq!((first.width, first.height), size);
+        assert!(
+            resume < Duration::from_millis(250),
+            "resume took {resume:?}"
+        );
+        assert!(source.is_alive(), "the source is alive after the idle");
+        // The resumed picture carries the desktop as it is now (the fill landed while hidden), so the
+        // read-back wrote the whole buffer rather than serving the pre-pause rows.
+        assert_ne!(
+            [pixel(&first, 20, 20, 0), pixel(&first, 20, 20, 2)],
+            [pixel(&pre, 20, 20, 0), pixel(&pre, 20, 20, 2)],
+            "the resumed picture is current, not the frame from before the hide"
+        );
+
+        // Nothing was destroyed: the pool fills again as the source produces.
+        let resumed_pool = source.cpu_pool();
+        let mut grew = resumed_pool.0;
+        let fill = Instant::now();
+        while fill.elapsed() < Duration::from_millis(600) {
+            if let Some(picture) = source.latest_frame() {
+                held.push_back(picture);
+                while held.len() > 5 {
+                    held.pop_front();
+                }
+            }
+            grew = source.cpu_pool().0;
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        println!(
+            "[dxgi {}x{}] pool after the resume: {} -> {grew} pics",
+            size.0, size.1, resumed_pool.0
+        );
+        crate::set_gpu_capture(false);
     }
 }
