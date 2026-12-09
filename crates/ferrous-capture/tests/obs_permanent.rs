@@ -39,6 +39,19 @@ const BUDGET: Duration = Duration::from_secs(15);
 type Check = fn(&Env) -> Result<(), String>;
 
 fn main() {
+    // `cargo nextest` enumerates a test binary by running it with `--list` and parsing lines of the
+    // form "<name>: test". This binary has its own runner (`harness = false`), so without this arm it
+    // printed its banner instead and nextest failed to build the *whole* test list, so CI ran no
+    // tests at all ("line ... did not end with the string \": test\"").
+    //
+    // nextest does not execute custom-harness binaries even when they list a name, so this one is
+    // skipped there; the checks below still run under `cargo test -p ferrous-capture --test
+    // obs_permanent`, which is how they are exercised locally. See ROADMAP-NEXT.md for the follow-up
+    // to make them a normal harness so CI runs them again.
+    if std::env::args().any(|a| a == "--list") {
+        println!("obs_permanent: test");
+        return;
+    }
     if std::env::var_os(FAKE_ENV).is_some() {
         fake_host();
     }

@@ -68,6 +68,13 @@ Ordered by "removes the most future work per unit of risk":
 4. **Full split of `gpu.rs`** — 1-1.5 days, and only if conflicts still land there after (1). §5 of
    the split plan records why it is expensive: one giant `impl GpuCompositor` and ~100 fields.
 
+**CI follow-up (found 2026-12-09):** `crates/ferrous-capture/tests/obs_permanent.rs` is a
+`harness = false` binary. `cargo nextest` cannot enumerate custom harnesses, so it failed to build
+the test list and the whole test job ran nothing; it now answers `--list`, which clears the error,
+but nextest still *skips* the binary by design, so its three M1 restart checks run only under
+`cargo test`. Making them a normal harness (or a helper `[[bin]]` plus a one-test wrapper) would put
+them back in CI; that is the kind of small, self-contained change a lane can take.
+
 ## 4. Owner decisions still open
 
 From `DECISIONS-OPEN.md`, plus what today added:
