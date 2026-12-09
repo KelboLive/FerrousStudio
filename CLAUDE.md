@@ -71,10 +71,15 @@ pwsh -File tools/package-app.ps1                  # classic app payload + zip
 
 ## Current queue (the live list is `docs/AUDIT-SUMMARY.md` §6; this is the short version)
 
-**Open and measured, in the audit's order:** **#16** stop cloning and uploading the source frame
-(~1.7 of the 2.6 ms CPU-source composition), **#14** release the Link sender's JPEG scratch on idle
-(87/155/348 MB), **#25b** trim the per-source capture `FramePool` on idle (58/103/232 MB), then
-**#25** the two always-allocated BGRA readback slots and **#35** the media double conversion.
+**Open and measured, in the audit's order:** **#25** the two always-allocated BGRA readback slots
+(16.6 / 29.5 / 66.4 MB — make `Slot.bgra` an `Option<Buffer>`, allocate on first use, and **do not**
+add them to the VRAM gauge: they are `MAP_READ` host memory) and **#35** the MF media double
+conversion (a **132.7 MB** ring at 4K; `mfmedia.rs` only, ~40 lines). **#36** is P1-5, which
+`GPU-BUDGET.md` rejects — an owner decision, not a lane's to start.
+
+**Landed 2026-12-09:** #16 (the test pattern's clone; WGC was already zero-copy), #14 (Link sender
+scratch, **−218 / −388 MB**), #25b (capture pool trim, **−41.5 / −73.7 MB** per source), #10 (the
+A/B ring), the compose-size policy (**2× the pane**), the occlusion cull, and the Qt shell removal.
 
 **Landed — do not re-open without checking the code first:** output lifecycle
 (`ferrous-output/src/lifecycle.rs`: `StopOutcome`, `StopReport`, `bytes_written`), the vertical canvas
