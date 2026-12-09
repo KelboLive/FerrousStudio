@@ -713,9 +713,72 @@ pub struct BrowserSource {
     thread: Option<JoinHandle<()>>,
 }
 
+/// How many pixels a running browser source captures, changeable while it runs.
+///
+/// Only the captured picture changes size: the page's viewport (and so its layout) stays put, the
+/// screencast is restarted with the new `maxWidth`/`maxHeight`, and no navigation happens, so the
+/// page's state survives a resize.
+#[derive(Clone)]
+pub struct CaptureSize(Arc<Mutex<(u32, u32)>>);
+
+fn even_clamp(w: u32, h: u32) -> (u32, u32) {
+    let (max_w, max_h) = ferrous_core::scene::BROWSER_CAPTURE_MAX;
+    let up = |v: u32, max: u32| ((v.clamp(16, max)).saturating_add(1) & !1).min(max & !1);
+    (up(w, max_w), up(h, max_h))
+}
+
+impl CaptureSize {
+    fn new(width: u32, height: u32) -> Self {
+        Self(Arc::new(Mutex::new(even_clamp(width, height))))
+    }
+
+    /// Sets the size of the next captured frames. The page keeps its layout size.
+    pub fn set(&self, width: u32, height: u32) {
+        *self.0.lock() = even_clamp(width, height);
+    }
+
+    pub fn get(&self) -> (u32, u32) {
+        *self.0.lock()
+    }
+}
+
+/// Frames Chromium sends per picture kept, so its paint rate obeys the source's fps cap
+/// (it paints at about 60 Hz).
+fn every_nth_frame(fps: u32) -> u32 {
+    if fps == 0 || fps >= 60 {
+        1
+    } else {
+        (60 / fps).max(1)
+    }
+}
+
 impl BrowserSource {
     pub fn start(url: &str, width: u32, height: u32, fps: u32, css: &str) -> anyhow::Result<Self> {
+        Self::start_sized(url, width, height, (width, height), fps, css).map(|(s, _)| s)
+    }
+
+    /// A source whose page lays out at `viewport` but only captures `capture` pixels. Used by the
+    /// auto-size option: the page looks the same, the decoded frames just cost less.
+    pub fn start_auto(
+        url: &str,
+        viewport: (u32, u32),
+        capture: (u32, u32),
+        fps: u32,
+        css: &str,
+    ) -> anyhow::Result<(Self, CaptureSize)> {
+        Self::start_sized(url, viewport.0, viewport.1, capture, fps, css)
+    }
+
+    fn start_sized(
+        url: &str,
+        width: u32,
+        height: u32,
+        capture: (u32, u32),
+        fps: u32,
+        css: &str,
+    ) -> anyhow::Result<(Self, CaptureSize)> {
         let (width, height) = (width.clamp(16, 3840), height.clamp(16, 2160));
+        let capture = CaptureSize::new(capture.0, capture.1);
         let browser = SharedBrowser::acquire()?;
         let ws_url = browser.ws_url.clone();
         let latest: Arc<Mutex<Option<VideoFrame>>> = Arc::default();
@@ -723,33 +786,39 @@ impl BrowserSource {
         let last_poll = Arc::new(Mutex::new(Instant::now()));
         let alive = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
-        let (l2, p2, a2, s2, n2) = (
+        let (l2, p2, a2, s2, n2, c2) = (
             latest.clone(),
             last_poll.clone(),
             alive.clone(),
             stop.clone(),
             serial.clone(),
+            capture.0.clone(),
         );
         let (url, css) = (url.to_string(), css.to_string());
         let thread = std::thread::Builder::new()
             .name("browser-source".into())
             .spawn(move || {
-                if let Err(e) = run(&ws_url, &url, width, height, fps, &css, &l2, &p2, &s2, &n2) {
+                if let Err(e) = run(
+                    &ws_url, &url, width, height, fps, &css, &c2, &l2, &p2, &s2, &n2,
+                ) {
                     log::warn!("browser source: {e}");
                     #[cfg(test)]
                     eprintln!("browser source error: {e}");
                 }
                 a2.store(false, Ordering::Relaxed);
             })?;
-        Ok(Self {
-            latest,
-            serial,
-            last_poll,
-            alive,
-            stop,
-            browser,
-            thread: Some(thread),
-        })
+        Ok((
+            Self {
+                latest,
+                serial,
+                last_poll,
+                alive,
+                stop,
+                browser,
+                thread: Some(thread),
+            },
+            capture,
+        ))
     }
 }
 
@@ -917,6 +986,7 @@ fn run(
     height: u32,
     fps: u32,
     css: &str,
+    capture: &Mutex<(u32, u32)>,
     latest: &Mutex<Option<VideoFrame>>,
     last_poll: &Mutex<Instant>,
     stop: &AtomicBool,
@@ -975,11 +1045,7 @@ fn run(
         )?;
     }
     // Chromium sends a frame per paint; skip frames to honour the fps cap.
-    let every_nth = if fps == 0 || fps >= 60 {
-        1
-    } else {
-        (60 / fps).max(1)
-    };
+    let every_nth = every_nth_frame(fps);
     // Lossless WebP: the same pixels and transparency as PNG (checked pixel for pixel), about 5x
     // smaller and cheaper to decode. If frames in it ever can't be read, this source goes back to
     // PNG. JPEG has no alpha, so it is only requested once a page has proved fully opaque (see the
@@ -1000,10 +1066,13 @@ fn run(
         lossless_format
     };
     let mut jpeg_allowed = !force_lossless;
+    let mut capture_now = *capture.lock();
+    // Never ask for more pixels than the page has (Chromium wouldn't upscale them anyway).
+    capture_now = (capture_now.0.min(width), capture_now.1.min(height));
     cdp.call(
         s,
         "Page.startScreencast",
-        screencast_params(format, width, height, every_nth),
+        screencast_params(format, capture_now.0, capture_now.1, every_nth),
     )?;
     let mut bad_frames = 0;
     // Navigate last: the screencast must already be running on the page.
@@ -1032,8 +1101,41 @@ fn run(
     let mut last_frame = Instant::now();
     let mut snapshot: Option<u64> = None;
     let mut screencasting = true;
+    // The page's own viewport, used to take a still of it at the capture size below. A full-size
+    // still keeps the old request exactly (a clip could composite a transparent page differently).
+    let shot = |capture: (u32, u32)| {
+        if capture == (width, height) {
+            return json!({ "format": "png", "fromSurface": true });
+        }
+        let scale = (capture.0 as f64 / width as f64).min(capture.1 as f64 / height as f64);
+        json!({
+            "format": "png",
+            "fromSurface": true,
+            "clip": {
+                "x": 0.0,
+                "y": 0.0,
+                "width": width as f64,
+                "height": height as f64,
+                "scale": scale
+            }
+        })
+    };
     while !stop.load(Ordering::Relaxed) {
         let idle = last_poll.lock().elapsed() >= IDLE;
+        // The item was resized: change how many pixels are captured, never the page's layout or
+        // state. Stopping and starting the screencast keeps the page loaded (no navigation).
+        let want = *capture.lock();
+        let want = (want.0.min(width), want.1.min(height));
+        if want != capture_now {
+            capture_now = want;
+            if !idle && screencasting {
+                restart_screencast(
+                    &mut cdp,
+                    &session,
+                    screencast_params(format, capture_now.0, capture_now.1, every_nth),
+                )?;
+            }
+        }
         if idle {
             if screencasting {
                 screencasting = false;
@@ -1048,15 +1150,11 @@ fn run(
             cdp.send(
                 s,
                 "Page.startScreencast",
-                screencast_params(format, width, height, every_nth),
+                screencast_params(format, capture_now.0, capture_now.1, every_nth),
             )?;
             last_frame = Instant::now();
             if snapshot.is_none() {
-                snapshot = Some(cdp.send(
-                    s,
-                    "Page.captureScreenshot",
-                    json!({ "format": "png", "fromSurface": true }),
-                )?);
+                snapshot = Some(cdp.send(s, "Page.captureScreenshot", shot(capture_now))?);
             }
         }
         let msg = match cdp.ws.read() {
@@ -1071,11 +1169,7 @@ fn run(
         };
         if !idle && snapshot.is_none() && last_frame.elapsed() >= QUIET {
             last_frame = Instant::now();
-            snapshot = Some(cdp.send(
-                s,
-                "Page.captureScreenshot",
-                json!({ "format": "png", "fromSurface": true }),
-            )?);
+            snapshot = Some(cdp.send(s, "Page.captureScreenshot", shot(capture_now))?);
         }
         let Some(Message::Text(t)) = msg else {
             continue;
@@ -1097,7 +1191,7 @@ fn run(
             restart_screencast(
                 &mut cdp,
                 &session,
-                screencast_params(format, width, height, every_nth),
+                screencast_params(format, capture_now.0, capture_now.1, every_nth),
             )?;
         }
         if snapshot.is_some() && v["id"].as_u64() == snapshot {
@@ -1129,7 +1223,7 @@ fn run(
                             restart_screencast(
                                 &mut cdp,
                                 &session,
-                                screencast_params(format, width, height, every_nth),
+                                screencast_params(format, capture_now.0, capture_now.1, every_nth),
                             )?;
                         }
                     }
@@ -1147,7 +1241,7 @@ fn run(
             }
             last_frame = Instant::now();
             if let Some(m) = FrameGeometry::from_metadata(&p["metadata"]) {
-                hint = m.pixel_size(width, height);
+                hint = m.pixel_size(capture_now.0, capture_now.1);
                 if geometry != Some(m) {
                     log::debug!(
                         "browser source: viewport {}x{} (scale {}, offset top {}, scroll {},{}), \
@@ -1209,7 +1303,7 @@ fn run(
                             restart_screencast(
                                 &mut cdp,
                                 &session,
-                                screencast_params(format, width, height, every_nth),
+                                screencast_params(format, capture_now.0, capture_now.1, every_nth),
                             )?;
                         }
                     } else if format != JPEG {
@@ -1244,7 +1338,7 @@ fn run(
                             restart_screencast(
                                 &mut cdp,
                                 &session,
-                                screencast_params(format, width, height, every_nth),
+                                screencast_params(format, capture_now.0, capture_now.1, every_nth),
                             )?;
                         }
                         bad_frames = 0;
@@ -1984,6 +2078,280 @@ mod tests {
             );
             // Diagnostic, but a big regression should not pass unnoticed.
             assert!(mean < 8.0, "JPEG q{quality} drifted too far from lossless");
+        }
+    }
+
+    #[test]
+    fn fps_cap_skips_paints() {
+        assert_eq!(every_nth_frame(0), 1, "0 = uncapped");
+        assert_eq!(every_nth_frame(60), 1);
+        assert_eq!(every_nth_frame(30), 2);
+        assert_eq!(every_nth_frame(20), 3);
+        assert_eq!(every_nth_frame(15), 4);
+        assert_eq!(every_nth_frame(10), 6);
+        assert_eq!(every_nth_frame(1), 60);
+    }
+
+    /// The capture size follows the item while the page keeps running (the screencast is
+    /// restarted, never navigated), so a resize keeps the page's state.
+    #[test]
+    fn auto_size_resizes_capture_without_restarting_the_page() {
+        let _one = SERIAL.lock();
+        if find_browser().is_none() {
+            eprintln!("no browser; skipping");
+            return;
+        }
+        // An animation keeps painting, so the screencast sends frames at the new size at once.
+        let page = "data:text/html,<html><body style='margin:0;background:%23fff'><div style='width:64px;height:64px;background:%230000ff;animation:a 1s linear infinite alternate'></div><style>@keyframes a{from{opacity:0.6}to{opacity:1}}</style></body></html>";
+        let (mut src, size) =
+            BrowserSource::start_auto(page, (640, 360), (160, 90), 60, "").expect("start");
+        let mut first = None;
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(100));
+            if let Some(f) = src.latest_frame() {
+                if (f.width, f.height) == (160, 90) {
+                    first = Some(f);
+                    break;
+                }
+            }
+        }
+        assert!(first.is_some(), "no 160x90 frame from the first capture");
+        size.set(320, 180);
+        let mut resized = None;
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(100));
+            if let Some(f) = src.latest_frame() {
+                if (f.width, f.height) == (320, 180) {
+                    resized = Some(f);
+                    break;
+                }
+            }
+        }
+        assert!(
+            resized.is_some(),
+            "the capture size did not follow the item while it ran"
+        );
+        assert!(src.is_alive(), "the page kept running");
+    }
+
+    /// A UI-like frame: flat areas, text-sized detail, edges and a photo-like patch, so the
+    /// decode timing covers what a browser overlay actually contains.
+    fn ui_like_png(width: u32, height: u32) -> Vec<u8> {
+        let (w, h) = (width as usize, height as usize);
+        let mut rgb = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                let (r, g, b) = if x < w / 3 {
+                    // A gradient panel.
+                    ((x * 255 / w.max(1)) as u8, 40, 120)
+                } else if x < 2 * w / 3 {
+                    // Bold "text": vertical strokes of varying thickness.
+                    if (x / 3) % 7 == 0 || (y / 21) % 5 == 0 {
+                        (245, 245, 245)
+                    } else {
+                        (24, 26, 30)
+                    }
+                } else {
+                    // Photo-like noise.
+                    let n = ((x * 7919 + y * 104_729) % 251) as u8;
+                    (n, n.wrapping_add(30), n.wrapping_mul(3))
+                };
+                rgb[i..i + 3].copy_from_slice(&[r, g, b]);
+            }
+        }
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&rgb, width, height, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        png
+    }
+
+    /// Run with `cargo test -p ferrous-capture --lib measure_decode_sizes -- --ignored --nocapture`
+    /// to print the before/after cost of decoding a captured frame at each size.
+    #[test]
+    #[ignore = "prints decode timings; run with --ignored --nocapture"]
+    fn measure_decode_sizes() {
+        for (w, h) in [
+            (640, 360),
+            (1280, 720),
+            (1920, 1080),
+            (2560, 1440),
+            (3840, 2160),
+        ] {
+            let png = ui_like_png(w, h);
+            let n = 5;
+            let t = Instant::now();
+            for _ in 0..n {
+                let f = decode(&png, false).frame;
+                assert_eq!((f.width, f.height), (w, h));
+            }
+            let ms = t.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            eprintln!(
+                "{w}x{h}: {} bytes, {ms:.2} ms per decoded frame ({} bytes/frame BGRA)",
+                png.len(),
+                f64::from(w * h * 4)
+            );
+        }
+    }
+
+    /// Exact area-averaged downscale of an opaque BGRA frame, standing in for the compositor's
+    /// shrink filter (`ScaleFilter::Auto` averages the pixels each output pixel covers).
+    fn downscale_area(src: &VideoFrame, dw: u32, dh: u32) -> VideoFrame {
+        let mut out = vec![0u8; dw as usize * dh as usize * 4];
+        let (sw, sh) = (src.width as f32, src.height as f32);
+        for dy in 0..dh {
+            let y0 = dy as f32 * sh / dh as f32;
+            let y1 = (dy + 1) as f32 * sh / dh as f32;
+            for dx in 0..dw {
+                let x0 = dx as f32 * sw / dw as f32;
+                let x1 = (dx + 1) as f32 * sw / dw as f32;
+                let mut acc = [0f32; 4];
+                let mut total = 0f32;
+                let mut y = y0.floor() as u32;
+                while (y as f32) < y1.min(sh) {
+                    let wy = ((y + 1) as f32).min(y1) - (y as f32).max(y0);
+                    let mut x = x0.floor() as u32;
+                    while (x as f32) < x1.min(sw) {
+                        let wx = ((x + 1) as f32).min(x1) - (x as f32).max(x0);
+                        let w = wx * wy;
+                        let i = ((y.min(src.height - 1) * src.width + x.min(src.width - 1)) * 4)
+                            as usize;
+                        for (k, a) in acc.iter_mut().enumerate() {
+                            *a += src.data[i + k] as f32 * w;
+                        }
+                        total += w;
+                        x += 1;
+                    }
+                    y += 1;
+                }
+                let o = ((dy * dw + dx) * 4) as usize;
+                for (k, a) in acc.iter().enumerate() {
+                    out[o + k] = (a / total.max(1e-6)).round().clamp(0.0, 255.0) as u8;
+                }
+                out[o + 3] = 255;
+            }
+        }
+        VideoFrame::new(dw, dh, out)
+    }
+
+    /// Peak signal-to-noise ratio (dB) over RGB.
+    fn psnr(a: &VideoFrame, b: &VideoFrame) -> f64 {
+        assert_eq!((a.width, a.height), (b.width, b.height));
+        let mut se = 0f64;
+        let mut n = 0f64;
+        for (pa, pb) in a
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(b.data.as_chunks::<4>().0)
+        {
+            for k in 0..3 {
+                let d = pa[k] as f64 - pb[k] as f64;
+                se += d * d;
+                n += 1.0;
+            }
+        }
+        if se == 0.0 {
+            return f64::INFINITY;
+        }
+        10.0 * (255.0 * 255.0 / (se / n)).log10()
+    }
+
+    /// Global structural similarity over luma.
+    fn ssim(a: &VideoFrame, b: &VideoFrame) -> f64 {
+        let luma = |f: &VideoFrame| -> Vec<f64> {
+            f.data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| 0.299 * p[2] as f64 + 0.587 * p[1] as f64 + 0.114 * p[0] as f64)
+                .collect()
+        };
+        let (x, y) = (luma(a), luma(b));
+        let n = x.len() as f64;
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / n;
+        let (mx, my) = (mean(&x), mean(&y));
+        let mut vx = 0.0;
+        let mut vy = 0.0;
+        let mut cov = 0.0;
+        for (a, b) in x.iter().zip(&y) {
+            vx += (a - mx) * (a - mx);
+            vy += (b - my) * (b - my);
+            cov += (a - mx) * (b - my);
+        }
+        let (vx, vy, cov) = (vx / n, vy / n, cov / n);
+        let c1 = (0.01 * 255.0f64).powi(2);
+        let c2 = (0.03 * 255.0f64).powi(2);
+        ((2.0 * mx * my + c1) * (2.0 * cov + c2)) / ((mx * mx + my * my + c1) * (vx + vy + c2))
+    }
+
+    /// The quality gate: a page captured at its displayed size must match the same page captured
+    /// large and downscaled, and keep text/UI detail at that size.
+    #[test]
+    #[ignore = "starts a browser and prints the quality gate; run with --ignored --nocapture"]
+    fn probe_auto_size_quality() {
+        let _one = SERIAL.lock();
+        if find_browser().is_none() {
+            eprintln!("no browser; skipping");
+            return;
+        }
+        // A UI-like overlay: text at several sizes, a gradient, a rounded panel and 1px stripes.
+        let page = "data:text/html,<html><body style='margin:0;background:%23ffffff;font-family:Segoe UI,Arial,sans-serif'><div style='height:140px;background:linear-gradient(90deg,%23ff0040,%2300a0ff,%23ffee00)'></div><p style='margin:10px;font-size:46px;color:%23123456'>Sharp text 12345 | UI overlay</p><p style='margin:10px;font-size:22px;color:%23333333'>Smaller labels, chat messages and counters</p><div style='margin:10px;width:340px;height:90px;background:rgba(10,200,90,0.45);border-radius:26px;box-shadow:0 4px 18px rgba(0,0,0,0.45)'></div><div style='margin:10px;border:2px solid %23d0d0d0;border-radius:10px;padding:10px'><div style='font-size:20px;color:%23222222'>User123: hello world, this is a chat message</div><div style='font-size:20px;color:%23222222'>Moderator: alert with counters 999</div><div style='font-size:18px;color:%23666666'>A smaller caption line under the chat</div></div></body></html>";
+        let mut full = BrowserSource::start(page, 1920, 1080, 30, "").expect("start full");
+        // The page is static; wait for frames that have actually painted the gradient (not the
+        // blank white page before it loads): BGRA, so red is data[2].
+        let painted =
+            |f: &VideoFrame| f.data.len() >= 4 && f.data[2] as i32 > f.data[0] as i32 + 40;
+        let mut f = None;
+        for _ in 0..150 {
+            std::thread::sleep(Duration::from_millis(100));
+            f = f.or_else(|| full.latest_frame().filter(painted));
+            if f.is_some() {
+                break;
+            }
+        }
+        let f = f.expect("full frame");
+        std::thread::sleep(Duration::from_millis(700));
+        let f = full.latest_frame().unwrap_or(f);
+        assert_eq!((f.width, f.height), (1920, 1080));
+        let scaled = downscale_area(&f, 640, 360);
+
+        // Compare 1x (capture exactly the shown size), 1.5x and 2x supersampling against the
+        // full-size capture downscaled to the same shown size.
+        for factor in [1.0f32, 1.5, 2.0] {
+            let cw = ((640.0 * factor).ceil() as u32 + 1) & !1;
+            let ch = ((360.0 * factor).ceil() as u32 + 1) & !1;
+            let (mut auto, size) = BrowserSource::start_auto(page, (1920, 1080), (cw, ch), 30, "")
+                .expect("start auto");
+            assert_eq!(size.get(), (cw, ch));
+            let mut a = None;
+            for _ in 0..150 {
+                std::thread::sleep(Duration::from_millis(100));
+                a = a.or_else(|| auto.latest_frame().filter(painted));
+                if a.is_some() {
+                    break;
+                }
+            }
+            let first = a.expect("auto frame");
+            std::thread::sleep(Duration::from_millis(300));
+            let settled = auto.latest_frame().unwrap_or(first);
+            let (aw, ah) = (settled.width, settled.height);
+            // What the compositor shows: the capture (downscaled to the display if it is larger).
+            let shown = if (aw, ah) == (640, 360) {
+                settled
+            } else {
+                downscale_area(&settled, 640, 360)
+            };
+            let (p, s) = (psnr(&scaled, &shown), ssim(&scaled, &shown));
+            eprintln!(
+                "auto-size quality at {factor}x: capture {aw}x{ah}, PSNR {p:.2} dB, SSIM {s:.5}"
+            );
+            if factor >= 2.0 {
+                assert!(p >= 45.0, "{factor}x: PSNR {p:.2} dB below 45");
+                assert!(s >= 0.99, "{factor}x: SSIM {s:.5} below 0.99");
+            }
         }
     }
 }

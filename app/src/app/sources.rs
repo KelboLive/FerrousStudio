@@ -994,6 +994,9 @@ impl FerrousApp {
                     height: 600,
                     fps: 30,
                     css: String::new(),
+                    // New sources follow the size they are shown at (up to the page's own size),
+                    // so a page shown small doesn't decode the whole page every frame.
+                    auto_size: true,
                 },
             ),
             Kind::Scene => {
