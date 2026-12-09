@@ -51,10 +51,26 @@ Four lanes queued on one 483 KB file tonight, and several verified with release 
 edit. Neither was necessary: the file split is worth doing, but the build pattern was costing minutes
 per iteration for nothing.
 
-## sccache (installed 2026-12-08)
+## sccache (installed 2026-12-08; opt-in since 2026-12-09)
 
 `cargo install sccache --locked` → **sccache 0.21.0** at `D:\Rust\cargo\bin\sccache.exe` (the
-`CARGO_HOME` bin, not `~/.cargo/bin`), wired in `.cargo/config.toml` as `[build] rustc-wrapper`.
+`CARGO_HOME` bin, not `~/.cargo/bin`).
+
+It is **no longer wired into the committed `.cargo/config.toml`**. That config is read by every
+machine that checks the repo out, including the CI runner and a fresh clone, and cargo refuses to
+build with a wrapper that is not installed: "could not execute process `sccache ...` (never
+executed) ... program not found". That is what made the first Windows build on `ui/modern-shell`
+fail on 2026-12-09, at the `cargo build` step, before any of our code compiled.
+
+Enable it per machine, never in the repo:
+
+```powershell
+# either, for every cargo invocation in this shell
+$env:RUSTC_WRAPPER = 'sccache'
+# or, permanently, for this user (not this repository)
+Add-Content "$env:USERPROFILE\.cargo\config.toml" '[build]'
+Add-Content "$env:USERPROFILE\.cargo\config.toml" 'rustc-wrapper = "sccache"'
+```
 
 Measured on a single crate (`ferrous-audio`, `cargo clean -p` between runs):
 
@@ -66,6 +82,3 @@ Non-cacheable reasons: incremental 2 · missing input 2 · crate-type (cdylib) 1
 So: **incremental units are not cached** (by design), and neither are cdylib crates. That is fine -
 local iteration keeps its incremental speed, and the cache pays off on cold builds, `cargo clean`
 and worktrees, which is the case that hurt tonight (several lanes rebuilding the same dependencies).
-
-If `sccache` is ever missing, cargo refuses to build with the wrapper - remove the `[build]` block,
-or install it again.

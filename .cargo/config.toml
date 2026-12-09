@@ -3,10 +3,8 @@
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
 
-# Compiler cache (docs/BUILD-DISCIPLINE.md). Several lanes rebuild the same dependency crates; a cold
-# build or a worktree then hits the cache instead of recompiling. Requires `sccache` on PATH
-# (`cargo install sccache --locked`, installed at D:\Rust\cargo\bin here); remove this block if it is
-# missing, because cargo refuses to build with a missing wrapper.
-# Incremental units are not cached by sccache (by design) - local iteration is unaffected.
-[build]
-rustc-wrapper = "sccache"
+# The compiler cache is NOT configured here on purpose. `rustc-wrapper = "sccache"` in a committed
+# config makes every machine without sccache fail before compiling anything ("could not execute
+# process `sccache ...`"), which is what the CI runner and a fresh clone are. Opt in per machine
+# instead, in your own %USERPROFILE%\.cargo\config.toml, or by exporting RUSTC_WRAPPER=sccache.
+# See docs/BUILD-DISCIPLINE.md.
