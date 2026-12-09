@@ -18139,3 +18139,56 @@ mod link_sync_tests {
         assert!(!presence_animating(&scenes, &cache));
     }
 }
+
+/// The CPU-source copy removal (`AUDIT-CPU` #16): a source that paints into a pooled buffer must
+/// put the same pixels in front of the compositor as one that cloned its template every poll.
+#[cfg(test)]
+mod source_copy_tests {
+    use super::*;
+
+    /// Composes one full-canvas layer and returns the canvas bytes: the composed picture, not just
+    /// the source bytes underneath it.
+    fn compose(frame: &VideoFrame, size: (u32, u32)) -> Vec<u8> {
+        let none: &[ferrous_render::filters::GpuFilter] = &[];
+        let layer = ferrous_render::Layer {
+            frame,
+            transform: ferrous_core::Transform::default(),
+            filters: none,
+        };
+        ferrous_render::Compositor::new(size.0, size.1)
+            .compose(&[layer])
+            .data
+            .to_vec()
+    }
+
+    /// The first picture out of a fresh pool *is* the old clone-and-repaint frame (`basic.rs`
+    /// checks that against the old algorithm byte for byte). Here the same picture is asked for
+    /// again from a buffer that has held other pictures and been rotated by a held frame: the
+    /// source bytes and the composed canvas must both be identical.
+    #[test]
+    fn a_recycled_test_pattern_composes_the_same_canvas() {
+        let size = (160, 90);
+        let mut fresh = ferrous_capture::TestPatternSource::new(size.0, size.1);
+        let wanted = fresh.frame_at(1.25);
+
+        let mut reused = ferrous_capture::TestPatternSource::new(size.0, size.1);
+        // Hold a frame so the pool has to put the picture in a second buffer, then let go: the
+        // next poll recycles the one left over from several pictures ago.
+        let mut held = reused.frame_at(0.1);
+        for t in [0.4, 2.7, 3.9, 0.05] {
+            held = reused.frame_at(t);
+        }
+        drop(held);
+        let recycled = reused.frame_at(1.25);
+
+        assert_eq!(
+            *recycled.data, *wanted.data,
+            "a recycled buffer must hold the same picture"
+        );
+        assert_eq!(
+            compose(&recycled, size),
+            compose(&wanted, size),
+            "the composed canvas must be identical"
+        );
+    }
+}

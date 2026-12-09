@@ -492,6 +492,10 @@ fn media_loop(
 ) {
     let _ = sock.set_nodelay(true);
     let mut head = [0u8; MEDIA_HEADER];
+    // One picture buffer, reused: a fresh `vec![0u8; n]` every frame zeroes 8.29 MB at 1080p only
+    // to overwrite it with the socket read. The pool hands the last frame back once the engine has
+    // let go of it, and allocates when a consumer still holds one (`AUDIT-CPU` #16).
+    let mut pool = ferrous_core::FramePool::default();
     loop {
         if sock.read_exact(&mut head).is_err() {
             return;
@@ -499,13 +503,15 @@ fn media_loop(
         let Some(h) = MediaHeader::parse(&head) else {
             return;
         };
-        let mut buf = vec![0u8; h.len as usize];
+        let (mut buf, _) = pool.take(h.len as usize);
         if sock.read_exact(&mut buf).is_err() {
             return;
         }
         match h.kind {
             KIND_VIDEO if buf.len() == (h.width * h.height * 4) as usize => {
-                *latest.lock() = Some(VideoFrame::new(h.width, h.height, buf));
+                let frame = VideoFrame::new(h.width, h.height, buf);
+                pool.track(&frame);
+                *latest.lock() = Some(frame);
                 clock.mark();
             }
             KIND_AUDIO => {

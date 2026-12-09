@@ -2413,8 +2413,15 @@ mod tests {
         let start = std::time::Instant::now();
         let mut frames = 0u64;
         let mut ids = std::collections::BTreeSet::new();
+        // What the compositor pays for this source per frame: the poll is a lock, an `Arc` bump and
+        // (first time) the shared-texture open. There is no copy in it, so this is the whole
+        // source-side cost of a screen source.
+        let mut poll_us = Vec::new();
         while start.elapsed() < std::time::Duration::from_secs(60) {
-            if let Some(frame) = source.latest_gpu_frame() {
+            let t = std::time::Instant::now();
+            let frame = source.latest_gpu_frame();
+            poll_us.push(t.elapsed().as_micros());
+            if let Some(frame) = frame {
                 if let Some(shared) = &frame.gpu {
                     ids.insert(shared.id);
                 }
@@ -2436,8 +2443,19 @@ mod tests {
         crate::set_gpu_capture(false);
         let (held, copies, dropped, fallbacks, held_max) = source.counters();
         let (delivered, accepted) = source.frame_counts();
+        poll_us.sort_unstable();
+        let poll_mean = poll_us.iter().sum::<u128>() as f32 / poll_us.len().max(1) as f32;
+        let poll_pct =
+            |p: usize| poll_us[(poll_us.len() * p / 100).min(poll_us.len().saturating_sub(1))];
+        let screen = list_monitors().first().map(|m| (m.width, m.height));
         println!(
             "delivered {delivered}, accepted {accepted}, held {held}, copies {copies}, dropped {dropped}, fallbacks {fallbacks}, held_max {held_max}, polled {frames}, texture ids {ids:?}"
+        );
+        println!(
+            "latest_gpu_frame: p50 {} us, p99 {} us, mean {poll_mean:.1} us over {} polls, screen {screen:?}",
+            poll_pct(50),
+            poll_pct(99),
+            poll_us.len(),
         );
         assert_eq!(
             held, accepted,
