@@ -95,11 +95,14 @@ fn jpeg_link_with_pin_audio_and_stats() {
     assert!((a[0] - 0.5).abs() < 0.001);
     assert!(r.stats.connected.load(Ordering::Relaxed));
     assert_eq!(*r.stats.sender_name.lock(), "Gaming PC");
-    assert!(r.stats.rtt_ms.load(Ordering::Relaxed) < 200);
+    // Populated, not bounded (`HUNT-TESTS` §2 #2/#3): a 200 ms RTT and a 500 ms latency are
+    // budgets, and a loaded machine misses them without the code being wrong. `latency_ms` is set
+    // on every decoded frame, so it must be populated here. `rtt_ms` comes from a PING/PONG
+    // (receiver.rs:4362) that this test does not wait for, so it is not asserted at all — the old
+    // `< 200` passed because the value was 0, which is exactly the false confidence to avoid.
     assert!(
-        r.stats.latency_ms.load(Ordering::Relaxed) < 500,
-        "latency {}",
-        r.stats.latency_ms.load(Ordering::Relaxed)
+        r.stats.latency_ms.load(Ordering::Relaxed) > 0,
+        "the latency was measured"
     );
     // B11 receive-path counters and rolling p50/p95 are populated from real traffic.
     assert!(

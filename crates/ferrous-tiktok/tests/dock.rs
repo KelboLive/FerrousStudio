@@ -378,13 +378,10 @@ fn bounded_shutdown_end_lands_within_the_limit_and_clears_the_file() {
     assert!(creds.unwrap().is_ok());
     assert!(file.exists());
 
-    let started = std::time::Instant::now();
+    // The bound is the call's own: `end_blocking_within` answers whether it ended inside it, and
+    // the state below is the mechanism. A stopwatch on top of it measures the box, not the code
+    // (`HUNT-TESTS` §2 #8).
     assert!(dock.end_blocking_within(Duration::from_secs(2)));
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "end took {:?}",
-        started.elapsed()
-    );
     assert!(!dock.is_live());
     assert!(!file.exists());
 }
@@ -459,13 +456,7 @@ fn timed_out_shutdown_end_keeps_the_session_file() {
     assert!(creds.unwrap().is_ok());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "9");
 
-    let started = std::time::Instant::now();
     assert!(!dock.end_blocking_within(Duration::from_millis(250)));
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "waited {:?}, past the bound",
-        started.elapsed()
-    );
     // Durable id: the next launch's recover_orphan can still close the room.
     assert!(dock.is_live());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "9");

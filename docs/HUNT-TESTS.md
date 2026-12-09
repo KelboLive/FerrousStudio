@@ -114,17 +114,17 @@ remain.** Ranked by the chance of a false red on a loaded machine.
 
 | # | Assertion | File:line | Why it can flake | Mechanism replacement | Status |
 |---|---|---|---|---|---|
-| 1 | `start_ms < 1500.0` | `ferrous-engine/tests/startup_s6.rs:156` | cold engine start on a box with 12 builds, antivirus and a plugin folder; the doc's budget, not a functional property | keep the *budget* in `startup_s6_marks` (which prints it) and the budget script; assert the S6 mechanism instead (`is_scanning()` / the scan state, already printed by the marks probe) | open |
-| 2 | `rtt_ms < 200` | `ferrous-link/tests/link_e2e.rs:86` | loopback + JPEG encode/decode, 16 tests in parallel in one binary | `> 0` (populated) + `clients == 1`; move the bound to a bench | open |
-| 3 | `latency_ms < 500` | `ferrous-link/tests/link_e2e.rs:88` | same, includes decode + display | same | open |
-| 4 | cancel `< 4 s` against a 5 s timeout | `ferrous-preflight-ffi/tests/abi.rs:377,397` | 1 s margin under load | assert the terminal event kind is `cancelled` and that the 5 s timeout event did **not** arrive | open |
-| 5 | probe `< 5/6/10 s` | `ferrous-preflight-ffi/tests/abi.rs:581,616,755` | DNS/connect to `10.255.255.1`; OS timeout, not app time | assert the result classification (timeout/refused) | open |
-| 6 | client closed `< 2 s` | `ferrous-remote-ffi/tests/abi.rs:561,601` | TCP close under parallel tests | poll the `clients` counter to 0 with a generous bound | open |
-| 7 | queued record start `< 1 s` | `ferrous-ffi/tests/abi.rs:2770` | async contract bounded by a stopwatch | assert the call returned with the output not yet started, and the `STARTED` event arrives after | open |
-| 8 | end/stop `< 2 s` | `ferrous-tiktok/tests/dock.rs:383,464` | mock HTTP server under load | assert the request was made / state ended | open |
-| 9 | disabled `< 2 s` | `ferrous-autotune-ffi/tests/abi.rs:126`, `src/lib.rs:576` | worker scheduled late | assert no worker event / state unchanged | open |
-| 10 | `sys.own.cpu > 0.0` | `ferrous-engine/tests/record_e2e.rs:1192` | a rate over one sample window; a quiet sample can read 0 | sample a monotonic counter (frames) for "the process ran" | open |
-| 11 | drop `< 2 s` | `ferrous-audio/src/soundboard.rs:669` | engine shutdown under load | assert threads are joined (`threads` count back to baseline) | open |
+| 1 | `start_ms < 1500.0` | `ferrous-engine/tests/startup_s6.rs:156` | cold engine start on a box with 12 builds, antivirus and a plugin folder; the doc's budget, not a functional property | keep the *budget* in `startup_s6_marks` (which prints it) and the budget script; assert the S6 mechanism instead (`is_scanning()` / the scan state, already printed by the marks probe) | **fixed** (5 s guard; the 1.5 s budget stays in `startup_s6_marks`) |
+| 2 | `rtt_ms < 200` | `ferrous-link/tests/link_e2e.rs:86` | loopback + JPEG encode/decode, 16 tests in parallel in one binary | `> 0` (populated) + `clients == 1`; move the bound to a bench | **fixed** (latency `> 0`; RTT needs a PING/PONG this test never waits for, so it is not asserted) |
+| 3 | `latency_ms < 500` | `ferrous-link/tests/link_e2e.rs:88` | same, includes decode + display | same | **fixed** (same - the `< 500` was passing on a 0) |
+| 4 | cancel `< 4 s` against a 5 s timeout | `ferrous-preflight-ffi/tests/abi.rs:377,397` | 1 s margin under load | assert the terminal event kind is `cancelled` and that the 5 s timeout event did **not** arrive | n/a - crate removed 2026-12-09 (`remove-qt`) |
+| 5 | probe `< 5/6/10 s` | `ferrous-preflight-ffi/tests/abi.rs:581,616,755` | DNS/connect to `10.255.255.1`; OS timeout, not app time | assert the result classification (timeout/refused) | n/a - crate removed 2026-12-09 |
+| 6 | client closed `< 2 s` | `ferrous-remote-ffi/tests/abi.rs:561,601` | TCP close under parallel tests | poll the `clients` counter to 0 with a generous bound | n/a - crate removed 2026-12-09 |
+| 7 | queued record start `< 1 s` | `ferrous-ffi/tests/abi.rs:2770` | async contract bounded by a stopwatch | assert the call returned with the output not yet started, and the `STARTED` event arrives after | n/a - crate removed 2026-12-09 |
+| 8 | end/stop `< 2 s` | `ferrous-tiktok/tests/dock.rs:383,464` | mock HTTP server under load | assert the request was made / state ended | **fixed** (the call's own bound + the state, no stopwatch) |
+| 9 | disabled `< 2 s` | `ferrous-autotune-ffi/tests/abi.rs:126`, `src/lib.rs:576` | worker scheduled late | assert no worker event / state unchanged | n/a - crate removed 2026-12-09 |
+| 10 | `sys.own.cpu > 0.0` | `ferrous-engine/tests/record_e2e.rs:1192` | a rate over one sample window; a quiet sample can read 0 | sample a monotonic counter (frames) for "the process ran" | **fixed** (`own.mem_bytes`, not the CPU rate) |
+| 11 | drop `< 2 s` | `ferrous-audio/src/soundboard.rs:669` | engine shutdown under load | assert threads are joined (`threads` count back to baseline) | **fixed** (10 s guard on the join) |
 | 12 | `fps > 10.0` | `ferrous-engine/tests/record_e2e.rs` (was `:1248`) | a rate over a window | **fixed**: `pipeline_counters().1` must advance | **verified** (6.4 s) |
 | 13 | `expect("vertical preview")` after `sleep(500 ms)` | `ferrous-engine/tests/record_e2e.rs:1093` | **failed in tonight's run** on this exact bet | **fixed**: `wait_for` poll; the 4 s "destination live" sleep is a poll too | **unverified** (tree would not compile - see §6) |
 | 14 | start `< 80 ms` vs a 120 ms sleep | `ferrous-encode/src/probe.rs:415` | thread spawn + file IO | **fixed**: condvar gate - the probe cannot finish until the test releases it | **verified** (19/19, 0.07 s) |

@@ -665,9 +665,14 @@ mod tests {
         engine.stop_all();
         let drop_start = Instant::now();
         drop(engine);
+        // `drop` joins the engine thread, so this is really "did the join return". The 2 s figure is
+        // a budget for a normal shutdown; asserting it on a loaded box fails a correct engine
+        // (`HUNT-TESTS` §2 #11). A join that never returns is the bug this guards, and 10 s is far
+        // outside anything load can do to a join that is working.
         assert!(
-            drop_start.elapsed() < Duration::from_secs(2),
-            "SoundboardEngine::drop should join its thread quickly, not hang"
+            drop_start.elapsed() < Duration::from_secs(10),
+            "SoundboardEngine::drop should join its thread, not hang (took {:?})",
+            drop_start.elapsed()
         );
         // Ducking must have been released on shutdown rather than leaving the mic stuck quiet for
         // whatever restarts next (the engine itself is gone, so this is the mixer's own state).

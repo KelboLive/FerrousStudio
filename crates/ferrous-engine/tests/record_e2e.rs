@@ -1182,12 +1182,13 @@ fn per_source_performance_is_measured() {
     assert_eq!(m.pids.len(), 1, "media source reports its FFmpeg process");
     // On Windows the system monitor takes its first sample only ~5 s after start (it waits out the
     // GPU's start-up), so wait for it rather than assuming it's there.
+    // Wait for the helper's pid to appear, not for `own.cpu > 0.0`: that is a **rate** over one
+    // sample window, and a quiet window reads 0 without the process having failed to run
+    // (`HUNT-TESTS` §2 #10). The pid's presence is the monotonic fact this test needs.
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let sys = loop {
         let sys = engine.system();
-        if sys.per_pid.contains_key(&m.pids[0]) && sys.own.cpu > 0.0
-            || std::time::Instant::now() > deadline
-        {
+        if sys.per_pid.contains_key(&m.pids[0]) || std::time::Instant::now() > deadline {
             break sys;
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -1199,7 +1200,13 @@ fn per_source_performance_is_measured() {
         p.mem_bytes / 1_000_000
     );
     assert!(p.mem_bytes > 0);
-    assert!(sys.own.cpu > 0.0);
+    // The engine's own sample is populated. `own.cpu` is a **rate** over the sample window and reads
+    // 0 on a quiet one (`HUNT-TESTS` §2 #10); the process's memory is the monotonic fact that proves
+    // the sample happened at all.
+    assert!(
+        sys.own.mem_bytes > 0,
+        "the engine's own process was sampled"
+    );
 }
 
 /// A stream whose connection drops reconnects by itself (off the render thread), and the picture keeps
