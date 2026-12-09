@@ -241,3 +241,90 @@ not done.
 * `app/src/filters_ui.rs` was clean when edited and is the only file this hunt changed. Several app
   files changed under it during the same hour (`app/src/docks.rs`, `app/src/app/preview.rs`,
   `app/src/main.rs`, ...) - review the filter-pane edit against whatever lands in the app lane.
+
+---
+
+## 8. Verification of the §6 change (2026-12-09, worktree `D:\fs-opt-ring`, `opt/ab-ring` @ `641f0a0`)
+
+**Verdict: verified.** On this tree the egui shell sends no canvas-target ring request, a 1920x1080
+session composes at the preview pane's own width, and no shared ring is allocated. No code changed
+in this pass; the §6 fix was already at HEAD and only its screen claim was owed.
+
+### 8.1 The rule in the code today (re-read, not assumed)
+
+| Step | Site | What it does |
+|---|---|---|
+| The request | `Engine::set_shared_target` `lib.rs:3744`; FFI `preview.rs:282` | the only writer of `shared_preview_cfg[target]`; the egui shell's one call site is `filters_ui.rs:417`, inside `if live` |
+| The gate | `filters_ui.rs:406` | `live = SHELL_DRAWS_THE_PREVIEW_RING && c.on && preview_enabled && selected && dock drawn`; the const is **false** (`:362`), so `live` is false for every toggle state |
+| The size rule | `lib.rs:7304-7314`, `7788`, `compose_size` `718-752` | `any_shared_wanted` (a program or preview request, and the adapter supports a ring) is one term of `force_base`, and `force_base` returns the **base** canvas from `compose_size` before any consumer size is considered |
+| The ring size | `gpu.rs:1418-1435` (`enable_shared_target_for`) | `SharedCanvasRing::new(&device, (self.width, self.height), ..)` - the ring is the **canvas**, at whatever size the compose step chose. `SharedPreviewConfig.width/height` are still "hints for future scaled canvases" (`lib.rs:365-369`), i.e. **ignored**: a request cannot ask for a smaller ring |
+| Who wins | `lib.rs:7788` | any canvas-target request wins outright: base beats preview width, output size, everything. Among requests (program, preview) there is no competition - all of them mean base |
+
+Consequence, before §6: the A/B pane's request (0x0, i.e. "canvas") put the preview target into
+`any_shared_wanted`, so every program compose ran at the 1920x1080 base and the ring was 3 x
+1920x1080 BGRA = **23.7 MiB** - for a picture the egui window never sampled (`filters_ui.rs:22-24`;
+the pane reads `shared_target(Preview)` for its caption only).
+
+### 8.2 Engine pair, same binary, dev profile, 6 s + 2 s warm-up, RTX 4070 Ti SUPER / Dx12
+
+`target\debug\examples\render_bench.exe 6 gpu <scene> --warmup 2`, sequential, serialised on
+`D:\fs-bench.lock`. The second pass is quoted for both rows; they ran back to back at ~59-60 fps (a
+first pass, taken while another lane was building, showed the same structure at 38 fps).
+
+| Row | Ring requested | Compose | compose passes/frame | `compose` ms/s (perf line) | compose GPU mean | canvas VRAM | ring VRAM | `vram` in pipe line |
+|---|---|---|---|---|---|---|---|---|
+| `filters-ab`, `FERROUS_BENCH_AB=off` (the app's shape: pane open, no request) | no | **1280x720** | 1.00 | **1.19** | 0.019 ms | 7 MB | **0** | 16 MB |
+| `filters-ab`, request, no consumer (the pre-fix shape) | yes | **1920x1080** | 1.00 | **1.14** | 0.019 ms | 11 MB | **23.7 MiB** | 21 MB |
+
+* **Pixels:** 921,600 -> 2,073,600 per compose = **2.25x**; a 4K base is 8,294,400 = **9x**. (The
+  app's own pane width is smaller than the bench's 1280: P0-6 uses the drawn preview width rounded up
+  to 64 px, so the session in 8.3 composed 512x288.)
+* **`compose` ms/s does not move** (1.19 vs 1.14 = noise on this layout), exactly as §5 warned: three
+  draws of a scaled texture are not area-bound on the light scene. The cost is the resolution (the E
+  invariant) and the bytes, and it grows with fill.
+* **Bytes:** +23.7 MiB of ring + 4 MB more canvas = **+27.7 MiB** of VRAM for the request. The ring is
+  allocated at 1920x1080 because the size in `SharedPreviewConfig` is a hint, so nothing can ask for
+  less - the fix has to be "do not request", which is what §6 does.
+
+### 8.3 Live app session (the screen claim)
+
+`target\debug\ferrous.exe` on a throw-away `FERROUS_CONFIG_DIR`: **1920x1080 @ 30 fps**, one 1920x1080
+test-pattern item, Preview dock open and composing, `FERROUS_PERF_LOG=1 FERROUS_GPU_STATS=1`, 2.5 min.
+The engine log (`stderr`, captured from the debug build) shows:
+
+* `engine starting: 1920x1080 @ 30 fps, encoder hevc_nvenc`, then `GPU compositor reconfigured to
+  1920x1080` - the canvas really is 1080p;
+* `perf: 30.0 fps ... gpu busy 1.88 ms/s (ui 0.51, compose 1.25, encode 0.00, copy 0.00, readback
+  0.00, nv12 0.00, preview 0.10, feed 0.00, other 0.02) ... kept on by: preview readback 100% |
+  pipe/frame: compose 512x288, compose passes 1.00`;
+* `GPU stats: ... shared 0, fences 0, ... preview gen 6` in all 15 samples (4500 frames);
+* **no** `shared preview target enabled` line, and `program ring 0 published`.
+
+So: 512x288 is the Preview dock's drawn width (505 px -> `fit()` rounds up to 512) - the compose is the
+pane's size, not the canvas's. **The pin is gone.** The one state that could not be driven on this
+desktop was the A/B toggle itself: another lane's file picker (`PickerHost.exe`, `Shell_SystemDialog`)
+held a system-modal input shield, so clicks never reached the window. That state is unreachable code:
+`live` is `false` whatever `c.on` is (8.1), so the toggle cannot change any engine call; the only
+visible difference is the pane's status line.
+
+### 8.4 Why no pixel can change
+
+The pane has never drawn the ring. `compare_block` draws `program_texture()` - the compositor's window
+preview or the uploaded CPU preview (`preview.rs:477-481`, `filters_ui.rs:645-653`) - dimmed and
+captioned "Program preview - not the comparison"; the ring was only read as metadata for a caption
+(`filters_ui.rs:432`). Withdrawing the request therefore changes **no pixel the window shows**; it
+changes the pane's status line from a stale "live" claim to "live comparison unavailable: this window
+cannot draw the shared preview ring" (`filters_ui.rs:580-583`), which is the honest state. A consumer
+that does sample the ring (a shell that leases it) still requests it with 0x0 and still gets the base
+ring and its `force_base` - §6 touched only `app/`, and the engine protocol is unchanged.
+
+### 8.5 Still owed
+
+* The A/B toggle with a *real* consumer (a shell that can sample the ring and therefore legitimately
+  requests it) on a 1080p canvas: that is the Qt A/B path, not this shell, and its own open gap is
+  `FILTERS-AB.md` §10.8.
+* `compose_size` still has no way to express "this consumer only needs 1280x720": a ring request is
+  still base-or-nothing. Making the request size real (`enable_shared_target_for` grows a size, the
+  side compose's transforms scale into it - `FILTERS-AB.md` §3) would let the preview ring itself be
+  smaller; it is a protocol change to a frozen consumer and was not done.
+

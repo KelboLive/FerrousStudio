@@ -7,6 +7,12 @@ logs and the measurement reports they cite.
 
 ## Status
 
+### Batch of 2026-12-09 - audit #10 verified (egui A/B ring sizing; no code change)
+
+| Landed | Commit / doc | Result |
+|---|---|---|
+| #10 egui A/B ring sizing: the screen claim | `641f0a0` (the code), evidence in `HUNT-SHARED-RING.md` §8 | **Verified on a live 1920x1080 session** (dev build, throw-away config, Preview dock open, `FERROUS_PERF_LOG=1`): `pipe/frame: compose 512x288` at 30 fps (the dock's own width, rounded up to 64 px), `kept on by: preview readback`, `GPU stats: shared 0, fences 0` over 4500 frames, no `shared preview target enabled` line, `compose 1.25 ms/s`. The 1080p canvas is **not** pinned any more. Same-binary engine pair (`render_bench 6 gpu`, dev, serialised on `D:\fs-bench.lock`): no request = **1280x720, 0 ring**; the pre-fix shape (request, no consumer) = **1920x1080, 23.7 MiB ring + 4 MB canvas = +27.7 MiB**, `compose` **1.19 vs 1.14 ms/s** (noise on the light layout: the cost is the 2.25x-9x pixels and the bytes, not the ms). No pixel can change: the pane draws `program_texture()` (the window/CPU preview), never the ring, so only its status line changed ("live comparison unavailable: this window cannot draw the shared preview ring"). The A/B toggle itself could not be clicked on this desktop (another lane's `PickerHost.exe` system-modal shield blocked synthetic input); it is unreachable code - `live` is false whatever the toggle says. |
+
 ### Batch of 2026-12-07 — preview C1/C2, studio A1/B4, loudness, stream health, platform shell
 
 | Landed | Commit / doc | Result |

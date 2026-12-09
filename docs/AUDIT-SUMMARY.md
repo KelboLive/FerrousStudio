@@ -70,7 +70,7 @@ Status vocabulary:
 | 7 | GPU shared-ring error logs **every frame** | log/CPU | **60 lines/s**, **1.7 MB/session**, **1–2.4 ms/s** | medium | planned | `HUNT-LOGGING` #1 | retire/back off the target on first failure |
 | 8 | Link orderer stalls log per picture | log/CPU | up to **60 lines/s**, 1–2.4 ms/s | medium | planned | `HUNT-LOGGING` #3 | log first, then every N seconds (counter exists) |
 | 9 | **E2: 4K canvas behind a 1080p encoder** | GPU/VRAM | old **6.85 ms/s, 31.6 MB/frame, 174 MB** → **4.39 ms/s, 7.9 MB, 80 MB** | high | fixed+verified | `AUDIT-GPU-PASSES` #1 | compose at output size |
-| 10 | egui A/B requested a preview ring it cannot draw | GPU sizing | **2.25× pixels** at 1080p (9× at 4K), **23.7 MB** ring, base pinned | high | fixed-unverified | `HUNT-SHARED-RING` §0/§6 | `SHELL_DRAWS_THE_PREVIEW_RING = false` |
+| 10 | egui A/B requested a preview ring it cannot draw | GPU sizing | **2.25× pixels** at 1080p (9× at 4K), **23.7 MB** ring, base pinned | high | fixed+verified (app session 2026-12-09: compose 512x288, `shared 0`, no enable line; `HUNT-SHARED-RING` §8) | `HUNT-SHARED-RING` §0/§6 | `SHELL_DRAWS_THE_PREVIEW_RING = false` |
 | 11 | Continuous sources cannot report "unchanged" | idle GPU | one still WGC/media/browser/Link source forces a compose every tick (WGC measured **4 frames/60 s**) | high | fixed-unverified (WGC, MF media, browser, Link; camera/FFmpeg/OBS/plugin stay `None`) | `AUDIT-CAPTURE` F1, §12 | publish serial per source |
 | 12 | VRAM gauge blind to the source-texture cache (and not gated) | memory/gate | 8×4K: gauge **+0.0 MB**, process **+256.1 MiB**; worst **253 MB**; gate limit **+10 % or +2 MB** per scene | high | fixed+verified (gauge test; gate seen to fail) | `AUDIT-VRAM` V1, `PIPELINE-BUDGET.md` §VRAM gate | sixth term `vram_sources_bytes`; gate `vramMB` per scene |
 | 13 | Link receiver per-worker `FramePool`s survive idle | memory | **217.9 MB released at 1080p** = 190.8 BGRA + 24.9 planar + 2.21 bodies; 398 MB pool ceiling; **162 lib + 19 e2e tests** | high | fixed+verified | `HUNT-RSS` rank 1, §12 | release every pool on the C5 idle edge |
@@ -128,9 +128,14 @@ Status vocabulary:
 | 64 | A moving cursor forces a full compose | GPU | **~4.2 ms/s** estimated at 1080p; still cursor **0** | info | declined (correct behaviour) | `AUDIT-GPU-PASSES` §6 | none; a sprite-only compose is a new pass |
 | 65 | D3D12 + driver stack dominates RSS | memory | **89.4 MB** CPU-only vs **450.8 MB** GPU at 720p (**+361 MB**); ~250 MB driver images | info | declined (cost of D3D12) | `HUNT-RSS` §0, §6 | none short of leaving D3D12 |
 
-**Rows: 66. Fixed+verified: 21 (#1, 2, 3, 9, 12, 13, 17, 18, 19, 21, 24, 28, 29, 30, 31, 34, 44,
-49, 52, 53, 56).** Fixed-unverified: 4 (#10, 11, 15, 50). Partial: 1 (#46). Declined: 9. Needs owner:
+**Rows: 66. Fixed+verified: 22 (#1, 2, 3, 9, 10, 12, 13, 17, 18, 19, 21, 24, 28, 29, 30, 31, 34, 44,
+49, 52, 53, 56).** Fixed-unverified: 3 (#11, 15, 50). Partial: 1 (#46). Declined: 9. Needs owner:
 4. The remaining 27 are planned.
+
+> #10's "verified" is the app session in `HUNT-SHARED-RING` §8 (a 1080p canvas composes at the
+> Preview dock's own width, no ring allocated, no enable line). The A/B toggle itself could not be
+> clicked while another lane held a system-modal file picker; it is unreachable code, so the toggle
+> cannot change any engine call.
 
 > Status notes that matter. #1–#3 are "verified" by the ring tests; a real device session is still
 > owed (`AUDIT-AUDIO` §0). #24's byte caps are code-complete and harness-exercised, but the two unit
@@ -146,7 +151,7 @@ Status vocabulary:
 
 ## 2. The same backlog by axis
 
-**GPU.** #9 E2 sizing (done), #10 spurious ring (unverified), #15 vertical demand (unverified),
+**GPU.** #9 E2 sizing (done), #10 spurious ring (verified 2026-12-09), #15 vertical demand (unverified),
 #16 source clone/upload, #35 media double conversion, #36 nested CPU, #60 ring publication,
 #61 transition mix, #62 multiview, #63 preview repaint, #64 cursor. The first three are sizing
 mistakes; the rest are necessary or product trades.
