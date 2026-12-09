@@ -7,6 +7,29 @@ logs and the measurement reports they cite.
 
 ## Status
 
+### 2026-12-09 — a media source nobody draws from the GPU no longer converts twice (AUDIT #35)
+
+**What kept the GPU path on.** `gpu_capture()` is one session-wide flag, set from
+`compositor.takes_gpu_frames()`; it says nothing about *this* source. So a media source the
+compositor never draws from the GPU — one inside a nested scene, or behind a
+plugin/background-removal filter — still ran its playback thread through `paths_for`, which set
+`gpu: gpu_available` and therefore did a D3D11 video-processor blit into the 4-slot BGRA ring
+(`ferrous-link` `SLOTS = 4`) on every decoded frame, while the engine only called `latest_frame`,
+read the NV12 planes back and converted again on the CPU. The ring is `4 x w x h x 4`:
+**132.7 MB at 4K** (the row's old "~91 MB" was 1.5× low).
+
+**What gates it now.** `GPU_GRACE` (2 s), the mirror of the `cpu_wanted` grace that landed in
+`eaac23d`: `latest_gpu_frame` stamps `gpu_wanted`, and `paths_for` requires it before it will
+convert on the GPU. `stamps_cpu_wanted` takes the same signal, because the CPU path's own startup
+guard ("don't warm the readback for a GPU consumer that has not been served yet") would otherwise
+starve a nested source forever: a poll from a source no GPU consumer asks for keeps the readback
+warm from the first poll. Both paths are poll-driven, so a frame nobody has asked for publishes
+nothing (no blit, no readback) and the next poll turns its own path on within one sample.
+
+| Landed | Commit / doc | Result |
+|---|---|---|
+| `GPU_GRACE` + `gpu_wanted` in `mfmedia.rs` | `b678ebf`; `AUDIT-SUMMARY` #35, `AUDIT-CAPTURE` F2 | **No second conversion for a CPU-drawn source, no change for a GPU one.** The nested case is measured with the ignored `measure_media_cpu_paths` probe's new `nested` row: a 4K60 H.264 clip (**synthesised** with ffmpeg `testsrc2` — no real 4K clip lives on this box), hardware decoding on, `gpu_capture(true)`, one consumer polling `latest_frame` (exactly what a nested compose does). One row per process (`FERROUS_PROBE_ROW=nested`) so dedicated GPU memory is attributable, read from `Win32_PerfRawData_GPUPerformanceCounters_GPUProcessMemory`, one run before and one after under `D:\fs-bench.lock` on an idle box (no other `cargo` running; runs were **not** contended — an earlier 10 min lock wait was another lane's `opt/readback-lazy`): dedicated GPU memory **308.4 → 174.7 MB**, **−133.7 MB** = the 132.7 MB ring + ~1 MB of video-processor objects; the probe's `shared GPU frame published` goes **true → false** (the ring is built only by a GPU publish, so it is never allocated); **239/239 frames** delivered at ≈60 Hz; process CPU **469.8 → 463.6 %**, i.e. **78.6 → 77.6 ms/frame** (−1.0 ms — the probe's own `to_bgra`, which a nested compose also pays, dominates; the blit's CPU side is only the enqueue). **No regression for a GPU consumer** (same probe, `gpu` row): 240 → 239 frames in 4 s, the ring still built (**308.4 MB**, identical), `shared GPU frame published: true`, and `hardware_media_publishes_a_shared_gpu_frame_without_a_readback` still passes on the new binary (a fenced shared frame, no CPU planes until asked). Unit level: `a_gpu_consumer_is_served_from_its_first_poll` (the poll before any frame exists turns the path on, and that first poll is answered with the NV12 planes the compositor uploads itself — no added latency, no invented second fallback), `the_gpu_path_needs_a_consumer_and_cpu_planes_are_added_on_request`, `asking_for_a_gpu_frame_keeps_the_shared_path_warm`, `a_request_lapses_after_its_grace_and_not_before`, and the extended `an_early_cpu_poll_does_not_warm_the_readback` (a GPU consumer's startup fallback poll still does not start the readback; a nested source's poll always does). **No GPU-% number is claimed:** the per-process GPU Engine counters discarded 84–96 % of samples in these 5 s probes (`tools/lib/gpu.ps1` marks >5 % as not a pass), so the removed work is stated as one blit of **33.18 MB of VRAM writes per frame** (1.99 GB/s at 60 Hz), not as milliseconds. **Residuals:** a source that leaves the GPU path (once drawn at top level, then nested) keeps its ring — only the blits stop — and a compositor that *rejects* every shared frame (a different LUID) still pays the blit, because a poll can only be read as demand; both are the pre-fix behaviour and neither is a regression. The second conversion was not required for any case found: the CPU path is the documented fallback and delivered every frame. |
+
 ### Batch of 2026-12-09 — the CPU source copy (`AUDIT-CPU` #16)
 
 **Where the ~1.7 ms actually is.** Reading the paths (and verifying the copies-per-frame table

@@ -96,7 +96,7 @@ Status vocabulary:
 | 32 | Replay/stop housekeeping (O6–O8) | VRAM/CPU/leak | **33 MB** spare in the 4K baseline; **20–40 ms/segment** ffprobe (≈1,200 probes for 2 h); 1 `PathBuf`/clip forever | low | planned | `AUDIT-OUTPUT` O6–O8 | release spare on detach; probe once; prune `CLAIMED` |
 | 33 | Matte/tract is 38.6 % of the binary | build/size | **28.26 of 69.91 MiB**; model alone **5.88 MiB** | medium | needs owner (recommend sidecar now) | `HUNT-BINARY-STARTUP` §1.6, `DECISIONS-OPEN` #2 | model sidecar (5.88), optional component later |
 | 34 | Cold start waits on process → window | startup | **pre-fix: 405 of 461 ms (88 %)**; app work **56 ms**; Vulkan initialised then discarded | high | fixed+verified (439 app tests; bin clippy) | `HUNT-BINARY-STARTUP` §2.3 | DX12-only instance with probe/fallback; FFmpeg probes after the first frame |
-| 35 | **MF media** pays a second conversion when a GPU consumer does not exist | GPU bytes | ring is **4 x BGRA = 132.7 MB at 4K** (understated as "~91 MB"); one blit/frame wasted. The camera half of this row was wrong and is removed (one conversion, no GPU path) | high | planned (re-verified 2026-12-09; **do this before #36**) | `AUDIT-CAPTURE` F2 | stamp a `gpu_wanted` grace in `latest_gpu_frame` and require it in `paths_for` — `mfmedia.rs` only, ~40 lines |
+| 35 | **MF media** pays a second conversion when a GPU consumer does not exist | GPU bytes | the 4 × BGRA ring was built and blitted every frame for a source nothing opened from the GPU (nested scene, plugin/background-removal filter). 4K60, CPU consumer only: dedicated GPU memory **308.4 → 174.7 MB (−133.7 MB**; the 132.7 MB ring — 4 × 3840×2160 BGRA, the old "~91 MB" was 1.5× low — plus ~1 MB of video-processor objects), shared frame no longer published, process CPU **469.8 → 463.6 %** (**78.6 → 77.6 ms/frame**; the probe's own BGRA conversion, which a nested compose also pays, dominates), **239/239 frames**. A GPU consumer is unchanged: 239–240 frames/4 s, the ring still built (308.4 MB), a fenced shared frame with no readback. The camera half of this row was wrong and is removed (one conversion, no GPU path) | high | fixed+verified (2026-12-09, `b678ebf`; 4K60 synthesised clip on the 4070 Ti Super, one row per process under the bench lock) | `AUDIT-CAPTURE` F2 | `GPU_GRACE` (2 s) stamped by `latest_gpu_frame` and required by `paths_for`: no poll → no blit and no ring — `mfmedia.rs` only, ~40 lines |
 | 36 | Nested scenes force every contained source onto the CPU | GPU/CPU | full F2 figure at 4K **per frame**, even with no filter; **halves once #35 lands** | high | **needs owner** — this is P1-5, rejected by `GPU-BUDGET.md` §"rejected"; not a lane's to start | `AUDIT-CAPTURE` F3, `PIPELINE-REBUILD-BRIEF` §P1-5 | compose nested result on GPU at depth > 0 (a new transparent target + alpha pass, days, needs a measured product decision) |
 | 37 | DXGI default is 1 full-frame copy, and `copies` omits the readback | bytes/honesty | **8.29 MB × 60 = 497.7 MB/s** at 1080p; +1 staging +rows when read back | high (honesty) | planned | `AUDIT-CAPTURE` F4 | keep the copy; count the readback copy |
 | 38 | Hidden/keep-running/audio-monitored sources keep the full video pipeline | bytes | **≈5 GB per 10 s** at 1080p60 for DXGI; no audio-only mode | medium-high | planned | `AUDIT-CAPTURE` F5 | audio-only mode for off-canvas monitored media |
@@ -128,9 +128,9 @@ Status vocabulary:
 | 64 | A moving cursor forces a full compose | GPU | **~4.2 ms/s** estimated at 1080p; still cursor **0** | info | declined (correct behaviour) | `AUDIT-GPU-PASSES` §6 | none; a sprite-only compose is a new pass |
 | 65 | D3D12 + driver stack dominates RSS | memory | **89.4 MB** CPU-only vs **450.8 MB** GPU at 720p (**+361 MB**); ~250 MB driver images | info | declined (cost of D3D12) | `HUNT-RSS` §0, §6 | none short of leaving D3D12 |
 
-**Rows: 66. Fixed+verified: 25 (1, 2, 3, 9, 10, 12, 13, 14, 16, 17, 18, 19, 21, 24, 25b, 28, 29, 30, 31,
-34, 44, 49, 52, 53, 56).** Fixed-unverified: 3 (#11, 15, 50). Partial: 1 (#46). Declined: 9.
-Needs owner: 5 (#23, #33, #36, #42, #55). The remaining 23 are planned.
+**Rows: 66. Fixed+verified: 26 (1, 2, 3, 9, 10, 12, 13, 14, 16, 17, 18, 19, 21, 24, 25b, 28, 29, 30, 31,
+34, 35, 44, 49, 52, 53, 56).** Fixed-unverified: 3 (#11, 15, 50). Partial: 1 (#46). Declined: 9.
+Needs owner: 5 (#23, #33, #36, #42, #55). The remaining 22 are planned.
 
 > #10's "verified" is the app session in `HUNT-SHARED-RING` 8 (a 1080p canvas composes at the
 > Preview dock's own width, no ring allocated, no enable line). The A/B toggle itself could not be
@@ -152,9 +152,9 @@ Needs owner: 5 (#23, #33, #36, #42, #55). The remaining 23 are planned.
 ## 2. The same backlog by axis
 
 **GPU.** #9 E2 sizing (done), #10 spurious ring (verified 2026-12-09), #15 vertical demand (unverified),
-#16 source clone/upload, #35 media double conversion, #36 nested CPU, #60 ring publication,
-#61 transition mix, #62 multiview, #63 preview repaint, #64 cursor. The first three are sizing
-mistakes; the rest are necessary or product trades.
+#16 source clone/upload, #35 media double conversion (done 2026-12-09), #36 nested CPU, #60 ring
+publication, #61 transition mix, #62 multiview, #63 preview repaint, #64 cursor. The first three are
+sizing mistakes; the rest are necessary or product trades.
 
 **Memory.** #12 gauge + VRAM gate (done), #13 receiver pools round 2 (done), #14 sender scratch (done
 2026-12-09, `HUNT-RSS` §13.8), #24 pool byte caps (done), #25 render readback slots, #25b capture pools
@@ -364,18 +364,22 @@ landed and are no longer next moves. The remaining highest-value open rows are:
 3. **#25b - trim the per-source capture `FramePool` on the same idle edge.** **41.5 / 73.7 MB** given
    back per source after 1 s of no read-back, one picture kept, no restart. **Landed 2026-12-09.**
 
-**All three that were next have landed (2026-12-09), as has #16 above.** The next two are **#25**
-(the two BGRA readback slots, 16.6 / 29.5 / 66.4 MB - `Option<Buffer>`, allocated on first use, and
-*not* in the VRAM gauge because they are `MAP_READ` host memory) and **#35** (MF media's second
-conversion, a 132.7 MB ring at 4K; `mfmedia.rs` only, and it halves #36's cost).
+**All three that were next have landed (2026-12-09), as has #16 above and #35 below.** The next
+open row is **#25** (the two BGRA readback slots, 16.6 / 29.5 / 66.4 MB - `Option<Buffer>`,
+allocated on first use, and *not* in the VRAM gauge because they are `MAP_READ` host memory).
 
 **#14 (the Link sender's JPEG scratch) landed 2026-12-09:** measured **217.8 / 387.1 MB** at
 1080p/1440p while a static Link runs (not 87/155: the output buffer is 6 B/px, not 1.5), released
 2.06 s after the last changed picture with a bounded policy, resume byte-identical. `HUNT-RSS` §13.8.
 
-The next two after those: **#35** (one media/camera conversion when a CPU consumer exists:
-**~91 MB GPU + 58 MB CPU/frame at 4K**) and the convergence of the idle-edge rule across the capture
-and render pools that §13.5 names.
+**#35 (MF media's second conversion) landed 2026-12-09 (`b678ebf`):** a media source drawn on the
+CPU no longer converts on the GPU as well. At 4K60 the ring it used to build for nothing is gone
+(**308.4 → 174.7 MB** of dedicated GPU memory, **−133.7 MB**), one video-processor blit per frame
+goes with it, and a GPU consumer is unchanged (239–240 frames/4 s, a fenced shared frame). That
+halves #36's per-frame figure at the source, not the compose.
+
+The next thing after #25 is the convergence of the idle-edge rule across the capture and render
+pools that §13.5 names.
 
 ---
 
