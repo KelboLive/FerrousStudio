@@ -1105,6 +1105,196 @@ fn an_idle_1080p_jpeg_link_releases_pools_bodies_and_decode_scratch() {
     drop(s);
 }
 
+/// HUNT-RSS §13: the sender's JPEG scratch (planar + compressed output, three bytes a pixel per
+/// worker) is released when no picture has been encoded for the idle threshold - a static Link -
+/// and is re-acquired on the resume. The resumed picture must be **identical**, and its delay must
+/// be the re-allocation, not a stall. A live (changing) link must never release.
+///
+/// A `REPEAT` is not a job, so the static phase sends the same picture; the resume sends the same
+/// **pixels** as a new buffer, which forces one real encode whose output can be compared
+/// byte-for-byte with the one the warm phase produced.
+#[test]
+fn a_static_1080p_jpeg_link_releases_the_sender_scratch_and_resumes_identical() {
+    const W: u32 = 1920;
+    const H: u32 = 1080;
+    const YUV: u64 = (W as u64) * (H as u64) * 3 / 2;
+
+    /// A JFIF-range YCbCr picture (`nv12_jfif`), the way the compositor hands a JPEG Link its
+    /// planes: no BGRA, so the encoder takes the shipping `planar` + `jpeg` path.
+    fn jfif(w: u32, h: u32, y: u8, cb: u8, cr: u8) -> VideoFrame {
+        let n = (w * h) as usize;
+        let mut planes = vec![y; n + n / 2];
+        for pair in planes[n..].as_chunks_mut::<2>().0 {
+            pair.copy_from_slice(&[cb, cr]);
+        }
+        VideoFrame {
+            width: w,
+            height: h,
+            data: Arc::new(Vec::new()),
+            nv12: Some(Arc::new(planes)),
+            nv12_jfif: true,
+            gpu: None,
+            src_nv12: None,
+        }
+    }
+    // Pure blue and pure red in JFIF: high chroma, so the decoded colour identifies the picture.
+    let blue = jfif(W, H, 29, 255, 107);
+    let red = jfif(W, H, 76, 84, 255);
+    let green = jfif(W, H, 150, 43, 21);
+
+    let mut c = cfg(
+        "Static Scratch",
+        LinkCodec::Jpeg {
+            quality: 90,
+            full_chroma: false,
+        },
+        "",
+    );
+    c.width = W;
+    c.height = H;
+    let s = LinkSender::start(c).unwrap();
+    let r = LinkReceiver::start(
+        &format!("127.0.0.1:{}", s.port),
+        "",
+        PathBuf::from("ffmpeg"),
+        None,
+    );
+
+    // Warm: alternating pictures for 3 s so every worker encodes and holds its scratch, and keep
+    // the green decode as the reference for the identity check after the release.
+    let warm = Instant::now();
+    let mut green_ref = None;
+    let mut warm_blue = true;
+    while warm.elapsed() < Duration::from_secs(3) {
+        s.push_frame(if warm_blue { &blue } else { &green });
+        warm_blue = !warm_blue;
+        std::thread::sleep(Duration::from_millis(33));
+        if let Some(f) = r.latest_frame() {
+            if f.data[1] > 120 && f.data[2] < 80 {
+                green_ref = green_ref.or(Some(f));
+            }
+        }
+    }
+    let green_ref = green_ref.expect("the warm green picture never arrived");
+    assert_eq!(green_ref.data.len() as u64, W as u64 * H as u64 * 4);
+    assert!(
+        s.stats.frames_from_gpu_yuv.load(Ordering::Relaxed) > 0,
+        "the test must exercise the GPU-YCbCr path, not the BGRA fallback"
+    );
+    // Let the last encodes land before reading the gauge.
+    std::thread::sleep(Duration::from_millis(120));
+    let scratch_before = s.stats.encoder_scratch_bytes.load(Ordering::Relaxed);
+    assert!(
+        scratch_before >= YUV / 2,
+        "warm workers should hold the planar + JPEG scratch, got {scratch_before} B"
+    );
+    let released_before = s.stats.encoder_scratch_released.load(Ordering::Relaxed);
+
+    // Static for 3.5 s: the dispatcher sees only repeats, so 2 s in it sends one release token per
+    // worker and the gauge must reach zero.
+    let idle = Instant::now();
+    let mut fired: Option<Duration> = None;
+    while idle.elapsed() < Duration::from_millis(3500) {
+        s.push_frame(&red);
+        std::thread::sleep(Duration::from_millis(33));
+        if fired.is_none() && s.stats.encoder_scratch_bytes.load(Ordering::Relaxed) == 0 {
+            fired = Some(idle.elapsed());
+        }
+    }
+    let fired = fired.expect("the idle edge never fired");
+    assert_eq!(
+        s.stats.encoder_scratch_bytes.load(Ordering::Relaxed),
+        0,
+        "the sender's JPEG scratch is released while the picture is static"
+    );
+    let workers = s.stats.encoder_scratch_released.load(Ordering::Relaxed) - released_before;
+    assert!(workers > 0, "no worker released");
+    assert!(
+        s.stats.encoder_idle_releases.load(Ordering::Relaxed) >= 1,
+        "the release is not visible in the sender's counters"
+    );
+    let released_bytes = s
+        .stats
+        .encoder_scratch_bytes_released
+        .load(Ordering::Relaxed);
+    assert!(
+        released_bytes >= workers * YUV,
+        "{workers} workers x >= {YUV} planar bytes, got {released_bytes}"
+    );
+
+    // Resume with **the same green pixels in a new buffer**: one real encode through a worker that
+    // had released, whose output must be byte-identical to the warm one.
+    let resume_frame = jfif(W, H, 150, 43, 21);
+    let resume = Instant::now();
+    let mut after = None;
+    while resume.elapsed() < Duration::from_secs(2) {
+        // The first push is a changed picture; the repeats after it change nothing.
+        s.push_frame(&resume_frame);
+        std::thread::sleep(Duration::from_millis(3));
+        if let Some(f) = r.latest_frame() {
+            if f.data[1] > 120 && f.data[2] < 80 {
+                after = Some(f);
+                break;
+            }
+        }
+    }
+    let resume_ms = resume.elapsed().as_secs_f64() * 1000.0;
+    let after = after.expect("the picture after the release never arrived");
+    // The counters are written just after the encode that produced that picture.
+    let counts = Instant::now();
+    while s.stats.encoder_scratch_reacquired.load(Ordering::Relaxed) == 0
+        && counts.elapsed() < Duration::from_millis(500)
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let reacquired = s.stats.encoder_scratch_reacquired.load(Ordering::Relaxed);
+    assert!(
+        reacquired > 0,
+        "the resume's fresh allocation is not counted"
+    );
+    assert!(
+        s.stats.encoder_scratch_bytes.load(Ordering::Relaxed) > 0,
+        "the gauge shows the scratch back"
+    );
+    // Same pixels in, same JPEG out: the resumed picture is bit-for-bit the warm one.
+    assert_eq!(
+        after.data, green_ref.data,
+        "a frame encoded after the release differs from the same frame before it"
+    );
+
+    // Falsifier: a live link is not idle. 5 s of changing pictures (longer than the backoff's
+    // threshold) must release nothing, whatever the timer says.
+    let live = Instant::now();
+    let released_live = s.stats.encoder_scratch_released.load(Ordering::Relaxed);
+    let episodes_live = s.stats.encoder_idle_releases.load(Ordering::Relaxed);
+    while live.elapsed() < Duration::from_secs(5) {
+        s.push_frame(&blue);
+        std::thread::sleep(Duration::from_millis(33));
+        s.push_frame(&red);
+        std::thread::sleep(Duration::from_millis(33));
+    }
+    assert_eq!(
+        s.stats.encoder_scratch_released.load(Ordering::Relaxed),
+        released_live,
+        "a changing link released its scratch: the signal is not 'no picture'"
+    );
+    assert_eq!(
+        s.stats.encoder_idle_releases.load(Ordering::Relaxed),
+        episodes_live
+    );
+
+    eprintln!(
+        "HUNT-RSS §13: 1080p sender scratch {:.1} MB -> 0 after {:.0} ms of static ({workers} \
+         workers, {:.1} MB released, {reacquired} re-acquired); resume picture identical after \
+         {resume_ms:.1} ms",
+        scratch_before as f64 / 1e6,
+        fired.as_secs_f64() * 1000.0,
+        released_bytes as f64 / 1e6,
+    );
+    drop(r);
+    drop(s);
+}
+
 /// C5(b): the lossless decoder's reference and target are a working pair; releasing them on the idle
 /// edge is safe because the existing gate asks for a keyframe on resume, and the next keyframe
 /// rebuilds them. The picture after the resume must still be exact.

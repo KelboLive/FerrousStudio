@@ -673,3 +673,50 @@ above, with the receiver's tests as the template.
   time. The falsifier: a 4K120 overload run for 10 s must show **zero** releases while
   `frames_skipped > 0` (a slow live stream is not idle).
 
+### 13.8 Landed (2026-12-09, `perf(link): release the sender's idle JPEG scratch`)
+
+Written, measured and tested in `opt/link-sender-idle`. The shape is §13.3's: per-worker
+`bounded::<()>(1)` release channels, the dispatcher's own `last_job` as the signal, the token handled
+in the worker's `select!` between jobs. What the measurements changed from the design:
+
+* **The scratch is 2.5x the estimate above. `JpegEncoder::jpeg` is sized to turbojpeg's
+  `tj3JPEGBufSize`, which is 6 bytes a pixel at 4:2:0, not the 1.5 a compressed frame needs** - so a
+  worker holds **15.56 MB at 1080p** (3.11 planar + 12.44 output), i.e. **217.8 MB** on the 14-worker
+  default and **387.1 MB** at 1440p, not 87/155. Measured over 60 s of a static link: scratch gauge
+  217.8 -> 0.0 MB and process private 301.2 -> 83.0 MB at 1080p; 387.1 -> 0.0 MB and 530.4 ->
+  142.5 MB at 1440p. On the base commit (`641f0a0`) the same harness shows private flat over the
+  same 60 s (301.3 -> 301.2 MB, 530.4 -> 530.4 MB).
+* **The threshold is 2 s, not 1 s, and the release is bounded.** 1 s is the `STATIC_REFRESH` cadence;
+  2 s is above it, so a scene that changes once a second never fires. On top of that: at most one
+  release per 10 s, and a picture within 10 s of a release doubles the next threshold (2 -> 4 -> 8 ->
+  16 -> 30 s). A scene that changes every few seconds therefore pays for **one** release; the
+  threshold never resets by itself, and a link idle for the cap still releases. The idle edge fired
+  **2.06 s / 2.09 s** after the last changed picture.
+* **The cost is the allocation only.** The first encode after a release is byte-identical (compared in
+  the codec test) and pays 0.9-2.6 ms at 1080p / 3.9 ms at 1440p; the e2e's resume handed over one
+  frame period later (29.4 / 16.9 ms at 30 fps, where the pacer sets the floor) with identical
+  pixels.
+* **The signal is evaluated on `REPEAT` wakes only** (`poll` in the dispatcher's repeat arm), which
+  also means a changed picture and a release can never share a tick - the design's "release first,
+  then re-allocate" case does not arise in practice, and the worker additionally skips a release if
+  a job is already queued.
+* **Lossless is included** (the single `link-encode` thread drops its chunk scratch and `prev`
+  inline). `prev` is a clone of a frame the engine may still hold, so a still-shared reference frees
+  nothing and its bytes are not claimed; dropping it makes the next picture a key by construction.
+* **Counters:** `encoder_scratch_bytes` (gauge), `encoder_idle_releases`, `encoder_scratch_released`,
+  `encoder_scratch_bytes_released`, `encoder_scratch_reacquired`, plus the lossless buffers/bytes;
+  `stats_line` appends `scratch 15.6 MB now, released 14 worker(s) (217.8 MB) in 1 episode(s),
+  reacquired 1 | lossless scratch released 0 buffer(s) (0.0 MB)`.
+* **Tests:** `idle_scratch_policy_releases_on_the_edge_and_never_thrashes` (injected clock, no
+  sleeping: the edge, one release per episode, the 3 s scene settling after one release, the
+  cooldown, the cap), `jpeg_scratch_release_reallocates_and_encodes_the_same_bytes` (1080p and 1440p:
+  allocation dropped, payload byte-identical, re-allocation timed), the lossless release test, and
+  the e2e `a_static_1080p_jpeg_link_releases_the_sender_scratch_and_resumes_identical` (static
+  release + gauge/counters, identical resumed picture, and a 5 s live phase with **zero** releases as
+  the falsifier). `cargo test -p ferrous-link` 166 unit + 20 e2e.
+
+**Still open here:** the output buffer is 12.44 MB a worker at 1080p for a picture that compresses to
+a few hundred KB. Sizing it to the observed maximum and growing on `compress_to_slice`'s "too small"
+error would remove most of the scratch on **live** links too; it changes the encode path's failure
+mode and is a separate change.
+

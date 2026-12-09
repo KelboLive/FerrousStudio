@@ -74,7 +74,7 @@ Status vocabulary:
 | 11 | Continuous sources cannot report "unchanged" | idle GPU | one still WGC/media/browser/Link source forces a compose every tick (WGC measured **4 frames/60 s**) | high | fixed-unverified (WGC, MF media, browser, Link; camera/FFmpeg/OBS/plugin stay `None`) | `AUDIT-CAPTURE` F1, §12 | publish serial per source |
 | 12 | VRAM gauge blind to the source-texture cache (and not gated) | memory/gate | 8×4K: gauge **+0.0 MB**, process **+256.1 MiB**; worst **253 MB**; gate limit **+10 % or +2 MB** per scene | high | fixed+verified (gauge test; gate seen to fail) | `AUDIT-VRAM` V1, `PIPELINE-BUDGET.md` §VRAM gate | sixth term `vram_sources_bytes`; gate `vramMB` per scene |
 | 13 | Link receiver per-worker `FramePool`s survive idle | memory | **217.9 MB released at 1080p** = 190.8 BGRA + 24.9 planar + 2.21 bodies; 398 MB pool ceiling; **162 lib + 19 e2e tests** | high | fixed+verified | `HUNT-RSS` rank 1, §12 | release every pool on the C5 idle edge |
-| 14 | Link sender JPEG scratch survives idle | memory | **87 / 155 / 348 MB** @1080p/1440p/4K (14 workers) | high | planned | `HUNT-RSS` rank 2, §13 | release after 1 s with no job |
+| 14 | Link sender JPEG scratch survives idle | memory | **217.8 / 387.1 MB** @1080p/1440p (measured, 14 workers; the earlier 87/155/348 estimate counted the output buffer at 1.5 B/px where turbojpeg's `tj3JPEGBufSize` guarantees 6). Released at **2.06 / 2.09 s** of static, process private **−218.2 / −387.9 MB**, resume byte-identical one frame period later, re-allocation 0.9–2.6 ms at 1080p / 3.9 ms at 1440p | high | fixed+verified | `HUNT-RSS` rank 2, §13.8 | release after 2 s with no job, one per 10 s, churn backoff |
 | 15 | Vertical canvas composited with no consumer | GPU | **0.76 ms/frame ≈ 22.8 ms/s**; 3.4 ms/frame and 22 MB total measured when off | high | fixed-unverified (unit tests pass; isolated A/B row not built) | `AUDIT-GPU-PASSES` §5 | `vertical_demanded()` gate |
 | 16 | The ~1.7 ms CPU-source cost was **one unavoidable upload plus a full-frame clone only the test pattern made** — **WGC was already zero-copy**, so this row's premise was wrong about it | CPU | **1.80 → 0.82 ms** `sources + compose` @1080p, **2.86 → 1.09** @1440p, **6.01 → 2.13** @4K (`render_bench ring` / `encode4kheavy`, 0 lagged frames) | high | fixed+verified (2026-12-09, `f0fe32d`) | `AUDIT-CPU` §6.3 row 1 | test pattern paints into a pooled buffer (per-buffer sweep strip: 0.41 MB @1080p instead of a frame) |
 | 17 | WGC leaked ~10 handles per source open/close | handles | **392 → 891 (+499, 9.98/cycle)** → **1.00/cycle** after fix | high | fixed+verified (1/session residual) | `AUDIT-HANDLES` R1 | pump `ShutdownQueueAsync` to completion |
@@ -152,9 +152,10 @@ remaining 25 are planned.
 #61 transition mix, #62 multiview, #63 preview repaint, #64 cursor. The first three are sizing
 mistakes; the rest are necessary or product trades.
 
-**Memory.** #12 gauge + VRAM gate (done), #13 receiver pools round 2 (done), #14 sender scratch,
-#24 pool byte caps (done), #25 render readback slots, #25b capture pools per source, #26 4K floor,
-#27 Link ring, #32 output pools. #21 undo (done) and #65 D3D12 are the app-data and platform halves.
+**Memory.** #12 gauge + VRAM gate (done), #13 receiver pools round 2 (done), #14 sender scratch (done
+2026-12-09, `HUNT-RSS` §13.8), #24 pool byte caps (done), #25 render readback slots, #25b capture pools
+per source, #26 4K floor, #27 Link ring, #32 output pools. #21 undo (done) and #65 D3D12 are the
+app-data and platform halves.
 
 **CPU.** #5, #6 audio thread, #16 source copies, #20 save fsync, #22 per-frame compare, #29–#31 packet
 and mux path (done), #37–#41 capture conversions/allocs, #57–#59 idle UI/FFmpeg work.
@@ -314,7 +315,8 @@ suites:
 - the WGC serial test, the capture suite and the media/browser/Link serial cases (#11);
 - `vertical_demand_tests` and the dock/output resume cases (#15);
 - `a_shell_that_cannot_draw_the_ring_says_so` (#10);
-- the receiver idle-release e2e (**162 + 19**) and the sender release once it lands (#13/#14);
+- the receiver idle-release e2e (**162 + 19**) and the sender release (**166 + 20**, incl.
+  `a_static_1080p_jpeg_link_releases_the_sender_scratch_and_resumes_identical`) (#13/#14);
 - the preview-generation test and the new slot-clear path (#19), the VRAM gauge test (#12), the
   `pipeline-budget` VRAM gate, and the pool byte-cap assertions once re-added (#24);
 - the audio ring tests plus a real device session (#1–#3);
@@ -352,15 +354,18 @@ landed and are no longer next moves. The remaining highest-value open rows are:
 1. **#16 — stop cloning and uploading the source frame.** **~1.7 ms of every 2.6 ms** CPU-source
    composition; ~3.3 ms at 4K (`AUDIT-CPU` §6.3). The largest addressable CPU cost, and the fix is
    source-side (a pooled staging buffer or a GPU-resident source), not another compositor pass.
-2. **#14 — release the Link sender's JPEG scratch on idle.** **87 / 155 / 348 MB** at
-   1080p/1440p/4K while a static Link runs; the design is written (`HUNT-RSS` §13) and the receiver's
-   equivalent is now verified.
-3. **#25b — trim the per-source capture `FramePool` on the same idle edge.** **58 / 103 / 232 MB per
+2. **#25b — trim the per-source capture `FramePool` on the same idle edge.** **58 / 103 / 232 MB per
    CPU-read source** (staging + six pictures); it is unblocked, unlike #25.
+3. **#25 — the two always-allocated BGRA render readback slots.** **16.6 / 29.5 / 66.4 MB**; the lazy
+   design is written but blocked on `ferrous-render/src/gpu.rs`.
 
-The next two after those: **#25** (the two always-allocated BGRA render readback slots, **16.6 / 29.5 /
-66.4 MB**; lazy design written but blocked on `ferrous-render/src/gpu.rs`) and **#35** (one media/camera
-conversion when a CPU consumer exists: **~91 MB GPU + 58 MB CPU/frame at 4K**).
+**#14 (the Link sender's JPEG scratch) landed 2026-12-09:** measured **217.8 / 387.1 MB** at
+1080p/1440p while a static Link runs (not 87/155: the output buffer is 6 B/px, not 1.5), released
+2.06 s after the last changed picture with a bounded policy, resume byte-identical. `HUNT-RSS` §13.8.
+
+The next two after those: **#35** (one media/camera conversion when a CPU consumer exists:
+**~91 MB GPU + 58 MB CPU/frame at 4K**) and the convergence of the idle-edge rule across the capture
+and render pools that §13.5 names.
 
 ---
 

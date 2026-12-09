@@ -109,6 +109,9 @@ pub struct JpegEncoder {
     planar: Vec<u8>,
     /// Scratch for the compressed JPEG, reused and sized to turbojpeg's worst case.
     jpeg: Vec<u8>,
+    /// Times either buffer had to be allocated since this encoder was created. The send path
+    /// snapshots this across an idle release to report how many workers re-acquired (HUNT-RSS §13).
+    scratch_allocs: u64,
 }
 
 impl JpegEncoder {
@@ -132,6 +135,7 @@ impl JpegEncoder {
             subsamp,
             planar: Vec::new(),
             jpeg: Vec::new(),
+            scratch_allocs: 0,
         })
     }
 
@@ -140,8 +144,48 @@ impl JpegEncoder {
         let need = self.c.buf_len(w, h)?;
         if self.jpeg.len() < need {
             self.jpeg.resize(need, 0);
+            self.scratch_allocs += 1;
         }
         Ok(())
+    }
+
+    /// Prepares the JPEG-ready YCbCr scratch for a `need`-byte picture: `clear` keeps the
+    /// allocation, so only a cold (or released) buffer allocates, and that is what the
+    /// re-acquire counter counts.
+    fn reserve_planar(&mut self, need: usize) {
+        self.planar.clear();
+        if self.planar.capacity() < need {
+            self.planar.reserve(need);
+            self.scratch_allocs += 1;
+        }
+    }
+
+    /// Bytes the reusable encode buffers hold right now: the JPEG-ready YCbCr scratch plus the
+    /// compressed-output scratch. This is the sender's static-Link scratch: **15.56 MB a worker at
+    /// 1080p** (3.11 MB planar + 12.44 MB output, measured), so 218 MB on a 14-worker box, 387 at
+    /// 1440p and 871 at 4K. The output half is turbojpeg's `tj3JPEGBufSize` guarantee of 6 bytes a
+    /// pixel, not the 1.5 a compressed frame needs.
+    pub fn scratch_bytes(&self) -> usize {
+        self.planar.capacity() + self.jpeg.capacity()
+    }
+
+    /// Scratch allocations since this encoder was created. Read across a release to tell "the
+    /// resume paid the allocation again" from "it reused what it had".
+    pub fn fresh_scratch(&self) -> u64 {
+        self.scratch_allocs
+    }
+
+    /// Drops both reusable buffers and returns the bytes freed. **Between two encodes** only: the
+    /// buffers are this encoder's working memory, never shared with a consumer.
+    ///
+    /// This replaces the `Vec`s instead of calling `clear`: `clear` keeps the capacity, which is
+    /// exactly the 87-348 MB a static Link was holding. The next encode re-allocates (`reserve`);
+    /// that allocation is the only cost of the release.
+    pub fn release_scratch(&mut self) -> usize {
+        let bytes = self.scratch_bytes();
+        self.planar = Vec::new();
+        self.jpeg = Vec::new();
+        bytes
     }
 
     /// Payload: header, then the JPEG.
@@ -192,9 +236,8 @@ impl JpegEncoder {
         }
         let (luma, chroma) = nv12.split_at(wu * hu);
         let quarter = wu * hu / 4;
-        // The planar buffer is reused; `reserve` is a no-op once it is big enough.
-        self.planar.clear();
-        self.planar.reserve(wu * hu * 3 / 2);
+        // The planar buffer is reused; only a cold (or released) one allocates.
+        self.reserve_planar(wu * hu * 3 / 2);
         self.planar.extend_from_slice(luma);
         self.planar.extend(chroma[..quarter * 2].iter().step_by(2));
         self.planar
@@ -232,9 +275,8 @@ impl JpegEncoder {
             self.quality = q;
         }
         let (luma, chroma) = i444.split_at(n);
-        // The planar buffer is reused; `reserve` is a no-op once it is big enough.
-        self.planar.clear();
-        self.planar.reserve(n * 3);
+        // The planar buffer is reused; only a cold (or released) one allocates.
+        self.reserve_planar(n * 3);
         self.planar.extend_from_slice(luma);
         self.planar.extend(chroma[..n * 2].iter().step_by(2));
         self.planar
@@ -391,6 +433,8 @@ pub struct LosslessEncoder {
     scratch: Vec<ChunkScratch>,
     /// Size of each chunk's packed block in the frame being assembled.
     lens: Vec<usize>,
+    /// Chunk buffers allocated since this encoder was created (HUNT-RSS §13: the resume metric).
+    scratch_allocs: u64,
 }
 
 /// One chunk's reusable working buffers.
@@ -445,14 +489,18 @@ impl LosslessEncoder {
         if self.scratch.len() < count {
             self.scratch.resize_with(count, ChunkScratch::default);
         }
+        let mut allocs = 0u64;
         for s in &mut self.scratch[..count] {
             if s.diff.capacity() < n {
                 s.diff.reserve(n - s.diff.len());
+                allocs += 1;
             }
             if s.packed.len() < max_packed {
                 s.packed.resize(max_packed, 0);
+                allocs += 1;
             }
         }
+        self.scratch_allocs += allocs;
         let mut lens = std::mem::take(&mut self.lens);
         lens.clear();
         {
@@ -492,6 +540,60 @@ impl LosslessEncoder {
         }
         self.lens = lens;
         (v, key)
+    }
+
+    /// Bytes of scratch this encoder **owns**: the per-chunk XOR/LZ4 buffers and the lens table,
+    /// plus the previous picture only when this encoder is its last holder. `prev` is a clone of a
+    /// frame the engine may still hold (a static scene re-sends the same composed `Arc`), so an
+    /// `Arc` that is still shared frees nothing when dropped and is not counted.
+    pub fn scratch_bytes(&self) -> usize {
+        let chunks: usize = self
+            .scratch
+            .iter()
+            .map(|s| s.diff.capacity() + s.packed.capacity())
+            .sum();
+        let prev = self
+            .prev
+            .as_ref()
+            .filter(|p| std::sync::Arc::strong_count(&p.data) == 1)
+            .map_or(0, |p| p.data.capacity());
+        chunks + prev + self.lens.capacity() * std::mem::size_of::<usize>()
+    }
+
+    /// Chunk allocations since this encoder was created; the send path snapshots it across a
+    /// release to report the re-acquire.
+    pub fn fresh_scratch(&self) -> u64 {
+        self.scratch_allocs
+    }
+
+    /// Drops the chunk scratch and the reference picture, and returns `(buffers, bytes)`. Only
+    /// between frames: this thread owns all of it.
+    ///
+    /// Dropping `prev` costs one keyframe, not a wrong picture: `encode`'s own rule is
+    /// `prev.is_none_or(shape changed)`, so the next frame is a key by construction, and the
+    /// receiver's idle gate is already asking for one after a pause.
+    pub fn release_scratch(&mut self) -> (usize, usize) {
+        let mut buffers = 0;
+        let mut bytes = 0;
+        if let Some(p) = self.prev.take() {
+            buffers += 1;
+            if std::sync::Arc::strong_count(&p.data) == 1 {
+                bytes += p.data.capacity();
+            }
+        }
+        for s in std::mem::take(&mut self.scratch) {
+            if s.diff.capacity() > 0 {
+                buffers += 1;
+                bytes += s.diff.capacity();
+            }
+            if s.packed.capacity() > 0 {
+                buffers += 1;
+                bytes += s.packed.capacity();
+            }
+        }
+        bytes += self.lens.capacity() * std::mem::size_of::<usize>();
+        self.lens = Vec::new();
+        (buffers, bytes)
     }
 }
 
@@ -622,6 +724,7 @@ impl LosslessDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     /// JPEG straight from JFIF YCbCr decodes to the colour it describes.
     #[test]
@@ -1241,5 +1344,111 @@ mod tests {
         assert_eq!(d.scratch_capacity(), 0);
         assert!(d.prev.is_none());
         assert!(d.buf.is_empty());
+    }
+
+    /// HUNT-RSS §13: the sender's JPEG scratch is two working buffers owned by the encoder. The
+    /// release drops the **allocations** (not just their lengths, which is the 218/387 MB a static
+    /// Link held), the next encode re-allocates, and the picture it produces is byte-identical: a
+    /// frame sent after an idle release is the same frame, and the only cost is the allocation.
+    /// Measured at both sizes in the inventory.
+    #[test]
+    fn jpeg_scratch_release_reallocates_and_encodes_the_same_bytes() {
+        for (w, h) in [(1920u32, 1080u32), (2560, 1440)] {
+            let n = (w * h) as usize;
+            // The shipping path's input: JPEG-ready YCbCr, so `planar` and `jpeg` are both populated.
+            let mut yuv = vec![0u8; n * 3 / 2];
+            for (i, b) in yuv.iter_mut().enumerate() {
+                *b = (i % 251) as u8;
+            }
+            let mut enc = JpegEncoder::new().expect("encoder");
+            let first = enc.encode_jfif_nv12(w, h, &yuv, 90, 7).expect("first");
+            let warmed = enc.scratch_bytes();
+            assert!(
+                warmed >= n * 3,
+                "{w}x{h}: planar + jpeg hold well over one byte a pixel: {warmed} B"
+            );
+            assert_eq!(
+                enc.fresh_scratch(),
+                2,
+                "one allocation for each buffer, the first time"
+            );
+
+            // A warm encode is the reference duration.
+            let t = Instant::now();
+            let warm = enc.encode_jfif_nv12(w, h, &yuv, 90, 7).expect("warm");
+            let warm_us = t.elapsed().as_secs_f64() * 1e6;
+            assert_eq!(first, warm, "the same input encodes to the same bytes");
+
+            assert!(enc.release_scratch() >= n * 3);
+            assert_eq!(
+                enc.scratch_bytes(),
+                0,
+                "the allocation is gone, not cleared"
+            );
+
+            // The first encode after the release pays the allocation and nothing else.
+            let t = Instant::now();
+            let reacquired = enc.encode_jfif_nv12(w, h, &yuv, 90, 7).expect("reacquired");
+            let realloc_us = t.elapsed().as_secs_f64() * 1e6;
+            assert_eq!(
+                reacquired, warm,
+                "a frame sent after the release is byte-identical"
+            );
+            assert!(
+                enc.fresh_scratch() > 2,
+                "the resume allocated again (fresh {})",
+                enc.fresh_scratch()
+            );
+            assert!(enc.scratch_bytes() >= n * 3);
+
+            // ... and the cost does not stick.
+            let t = Instant::now();
+            enc.encode_jfif_nv12(w, h, &yuv, 90, 7).expect("again");
+            let again_us = t.elapsed().as_secs_f64() * 1e6;
+            eprintln!(
+                "{w}x{h} JPEG scratch: {:.1} MB released, warm encode {warm_us:.0} us, first \
+                 after release {realloc_us:.0} us (re-allocation {:.0} us), next {again_us:.0} us",
+                warmed as f64 / 1e6,
+                realloc_us - warm_us,
+            );
+            assert!(
+                realloc_us - warm_us < 20_000.0,
+                "{w}x{h}: the re-allocation cost {:.0} us is not in the measured 0.5-3 ms order",
+                realloc_us - warm_us
+            );
+            assert!(
+                again_us <= warm_us + 10_000.0,
+                "{w}x{h}: the allocation cost carried over: {again_us:.0} us vs warm {warm_us:.0} us"
+            );
+        }
+    }
+
+    /// HUNT-RSS §13, lossless half: the chunk scratch is owned by the encoder and is dropped;
+    /// the reference picture is let go (forcing a key, never a wrong delta) and its bytes are only
+    /// claimed when this encoder was its last holder.
+    #[test]
+    fn lossless_scratch_release_drops_the_chunks_and_forces_a_key() {
+        let f = pattern(320, 180, 1);
+        let mut enc = LosslessEncoder::default();
+        assert!(enc.encode(&f, 1, false).1, "the first picture is a key");
+        assert!(!enc.encode(&f, 2, false).1, "the second is a delta");
+        let held = enc.scratch_bytes();
+        assert!(held > 0, "the chunk scratch is allocated");
+
+        let (buffers, bytes) = enc.release_scratch();
+        assert!(buffers > 0, "buffers released: {buffers}");
+        assert!(bytes > 0, "chunk bytes released: {bytes}");
+        assert_eq!(enc.scratch_bytes(), 0);
+        assert_eq!(
+            bytes, held,
+            "the chunk scratch is all of it; a reference picture still shared with the test frame \
+             frees nothing and is not claimed"
+        );
+
+        assert!(
+            enc.encode(&f, 3, false).1,
+            "after the release the next picture is a key by construction"
+        );
+        assert!(enc.scratch_bytes() > 0, "and the scratch is back");
     }
 }
