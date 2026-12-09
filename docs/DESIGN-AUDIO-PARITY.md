@@ -18,7 +18,7 @@ soundboard) plus a channel per audio-bearing scene item. This note states exactl
 per-channel and what is per-source today, chooses a target model, specifies the engine/FFI/UI work,
 the compatibility rules, the acceptance tests and the effort.
 
-**Read with:** [`PARITY-MATRIX.md`](PARITY-MATRIX.md) rows A-01…A-09, [`QT-ENGINE-ABI.md`](QT-ENGINE-ABI.md)
+**Read with:** [`PARITY-MATRIX.md`](PARITY-MATRIX.md) rows A-01…A-09, `QT-ENGINE-ABI.md` (removed with the Qt shell)
 §2 (the audio ABI), [`GPU-BUDGET.md`](GPU-BUDGET.md) (binding — this work adds no GPU pass),
 [`PIPELINE-REBUILD-BRIEF.md`](PIPELINE-REBUILD-BRIEF.md) §7, and the sibling notes
 [`DESIGN-PERSISTENCE.md`](DESIGN-PERSISTENCE.md), [`DESIGN-SOURCE-EDITOR.md`](DESIGN-SOURCE-EDITOR.md).

@@ -21,6 +21,9 @@ for rel in sorted(set(FILES)):
         continue
     with open(path, encoding="utf-8") as f:
         text = f.read()
+    # Ignore link-like syntax inside fenced blocks and inline code spans.
+    text = re.sub(r"```.*?```", "", text, flags=re.S)
+    text = re.sub(r"`[^`]*`", "", text)
     for match in LINK.finditer(text):
         target = match.group(1).strip().split()[0].split("#")[0]
         if not target or target.startswith(("http://", "https://", "mailto:", "#")):

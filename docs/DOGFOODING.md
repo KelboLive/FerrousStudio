@@ -278,7 +278,7 @@ the limitation *is* a decision.
 - **Soundboard audibility/ducking is unverified** (see 2.10).
 - **The pinned artifact is the folder and zip.** Inno Setup *is* installed on this machine (6.7.4) and
   the 1.1.6 installer compile plus install/uninstall evidence is in
-  [`QT-INSTALLER.md`](QT-INSTALLER.md), but a Setup built from *this exact pinned payload* is not part
+  `QT-INSTALLER.md` (removed with the Qt shell), but a Setup built from *this exact pinned payload* is not part
   of the pin. For this pass run the staged folder; do not treat an older `Setup.exe` in
   `target\qt-package` as this build.
 

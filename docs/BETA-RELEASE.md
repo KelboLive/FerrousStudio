@@ -278,7 +278,7 @@ while either shell is running, and the uninstaller applies the same guard. Its c
 is generated from `installer/payload.manifest.json` into `installer/payload.files.iss`; it refuses
 a payload missing any manifest file, with the missing name in the `#error` message (measured exit
 code 2). The exact install, uninstall and silent-mode steps are
-in [QT-INSTALLER.md](QT-INSTALLER.md). The last recorded compile was local and the installer was
+in `QT-INSTALLER.md` (removed with the Qt shell). The last recorded compile was local and the installer was
 **not run** (`QT-INSTALLER.md`); clean-VM install, uninstall and coexistence are the §5.2 checks,
 not a claim made here.
 

@@ -149,7 +149,7 @@ The release checklist Phase 0.5 cross-link belongs after its `**Status: OWED**` 
 
 ```markdown
 **Freeze evidence bundle:** run `pwsh -File tools/acceptance.ps1 -Mode Full` on the frozen commit
-and keep the bundle; see [`wip/perf/ACCEPTANCE.md`](wip/perf/ACCEPTANCE.md). It records the commit,
+and keep the bundle; see [`wip/perf/ACCEPTANCE.md`](ACCEPTANCE.md). It records the commit,
 stage logs, artifact hashes, the full-verify/pipeline/soak gates and the two-machine/clean-VM items
 as OWED.
 ```

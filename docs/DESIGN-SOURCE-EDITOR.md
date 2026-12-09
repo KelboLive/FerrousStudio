@@ -7,7 +7,7 @@ below was written before the code; §2.1's `creatable`/`needs_pick` shapes were 
 **Scope:** how the Qt shell stops offering four source kinds with one transform body, and renders
 every kind the engine can create — Add Source, a per-kind settings editor, the pickers, the save
 path, and what the UI does when a device disappears — without a QML edit per engine variant.
-**Read with:** [`PARITY-MATRIX.md`](PARITY-MATRIX.md) rows S-03/S-04, [`QT-ENGINE-ABI.md`](QT-ENGINE-ABI.md)
+**Read with:** [`PARITY-MATRIX.md`](PARITY-MATRIX.md) rows S-03/S-04, `QT-ENGINE-ABI.md` (removed with the Qt shell)
 §2.4, [`DESIGN-SCENE-GROUPS.md`](DESIGN-SCENE-GROUPS.md) (source semantics and the nested/clone
 defects this note inherits), [`GPU-BUDGET.md`](GPU-BUDGET.md) (binding),
 [`STARTUP-UI-BUDGET.md`](STARTUP-UI-BUDGET.md) (enumeration is lazy, not at launch),

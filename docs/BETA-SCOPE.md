@@ -110,13 +110,13 @@ the tree; "it passed earlier" is not green.
 7. **The installer built from the frozen payload, then a clean-VM run:** per-user install with no
    elevation, launch from the shortcut, uninstall with `/CLEAN=1` and without, recordings and the
    classic app's data intact, coexistence with the egui install, the opt-in vcam path. Phase 4,
-   [`QT-INSTALLER.md`](QT-INSTALLER.md).
+   `QT-INSTALLER.md` (removed with the Qt shell).
 8. **The scope is honest.** The release note matches this page: no post-beta feature promised, every
    limitation present, no number that is not in a doc. §9.1–9.3.
 9. **Hashes and signing.** `SHA256SUMS` for zip and Setup, recomputed after signing; the self-signed
    verify passes; the warning text and hash are in the note. §7.3–7.4, [`SIGNING.md`](SIGNING.md).
 10. **Licence payload present and the source offer decided.** Phase 8,
-    [`QT-LICENSING.md`](QT-LICENSING.md) §5.
+    `QT-LICENSING.md` (removed with the Qt shell) §5.
 11. **Owner sign-off on the exact file list.** Phase 10, D2.
 
 **Publishing gates, beyond cutting the beta** (D2): the two-machine Link/NVENC run (#38), the

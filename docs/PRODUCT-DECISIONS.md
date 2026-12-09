@@ -119,7 +119,7 @@ must be a plain `X.Y.Z`), or a prerelease string breaks file/version metadata so
 depends on.
 
 **Proof / detail:** [`BETA-RELEASE.md`](BETA-RELEASE.md) §3.1, [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md)
-§7.2, [`QT-INSTALLER.md`](QT-INSTALLER.md).
+§7.2, `QT-INSTALLER.md` (removed with the Qt shell).
 
 ---
 
@@ -222,7 +222,7 @@ user's data and no uninstaller choice may delete them.
   flag). *Owed:* add `unchecked` so registration is opt-in, and keep the one-prompt elevation /
   log-only skip behaviour. The task stays hidden below Windows 11 build 22000.
 - Recordings: `installer/FerrousQt.iss` never lists a recording path — the "NEVER listed here" comment
-  at `:211` and the path table in [`QT-INSTALLER.md`](QT-INSTALLER.md) §"Uninstall and user-data
+  at `:211` and the path table in `QT-INSTALLER.md` (removed with the Qt shell) §"Uninstall and user-data
   cleanup" are the contract.
 - `/CLEAN=1` removes only the enumerated profile/cache/log paths (`:696`, `:840`); the default is keep.
 - VC++ redist: offered only where it can actually run (all-users/interactive); a per-user install keeps
@@ -230,13 +230,13 @@ user's data and no uninstaller choice may delete them.
 
 **Owed evidence:** the **non-elevated** clean-VM run (per-user install, one vcam prompt when the task
 is ticked, log-only skip in a silent run) and the six-choice uninstall dialog accepting Cancel and
-`/CLEAN=1` while recordings survive — [`QT-INSTALLER.md`](QT-INSTALLER.md) §"What a clean VM must still
+`/CLEAN=1` while recordings survive — `QT-INSTALLER.md` (removed with the Qt shell) §"What a clean VM must still
 prove" items 1, 7 and 9.
 
 **Reopens if:** the beta becomes the primary install for all users (then the default flips to
 `/ALLUSERS`), or a Windows change allows a per-user virtual camera.
 
-**Proof / detail:** [`QT-INSTALLER.md`](QT-INSTALLER.md), [`QT-PACKAGING.md`](QT-PACKAGING.md),
+**Proof / detail:** `QT-INSTALLER.md`, `QT-PACKAGING.md` (removed with the Qt shell),
 [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §4.2-§4.4, `docs/KNOWN-ISSUES.md` KI-29.
 
 ---
@@ -381,11 +381,11 @@ codec, keyframe or reconnection rules — exactly what a user hits first.
 |---|---|
 | 1 Signing | [`SIGNING.md`](SIGNING.md), [`BETA-RELEASE.md`](BETA-RELEASE.md) §4, [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §7.4 |
 | 2 Publishing | [`DOGFOOD-BUILD.md`](DOGFOOD-BUILD.md), [`BETA-RELEASE.md`](BETA-RELEASE.md) §3.3/§8.2, [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) Phase 6 |
-| 3 Version | [`BETA-RELEASE.md`](BETA-RELEASE.md) §3.1, [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §7.2, [`QT-INSTALLER.md`](QT-INSTALLER.md) |
+| 3 Version | [`BETA-RELEASE.md`](BETA-RELEASE.md) §3.1, [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §7.2, `QT-INSTALLER.md` (removed with the Qt shell) |
 | 4 TikTok | [`GUIDE.md`](GUIDE.md) §8, `docs/mockups/ui-tiktok.html`, `docs/OBS-PARITY.md` |
 | 5 Services | [`GUIDE.md`](GUIDE.md) §7, [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §2.6 |
 | 6 GPU | [`GPU-BUDGET.md`](GPU-BUDGET.md), [`docs/wip/perf/MULTIVIEW-DESIGN.md`](wip/perf/MULTIVIEW-DESIGN.md), [`docs/wip/ui-parity/FILTERS-AB.md`](wip/ui-parity/FILTERS-AB.md) |
-| 7 Installer | [`QT-INSTALLER.md`](QT-INSTALLER.md), [`QT-PACKAGING.md`](QT-PACKAGING.md), [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §4.2-§4.4 |
+| 7 Installer | `QT-INSTALLER.md`, `QT-PACKAGING.md` (removed with the Qt shell), [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §4.2-§4.4 |
 | 8 Updates | [`UPDATE-CHANNEL.md`](UPDATE-CHANNEL.md), [`docs/wip/ui-parity/UPDATE-CHECK.md`](wip/ui-parity/UPDATE-CHECK.md), `crates/ferrous-update-ffi/README.md` |
 | 9 Telemetry | `PRIVACY.md`, [`GUIDE.md`](GUIDE.md) §13, `ui-qt/diagnosticsbridge.cpp` |
 | 10 Minimum | [`SUPPORTED-CONFIGURATIONS.md`](SUPPORTED-CONFIGURATIONS.md), [`HARDWARE.md`](HARDWARE.md), [`CAPTURE-GPU-MATRIX.md`](CAPTURE-GPU-MATRIX.md) |

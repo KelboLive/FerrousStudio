@@ -32,7 +32,7 @@ vertical: B1-B7); [`AUDIT-ENCODE-OUTPUT.md`](AUDIT-ENCODE-OUTPUT.md) (E1-E14: en
 copy chain, rate control, timing, failure handling — including **E5** "NVENC session init runs on the render
 thread" and **E2** "an in-process encoder forces the canvas back to base", which are the encoder side of
 R7/R13 and are not repeated here); [`AUDIT-PREVIEW.md`](AUDIT-PREVIEW.md) C1-C11 (Qt consumer side);
-[`MEASURE-PROJECTORS.md`](../MEASURE-PROJECTORS.md) (projector rows and the flat gate);
+[`MEASURE-PROJECTORS.md`](../../MEASURE-PROJECTORS.md) (projector rows and the flat gate);
 [`RESULTS-PERF-BATCH.md`](RESULTS-PERF-BATCH.md) (the current `render_bench`/`pipeline-budget` table);
 [`PIPELINE-REBUILD-BRIEF.md`](../../PIPELINE-REBUILD-BRIEF.md) §6/§7 (binding) and
 [`GPU-BUDGET.md`](../../GPU-BUDGET.md) (binding).

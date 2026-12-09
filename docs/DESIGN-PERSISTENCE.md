@@ -7,7 +7,7 @@ the scene collection (scenes, sources, filters, transforms). It inventories the 
 store, the migrator and the current FFI, picks a coexistence model, defines the load/save/crash
 lifecycle, and gives acceptance tests and effort.
 **Read with:** [`PARITY-MATRIX.md`](PARITY-MATRIX.md) P0 items U-02 and S-19,
-[`QT-ENGINE-ABI.md`](QT-ENGINE-ABI.md), [`USER-GUIDE.md`](USER-GUIDE.md) §1 and §7,
+`QT-ENGINE-ABI.md` (removed with the Qt shell), [`USER-GUIDE.md`](USER-GUIDE.md) §1 and §7,
 [`GPU-BUDGET.md`](GPU-BUDGET.md) (no GPU pass is added by this design).
 
 **Decision in one line:** the Qt shell gets its own profile store under the shell's existing

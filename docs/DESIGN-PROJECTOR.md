@@ -11,7 +11,7 @@ per-target rings and preview rings described below are still missing (see `docs/
 the GPU budget for N projectors, and one recommendation with reasons.
 **Read with:** [`DESIGN-STUDIO-MODE.md`](DESIGN-STUDIO-MODE.md) (the multi-target ring is a shared
 prerequisite), [`GPU-BUDGET.md`](GPU-BUDGET.md), [`PIPELINE-REBUILD-BRIEF.md`](PIPELINE-REBUILD-BRIEF.md)
-P1-6/§7, [`QT-DECISIONS.md`](QT-DECISIONS.md).
+P1-6/§7, `QT-DECISIONS.md` (removed with the Qt shell).
 
 ---
 

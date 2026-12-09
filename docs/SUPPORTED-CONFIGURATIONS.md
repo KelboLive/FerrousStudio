@@ -116,7 +116,7 @@ row and move the status in the same change.
 
 1. **Windows 10 1903+ install/launch** — decides whether the floor is real (#10).
 2. **Clean-VM, non-elevated per-user install** with the vcam task opt-in and the uninstall dialog
-   (#7) — [`QT-INSTALLER.md`](QT-INSTALLER.md) §"What a clean VM must still prove".
+   (#7) — `QT-INSTALLER.md` (removed with the Qt shell) §"What a clean VM must still prove".
 3. **Two-machine Link + NVENC on the 3900X/2070S** (#11).
 4. **One 10-minute real-service ingest** (#12).
 5. **4K end to end**, mixed DPI, HDR picture quality, AMD/Intel GPU — in that order of user impact.

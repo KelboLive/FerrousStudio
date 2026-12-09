@@ -6,8 +6,8 @@ landed, an engine fact with a file reference, or a step the integrating session 
 **Base:** `ui/modern-shell`.
 **Read with:** [`DESIGN-PROJECTOR.md`](../../DESIGN-PROJECTOR.md) §1.3/§10.3,
 [`PROJECTOR-OUTPUT.md`](PROJECTOR-OUTPUT.md) (the program projector this sits beside),
-[`QT-UI-INVENTORY.md`](../../QT-UI-INVENTORY.md) ("Source projector … Absent"),
-[`QT-ENGINE-ABI.md`](../../QT-ENGINE-ABI.md), [`GPU-BUDGET.md`](../../GPU-BUDGET.md) §3.
+`QT-UI-INVENTORY.md` ("Source projector … Absent"),
+`QT-ENGINE-ABI.md`, [`GPU-BUDGET.md`](../../GPU-BUDGET.md) §3.
 
 ---
 
