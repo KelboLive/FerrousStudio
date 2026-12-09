@@ -18,6 +18,12 @@
 //! built when a consumer asks for them (a filter or plugin, or the CPU compositor), and that readback keeps
 //! working exactly as before.
 //!
+//! The GPU conversion runs only while a consumer keeps asking for the shared frame (a
+//! [`Source::latest_gpu_frame`] poll within [`GPU_GRACE`]). A source the compositor does not draw from the GPU
+//! — one inside a nested scene, or behind a plugin/background-removal filter — never converts on the GPU at
+//! all: no video-processor blit, and its 4-slot BGRA ring (`4 x width x height x 4` bytes; 132.7 MB at 4K) is
+//! never allocated. It pays the CPU readback once instead, the same as a source without a GPU path.
+//!
 //! Hardware decoding off, or a GPU frame path that fails (no video processor, no shared textures, a different
 //! adapter), falls back to the original CPU path: copy to a staging texture, `Map`, publish NV12 planes. The
 //! reason is logged once.
@@ -50,6 +56,12 @@ use crate::{AudioSink, Source};
 /// second still keeps the readback warm; a purely GPU consumer never asks, so nothing is read back.
 const CPU_GRACE: Duration = Duration::from_secs(2);
 
+/// The same grace for the GPU path, stamped by [`Source::latest_gpu_frame`]. Only a poll of the shared
+/// frame keeps the NV12→BGRA conversion (and the ring it writes into) on: a source nobody draws from the
+/// GPU pays neither the blit nor the ring, while a consumer that polls every few frames never turns the
+/// path off and on.
+const GPU_GRACE: Duration = Duration::from_secs(2);
+
 /// How often [`Player`] logs its counters with `FERROUS_CAPTURE_STATS=1`.
 const STATS_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -62,11 +74,13 @@ struct Paths {
     cpu: bool,
 }
 
-/// The GPU path runs whenever it is available, so the newest GPU frame never goes stale. CPU planes
-/// are produced too only when a consumer asked for them recently (or when there is no GPU path).
-fn paths_for(gpu_available: bool, cpu_wanted: bool) -> Paths {
+/// The GPU path runs only while a consumer keeps asking for the shared frame ([`GPU_GRACE`]); CPU planes
+/// are produced only while a consumer asks for them ([`CPU_GRACE`]). A source with no GPU conversion at all
+/// always produces CPU planes. Nothing is published when neither is wanted — and the next poll of either
+/// kind turns the matching path back on within one frame.
+fn paths_for(gpu_available: bool, gpu_wanted: bool, cpu_wanted: bool) -> Paths {
     Paths {
-        gpu: gpu_available,
+        gpu: gpu_available && gpu_wanted,
         cpu: cpu_wanted || !gpu_available,
     }
 }
@@ -79,6 +93,8 @@ struct Publish {
     latest_gpu: Arc<Mutex<Option<VideoFrame>>>,
     /// Milliseconds since `epoch` when `latest_frame` was last asked for (sticky for [`CPU_GRACE`]).
     cpu_wanted: Arc<AtomicU64>,
+    /// Milliseconds since `epoch` when `latest_gpu_frame` was last asked for (sticky for [`GPU_GRACE`]).
+    gpu_wanted: Arc<AtomicU64>,
     /// A shared GPU frame has been published at least once. Before that, a `latest_frame` poll is
     /// just the engine asking before the first picture is ready, not a request for CPU pixels.
     gpu_live: Arc<AtomicBool>,
@@ -102,6 +118,7 @@ impl Publish {
             latest: Arc::default(),
             latest_gpu: Arc::default(),
             cpu_wanted: Arc::new(AtomicU64::new(0)),
+            gpu_wanted: Arc::new(AtomicU64::new(0)),
             gpu_live: Arc::new(AtomicBool::new(false)),
             serial: Arc::new(AtomicU64::new(0)),
             last_sample_time: Arc::new(AtomicI64::new(i64::MIN)),
@@ -143,24 +160,50 @@ impl Publish {
         );
     }
 
-    fn cpu_wanted(&self) -> bool {
-        let last = self.cpu_wanted.load(Ordering::Relaxed);
-        last != 0
-            && self
-                .epoch
-                .elapsed()
-                .as_millis()
-                .saturating_sub(u128::from(last))
-                < CPU_GRACE.as_millis()
+    fn want_gpu(&self) {
+        self.gpu_wanted.store(
+            (self.epoch.elapsed().as_millis() as u64).max(1),
+            Ordering::Relaxed,
+        );
     }
+
+    fn cpu_wanted(&self) -> bool {
+        wanted_within(
+            self.cpu_wanted.load(Ordering::Relaxed),
+            self.epoch.elapsed(),
+            CPU_GRACE,
+        )
+    }
+
+    fn gpu_wanted(&self) -> bool {
+        wanted_within(
+            self.gpu_wanted.load(Ordering::Relaxed),
+            self.epoch.elapsed(),
+            GPU_GRACE,
+        )
+    }
+
+    /// The newest NV12 planes: the picture a GPU compositor uploads itself when there is no shared
+    /// frame. `None` while only BGRA pictures exist.
+    fn nv12_planes(&self) -> Option<VideoFrame> {
+        self.latest.lock().clone().filter(|f| f.src_nv12.is_some())
+    }
+}
+
+/// Whether a `want_cpu`/`want_gpu` stamp taken `now` is still inside its grace. A stamp of 0 means
+/// "never asked", which is never inside it.
+fn wanted_within(last: u64, now: Duration, grace: Duration) -> bool {
+    last != 0 && now.as_millis().saturating_sub(u128::from(last)) < grace.as_millis()
 }
 
 /// Whether a [`Source::latest_frame`] poll means "I want CPU pixels" (and should keep the readback
 /// warm). With GPU publication live, a poll is a real CPU request; before the first shared frame it
 /// is just the engine looking too early, and warming the readback would cost two seconds of CPU work
-/// at every source start.
-fn stamps_cpu_wanted(gpu_capture: bool, gpu_frame_published: bool) -> bool {
-    !gpu_capture || gpu_frame_published
+/// at every source start. A poll from a source no GPU consumer asks for is a real request whatever
+/// the publication state: that is the nested-scene / filtered case, where the CPU path is the only
+/// path.
+fn stamps_cpu_wanted(gpu_capture: bool, gpu_wanted: bool, gpu_frame_published: bool) -> bool {
+    !gpu_capture || !gpu_wanted || gpu_frame_published
 }
 
 pub struct MfMediaSource {
@@ -246,6 +289,7 @@ impl Source for MfMediaSource {
         // A consumer the GPU path can't serve wants pixels: keep CPU pictures coming.
         if stamps_cpu_wanted(
             crate::gpu_capture(),
+            self.publish.gpu_wanted(),
             self.publish.gpu_live.load(Ordering::Relaxed),
         ) {
             self.publish.want_cpu();
@@ -265,23 +309,21 @@ impl Source for MfMediaSource {
     }
 
     fn latest_gpu_frame(&mut self) -> Option<VideoFrame> {
-        // The shared GPU frame when the publication path is live.
-        if crate::gpu_capture() {
-            if let Some(f) = self.publish.latest_gpu.lock().clone() {
-                return Some(f);
-            }
+        let shared = if crate::gpu_capture() {
+            // This poll is the GPU consumer: keep the shared path (and its conversion) warm.
+            self.publish.want_gpu();
+            self.publish.latest_gpu.lock().clone()
         } else {
             // Publication is off: forget the last shared frame so it can never be drawn stale if it
             // is turned back on before the playback thread publishes a new one.
             *self.publish.latest_gpu.lock() = None;
-        }
-        // No shared frame (GPU publication unavailable): the NV12 planes, as before, for the GPU
-        // compositor's own upload + shader conversion. This keeps the CPU fallback unchanged.
-        self.publish
-            .latest
-            .lock()
-            .clone()
-            .filter(|f| f.src_nv12.is_some())
+            None
+        };
+        // No shared frame (GPU publication unavailable, or nothing published yet): the NV12 planes,
+        // as before, for the GPU compositor's own upload + shader conversion. This keeps the CPU
+        // fallback unchanged, and means the first poll of a live source is answered with a picture
+        // instead of waiting one frame for the GPU path to publish.
+        shared.or_else(|| self.publish.nv12_planes())
     }
 
     fn frame_serial(&self) -> Option<u64> {
@@ -338,7 +380,7 @@ struct Stats {
     gpu_frames: u64,
     /// NV12 planes read back through `Map` (the CPU path).
     readbacks: u64,
-    /// CPU planes produced while the GPU path was available because a consumer asked for pixels.
+    /// CPU planes produced in the same frame as a shared GPU frame (two consumers, one of each).
     fallbacks: u64,
     /// Frames dropped because every ring slot was still held by a consumer.
     dropped: u64,
@@ -661,11 +703,12 @@ impl Player {
                 if !pacer.due(Instant::now()) {
                     continue;
                 }
-                // The GPU path is used while the compositor takes shared frames; CPU planes are added
-                // only while a consumer asks for them. A failed GPU path leaves the readback in place.
+                // The GPU path is used while the compositor takes shared frames *and* a consumer keeps
+                // polling for one; CPU planes are added only while a consumer asks for them. A failed
+                // GPU path leaves the readback in place.
                 let gpu_available =
                     self.device.is_some() && crate::gpu_capture() && !self.gpu_failed;
-                let paths = paths_for(gpu_available, publish.cpu_wanted());
+                let paths = paths_for(gpu_available, publish.gpu_wanted(), publish.cpu_wanted());
                 let mut cpu_done = false;
                 if paths.gpu {
                     match self.publish_gpu(&sample, publish) {
@@ -683,7 +726,7 @@ impl Player {
                     }
                 }
                 if paths.cpu && !cpu_done {
-                    if gpu_available && self.stats_on {
+                    if paths.gpu && self.stats_on {
                         self.stats.fallbacks += 1;
                     }
                     self.publish_cpu(&sample, publish)?;
@@ -990,33 +1033,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_gpu_path_is_the_steady_state_and_cpu_planes_are_added_on_request() {
-        // GPU available, nobody wants pixels: exactly one GPU publish, no readback.
+    fn the_gpu_path_needs_a_consumer_and_cpu_planes_are_added_on_request() {
+        // Before anybody has polled (the frame before the first poll): publish nothing. Both paths
+        // are driven by polls, and each poll turns its own path on for the next sample.
         assert_eq!(
-            paths_for(true, false),
+            paths_for(true, false, false),
+            Paths {
+                gpu: false,
+                cpu: false
+            }
+        );
+        // A consumer polls the shared frame: one GPU publish, no readback.
+        assert_eq!(
+            paths_for(true, true, false),
             Paths {
                 gpu: true,
                 cpu: false
             }
         );
-        // A consumer the GPU path can't serve asked for pixels: keep the GPU frame fresh and add
-        // the CPU planes (the fallback), rather than letting the shared frame go stale.
+        // A consumer the GPU path can't serve asked for pixels as well (a filtered clone of the same
+        // source, a rejected shared frame): keep the GPU frame fresh and add the CPU planes.
         assert_eq!(
-            paths_for(true, true),
+            paths_for(true, true, true),
             Paths {
                 gpu: true,
                 cpu: true
             }
         );
+        // Nobody polls the shared frame (a nested scene, a plugin/background-removal filter): no
+        // video-processor blit, and the ring it writes into is never built.
+        assert_eq!(
+            paths_for(true, false, true),
+            Paths {
+                gpu: false,
+                cpu: true
+            }
+        );
         // No GPU path (hardware decoding off, no video processor, a failed share): CPU only.
-        for wanted in [false, true] {
-            assert_eq!(
-                paths_for(false, wanted),
-                Paths {
-                    gpu: false,
-                    cpu: true
-                }
-            );
+        for gpu_wanted in [false, true] {
+            for cpu_wanted in [false, true] {
+                assert_eq!(
+                    paths_for(false, gpu_wanted, cpu_wanted),
+                    Paths {
+                        gpu: false,
+                        cpu: true
+                    }
+                );
+            }
         }
     }
 
@@ -1029,14 +1092,107 @@ mod tests {
     }
 
     #[test]
+    fn asking_for_a_gpu_frame_keeps_the_shared_path_warm() {
+        let publish = Publish::new();
+        assert!(!publish.gpu_wanted(), "nothing asked yet");
+        publish.want_gpu();
+        assert!(publish.gpu_wanted(), "the poll that just happened counts");
+        // The two requests are independent: a GPU poll says nothing about CPU pixels, so a GPU
+        // consumer never pays the readback.
+        assert!(!publish.cpu_wanted());
+    }
+
+    #[test]
+    fn a_request_lapses_after_its_grace_and_not_before() {
+        for grace in [CPU_GRACE, GPU_GRACE] {
+            assert!(!wanted_within(0, Duration::ZERO, grace), "never asked");
+            assert!(
+                wanted_within(1, Duration::ZERO, grace),
+                "a stamp made in the first millisecond counts"
+            );
+            assert!(
+                wanted_within(
+                    1_000,
+                    Duration::from_millis(1_000) + grace - Duration::from_millis(1),
+                    grace
+                ),
+                "inside the grace"
+            );
+            assert!(
+                !wanted_within(1_000, Duration::from_millis(1_000) + grace, grace),
+                "the grace has run out"
+            );
+        }
+        // Two seconds, the same window on both sides: a consumer that polls every few frames keeps
+        // its path on, and nothing toggles per frame.
+        assert_eq!(CPU_GRACE, Duration::from_secs(2));
+        assert_eq!(GPU_GRACE, CPU_GRACE);
+    }
+
+    #[test]
     fn an_early_cpu_poll_does_not_warm_the_readback() {
         // The engine asks for a CPU frame before the first GPU frame is ready: not a real request.
-        assert!(!stamps_cpu_wanted(true, false));
+        assert!(!stamps_cpu_wanted(true, true, false));
         // Once shared frames flow, a CPU poll is a real request (a filter, or a rejection).
-        assert!(stamps_cpu_wanted(true, true));
+        assert!(stamps_cpu_wanted(true, true, true));
+        // No GPU consumer at all (a nested scene): the poll is the only consumer, so it counts even
+        // before the GPU path has published anything.
+        assert!(stamps_cpu_wanted(true, false, false));
+        assert!(stamps_cpu_wanted(true, false, true));
         // With no GPU capture at all, every poll is the CPU path by definition.
-        assert!(stamps_cpu_wanted(false, false));
-        assert!(stamps_cpu_wanted(false, true));
+        for gpu_wanted in [false, true] {
+            for published in [false, true] {
+                assert!(stamps_cpu_wanted(false, gpu_wanted, published));
+            }
+        }
+    }
+
+    /// A source drawn from the GPU is served from the poll that asks for it: the path is on for the
+    /// next decoded sample, and a poll that arrives before the GPU path has published is answered
+    /// with the NV12 planes the compositor uploads itself — never with nothing, and never with a
+    /// switched-on readback.
+    #[test]
+    fn a_gpu_consumer_is_served_from_its_first_poll() {
+        let publish = Publish::new();
+        // The first decoded sample, if it beats the engine's first poll: neither path is on yet.
+        assert_eq!(
+            paths_for(true, publish.gpu_wanted(), publish.cpu_wanted()),
+            Paths {
+                gpu: false,
+                cpu: false
+            }
+        );
+        // The engine's first poll stamps the request; the very next sample takes the GPU path.
+        publish.want_gpu();
+        assert_eq!(
+            paths_for(true, publish.gpu_wanted(), publish.cpu_wanted()),
+            Paths {
+                gpu: true,
+                cpu: false
+            }
+        );
+        // That first poll still gets a picture: the newest NV12 planes (the existing fallback).
+        let planes = Arc::new(vec![16u8; 2 * 2 * 3 / 2]);
+        *publish.latest.lock() = Some(VideoFrame::from_nv12(2, 2, planes));
+        let first = publish.nv12_planes().expect("the first poll has a picture");
+        assert!(first.gpu.is_none(), "no shared frame yet");
+        assert!(first.src_nv12.is_some(), "the compositor uploads it itself");
+        // Once the playback thread publishes a shared frame, that frame is what a GPU poll gets.
+        let shared = VideoFrame::from_gpu(
+            2,
+            2,
+            ferrous_core::SharedFrame {
+                id: 7,
+                seq: 1,
+                handle: 1,
+                luid: 0,
+                guard: Arc::new(()),
+                fence: None,
+            },
+        );
+        *publish.latest_gpu.lock() = Some(shared);
+        let gpu = publish.latest_gpu.lock().clone().expect("a shared frame");
+        assert!(gpu.is_gpu_only());
     }
 
     /// Real-hardware probe: opens a clip through Media Foundation with hardware decoding and checks
@@ -1078,10 +1234,11 @@ mod tests {
             "published with a fence"
         );
 
-        // The GPU path must not read planes back for nobody.
+        // A GPU consumer's poll is not answered with CPU pixels: the frame it just got came from
+        // the shared ring, and only the next sample could have planes.
         assert!(
             source.latest_frame().is_none(),
-            "an unpolled source must not produce CPU pictures"
+            "a GPU poll must not hand back CPU pictures"
         );
 
         // A CPU consumer still works: asking makes the readback start.
@@ -1135,15 +1292,32 @@ mod tests {
             .expect("set FERROUS_TEST_MEDIA to a hardware-decodable clip");
         // gpu: shared frames, no readback. nv12-readback: the old GPU-compositor fallback (staging
         // Map, NV12 planes uploaded by the compositor). cpu-bgra: staging Map plus the CPU
-        // NV12→BGRA conversion a CPU compositor or CPU filter asks for.
+        // NV12→BGRA conversion a CPU compositor or CPU filter asks for. nested: the compositor takes
+        // shared frames session-wide but this source is drawn on the CPU (a nested scene, or a
+        // plugin/background-removal filter), so only `latest_frame` is polled — the case #35 pays.
+        //
+        // `FERROUS_PROBE_ROW=<label>` measures one row on its own: the process then holds that
+        // row's GPU memory for the whole run, so an outside sampler sees its bytes cleanly.
+        let only = std::env::var("FERROUS_PROBE_ROW").ok();
         for (label, gpu_capture, poll_gpu) in [
             ("gpu", true, true),
+            ("nested", true, false),
             ("nv12-readback", false, true),
             ("cpu-bgra", false, false),
         ] {
+            if only.as_deref().is_some_and(|o| o != label) {
+                continue;
+            }
             crate::set_gpu_capture(gpu_capture);
             let mut source =
                 MfMediaSource::start(&path, true, true, None, 60).expect("the clip opens");
+            // Wall-clock marker so an outside GPU-memory sampler can attribute its samples to this
+            // row (and so the ring's bytes can be read off the process, not only computed).
+            let epoch_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            println!("media probe {label}: start {epoch_ms}");
             // Let the source settle and the decoder fill its pool.
             std::thread::sleep(Duration::from_secs(1));
             let cpu = process_cpu();
@@ -1169,8 +1343,11 @@ mod tests {
             let used = process_cpu().saturating_sub(cpu);
             let elapsed = started.elapsed().as_secs_f64();
             let pct = used.as_secs_f64() / elapsed * 100.0;
+            // Whether the playback thread converted on the GPU at all during the row. The ring is
+            // built only by a GPU publish, so this is also whether the 4 x BGRA ring exists.
+            let shared = source.publish.latest_gpu.lock().is_some();
             println!(
-                "media probe {label}: {frames} frames in {elapsed:.1}s, process CPU {pct:.1}% ({used:?})"
+                "media probe {label}: {frames} frames in {elapsed:.1}s, process CPU {pct:.1}% ({used:?}), shared GPU frame published: {shared}"
             );
         }
         crate::set_gpu_capture(false);
