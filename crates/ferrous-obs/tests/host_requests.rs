@@ -26,6 +26,15 @@ const ITERS: usize = 100;
 type Check = fn() -> Result<(), String>;
 
 fn main() {
+    // `cargo nextest` enumerates a test binary with `--list` and parses "<name>: test" lines. This
+    // binary has its own runner (`harness = false`) and doubles as the fake host, so answer the list
+    // protocol or nextest fails to build the whole test list and CI runs nothing. nextest skips
+    // custom-harness binaries after listing; the checks still run under `cargo test -p ferrous-obs
+    // --test host_requests`. See ROADMAP-NEXT.md.
+    if std::env::args().any(|a| a == "--list") {
+        println!("host_requests: test");
+        return;
+    }
     if std::env::var_os(FAKE_ENV).is_some() {
         fake_host();
         return;
