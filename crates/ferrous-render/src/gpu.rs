@@ -10245,6 +10245,155 @@ mod tests {
         );
     }
 
+    // ---- the preview compose size against an exact box reference ----
+
+    /// A deliberately hard card for the compose-size comparison: a 1-px checker (worst case for a
+    /// sparse tap), a frequency sweep, and a vertical ramp. BGRA, as a `VideoFrame` carries it.
+    fn hard_card(w: u32, h: u32) -> VideoFrame {
+        let mut d = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let checker = if (x + y) % 2 == 0 { 255 } else { 0 };
+                let sweep = ((f64::from(x) / f64::from(w) * 41.0).fract() * 255.0) as u8;
+                let ramp = (u64::from(y) * 255 / u64::from(h.max(1))) as u8;
+                d[i..i + 4].copy_from_slice(&[sweep, ramp, checker, 255]);
+            }
+        }
+        VideoFrame::new(w, h, d)
+    }
+
+    /// The exact area average of a `src_w x src_h` card at `out_w x out_h`, sampled where the
+    /// output pixel's footprint falls, in the preview target's channel order (RGBA).
+    ///
+    /// Each output pixel averages the 4x4 (or 2x2) grid of *bilinear* samples that a correct box
+    /// kernel takes. With `shift` in source texels the grid lands off the texel centres, which is
+    /// the moving-source alignment the preview actually sees. This is the "box kernel" reference
+    /// the cost document compares against, computed on the CPU.
+    fn box_reference(src: &VideoFrame, out_w: u32, out_h: u32, shift: f64) -> Vec<u8> {
+        let (sw, sh) = (src.width, src.height);
+        let fx = f64::from(sw) / f64::from(out_w);
+        let fy = f64::from(sh) / f64::from(out_h);
+        let taps = fx.round().max(1.0) as u32;
+        let texel = |x: i64, y: i64| {
+            let x = x.clamp(0, i64::from(sw) - 1) as u32;
+            let y = y.clamp(0, i64::from(sh) - 1) as u32;
+            let i = ((y * sw + x) * 4) as usize;
+            // BGRA -> RGBA, the preview's order.
+            [
+                f64::from(src.data[i + 2]),
+                f64::from(src.data[i + 1]),
+                f64::from(src.data[i]),
+            ]
+        };
+        let mut out = vec![0u8; (out_w * out_h * 4) as usize];
+        for oy in 0..out_h {
+            for ox in 0..out_w {
+                let mut acc = [0.0f64; 3];
+                for j in 0..taps {
+                    for i in 0..taps {
+                        // The sample's position in source texel coordinates (texel centres sit at
+                        // k + 0.5), relative to the output pixel's own centre.
+                        let sx = (f64::from(ox) + (f64::from(i) + 0.5) / f64::from(taps)) * fx
+                            - 0.5
+                            + shift;
+                        let sy =
+                            (f64::from(oy) + (f64::from(j) + 0.5) / f64::from(taps)) * fy - 0.5;
+                        let (x0, y0) = (sx.floor(), sy.floor());
+                        let (ax, ay) = (sx - x0, sy - y0);
+                        let (x0, y0) = (x0 as i64, y0 as i64);
+                        let p00 = texel(x0, y0);
+                        let p10 = texel(x0 + 1, y0);
+                        let p01 = texel(x0, y0 + 1);
+                        let p11 = texel(x0 + 1, y0 + 1);
+                        for c in 0..3 {
+                            let top = p00[c] * (1.0 - ax) + p10[c] * ax;
+                            let bottom = p01[c] * (1.0 - ax) + p11[c] * ax;
+                            acc[c] += top * (1.0 - ay) + bottom * ay;
+                        }
+                    }
+                }
+                let n = f64::from(taps * taps);
+                let o = ((oy * out_w + ox) * 4) as usize;
+                for c in 0..3 {
+                    out[o + c] = (acc[c] / n).round().clamp(0.0, 255.0) as u8;
+                }
+                out[o + 3] = 255;
+            }
+        }
+        out
+    }
+
+    /// PSNR over the colour channels of two RGBA buffers.
+    fn psnr_rgb(a: &[u8], b: &[u8]) -> f64 {
+        let mut sum = 0.0;
+        let mut n = 0u64;
+        for (pa, pb) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()) {
+            for c in 0..3 {
+                let d = f64::from(pa[c]) - f64::from(pb[c]);
+                sum += d * d;
+                n += 1;
+            }
+        }
+        let mse = sum / n.max(1) as f64;
+        if mse <= 0.0 {
+            f64::INFINITY
+        } else {
+            10.0 * (255.0 * 255.0 / mse).log10()
+        }
+    }
+
+    /// The preview's compose-size policy (P0-6) buys 3D time with an extra area pass; this is the
+    /// picture half of that trade, measured against the exact box kernel rather than argued.
+    ///
+    /// Both shapes draw the same 1920x1080 card into a 480x270 pane: composing at the pane (the old
+    /// policy) minifies 4x inside the compose's layer scaler; composing at 2x the pane (960) then
+    /// reducing 2x in the preview pass averages in two steps. Checked aligned and with the source
+    /// sitting 1.2 texels off the tap grid (the moving-source case).
+    #[test]
+    fn a_2x_preview_compose_is_at_least_as_good_as_a_1x_one_against_the_box_kernel() {
+        let (sw, sh) = (1920u32, 1080u32);
+        let src = hard_card(sw, sh);
+        let (pw, ph) = (480u32, 270u32);
+        let canvas = |g: &mut GpuCompositor, w: u32, h: u32, shift: f64| {
+            g.set_preview_width(Some(pw));
+            let t = ferrous_core::Transform {
+                // A source offset of `shift` texels, expressed in this canvas' pixels.
+                x: (shift * f64::from(w) / f64::from(sw)) as f32,
+                y: 0.0,
+                ..ferrous_core::Transform::fit_to(sw, sh, w, h)
+            };
+            let out = g.compose(&[Layer {
+                frame: &src,
+                transform: t,
+                filters: &[],
+            }]);
+            assert!(out.data.len() > 4, "the compose ran");
+            read_preview(g, pw, ph)
+        };
+        for shift in [0.0f64, 1.2] {
+            let Some(mut one) = gpu(pw, ph) else { return };
+            let Some(mut two) = gpu(pw * 2, ph * 2) else {
+                return;
+            };
+            let a = canvas(&mut one, pw, ph, shift);
+            let b = canvas(&mut two, pw * 2, ph * 2, shift);
+            let want = box_reference(&src, pw, ph, shift);
+            let (pa, pb, ab) = (psnr_rgb(&a, &want), psnr_rgb(&b, &want), psnr_rgb(&a, &b));
+            eprintln!(
+                "preview picture, source {sw}x{sh} -> pane {pw}x{ph}, shift {shift} texels, vs the \
+                 exact box kernel: compose at {pw} {pa:.2} dB, compose at {} + 2x pass {pb:.2} dB, \
+                 the two against each other {ab:.2} dB",
+                pw * 2
+            );
+            assert!(
+                pb + 0.5 >= pa,
+                "the 2x compose lost picture quality at shift {shift}: {pb:.2} dB vs {pa:.2}"
+            );
+            assert!(pb > 20.0, "the 2x path is not a picture: {pb:.2} dB");
+        }
+    }
+
     /// R13's still-open half, tested on the compositor: an **auxiliary** composition on the same
     /// compositor costs the next program frame its one compose (it overwrote the canvas — A4's cost)
     /// but **not** a second one or a prefix rebuild, and the program picture is byte-identical.

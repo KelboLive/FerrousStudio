@@ -79,6 +79,14 @@
 //! programme compose width, so the grid's cost is measured against `light` instead of assumed.
 //! `FERROUS_BENCH_MV=off` runs the same layout with the dock closed (no request, no ring, no
 //! composes): every number in the row must then return to `light`'s.
+//! preview: the `light` layout with the **preview as the only consumer** (no output, no ring), at
+//!        `FERROUS_BENCH_PREVIEW_WIDTH` (default 480) and `FERROUS_BENCH_PREVIEW_FPS` (default 0 =
+//!        every frame). `preview-base` additionally requests the program ring, so the canvas stays
+//!        at the base size and the preview pass is a real downsample (the shape a ring/output
+//!        consumer forces). These are the rows for `docs/PREVIEW-GPU-COST.md`: they print the
+//!        compose size, passes, copies/read-backs and work, and the engine log's `GPU per pass`
+//!        line (with `FERROUS_PERF_LOG=1`) gives the main pass, the preview pass and `compose
+//!        total` separately.
 //! projector-idle: the projector set is configured but **no consumer holds it**, and no ring is
 //!        requested (a shell with no projector window open must not request one: `any_shared_wanted`
 //!        forces the program compose to the base size). This is the row that must stay flat, so it
@@ -172,7 +180,7 @@ fn print_usage() {
     println!(
         "usage: render_bench [secs] [cpu|gpu] [scene] [--warmup <sec>] [--json <path>]\n\
          \n\
-         scenes: light static filters heavy 4k encode encode4k encode4kfile encode4kheavy encodeheavy encode-mixed studio projector1 projector2 projector3\n\
+         scenes: light static filters heavy 4k encode encode4k encode4kfile encode4kheavy encodeheavy encode-mixed studio preview preview-base projector1 projector2 projector3\n\
          \x20       projector-idle multiview filters-ab ring luma prefix (default light)\n\
          --warmup <sec>  seconds slept before the counters are read (default 3)\n\
          --json <path>   also write the rows as JSON (ferrous.render-bench v1)"
@@ -565,6 +573,20 @@ fn main() {
     // Multiview tier (b): the grid row. `FERROUS_BENCH_MV=off` is the same layout with the dock
     // closed (no request, no ring, no composes) — the baseline each gate is measured against.
     let mv = scene == "multiview";
+    // The preview-only row: the `light` layout with the preview as the only consumer. `preview-base`
+    // requests the program ring as well, which keeps the canvas at the base size (a ring is a
+    // base-size consumer), so the preview pass is a real downsample instead of a 1:1 copy.
+    let preview_row = scene == "preview" || scene == "preview-base";
+    let preview_base = scene == "preview-base";
+    let preview_width: u32 = std::env::var("FERROUS_BENCH_PREVIEW_WIDTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v: &u32| (16..=3840).contains(v))
+        .unwrap_or(if preview_row { 480 } else { 1280 });
+    let preview_cap_fps: u32 = std::env::var("FERROUS_BENCH_PREVIEW_FPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     let mv_off = std::env::var("FERROUS_BENCH_MV").is_ok_and(|v| v == "off");
     let mv_tiles: u32 = std::env::var("FERROUS_BENCH_MV_TILES")
         .ok()
@@ -1038,8 +1060,8 @@ fn main() {
         enabled: !idle_row,
         main: true,
         vertical: vertical_preview,
-        max_fps: 0,
-        width: 1280,
+        max_fps: if preview_row { preview_cap_fps } else { 0 },
+        width: preview_width,
         vertical_width: 540,
     });
     // The program ring's row (R1/R2): the CPU preview is off (the ring is the pane's source, which
@@ -1088,6 +1110,42 @@ fn main() {
             eprintln!(
                 "ring bench: the program target did not publish a ring; the row measures the \
                  program with the CPU preview off (shared target unavailable)"
+            );
+        }
+    }
+    // `preview-base`: the ring is requested **as well as** the CPU preview, so the canvas is kept
+    // at the base size (a ring is a base-size consumer) and the preview pass has to downsample. The
+    // ring's own price is one canvas→slot copy per frame on the copy engine; it is the same in the
+    // `ring` row, which is what lets the preview pass be isolated by subtraction.
+    let mut preview_ring_lease: Option<ferrous_engine::SharedPreview> = None;
+    if preview_base {
+        engine.set_shared_target(
+            CanvasTarget::Program,
+            Some(SharedPreviewConfig {
+                width: 0,
+                height: 0,
+                format: SharedPreviewFormat::Bgra8,
+                max_fps: 60,
+                consumers: 1,
+            }),
+        );
+        let wait = Instant::now();
+        while wait.elapsed() < Duration::from_secs(10) {
+            if let Some(preview) = engine.acquire_shared_target(CanvasTarget::Program) {
+                println!(
+                    "preview-base: program ring generation {} at {}x{}, one consumer; the canvas \
+                     stays at the base size and the preview pass downsamples to {preview_width} px",
+                    preview.generation, preview.width, preview.height
+                );
+                preview_ring_lease = Some(preview);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if preview_ring_lease.is_none() {
+            eprintln!(
+                "preview-base: the program ring did not publish; the row measures the preview-only \
+                 shape (compose at the preview width)"
             );
         }
     }
@@ -1588,6 +1646,60 @@ fn main() {
             },
         });
     }
+    let mut preview_json = Value::Null;
+    if preview_row {
+        let frames = pipe_frames.max(1) as f64;
+        let per = |v: u64| (v as f64 / frames * 1000.0).round() / 1000.0;
+        let preview_h = (u64::from(base_h) * u64::from(preview_width) / u64::from(base_w)) as u32;
+        println!(
+            "    preview: pane {preview_width}x{preview_h}, cap {} fps, ring={} | compose {}x{}, \
+             compose passes {:.2}/frame ({:.2} draws, {:.2} layer draws), canvas copies {:.2}/frame, \
+             read-backs {:.2}/frame (bgra {:.2}), preview targets created {}, canvas {:.2} MB (preview \
+             target {:.2} MB), work mean {wmean:.2} ms \
+             | `compose GPU` {:.3} ms is the main pass only; the preview pass has its own `preview \
+             pass` line in the engine log's GPU per pass",
+            if preview_cap_fps == 0 {
+                "every frame".to_string()
+            } else {
+                preview_cap_fps.to_string()
+            },
+            preview_ring_lease.is_some(),
+            pipe.compose_width,
+            pipe.compose_height,
+            per(pipe.compose_passes),
+            per(pipe.compose_draws),
+            per(pipe.layer_draws),
+            per(pipe.canvas_copies),
+            per(pipe.readbacks),
+            per(pipe.bgra_readbacks),
+            pipe.preview_targets_created,
+            pipe.vram_canvas_bytes as f64 / (1024.0 * 1024.0),
+            f64::from(preview_width) * f64::from(preview_h) * 4.0 / (1024.0 * 1024.0),
+            st.gpu_ms.unwrap_or(0.0),
+        );
+        preview_json = json!({
+            "paneWidth": preview_width,
+            "paneHeight": preview_h,
+            "capFps": preview_cap_fps,
+            "ringForced": preview_ring_lease.is_some(),
+            "compose": { "width": pipe.compose_width, "height": pipe.compose_height },
+            "composePassesPerFrame": per(pipe.compose_passes),
+            "composeDrawsPerFrame": per(pipe.compose_draws),
+            "layerDrawsPerFrame": per(pipe.layer_draws),
+            "canvasCopiesPerFrame": per(pipe.canvas_copies),
+            "readbacksPerFrame": per(pipe.readbacks),
+            "bgraReadbacksPerFrame": per(pipe.bgra_readbacks),
+            "previewTargetsCreated": pipe.preview_targets_created,
+            "canvasMB": ((pipe.vram_canvas_bytes as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0,
+            "previewTargetMB": ((f64::from(preview_width) * f64::from(preview_h) * 4.0
+                / (1024.0 * 1024.0))
+                * 100.0)
+                .round()
+                / 100.0,
+            "mainPassGpuMs": st.gpu_ms.map(round3),
+            "workMeanMs": round3(wmean),
+        });
+    }
     let mut studio_json = Value::Null;
     if studio {
         let preview = engine.shared_target(CanvasTarget::Preview);
@@ -2043,6 +2155,7 @@ fn main() {
             "composeGpuMs": gpu_json,
             "pipe": pipe_json,
             "studio": studio_json,
+            "preview": preview_json,
             "encode": encode_json,
             "ring": ring_json,
             "luma": luma_json,

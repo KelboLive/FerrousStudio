@@ -711,7 +711,8 @@ fn same_aspect(base: (u32, u32), size: (u32, u32)) -> bool {
 ///
 /// * `force_base` (a display/shared-ring/projector/studio/transition/vcam/nested/encoder consumer)
 ///   keeps the old behaviour;
-/// * otherwise the preview's read-back width and every FFmpeg output's encoder input size compete;
+/// * otherwise the preview's compose width (see [`preview_compose_width`]: at least 2x its pane,
+///   never above the base) and every FFmpeg output's encoder input size compete;
 /// * a consumer with another aspect, or one asking for more than the base, falls back to base.
 ///
 /// The caller still has to reconfigure the renderer; this only decides the target.
@@ -749,6 +750,47 @@ fn compose_size(
         return base;
     }
     (w, h)
+}
+
+/// The smallest canvas width the preview's compose is floored to (see [`preview_compose_width`]).
+///
+/// Below ~640 the compose costs *more*, not less: the full-size source is minified so hard that
+/// each output pixel strides across source cache lines. Measured on a 1080p source: 320 -> 0.10 ms,
+/// 480 -> 0.062-0.070, 640 -> 0.03, 960 -> 0.03, 1280 -> 0.02, 1920 -> 0.03
+/// (`docs/PREVIEW-GPU-COST.md` §2, branch `perf/preview-cost`).
+const PREVIEW_COMPOSE_MIN_WIDTH: u32 = 640;
+
+/// The canvas width to compose at when a preview pane is a consumer (P0-6).
+///
+/// The rule is **at least 2x the pane, never more than the canvas, never below
+/// [`PREVIEW_COMPOSE_MIN_WIDTH`]**:
+///
+/// * **2x the pane** makes the preview pass a 2x area downsample of a canvas that already averaged
+///   2x2 source texels, instead of a 4x minification inside the compose. On a 1080p source (480
+///   pane) the 2x shape measured **0.018 + 0.002 = 0.020 ms/frame** of 3D against **0.061** for
+///   composing at the pane itself (`REBUILD-PROGRESS.md`, 2026-12-09; the cost document's table has
+///   the same ranking, 0.03 + 0.01 against 0.062-0.070). The picture is at least as good, measured
+///   against an exact box kernel: 38.70 dB -> 43.75 dB aligned, equal (-0.21 dB) off the tap grid.
+/// * **never more than the canvas**: a compose above `base` would upscale (and `compose_size` would
+///   refuse it anyway). When 2x the pane does not fit, the pane's own width is kept — there the
+///   source is minified 2x or less, which is the same cheap regime, so growing to the canvas would
+///   pay for pixels nobody sees.
+/// * **never below the floor**: a small pane still composes at 640 and lets the pass reduce from
+///   there, because 480-and-below is the expensive side of the curve.
+///
+/// `pane_width` is the pane's logical width; `base_width` is the canvas the picture would otherwise
+/// be composed at.
+fn preview_compose_width(pane_width: u32, base_width: u32) -> u32 {
+    let base = base_width.max(16);
+    let pane = pane_width.clamp(16, base);
+    let floor = PREVIEW_COMPOSE_MIN_WIDTH.min(base);
+    // 2x the pane while it fits under the canvas; the pane's own width otherwise (see above).
+    let want = if pane.saturating_mul(2) < base {
+        pane * 2
+    } else {
+        pane
+    };
+    want.clamp(floor, base)
 }
 
 /// What the program's NV12 conversion pass should write this frame (P1-1).
@@ -7794,10 +7836,18 @@ fn render_loop(
             || vcam_on
             || outputs_need_base
             || nested;
+        // The preview's pane, not *this frame's* publication: a capped preview is due on one frame
+        // in N, and a target that flips back to base in between makes the canvas churn. It also
+        // meant that at 15 fps — where one preview frame is never followed by another — the
+        // two-frame shrink wait never elapsed, so the picture was composed at the base size and the
+        // pane width only decided the (more expensive) pass. Sizing on "the pane is open" keeps the
+        // canvas at the preview's compose size between ticks, where nothing else reads it.
+        let preview_pane = (pcfg.enabled && pcfg.main)
+            .then(|| preview_compose_width(pcfg.width, video.base_width));
         let target = compose_size(
             (video.base_width, video.base_height),
             force_base || force_compose_base,
-            preview_soon.then_some(pcfg.width),
+            preview_pane,
             &output_sizes,
         );
         if target != compositor.size() {
@@ -15786,6 +15836,66 @@ mod compose_size_tests {
             compose_size((1920, 1080), false, None, &[(1367, 769)]),
             (1366, 768)
         );
+    }
+}
+
+#[cfg(test)]
+mod preview_compose_width_tests {
+    use super::*;
+
+    /// The 480-pane case the cost document measured: 2x the pane, which measured 0.03 + 0.01
+    /// against 0.062-0.070 for composing at the pane itself.
+    #[test]
+    fn a_pane_under_half_the_canvas_composes_at_twice_its_width() {
+        assert_eq!(preview_compose_width(480, 1920), 960);
+        assert_eq!(
+            preview_compose_width(240, 1920),
+            640,
+            "2x 240 is below the floor"
+        );
+        assert_eq!(preview_compose_width(640, 2160), 1280);
+    }
+
+    /// 2x the pane would be above the canvas: keep the pane's own width. There the source is
+    /// minified 2x or less, which is the same cheap regime; the canvas would only add pixels.
+    #[test]
+    fn a_pane_over_half_the_canvas_keeps_its_own_width() {
+        assert_eq!(preview_compose_width(1280, 1920), 1280);
+        assert_eq!(preview_compose_width(1920, 1920), 1920);
+        // Exactly half: 2x is the canvas, which is not an upscale but is also not cheaper than a
+        // 1:1 pass over a half-size canvas, so the canvas is not grown for it.
+        assert_eq!(preview_compose_width(960, 1920), 960);
+    }
+
+    /// Never above the canvas (no upscale) and never below the floor, including a canvas smaller
+    /// than the floor itself.
+    #[test]
+    fn the_canvas_is_the_ceiling_and_the_floor_is_what_fits_it() {
+        assert_eq!(preview_compose_width(1024, 1280), 1024);
+        assert_eq!(preview_compose_width(3840, 1920), 1920);
+        assert_eq!(
+            preview_compose_width(320, 480),
+            480,
+            "the floor clamps to the canvas"
+        );
+        assert_eq!(preview_compose_width(16, 16), 16);
+        assert_eq!(
+            preview_compose_width(480, 0),
+            16,
+            "a degenerate base is not a panic"
+        );
+    }
+
+    /// The compose it feeds is the 2x size with the canvas' aspect, never above the base.
+    #[test]
+    fn the_policy_and_the_compose_size_agree() {
+        let base = (1920, 1080);
+        let w = preview_compose_width(480, base.0);
+        assert_eq!(compose_size(base, false, Some(w), &[]), (960, 540));
+        let w = preview_compose_width(1280, base.0);
+        assert_eq!(compose_size(base, false, Some(w), &[]), (1280, 720));
+        let w = preview_compose_width(240, base.0);
+        assert_eq!(compose_size(base, false, Some(w), &[]), (640, 360));
     }
 }
 
