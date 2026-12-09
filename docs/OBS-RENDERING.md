@@ -2,13 +2,13 @@
 
 > **Ported from `main` (`ef4db1b`), 2026-12-09.** The OBS analysis stands. The Ferrous column (§9)
 > and the candidate list (§10) are a 1.1.2 snapshot and have moved: encoder groups now do one canvas
-> copy and one NV12 conversion per group, so "one copy + video-processor pass per encoder" and P0-2
-> are done (B1, `ferrous-nvenc/src/fabric.rs`); multiview publishes one GPU sheet instead of CPU
-> `preview_rgba` thumbnails; a 4K canvas behind a 1080p encoder composes at
-> 1080p (E2), and a configured vertical canvas with no consumer is no longer composed (gate landed,
-> one isolated A/B still owed). One row was already wrong when written and is still wrong in §9:
-> timestamp queries are opt-in (`set_timestamp_collection`), never resolved per composition - see
-> RENDERER-MICRO-AUDIT §8.5. The texture-first frame (P0-1) is still the open structural item.
+> copy and one NV12 conversion per group, so "one copy + video-processor pass per encoder" and its
+> P0-2 are done (B1, `ferrous-nvenc/src/fabric.rs`); multiview publishes one GPU sheet instead of
+> CPU `preview_rgba` thumbnails; a 4K canvas behind a 1080p encoder composes at 1080p (E2), and a
+> configured vertical canvas with no consumer is no longer composed (gate landed, one isolated A/B
+> still owed). One row was already wrong when written and is still wrong in §9: timestamp queries
+> are opt-in (`set_timestamp_collection`), never resolved per composition - see
+> RENDERER-MICRO-AUDIT §8 item 5. The texture-first frame (P0-1) is still the open structural item.
 > For today's pass list `AUDIT-GPU-PASSES.md` is authoritative; this document remains the authority
 > on why OBS is cheap.
 

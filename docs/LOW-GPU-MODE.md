@@ -4,9 +4,8 @@
 > tree. `VideoSettings` (`crates/ferrous-core/src/settings.rs`) has `gpu_preview`,
 > `preview_max_fps`, `preview_slow_when_inactive` and `gpu_priority`, not a mode selector; the mode
 > itself - its settings, caps, adaptive controller and budget readout - does not exist. The only
-> slice of PR 2 that landed is the encoder half:
-> `EncoderEffort` (Auto/Quality/Balanced) and the first-run NVENC `p3`/no-B-frames/Balanced profile
-> (measured 12.2 -> 10.0 % 3D at 1080p60). Its §2 and §6 budget tables rest on the older
+> slice of PR 2 that landed is the encoder half: `EncoderEffort` (Auto/Quality/Balanced) and the
+> first-run NVENC `p3`/no-B-frames/Balanced profile (measured 12.2 -> 10.0 % 3D at 1080p60). Its §2 and §6 budget tables rest on the older
 > synchronous read-back numbers and are superseded by `AUDIT-CPU.md` §6 and `AUDIT-GPU-PASSES.md`
 > §1; when the mode is built, `GPU-BUDGET.md` is the binding rule for it.
 
