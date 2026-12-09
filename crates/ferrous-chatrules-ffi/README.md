@@ -7,7 +7,7 @@ The shell already receives the room events (`ft_tiktok_poll_events`). It passes 
 saved state; it gets back a decision (drop, masked text, replies, actions) and the **new state**, and applies them. The
 crate has **no network, no clock reads, no engine and no randomness**: the same `(rules, event, state)` always gives the
 same output, and the returned state is the only mutation. It builds and tests on Linux (no `ferrous-core`, no Windows API).
-Dependencies: `regex`, `serde`, `serde_json`, `log`.
+Dependencies: `serde_json`, `log`.
 
 ## Exports
 

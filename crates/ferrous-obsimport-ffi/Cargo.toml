@@ -14,6 +14,5 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 # Files and JSON only: no engine, renderer, GPU or Windows API of its own.
 [dependencies]
 ferrous-core.workspace = true
-anyhow.workspace = true
 log.workspace = true
 serde_json.workspace = true

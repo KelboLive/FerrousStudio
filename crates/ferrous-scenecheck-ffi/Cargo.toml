@@ -18,5 +18,4 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 [dependencies]
 ferrous-core.workspace = true
 log.workspace = true
-serde.workspace = true
 serde_json.workspace = true

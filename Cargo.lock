@@ -1957,7 +1957,6 @@ version = "1.1.6"
 dependencies = [
  "log",
  "regex",
- "serde",
  "serde_json",
 ]
 
@@ -1990,7 +1989,6 @@ dependencies = [
 name = "ferrous-diagnostics-ffi"
 version = "1.1.6"
 dependencies = [
- "anyhow",
  "ferrous-config-ffi",
  "log",
  "serde",
@@ -2121,7 +2119,6 @@ version = "1.1.6"
 dependencies = [
  "anyhow",
  "log",
- "serde",
  "serde_json",
 ]
 
@@ -2168,7 +2165,6 @@ version = "1.1.6"
 dependencies = [
  "ferrous-multiview",
  "log",
- "serde",
  "serde_json",
 ]
 
@@ -2210,7 +2206,6 @@ dependencies = [
 name = "ferrous-obsimport-ffi"
 version = "1.1.6"
 dependencies = [
- "anyhow",
  "ferrous-core",
  "log",
  "serde_json",
@@ -2254,7 +2249,6 @@ dependencies = [
 name = "ferrous-preflight-ffi"
 version = "1.1.6"
 dependencies = [
- "anyhow",
  "log",
  "serde",
  "serde_json",
@@ -2295,7 +2289,6 @@ name = "ferrous-remote-dispatch-ffi"
 version = "1.1.6"
 dependencies = [
  "ferrous-remote-dispatch",
- "log",
  "serde_json",
 ]
 
@@ -2336,7 +2329,6 @@ version = "1.1.6"
 dependencies = [
  "ferrous-core",
  "log",
- "serde",
  "serde_json",
 ]
 
@@ -2347,7 +2339,6 @@ dependencies = [
  "ferrous-core",
  "ferrous-encode",
  "log",
- "serde",
  "serde_json",
 ]
 
@@ -2447,7 +2438,6 @@ version = "1.1.6"
 dependencies = [
  "ferrous-core",
  "log",
- "serde",
  "serde_json",
 ]
 
@@ -2472,7 +2462,6 @@ name = "ferrous-vst3-ffi"
 version = "1.1.6"
 dependencies = [
  "ferrous-vst3",
- "libloading 0.9.1",
  "log",
  "parking_lot",
  "serde",

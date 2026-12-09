@@ -17,5 +17,4 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 [dependencies]
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
 log.workspace = true
-serde.workspace = true
 serde_json.workspace = true

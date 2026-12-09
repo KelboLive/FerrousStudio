@@ -15,7 +15,6 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 # service's (`ferrous_config_ffi::redact`), reused, not copied.
 [dependencies]
 ferrous-config-ffi = { path = "../ferrous-config-ffi" }
-anyhow.workspace = true
 log.workspace = true
 serde.workspace = true
 serde_json.workspace = true

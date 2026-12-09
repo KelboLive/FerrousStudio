@@ -13,7 +13,6 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 
 # Standard library only for networking, files and processes: no engine, GPU or Windows API of its own.
 [dependencies]
-anyhow.workspace = true
 log.workspace = true
 serde.workspace = true
 serde_json.workspace = true

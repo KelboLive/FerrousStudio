@@ -3,7 +3,7 @@
 EBU R 128 / ITU-R BS.1770-4 loudness analysis and gain advice for Ferrous Studio, as a portable C ABI.
 
 Pure DSP on caller-supplied PCM: no audio devices, no files, no clock, no resampling, no limiting.
-It builds and tests on Linux and Windows alike. Dependencies are `serde`, `serde_json`, `anyhow`
+It builds and tests on Linux and Windows alike. Dependencies are `serde_json`, `anyhow`
 and `log` only. **There is no DSP crate: the filters, the gating, the percentiles and the
 oversampler are in `src/dsp.rs` and `src/analyzer.rs`, about 600 lines, so that any measurement can
 be audited in the math and not in a dependency.**

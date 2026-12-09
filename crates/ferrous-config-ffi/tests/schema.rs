@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ferrous_config_ffi::schema::{self, leaf_paths, Kind, Schema, INTERNAL};
+use ferrous_config_ffi::schema::{self, leaf_paths, Affects, Kind, Schema, INTERNAL};
 use ferrous_config_ffi::validate::validate_text;
 use ferrous_core::Settings;
 use serde_json::{json, Value};
@@ -100,6 +100,43 @@ fn the_new_settings_fields_are_registered() {
     assert!(!output.keywords.is_empty());
     let internal = schema::schema_json()["internal"].as_array().unwrap().len();
     assert_eq!(internal, INTERNAL.len());
+}
+
+#[test]
+fn video_changes_that_apply_in_place_do_not_claim_a_restart() {
+    // R7f: the engine applies fps, the base canvas, the vertical canvas and the Link GPU
+    // preference in the running loop at the next frame boundary, and a running output keeps
+    // its size until the next start. Only a device-level change (`renderer`, `gpu_preview`)
+    // stops the render thread, and `gpu_priority` cannot be lowered until a relaunch.
+    let affects = |path: &str| {
+        schema::schema()
+            .find(path)
+            .unwrap_or_else(|| panic!("{path}"))
+            .affects
+    };
+    for path in [
+        "video.base_width",
+        "video.base_height",
+        "video.fps",
+        "video.vertical",
+        "video.gpu_link_frames",
+    ] {
+        assert_eq!(affects(path), Affects::Live, "{path} applies in place");
+    }
+    for path in ["video.output_width", "video.output_height"] {
+        assert_eq!(
+            affects(path),
+            Affects::NextSession,
+            "{path} is read by the next output start"
+        );
+    }
+    for path in ["video.renderer", "video.gpu_preview", "video.gpu_priority"] {
+        assert_eq!(
+            affects(path),
+            Affects::Restart,
+            "{path} still restarts the render thread or needs a relaunch"
+        );
+    }
 }
 
 #[test]

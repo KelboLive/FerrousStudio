@@ -13,5 +13,4 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
 ferrous-remote-dispatch = { path = "../ferrous-remote-dispatch" }
-log.workspace = true
 serde_json.workspace = true

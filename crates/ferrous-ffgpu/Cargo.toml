@@ -7,4 +7,7 @@ license.workspace = true
 
 [dependencies]
 serde.workspace = true
+
+# Used only by the protocol round-trip tests (`src/protocol.rs`, `#[cfg(test)]`).
+[dev-dependencies]
 serde_json.workspace = true

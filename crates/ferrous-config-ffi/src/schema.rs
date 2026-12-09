@@ -739,25 +739,25 @@ fn build_tabs() -> Vec<Tab> {
                         .range(16, 7680)
                         .step(2.0)
                         .unit("px")
-                        .affects(Restart)
+                        .affects(Live)
                         .kw("canvas size 1080p 1440p 4k scale resolution"),
                     Field::new("video.base_height", "Base (canvas) height", Kind::Int)
                         .range(16, 4320)
                         .step(2.0)
                         .unit("px")
-                        .affects(Restart)
+                        .affects(Live)
                         .kw("canvas size 1080p 1440p 4k scale resolution"),
                     Field::new("video.output_width", "Output (scaled) width", Kind::Int)
                         .range(16, 7680)
                         .step(2.0)
                         .unit("px")
-                        .affects(Restart)
+                        .affects(NextSession)
                         .kw("output scale resolution"),
                     Field::new("video.output_height", "Output (scaled) height", Kind::Int)
                         .range(16, 4320)
                         .step(2.0)
                         .unit("px")
-                        .affects(Restart)
+                        .affects(NextSession)
                         .kw("output scale resolution"),
                     Field::new("video.fps", "Frame rate", Kind::Enum)
                         .options(
@@ -767,14 +767,14 @@ fn build_tabs() -> Vec<Tab> {
                                 .collect(),
                         )
                         .unit("fps")
-                        .affects(Restart)
+                        .affects(Live)
                         .kw("fps 30 60 120 144"),
                     Field::new("video.vertical", "Vertical canvas", Kind::Size)
                         .help("A second canvas for TikTok, Shorts and Reels. Off when null.")
                         .range(json!([240, 426]), json!([2160, 3840]))
                         .unit("px")
                         .optional()
-                        .affects(Restart)
+                        .affects(Live)
                         .kw("tiktok shorts reels 9:16 portrait vertical"),
                     Field::new("video.renderer", "Compositor", Kind::Enum)
                         .options(vec![
@@ -809,9 +809,9 @@ fn build_tabs() -> Vec<Tab> {
                         .adv()
                         .kw("nvenc gpu encoder zero copy in-process ffmpeg pipe"),
                     Field::new("video.gpu_link_frames", "Link pictures on the GPU", Kind::Bool)
-                        .help("Keep Ferrous Link pictures on the GPU (experimental).")
+                        .help("Keep Ferrous Link pictures on the GPU (experimental). Applies to the next picture; no restart or reconnect is needed.")
                         .adv()
-                        .affects(Restart)
+                        .affects(Live)
                         .kw("link gpu experimental"),
                     Field::new("video.gpu_preview", "GPU preview", Kind::Bool)
                         .help("Show the preview straight from the GPU (experimental). Takes effect on restart.")

@@ -1,8 +1,14 @@
 //! Integration tests for the C ABI surface.
 //!
 //! Each test that starts an engine serialises with `engine_lock`: a test run would otherwise
-//! start several render/audio stacks at once. Nothing here touches `%APPDATA%`; create uses
-//! the engine's in-memory defaults.
+//! start several render/audio stacks at once. Nothing here touches `%APPDATA%`.
+//!
+//! Most tests create the engine with the two audio **capture** streams disabled
+//! ([`EngineHandle::create_without_audio`]): the C ABI's create always starts from
+//! `Settings::default()`, whose audio settings open the desktop loopback and the microphone, and
+//! almost none of this surface is about audio. The tests that do assert audio behaviour (the mixer,
+//! device switching, loudness) and the two whose subject is the default settings keep
+//! [`EngineHandle::create_with_audio`]. Every call after creation is the real C ABI either way.
 
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
@@ -117,7 +123,7 @@ fn the_log_path_export_names_the_engine_log_file() {
     let log_dir = engine_log_dir();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_without_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
         // Creating the engine installs the file logger and creates the file.
@@ -150,11 +156,35 @@ fn the_log_path_export_names_the_engine_log_file() {
 struct EngineHandle(*mut FerrousEngine);
 
 impl EngineHandle {
-    fn create() -> Self {
+    /// The real C-ABI create. `ferrous_engine_create` starts from `Settings::default()`, whose
+    /// audio settings enable the desktop loopback and the microphone. Kept for the tests that
+    /// assert audio behaviour, and for the two whose subject is the default settings themselves.
+    fn create_with_audio() -> Self {
         // Set the log folder before the first engine exists: the logger is installed once.
         engine_log_dir();
         // The create entry point is safe: it takes no pointers and returns an owned handle.
         Self(ferrous_engine_create())
+    }
+
+    /// The same engine, created from settings with the two audio **capture** streams disabled.
+    ///
+    /// The ABI has no create-with-settings entry point (a host creates with defaults and applies
+    /// its profile), so this harness uses the crate's Rust-only
+    /// [`ferrous_ffi::create_with_settings`] - not a C symbol, no header change. The engine, the
+    /// render thread, the event queue and every call afterwards are the real ones.
+    ///
+    /// The monitor **output** still opens: `AudioEngine::start` keeps it open even when nothing is
+    /// monitored, so a monitoring toggle never has to tear down and reopen a WASAPI stream from the
+    /// mixer thread. That is a product decision, not something a test can switch off.
+    fn create_without_audio() -> Self {
+        engine_log_dir();
+        let mut settings = ferrous_core::Settings::default();
+        settings.audio.desktop_enabled = false;
+        settings.audio.mic_enabled = false;
+        Self(ferrous_ffi::create_with_settings(
+            settings,
+            ferrous_core::SceneCollection::default(),
+        ))
     }
 
     fn start_async() -> Self {
@@ -300,7 +330,7 @@ fn engine_lifecycle_json_round_trip_and_event_poll() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_with_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
 
@@ -477,7 +507,7 @@ fn invalid_json_and_unsupported_calls_return_codes_not_panics() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_without_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
 
@@ -591,7 +621,7 @@ fn scene_crud_validates_and_preserves_the_active_scene() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_without_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
         assert_eq!(ferrous_engine_scene_count(handle), 1);
@@ -663,7 +693,7 @@ fn scene_rename_retargets_nested_items_and_refuses_a_duplicate_name() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_without_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
         let mut index = 0u32;
@@ -715,7 +745,7 @@ fn scene_cycles_are_refused_at_creation_and_on_retarget() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_without_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
         let b = CString::new("B").unwrap();
@@ -778,7 +808,7 @@ fn removing_an_original_leaves_its_clone_pointing_at_it() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_without_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
         let colour = CString::new(
@@ -822,7 +852,7 @@ fn source_crud_round_trips_configs_ids_and_collection_json() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_without_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
 
@@ -1094,7 +1124,7 @@ fn source_retry_accepts_healthy_ids_and_names_unknown_ones() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_without_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
         let before = collection_value(handle);
@@ -1222,7 +1252,7 @@ fn concurrent_poll_and_status_during_mutations() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_without_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
 
@@ -1344,7 +1374,7 @@ fn shared_preview_null_and_malformed_arguments_are_rejected() {
 #[test]
 fn shared_preview_enable_acquire_release_and_disable() {
     let _lock = engine_lock();
-    let handle = EngineHandle::create();
+    let handle = EngineHandle::create_without_audio();
     let ptr = handle.ptr();
     assert!(!ptr.is_null(), "engine create returned null");
 
@@ -1441,7 +1471,7 @@ fn shared_preview_enable_acquire_release_and_disable() {
 #[test]
 fn shared_preview_target_names_are_checked_before_any_work() {
     let _lock = engine_lock();
-    let handle = EngineHandle::create();
+    let handle = EngineHandle::create_without_audio();
     let ptr = handle.ptr();
     assert!(!ptr.is_null(), "engine create returned null");
 
@@ -1657,7 +1687,7 @@ fn source_update_persists_filter_chains() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_without_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
 
@@ -1747,7 +1777,7 @@ fn source_add_accepts_the_same_filter_chains() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_without_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
 
@@ -1778,7 +1808,7 @@ fn loudness_reads_are_bounded_and_report_a_clock() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_with_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
 
@@ -1828,7 +1858,7 @@ fn stats_json_reports_pipeline_counters_and_rejects_null_arguments() {
         );
         assert!(out.is_null(), "a rejected call must not write a string");
 
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_without_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
 
@@ -1982,7 +2012,7 @@ fn gpu_timestamps_toggle_gates_gpu_ms_and_reports_the_flag() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_without_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
 
@@ -2058,7 +2088,7 @@ fn outputs_snapshot_reports_every_output_and_rejects_null_arguments() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_without_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
 
@@ -2103,7 +2133,7 @@ fn link_receiver_quality_is_in_the_outputs_json_and_resets_by_id_or_name() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_without_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
 
@@ -2252,7 +2282,7 @@ fn recording_start_stop_completes_with_events_and_is_idempotent() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_without_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
         let temp = TempDir::new("record");
@@ -2345,7 +2375,7 @@ fn stream_json_validation_and_failure_completion_follow_the_contract() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_without_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
 
@@ -2505,7 +2535,7 @@ fn audio_solo_and_master_volume_round_trip_and_never_break_state() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_with_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
         let desktop = CString::new("desktop").unwrap();
@@ -2613,7 +2643,7 @@ fn audio_balance_is_reported_and_clamped_without_breaking_state() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_with_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
         let desktop = CString::new("desktop").unwrap();
@@ -2672,7 +2702,7 @@ fn audio_device_switch_failure_keeps_the_previous_device_and_reports_it() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_with_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
 
@@ -2749,7 +2779,7 @@ fn recording_stop_finalises_the_file_before_the_next_start() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_without_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
         let temp = TempDir::new("record-cycle");
@@ -2855,7 +2885,7 @@ fn recording_works_in_a_second_engine_after_the_first_stops() {
         for round in 0..2 {
             // A fresh engine per round; dropping the guard tears down its render thread, WGC
             // capture and output before the next engine is created.
-            let engine = EngineHandle::create();
+            let engine = EngineHandle::create_without_audio();
             let handle = engine.ptr();
             assert!(!handle.is_null(), "round {round}: engine failed to start");
             let temp = TempDir::new(&format!("record-engine-{round}"));
@@ -2921,7 +2951,7 @@ fn stop_during_starting_aborts_with_one_completion() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_without_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
         let temp = TempDir::new("record-cancel");
@@ -3016,7 +3046,7 @@ fn stream_reports_each_destination_and_keeps_the_live_one() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_without_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
         let session = CString::new("{}").unwrap();
@@ -3129,7 +3159,7 @@ fn replay_reports_engine_counters_and_finalises_on_stop() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_without_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
         let temp = TempDir::new("replay");
@@ -3207,7 +3237,7 @@ fn vcam_reports_engine_counters() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_without_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
 
@@ -3279,7 +3309,7 @@ fn capture_probe_and_source_catalog_reach_the_desktop() {
     let _serial = engine_lock();
     // SAFETY: the guard creates/destroys the handle exactly once; every out pointer is writable.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_without_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
 
@@ -3524,7 +3554,7 @@ fn source_audio_patch_persists_round_trips_and_lists_stopped_sources() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_without_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
 
@@ -3706,7 +3736,7 @@ fn transition_set_json_replaces_the_collection_transition_and_refuses_the_rest()
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid NUL-terminated JSON; the guard destroys the handle.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_without_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to create");
         let before = collection_value(handle);
@@ -3771,7 +3801,7 @@ fn groups_set_parent_refusals_schema_and_the_v1_restrictions() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
     unsafe {
-        let engine = EngineHandle::create();
+        let engine = EngineHandle::create_without_audio();
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
 

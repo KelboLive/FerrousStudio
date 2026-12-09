@@ -77,6 +77,11 @@ pub use engine::{
     ferrous_multiview_grid_enable, ferrous_multiview_grid_release, ferrous_multiview_grid_status,
     FerrousEngine,
 };
+// Rust-only test support, not part of the C ABI: start the same engine from explicit settings (the
+// ABI's create always uses `Settings::default()`, whose audio devices are on). See its doc for why
+// `tests/abi.rs` needs it and why the monitor output still opens.
+#[doc(hidden)]
+pub use engine::create_with_settings;
 pub use error::{
     FerrousCode, FERROUS_ABI_VERSION, FERROUS_E_AGAIN, FERROUS_E_BUSY, FERROUS_E_ENGINE,
     FERROUS_E_INVALID, FERROUS_E_NOT_RUNNING, FERROUS_E_PANIC, FERROUS_E_TIMEOUT,

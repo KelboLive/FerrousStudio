@@ -386,20 +386,53 @@ fn spawn_handle(
 
 /// Builds a handle around a freshly started engine. Called by [`ferrous_engine_create`].
 fn build_sync() -> Result<*mut FerrousEngine, String> {
-    // The engine owns the process's rotating file log unless a shell installed its own logger
-    // (the egui app's env_logger). `ferrous_engine_log_path` reports where it goes.
-    let _ = ferrous_engine::logging::init();
     // Phase 1 starts from defaults: the shell loads a profile/collection through
     // `ferrous_engine_apply_settings` / `ferrous_engine_set_collection`. Reading the active
     // profile from `%APPDATA%` is deliberately left to the shell so tests never touch user data.
-    let settings = Settings::default();
-    let collection = SceneCollection::default();
+    build_with(Settings::default(), SceneCollection::default())
+}
+
+/// [`build_sync`] with explicit start settings. Shared with [`create_with_settings`].
+fn build_with(
+    settings: Settings,
+    collection: SceneCollection,
+) -> Result<*mut FerrousEngine, String> {
+    // The engine owns the process's rotating file log unless a shell installed its own logger
+    // (the egui app's env_logger). `ferrous_engine_log_path` reports where it goes.
+    let _ = ferrous_engine::logging::init();
     let engine = Engine::start(settings, collection.clone());
     let inner = Arc::new(EngineInner::with_slot(
         EngineSlot::Running(Box::new(engine)),
         collection,
     ));
     spawn_handle(inner, None)
+}
+
+/// Test support: the handle [`ferrous_engine_create`] builds, around an engine started from
+/// `settings` instead of `Settings::default()`.
+///
+/// **Not part of the C ABI**: no `#[no_mangle]`, no `include/ferrous.h` entry. A host is meant to
+/// create with defaults and then apply its profile, which is the wrong order for an ABI test that
+/// is not about audio: `Engine::start` opens the desktop loopback, the microphone and the monitor
+/// output before the first ABI call can turn them off, and 33 of the 39 `tests/abi.rs` tests never
+/// look at a stream. Starting from settings with the two capture streams disabled is the only way
+/// to skip those device opens without changing the engine (the ABI has no create-with-settings
+/// call). Every subsequent call is the real C ABI, on the same engine type.
+///
+/// The monitor output still opens: `AudioEngine::start` keeps it open unconditionally so a
+/// monitoring toggle never tears down and reopens a WASAPI stream from the mixer thread (see
+/// `crates/ferrous-audio/src/lib.rs`, "Monitoring output"). That is a product decision; this
+/// constructor does not - and cannot - skip it.
+#[doc(hidden)]
+pub fn create_with_settings(settings: Settings, collection: SceneCollection) -> *mut FerrousEngine {
+    begin();
+    guard_ptr(|| match build_with(settings, collection) {
+        Ok(handle) => handle,
+        Err(message) => {
+            set_last_error(message);
+            ptr::null_mut()
+        }
+    })
 }
 
 /// Builds a handle whose engine starts on the worker thread. Called by

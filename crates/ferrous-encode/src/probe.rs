@@ -406,18 +406,27 @@ mod cache_tests {
         let file = unique_file("once", b"fake ffmpeg");
         let runs = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&runs);
-        let started = std::time::Instant::now();
+        // The worker blocks here until this test releases it, so "the start did not wait for the
+        // probe" is a fact about the code, not a wall-clock bet on thread startup.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_gate = Arc::clone(&gate);
         let handle = start_with(&file, move |_| {
             count.fetch_add(1, Ordering::Relaxed);
-            thread::sleep(Duration::from_millis(120));
+            let (open, cvar) = &*worker_gate;
+            let mut open = open.lock().unwrap_or_else(|e| e.into_inner());
+            while !*open {
+                open = cvar.wait(open).unwrap_or_else(|e| e.into_inner());
+            }
             Ok(canned())
         });
-        assert!(
-            started.elapsed() < Duration::from_millis(80),
-            "starting the probe must not wait for it"
-        );
+        // The probe cannot have finished: its own loader is still blocked. No clock involved.
         assert!(handle.result().is_none(), "no verdict while it runs");
         assert!(!handle.fingerprint().display().is_empty());
+        {
+            let (open, cvar) = &*gate;
+            *open.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cvar.notify_all();
+        }
         // A second caller with the same binary joins the same probe.
         let again = probe_async(&file);
         assert!(Arc::ptr_eq(&handle, &again) || again.result().is_some());
@@ -479,14 +488,27 @@ mod cache_tests {
     fn a_waiting_caller_stops_at_its_bound() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let file = unique_file("bound", b"slow");
-        let handle = start_with(&file, |_| {
-            thread::sleep(Duration::from_millis(300));
+        // Same gate as above: the probe is provably unfinished at the bound, so `None` is the
+        // bound expiring and not a race with the loader.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_gate = Arc::clone(&gate);
+        let handle = start_with(&file, move |_| {
+            let (open, cvar) = &*worker_gate;
+            let mut open = open.lock().unwrap_or_else(|e| e.into_inner());
+            while !*open {
+                open = cvar.wait(open).unwrap_or_else(|e| e.into_inner());
+            }
             Ok(canned())
         });
         assert!(
             handle.wait(Duration::from_millis(40)).is_none(),
             "the bound must expire, not extend"
         );
+        {
+            let (open, cvar) = &*gate;
+            *open.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cvar.notify_all();
+        }
         assert!(handle.wait(Duration::from_secs(2)).is_some());
         let _ = std::fs::remove_file(&file);
     }
