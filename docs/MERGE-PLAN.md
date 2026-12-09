@@ -97,6 +97,7 @@ A merge that changes a pass, a copy or a pixel needs the same evidence a commit 
 
 ## 5. What this plan does not cover
 
+
 - **The seven `opt/*` lanes** (source copy, Link sender idle, pool trim, occlusion cull, compose size,
   frame allocations, and the A/B ring verification). They are all branched from `641f0a0`, so they
   will conflict with #8 and #11 in `engine/lib.rs` and `render/gpu.rs`. Re-run the `merge-tree` check
@@ -106,3 +107,21 @@ A merge that changes a pass, a copy or a pixel needs the same evidence a commit 
 - **`perf/obs-render`** (60 commits on an older lineage) — unclassified. `git cherry` reports no
   equivalence across these branches, so it cannot be judged by symbol; it needs a behavioural read
   before it is either merged or dropped.
+
+---
+
+## 6. Post-merge follow-ups the branches deliberately did not do
+
+Each of these is a single edit that two branches would have fought over, so it was left for after the
+merge. Do them once, at the end, not per branch.
+
+| # | what | why it was deferred |
+|---:|---|---|
+| 1 | **`AUDIT-SUMMARY.md` §6 "The next three"** - drop #16 and #14 (both fixed), drop #25b once the pool-trim lane lands, and promote #25 and #35 | The paragraph names rows that three different branches were editing. `opt/source-copy` recorded this in `18002f5` rather than fight it. |
+| 2 | **`AUDIT-SUMMARY.md` counts line** - recompute after every status change | Each branch edits the same line. `opt/source-copy` verified its own arithmetic (22 + 4 + 1 + 9 + 4 + 26 = 66); the merged line needs the same check. |
+| 3 | **`docs/PERF-3D-ENGINE.md`** - confirm it is `bab385e`'s version, not one of the three lane copies | See §2. |
+| 4 | **`CLAUDE.md` queue** - #16 and #14 come off the open list, #25b too if it lands | Same conflict shape as #1. |
+| 5 | **`docs/GPU-BUDGET.md` §7** - add the segment spans to the "what to measure" recipe if they prove stable | The instrument is new; give it a week before the budget doc depends on it. |
+
+Run `pwsh -File tools/check-doc-claims.ps1` after these: it will catch a claim whose symbol moved,
+which is the failure mode these edits create.
