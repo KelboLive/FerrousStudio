@@ -73,7 +73,15 @@ Ordered by "removes the most future work per unit of risk":
 the test list and the whole test job ran nothing; it now answers `--list`, which clears the error,
 but nextest still *skips* the binary by design, so its three M1 restart checks run only under
 `cargo test`. Making them a normal harness (or a helper `[[bin]]` plus a one-test wrapper) would put
-them back in CI; that is the kind of small, self-contained change a lane can take.
+them back in CI; that is the kind of small, self-contained change a lane can take. The same applies
+to `ferrous-obs::host_requests` (15 checks) and `ferrous-engine::obs_recovery_e2e` (2).
+
+**Doc-link sweep (found 2026-12-09, deliberately deferred):** `cargo doc --workspace --no-deps`
+with `RUSTDOCFLAGS=-D warnings` reported **55** links from public items to private ones and **30**
+genuinely unresolved links, across 14 crates. The CI step now allows those two lints (everything
+else stays fatal) and the counts are written in `.github/workflows/windows.yml`; a sweep would fix
+each link and delete the allow. Nothing user-visible depends on it, which is why it is not in front
+of the structural work.
 
 ## 4. Owner decisions still open
 
