@@ -85,7 +85,7 @@ Status vocabulary:
 | 22 | Collection deep-compared twice per frame | CPU | **12 µs/frame @496 items**, 0.7–7 ms/s at 5,000 | medium | planned | `AUDIT-PERSISTENCE` P2 | one edit-generation counter |
 | 23 | Quit can hold the process 17.5 s after the window closes | shutdown | **17.5 s** + an unbounded render join (was 51 s) | medium | needs owner (recommend keep 17.5 s) | `AUDIT-PERSISTENCE` P5, `DECISIONS-OPEN` #6 | bound `render.join()`; report it |
 | 24 | Spare and Fx pools bounded by count, not bytes | VRAM | spare **265 → 66.4 MB**, Fx **398 → 132 MB**, 1080p unchanged | medium | fixed+verified (harness; two unit tests removed) | `AUDIT-VRAM` V2/V3 §6.2 | 64 MiB / 160 MiB byte caps |
-| 25 | Two BGRA readback slots always allocated and uncounted | memory | **16.6 / 29.5 / 66.4 MB** @1080p/1440p/4K | medium-high | planned | `HUNT-RSS` rank 3 | allocate on first `set_bgra(true)`; count them |
+| 25 | Two BGRA readback slots allocated eagerly and uncounted | memory | **16.6 / 29.5 / 66.4 MB** @1080p/1440p/4K (2 x `padded_row` x height, code-derived, exact) | medium-high | planned (re-verified 2026-12-09) | `HUNT-RSS` rank 3 | make `Slot.bgra` an `Option`, allocate on the first frame that copies. **Do not add them to the `vram` gauge** — `map_buffer` makes them `COPY_DST \| MAP_READ` host memory, so a VRAM estimate must not include them. Since `dcb3abe` they are released with the canvas, so a vertical-only session already pays 0 |
 | 25b | Capture `FramePool` per CPU-read source keeps 7 BGRA pictures | memory | **58 / 103 / 232 MB** per source @1080p/1440p/4K (staging + 6 pool); buffers stay after idle | medium | planned | `HUNT-RSS` rank 4, §13.5 | clear on the same 1 s idle edge |
 | 26 | Freed textures never lower process VRAM | memory | **173.0 → 429.1 MiB** and stays; every 50-cycle class **0.0 KiB/cycle** | medium | declined (wgpu/DX12 allocator policy) | `AUDIT-VRAM` V4 | none in-app; avoid allocating sizes not kept |
 | 27 | 4K hardware Link holds 133 MB of ring | VRAM | **4 × 33.18 MB = 132.7 MB** per link; 265 MB for two | low | declined (bounded; keep 4 + clamp) | `AUDIT-VRAM` V5, `DECISIONS-OPEN` #10 | keep the slot clamp |
@@ -96,8 +96,8 @@ Status vocabulary:
 | 32 | Replay/stop housekeeping (O6–O8) | VRAM/CPU/leak | **33 MB** spare in the 4K baseline; **20–40 ms/segment** ffprobe (≈1,200 probes for 2 h); 1 `PathBuf`/clip forever | low | planned | `AUDIT-OUTPUT` O6–O8 | release spare on detach; probe once; prune `CLAIMED` |
 | 33 | Matte/tract is 38.6 % of the binary | build/size | **28.26 of 69.91 MiB**; model alone **5.88 MiB** | medium | needs owner (recommend sidecar now) | `HUNT-BINARY-STARTUP` §1.6, `DECISIONS-OPEN` #2 | model sidecar (5.88), optional component later |
 | 34 | Cold start waits on process → window | startup | **pre-fix: 405 of 461 ms (88 %)**; app work **56 ms**; Vulkan initialised then discarded | high | fixed+verified (439 app tests; bin clippy) | `HUNT-BINARY-STARTUP` §2.3 | DX12-only instance with probe/fallback; FFmpeg probes after the first frame |
-| 35 | Media/camera pay a second conversion when any CPU consumer exists | GPU bytes | **~91 MB GPU + 58 MB CPU/frame at 4K**; one conversion is needed, two are not | high | planned | `AUDIT-CAPTURE` F2 | publish one conversion for the actual consumer |
-| 36 | Nested scenes force every contained source onto the CPU | GPU/CPU | full F2 figure at 4K **per frame**, even with no filter | high | planned | `AUDIT-CAPTURE` F3 | compose nested result on GPU at depth > 0 |
+| 35 | **MF media** pays a second conversion when a GPU consumer does not exist | GPU bytes | ring is **4 x BGRA = 132.7 MB at 4K** (understated as "~91 MB"); one blit/frame wasted. The camera half of this row was wrong and is removed (one conversion, no GPU path) | high | planned (re-verified 2026-12-09; **do this before #36**) | `AUDIT-CAPTURE` F2 | stamp a `gpu_wanted` grace in `latest_gpu_frame` and require it in `paths_for` — `mfmedia.rs` only, ~40 lines |
+| 36 | Nested scenes force every contained source onto the CPU | GPU/CPU | full F2 figure at 4K **per frame**, even with no filter; **halves once #35 lands** | high | **needs owner** — this is P1-5, rejected by `GPU-BUDGET.md` §"rejected"; not a lane's to start | `AUDIT-CAPTURE` F3, `PIPELINE-REBUILD-BRIEF` §P1-5 | compose nested result on GPU at depth > 0 (a new transparent target + alpha pass, days, needs a measured product decision) |
 | 37 | DXGI default is 1 full-frame copy, and `copies` omits the readback | bytes/honesty | **8.29 MB × 60 = 497.7 MB/s** at 1080p; +1 staging +rows when read back | high (honesty) | planned | `AUDIT-CAPTURE` F4 | keep the copy; count the readback copy |
 | 38 | Hidden/keep-running/audio-monitored sources keep the full video pipeline | bytes | **≈5 GB per 10 s** at 1080p60 for DXGI; no audio-only mode | medium-high | planned | `AUDIT-CAPTURE` F5 | audio-only mode for off-canvas monitored media |
 | 39 | Test pattern clones/allocates a frame every poll | CPU/bench | **8.29 MB/poll = 497.7 MB/s** at 1080p60; inflates every bench row | medium | planned (test/bench only) | `AUDIT-CAPTURE` F6 | reuse the buffer + a serial |
@@ -130,7 +130,8 @@ Status vocabulary:
 
 **Rows: 66. Fixed+verified: 21 (#1, 2, 3, 9, 12, 13, 17, 18, 19, 21, 24, 28, 29, 30, 31, 34, 44,
 49, 52, 53, 56).** Fixed-unverified: 4 (#10, 11, 15, 50). Partial: 1 (#46). Declined: 9. Needs owner:
-4. The remaining 27 are planned.
+5 (#23, #33, #42, #55, and #36 since 2026-12-09 - it is P1-5, rejected by `GPU-BUDGET.md`). The
+remaining 26 are planned.
 
 > Status notes that matter. #1–#3 are "verified" by the ring tests; a real device session is still
 > owed (`AUDIT-AUDIO` §0). #24's byte caps are code-complete and harness-exercised, but the two unit

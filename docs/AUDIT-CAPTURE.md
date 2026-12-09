@@ -588,7 +588,9 @@ impact is confined to the idle mode the gate was built for.
 
 **Severity: high (bytes; 4K).** `paths_for` always publishes the GPU frame when the device works,
 and adds the CPU path when a consumer asked (`mfmedia.rs:64-79`, `:790-820`); `latest_frame` then
-does `to_bgra` (`:219-240`). Camera mirrors it (`mfcam.rs:112-127`). Triggers: background
+does `to_bgra` (`:219-240`). **The camera does not mirror it** (corrected 2026-12-09:
+`mfcam.rs` has no `cpu_wanted` and no GPU path — `latest_gpu_frame` returns the NV12 planes and
+`latest_frame` converts once; one conversion, not two). Triggers: background
 removal/plugin filter (`gpu_resident_ok`, engine `:10929-10937`), nested scene (`:10321`), CPU
 compositor. Cost at 4K: ~91 MB GPU + 58 MB CPU per frame; the GPU conversion is pure waste when no
 GPU consumer exists. **Necessary? One conversion is; two are not.** **Verified:** code + arithmetic;
