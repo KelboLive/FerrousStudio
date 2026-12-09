@@ -86,6 +86,27 @@ pub fn install_panic_hook() {
     }));
 }
 
+/// One-shot re-entry guard for the native crash filter.
+///
+/// The filter runs on the faulting thread with an arbitrary stack; entering it twice would recurse
+/// through the same code path that just faulted, so the second call is refused and Windows is left
+/// to end the process.
+#[cfg(windows)]
+struct CrashFilterGuard;
+
+#[cfg(windows)]
+impl CrashFilterGuard {
+    /// `Some` for the first entrant; `None` while another (or an earlier) call holds it.
+    fn enter() -> Option<Self> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static ENTERED: AtomicBool = AtomicBool::new(false);
+        ENTERED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
 /// On Windows, records a hard crash (a driver or access violation, which Rust never sees as a panic)
 /// in `native-crash.txt` next to the settings: the exception code and which DLL it happened in.
 #[cfg(windows)]
@@ -99,6 +120,18 @@ pub fn install_native_crash_log() {
     };
 
     unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
+        // Nothing in here may take a lock or allocate more than the format string can reuse. The
+        // logger is the one that matters: `env_logger`'s pipe target writes behind a `Mutex`, and
+        // the crash that got us here may well have happened while another thread held it. A
+        // `log::error!` would then block the filter forever: no report, and the process hangs
+        // instead of dying. So the file is written directly and the logger is not touched.
+        //
+        // A re-entry guard covers the rest: if the filter is somehow entered twice (a fault while
+        // it runs, or a second handler installed over it), the second call steps aside and lets
+        // Windows end the process rather than recurse.
+        let Some(_entered) = CrashFilterGuard::enter() else {
+            return 0; // EXCEPTION_CONTINUE_SEARCH
+        };
         // SAFETY: Windows passes a valid pointer; everything below only reads from it.
         unsafe {
             let (mut code, mut addr) = (0u32, std::ptr::null_mut());
@@ -124,8 +157,6 @@ pub fn install_native_crash_log() {
                 "Ferrous Studio {} native crash: exception 0x{code:08X} at {addr:p} in {module}\n",
                 env!("CARGO_PKG_VERSION")
             );
-            log::error!("{text}");
-            log::logger().flush();
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -177,6 +208,21 @@ mod tests {
         assert_eq!(s.len(), 15);
         assert!(s.starts_with("20"));
         assert_eq!(&s[8..9], "-");
+    }
+
+    /// The native filter writes its report once and refuses a second entry, so a fault inside it
+    /// cannot recurse through the code that just faulted.
+    #[cfg(windows)]
+    #[test]
+    fn the_crash_filter_admits_one_entry() {
+        assert!(
+            CrashFilterGuard::enter().is_some(),
+            "the first entry writes the report"
+        );
+        assert!(
+            CrashFilterGuard::enter().is_none(),
+            "a re-entry steps aside and lets Windows end the process"
+        );
     }
 
     #[test]

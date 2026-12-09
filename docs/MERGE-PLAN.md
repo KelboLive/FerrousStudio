@@ -105,9 +105,16 @@ A merge that changes a pass, a copy or a pixel needs the same evidence a commit 
   when they report and add them here; do not assume this table covers them.
 - **`main`.** Its genuinely-missing work (camera GPU path, the offscreen-layer cull, browser sizing)
   is what #2–#4 port. Whether `main` is then fast-forwarded or retired is the owner's call.
-- **`perf/obs-render`** (60 commits on an older lineage) — unclassified. `git cherry` reports no
-  equivalence across these branches, so it cannot be judged by symbol; it needs a behavioural read
-  before it is either merged or dropped.
+- **`perf/obs-render`** (60 commits on an older lineage) — **read, 2026-12-09; archive it.**
+  `git cherry` reports no equivalence across these branches, so it was judged by behaviour instead:
+  see `docs/OBS-RENDER-REVIEW.md`. Its render, NV12-by-geometry, encoder-sharing, converter,
+  culling, timings and docs groups are all already in this tree under different names. Four
+  genuinely-missing items were ported as new commits on `opt/obs-render-review` (text reload off the
+  render thread, a kill-on-close job object, a bounded network probe, a lock-free crash filter). What
+  is left is two owner
+  decisions that do not need the branch — reconfigure-in-place at a settings change, and one NV12
+  conversion per output geometry (already `TEXTURE-FIRST-FRAME.md` §4) — plus the branch's NVENC
+  hardware suite as a reference to rewrite from, not to merge.
 
 ---
 
