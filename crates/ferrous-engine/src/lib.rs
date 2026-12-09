@@ -654,12 +654,13 @@ struct PerfLog {
 }
 
 /// The GPU passes whose time the perf log reports.
-const GPU_PASSES: [&str; 5] = [
+const GPU_PASSES: [&str; 6] = [
     "main canvas",
     "vertical canvas",
     "compose total",
     "NV12 conversion (main)",
     "NV12 conversion (vertical)",
+    "preview pass",
 ];
 
 /// What can keep the main (horizontal) canvas rendering when its preview is hidden.
@@ -9233,6 +9234,7 @@ fn render_loop(
         let mut pipe = compositor.take_pipeline_counters();
         let (main_pass, main_yuv) = compositor.take_perf_ms();
         let main_total = compositor.take_perf_total_ms();
+        let main_preview = compositor.take_preview_perf_ms();
         let (vert_pass, vert_yuv, vert_total, vpipe) = match vertical.as_mut() {
             Some((_, vr)) => {
                 let (pass, yuv) = vr.take_perf_ms();
@@ -9276,7 +9278,14 @@ fn render_loop(
         pipe_total += pipe;
         pipe_frames += 1;
         if let Some(p) = &mut perf_log {
-            p.gpu_passes([main_pass, vert_pass, compose_total, main_yuv, vert_yuv]);
+            p.gpu_passes([
+                main_pass,
+                vert_pass,
+                compose_total,
+                main_yuv,
+                vert_yuv,
+                main_preview,
+            ]);
             p.ui(ui_us, ui_samples);
             p.pipeline(pipe);
             p.frame(interval_ms, ms, laps.ms, compositor.gpu_wait_ms(), lagged);
@@ -15592,7 +15601,7 @@ mod perf_log_tests {
     fn perf_log_summarises_without_panicking() {
         let mut p = PerfLog::new();
         p.since = Instant::now() - Duration::from_secs(6);
-        p.gpu_passes([Some(1.5), None, Some(1.6), Some(0.25), None]);
+        p.gpu_passes([Some(1.5), None, Some(1.6), Some(0.25), None, Some(0.1)]);
         p.frame(16.7, 4.0, [1.0; 6], 0.5, 3);
         assert!(
             p.work.is_empty(),
@@ -15613,7 +15622,7 @@ mod perf_log_tests {
         // Ten frames of one second: 2 ms main canvas, 1 ms vertical, 4 ms for each whole
         // submission, 0.5 ms of NV12 conversion, and 2 ms of UI pass.
         for _ in 0..10 {
-            p.gpu_passes([Some(2.0), Some(1.0), Some(4.0), Some(0.5), None]);
+            p.gpu_passes([Some(2.0), Some(1.0), Some(4.0), Some(0.5), None, None]);
             p.ui(2000, 1);
         }
         let line = p.gpu_busy_line(1.0);
@@ -15632,7 +15641,7 @@ mod perf_log_tests {
     fn gpu_busy_falls_back_to_the_timed_passes() {
         let mut p = PerfLog::new();
         for _ in 0..10 {
-            p.gpu_passes([Some(2.0), None, None, Some(0.5), None]);
+            p.gpu_passes([Some(2.0), None, None, Some(0.5), None, None]);
         }
         let line = p.gpu_busy_line(1.0);
         assert!(line.contains("gpu busy 25.00 ms/s"), "{line}");

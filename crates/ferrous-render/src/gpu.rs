@@ -2884,6 +2884,14 @@ const TOTAL_TS_INDEX: u32 = 2 + 2 * YUV_TIMED;
 const TOTAL_TS_OFFSET: u64 = 512;
 /// Where the compose pair lands in a slot's read buffer (after the main pair and the NV12 pairs).
 const TOTAL_TS_SLOT: u64 = 16 + 16 * YUV_TIMED as u64;
+/// The preview pass's own pair (after the compose pair). It is deliberately separate from `compose
+/// total`: the total also contains the copies/restores and the preview's read-back, so on its own it
+/// cannot price the pass. Reported as `preview pass` in the perf log's `GPU per pass`.
+const PREVIEW_TS_INDEX: u32 = TOTAL_TS_INDEX + 2;
+/// 256-aligned resolve offset for the preview pair (after the compose results).
+const PREVIEW_TS_OFFSET: u64 = TOTAL_TS_OFFSET + 256;
+/// Where the preview pair lands in a slot's read buffer (after the compose pair).
+const PREVIEW_TS_SLOT: u64 = TOTAL_TS_SLOT + 16;
 
 /// Cache keys at or above this are shared GPU textures (the rest are frame buffer addresses).
 const SHARED_KEY: usize = 1 << (usize::BITS - 1);
@@ -4184,6 +4192,8 @@ pub struct GpuCompositor {
     /// NV12 conversion passes together.
     perf_pass_ms: Option<f32>,
     perf_yuv_ms: Option<f32>,
+    /// The preview pass's own time, handed out once (see `take_preview_perf_ms`).
+    perf_preview_ms: Option<f32>,
     /// The whole compose submission (passes, copies, encoder feed), handed out once (see
     /// `take_perf_total_ms`).
     /// `None` when the device cannot write timestamps on an encoder.
@@ -4467,11 +4477,11 @@ impl GpuCompositor {
             let qs = device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("pass time"),
                 ty: wgpu::QueryType::Timestamp,
-                count: TOTAL_TS_INDEX + 2,
+                count: PREVIEW_TS_INDEX + 2,
             });
             let resolve = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ts resolve"),
-                size: TOTAL_TS_OFFSET + 16,
+                size: PREVIEW_TS_OFFSET + 16,
                 usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
@@ -4563,7 +4573,7 @@ impl GpuCompositor {
                 bgra: map_buffer(&device, "readback", (padded_row * height) as u64),
                 ts: timing
                     .is_some()
-                    .then(|| map_buffer(&device, "ts read", TOTAL_TS_SLOT + 16)),
+                    .then(|| map_buffer(&device, "ts read", PREVIEW_TS_SLOT + 16)),
                 yuv_timed: 0,
                 planes: None,
                 done: Arc::new(AtomicUsize::new(0)),
@@ -4572,6 +4582,7 @@ impl GpuCompositor {
                 nv12_jfif: false,
                 has_bgra: false,
                 has_ts: false,
+                preview_timed: false,
                 preview: None,
                 has_preview: false,
                 sub: None,
@@ -4666,6 +4677,7 @@ impl GpuCompositor {
             last_gpu_ms: None,
             perf_pass_ms: None,
             perf_yuv_ms: None,
+            perf_preview_ms: None,
             perf_total_ms: None,
             encoder_timestamps,
             yuv_timed_now: 0,
@@ -4729,6 +4741,7 @@ impl GpuCompositor {
             self.last_gpu_ms = None;
             self.perf_pass_ms = None;
             self.perf_yuv_ms = None;
+            self.perf_preview_ms = None;
             self.perf_total_ms = None;
             self.yuv_timed_now = 0;
         }
@@ -4775,6 +4788,12 @@ impl GpuCompositor {
     /// encoder.
     pub fn take_perf_total_ms(&mut self) -> Option<f32> {
         self.perf_total_ms.take()
+    }
+
+    /// GPU milliseconds of the preview pass's own render pass since last asked (`None` when it did
+    /// not run, collection is off, or the adapter has no timestamps).
+    pub fn take_preview_perf_ms(&mut self) -> Option<f32> {
+        self.perf_preview_ms.take()
     }
 
     /// Pipeline work since the last call, with the current encoder/VRAM gauges (D8's counts).
@@ -5137,7 +5156,7 @@ impl GpuCompositor {
                 ts: self
                     .timing
                     .is_some()
-                    .then(|| map_buffer(&self.device, "ts read", TOTAL_TS_SLOT + 16)),
+                    .then(|| map_buffer(&self.device, "ts read", PREVIEW_TS_SLOT + 16)),
                 yuv_timed: 0,
                 planes: None,
                 done: Arc::new(AtomicUsize::new(0)),
@@ -5146,6 +5165,7 @@ impl GpuCompositor {
                 nv12_jfif: false,
                 has_bgra: false,
                 has_ts: false,
+                preview_timed: false,
                 preview: None,
                 has_preview: false,
                 sub: None,
@@ -5191,6 +5211,7 @@ impl GpuCompositor {
         self.shared_live = None;
         self.perf_pass_ms = None;
         self.perf_yuv_ms = None;
+        self.perf_preview_ms = None;
         self.perf_total_ms = None;
         self.yuv_timed_now = 0;
         // R2b: the canvas is a new texture (and the picture is gone), so no slot's copy may be
@@ -7542,16 +7563,33 @@ impl GpuCompositor {
             }
         }
         self.preview_drawn = false;
+        self.slots[slot].preview_timed = false;
         if let (true, Some((pw, ph))) = (self.on_window, preview) {
             // Drawn where the window reads it: the queue orders this against the window's own drawing.
             self.ensure_preview_pass(pw, ph);
+            // The preview pass gets its own timestamp pair: `compose total` contains it together
+            // with the copies and the read-back, so the total alone cannot price the pass.
+            let timed = self.timestamps_on() && self.encoder_timestamps && self.timing.is_some();
+            self.slots[slot].preview_timed = timed;
+            let qs = if timed {
+                self.timing.as_ref().map(|(qs, ..)| qs)
+            } else {
+                None
+            };
             let pass = self.preview_pass.as_ref().expect("made above");
-            draw_preview(&mut self.pipe, pass, &mut enc);
+            draw_preview(&mut self.pipe, pass, &mut enc, qs);
             self.preview_drawn = true;
         }
         let preview = preview.filter(|_| !self.on_window);
         if let Some((pw, ph)) = preview {
             self.ensure_preview_pass(pw, ph);
+            let timed = self.timestamps_on() && self.encoder_timestamps && self.timing.is_some();
+            self.slots[slot].preview_timed = timed;
+            let qs = if timed {
+                self.timing.as_ref().map(|(qs, ..)| qs)
+            } else {
+                None
+            };
             let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
             let row = (pw * 4).div_ceil(align) * align;
             let s = &mut self.slots[slot];
@@ -7568,7 +7606,7 @@ impl GpuCompositor {
             }
             let (buf, ..) = s.preview.as_ref().expect("made above");
             let pass = self.preview_pass.as_ref().expect("made above");
-            draw_preview(&mut self.pipe, pass, &mut enc);
+            draw_preview(&mut self.pipe, pass, &mut enc, qs);
             pass.copy_out(&mut enc, buf, row);
         }
         if tint {
@@ -7603,6 +7641,16 @@ impl GpuCompositor {
                         TOTAL_TS_OFFSET,
                     );
                     enc.copy_buffer_to_buffer(resolve, TOTAL_TS_OFFSET, ts, TOTAL_TS_SLOT, 16);
+                    self.pipe.timestamp_resolves += 1;
+                }
+                if self.slots[slot].preview_timed {
+                    enc.resolve_query_set(
+                        qs,
+                        PREVIEW_TS_INDEX..PREVIEW_TS_INDEX + 2,
+                        resolve,
+                        PREVIEW_TS_OFFSET,
+                    );
+                    enc.copy_buffer_to_buffer(resolve, PREVIEW_TS_OFFSET, ts, PREVIEW_TS_SLOT, 16);
                     self.pipe.timestamp_resolves += 1;
                 }
                 // A zero-damage tile frame records no pass to timestamp; the query set then still
@@ -8513,6 +8561,18 @@ impl GpuCompositor {
                                 (b > a).then(|| (b - a) as f32 * period / 1_000_000.0);
                         }
                     }
+                    if s.preview_timed {
+                        if let Ok(data) = ts.slice(..).get_mapped_range() {
+                            let at = PREVIEW_TS_SLOT as usize;
+                            let a =
+                                u64::from_le_bytes(data[at..at + 8].try_into().unwrap_or_default());
+                            let b = u64::from_le_bytes(
+                                data[at + 8..at + 16].try_into().unwrap_or_default(),
+                            );
+                            self.perf_preview_ms =
+                                (b > a).then(|| (b - a) as f32 * period / 1_000_000.0);
+                        }
+                    }
                 }
             }
         }
@@ -8540,6 +8600,8 @@ struct Slot {
     has_bgra: bool,
     /// This submission's timestamps were resolved and mapped; only then may `collect` read them.
     has_ts: bool,
+    /// The preview pass ran in this slot's submission and wrote the preview timestamp pair.
+    preview_timed: bool,
     /// Read-back buffer for the preview-sized copy (width, height, padded row), and whether this
     /// slot's submission filled it.
     preview: Option<(wgpu::Buffer, u32, u32, u32)>,
@@ -8746,12 +8808,17 @@ fn preview_load_op(clear: bool) -> wgpu::LoadOp<wgpu::Color> {
 }
 
 /// Draws the frame's preview pass and counts the target's clear when [`preview_load_op`] chose one.
-fn draw_preview(pipe: &mut PipelineCounters, pass: &PreviewPass, enc: &mut wgpu::CommandEncoder) {
+fn draw_preview(
+    pipe: &mut PipelineCounters,
+    pass: &PreviewPass,
+    enc: &mut wgpu::CommandEncoder,
+    qs: Option<&wgpu::QuerySet>,
+) {
     let load = preview_load_op(PREVIEW_CLEAR);
     if matches!(load, wgpu::LoadOp::Clear(_)) {
         pipe.preview_clears += 1;
     }
-    pass.draw(enc, load);
+    pass.draw(enc, load, qs);
 }
 
 impl PreviewPass {
@@ -8839,7 +8906,17 @@ impl PreviewPass {
     /// Draws the downscaled picture. `load` is [`preview_load_op`]`(PREVIEW_CLEAR)` in production;
     /// the coverage tests drive both load ops through this one function so the old and new paths are
     /// the same code.
-    fn draw(&self, enc: &mut wgpu::CommandEncoder, load: wgpu::LoadOp<wgpu::Color>) {
+    fn draw(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        load: wgpu::LoadOp<wgpu::Color>,
+        qs: Option<&wgpu::QuerySet>,
+    ) {
+        let timestamp_writes = qs.map(|qs| wgpu::RenderPassTimestampWrites {
+            query_set: qs,
+            beginning_of_pass_write_index: Some(PREVIEW_TS_INDEX),
+            end_of_pass_write_index: Some(PREVIEW_TS_INDEX + 1),
+        });
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("preview"),
@@ -8854,6 +8931,7 @@ impl PreviewPass {
                         store: wgpu::StoreOp::Store,
                     },
                 })],
+                timestamp_writes,
                 ..Default::default()
             });
             pass.set_pipeline(&self.pipe);
@@ -10514,7 +10592,7 @@ mod tests {
         let mut enc = g
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        pass.draw(&mut enc, preview_load_op(clear));
+        pass.draw(&mut enc, preview_load_op(clear), None);
         g.queue.submit([enc.finish()]);
     }
 

@@ -1106,6 +1106,15 @@ impl Renderer {
         }
     }
 
+    /// GPU milliseconds of the preview pass's own render pass, once (for the perf log). `None` when
+    /// the pass did not run, collection is off, or the adapter has no timestamps.
+    pub fn take_preview_perf_ms(&mut self) -> Option<f32> {
+        match &mut self.backend {
+            Backend::Gpu(g) => g.take_preview_perf_ms(),
+            Backend::Cpu(_) => None,
+        }
+    }
+
     /// Turns GPU pass timestamp collection on or off (a stats consumer is watching). A no-op on the
     /// CPU path. Off by default: see [`GpuCompositor::set_timestamp_collection`].
     pub fn set_timestamp_collection(&mut self, on: bool) {
