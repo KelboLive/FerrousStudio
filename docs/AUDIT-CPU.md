@@ -53,7 +53,7 @@ when it runs.
 | 4 | `Composed { cpu_ms, gpu_ms }` per-layer vectors, incl. `vec![0.0; n]` on a memo hit | `ferrous-render/lib.rs:748,812-815` | per compose | 2–4 allocs | partly |
 | 5 | compositor `prepare` scratch (`order`, `regions`, `keys`, `views`, `staged`, bind groups) | `ferrous-render/gpu.rs` (R8) | per compose | **0 growths** after warm-up (`scratch growths 0`) | yes; reused |
 | 6 | compose pass: one full-screen draw per layer + prefix blit | `ferrous-render/gpu.rs` | per composed frame | **2.5–2.9 ms** render-thread CPU (bench: ring 60 work 2.56; light 2.92); **0.02 ms GPU** | yes |
-| 7 | process allocations, all threads | whole process | per frame | **~430–444/frame baseline + ~200–230 per 1080p composition** (measured below) | see §2 |
+| 7 | process allocations, all threads | whole process | per frame | **~430-444/frame baseline + ~200-230 per 1080p composition** (measured below; see the 2026-12-09 correction there - 2/3 of the baseline was startup and 1 Hz samplers) | see §2 |
 | 8 | readback of the preview | bench's CPU preview only (`previews` 0.09–0.19 ms) | per frame | 1 readback + upload in the bench; **the app's GPU preview avoids the read-back by construction** (S1; its `program preview: N uploads/s` line is the check) | not in the app |
 | 9 | damage/prefix cache | `ferrous-render/gpu.rs` | per static frame | static: `prefix hits 1.00`, damage **3.97 %** of tiles; work 1.19 vs 3.04 ms for a moving source | yes (saves ~1.8 ms) |
 | 10 | ring publication (copy engine) | `ferrous-render/shared.rs` | per published frame | `canvas copies 0.50/1.00`; no 3D fill (R2) | yes |
@@ -133,8 +133,23 @@ This is process-wide (render thread, wgpu/DX12, the bench's own sampling). R8 re
 allocations of the compositor's scratch and `work mean` did not move; the remaining ~200 per compose
 are engine layer plans, `Composed` vectors, `inputs_of` keys and wgpu's own command/bind allocations.
 They are real malloc traffic but below the frame timer's noise floor (`AUDIT-RENDER-PIPELINE.md` R8).
-`heavy` reads **986/frame** — a second compose, a 51-draw layout and a Link JPEG sink; the Link
+`heavy` reads **986/frame** - a second compose, a 51-draw layout and a Link JPEG sink; the Link
 share is not separable from this scene.
+
+**Correction, 2026-12-09 (attributed, then fixed - `REBUILD-PROGRESS.md`, batch of 2026-12-09).** The
+430-444 "baseline" was not the frame loop. Two instrument errors hid that: the counter was never
+reset, so **~225-230k allocations of process startup** (wgpu device and pipeline creation) were
+divided into the same window, and a process-wide count cannot tell a 60 Hz path from a 1 Hz one. With
+the window started after warm-up and every 32nd allocation sampled with a backtrace (thread + call
+site): a 60 Hz `ring` row with the rate gate closed to 1 fps allocates **78/frame, and the render
+thread's share is 2.9** (one publication in 60 frames). **45/frame was the 1 Hz sysmon GPU sampler**
+(~2.7k allocations per sample: one `String` per PDH counter instance, `format!` per adapter, owned
+string keys in two maps) and **2.2/frame the 1 Hz cpal device poll**. Of the ~200 per composition,
+**~91 % is wgpu-core/DX12** (command encoding, staging-belt suballocation, hashbrown tracking tables);
+the engine's own per-compose scratch is 4-6 allocations. The sysmon sampler and the test-pattern
+source now allocate from reused buffers: `light` **180.5 -> 131.8 alloc/frame**, `ring` 1 fps
+**78.1 -> 14.0**, `light` requested bytes **12.20 -> 3.49 MB/frame** (the rest is the bench's own
+preview read-back), `heavy` **366.1 -> 307.7 alloc/frame and 5.89 -> 4.34 ms `work mean`**.
 
 ### 3. A new preview frame redraws the whole window, so every visible dock runs at the preview's rate
 
@@ -247,7 +262,7 @@ a picture that did not change.
 | looks expensive | number | why it is fine |
 |---|---|---|
 | ~65 `shared.*` locks per frame | ~20 ns each, **1.3 µs/frame** | uncontended; the scene-swap hold is now median 0 ns / max ~100 ns, down from 2.9 µs typical (R12) |
-| ~600 process allocations/frame | ~430–444 baseline + ~200/composition | process-wide, mostly wgpu; removing the compositor's 13 moved `work mean` by 0.0 (R8) |
+| ~600 process allocations/frame | ~430-444 baseline + ~200/composition | process-wide, mostly wgpu; removing the compositor's 13 moved `work mean` by 0.0 (R8). **Corrected 2026-12-09:** two thirds of that "baseline" was process startup and the 1 Hz sampler threads, not the frame loop - see §2 finding 2 |
 | `format!` in the status bar | ~20–25 strings/pass | tiny; below the frame timer, and the values are 1 Hz data |
 | `settings_diff::diff` per open frame | 3.1 KB, two serialisations, **estimate 5–20 µs** | small; still avoidable, ranked #5 |
 | the mixer's `Arc::make_mut` | one 3.8 KB copy only if a subscriber still holds the chunk | 0 in the normal case; bounded by design |

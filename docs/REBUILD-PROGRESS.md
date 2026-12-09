@@ -7,6 +7,25 @@ logs and the measurement reports they cite.
 
 ## Status
 
+### Batch of 2026-12-09 - per-frame allocations: the baseline was not the frame loop
+
+| Landed | Commit / doc | Result |
+|---|---|---|
+| Frame allocations: attribution, sysmon sampler, test-pattern frame pool | `3db543d` | **The audit's "~430-444 allocations/frame baseline" was mostly not the frame loop.** Counted per thread and per call site (a sampling counting allocator in `render_bench`: `FERROUS_BENCH_ALLOC_TRACE=1` keeps every 32nd allocation's backtrace; the counter now starts at the measured window instead of at process start), a 60 Hz ring row with the rate gate closed to 1 fps allocates **78/frame, of which the render thread is 2.9** - a publication every 60 frames and nothing else. The rest was the 1 Hz sampler threads: **45/frame from the sysmon GPU-counter sampler** (a `String` per PDH counter instance for each of three counters, `format!` per adapter, and aggregation maps keyed on owned strings: **~2.7k allocations per sample**, for numbers that change once a second) and **2.2/frame from the 1 Hz cpal device poll** (left alone: the enumeration is cpal's, and hot-plug needs it). Of the old number, **~325/frame was process startup** amortised into the window by the instrument (225-240k allocations before the first measured frame, mostly wgpu device/pipeline creation) - the steady state was always much lower. Two fixes, both the converter port's pattern (grow-only scratch owned by the thread that uses it, `0fc88d8`): the sysmon sampler keeps its counter-name buffers across samples and keys its maps on slices of them (**44.4 -> 9.3/frame on `light`**, and the borrowed parsers are asserted equal to the owned ones they replace); the test-pattern source draws into a frame recycled from `FramePool` instead of `self.bars.clone()` (**3.9 MB copied per poll -> 0**, the 8.29 MB-per-poll item `AUDIT-CAPTURE` F6 / `AUDIT-SUMMARY` #39 left open). Per composed frame, **~120-130 remain and ~91 % of them are wgpu-core/DX12 command encoding, staging-belt suballocation and hashbrown tracking tables** - not app code; the engine's own per-compose scratch is 4-6 of them. Pixels unchanged (the pattern's formula is unit-tested, the frame pool never re-hands a buffer the memo or `same_buffer` still holds, and `compose passes`/`draws` are identical before and after). |
+
+Dev profile, 8 s measured + 3 s warm-up, one row at a time under the bench lock, box otherwise idle (Load 1-4 %; `ring 30`/`ring 60` after-runs caught another lane's build mid-run and their *timings* are marked):
+
+| row | allocations/frame | requested MB/frame | `work mean` |
+|---|---:|---:|---:|
+| `ring` 1 fps (rate gate closed) | 78.14 -> **14.04** | 0.15 -> **0.00** | 0.06 -> 0.06 ms |
+| `ring` 30 fps | 143.67 -> **80.37** | 5.01 -> **0.01** | contended |
+| `ring` 60 fps | 212.13 -> **130.01** | 9.95 -> **0.02** | 2.05 -> 1.32 ms (separate clean run) |
+| `static` (still scene, prefix hits) | 208.20 -> **161.64** | 3.74 -> 3.73 | 1.40-2.03 (row spread) |
+| `light` (moving source, CPU preview) | 180.51 -> **131.76** | 12.20 -> **3.49** | **2.76 -> 2.24 ms** |
+| `heavy` (2 composes + Link JPEG) | 366.06 -> **307.71** | 22.92 -> **5.57** | **5.89 -> 4.34 ms** |
+
+`zeroed` bytes/frame are 0.00 on every row except `static` (0.12 MB: the 320x180 pattern box is re-drawn into a recycled buffer about every other frame - the compositor's memo holds the frame in between). What is left of `light`'s 3.49 MB/frame is the bench's own 1280x720 CPU-preview read-back (the app's GPU preview has no read-back), and `heavy`'s 5.57 MB is two of those plus the Link sink. Process CPU, read with `GetProcessTimes` over the window: **heavy 9.066 -> 7.990 ms/frame**, `light` 3.061 -> 3.183 (inside this box's ±0.15 run-to-run band).
+
 ### Batch of 2026-12-07 — preview C1/C2, studio A1/B4, loudness, stream health, platform shell
 
 | Landed | Commit / doc | Result |
