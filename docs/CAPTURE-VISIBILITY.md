@@ -178,3 +178,45 @@ The code changes are:
 - `crates/ferrous-engine/tests/handle_cycles.rs` (R4 allowance, separate task)
 
 No change in `app/`, `ferrous-render`, `ferrous-output`, `ferrous-audio`, `ferrous-link`.
+
+---
+
+## 7. The idle hand-back of the CPU read-back pool (2026-12-09, AUDIT-SUMMARY #25b)
+
+The gate above stops the *work*; this stops the *memory*. A source that reads pictures back to the
+CPU owns a `ferrous_core::FramePool` of up to six BGRA pictures plus a staging texture — **58.1 MB at
+1080p, 103.2 MB at 1440p, 232.3 MB at 4K per source** — and used to hold all of it for the life of
+the source, whether or not anything was captured.
+
+* **Owner and signal.** The pool belongs to the capture worker (`Readback` in `dxgi.rs` and `wgc.rs`;
+  the WGC HDR branch's tone-map pool too). Its idle signal is its own last read-back, recorded in
+  `crate::pool::CpuPool::take`.
+* **The edge.** `crate::pool::IDLE_AFTER` = 1 s, the same threshold the Link receiver's pools use.
+  It is checked on every capture tick (DXGI always ticks, including acquire timeouts), on every frame
+  callback (WGC), and — because a still or minimized window delivers **no frame at all** — on a 500 ms
+  thread timer the WGC capture thread owns (`SetTimer`; WM_TIMER only fires when the queue is empty).
+* **Trim, not destroy.** One picture is kept, so the first frame after the pause reuses it and
+  allocates nothing; the staging texture is kept (it is the mechanism, one picture). Nothing about
+  the session, the device or the source object changes: no restart, no new duplication.
+* **Visibility.** The stats line gains `cpu pool N pics / X MB` and, once anything has been given
+  back, `idle released N pics (X MB) in N` (`FERROUS_CAPTURE_STATS=1`). The same numbers are on the
+  source for the tests (`cpu_pool()`).
+
+Measured with the new `#[ignore]` hardware tests (WGC window source at 1920×1080 and 2560×1440,
+`FERROUS_CAPTURE_STATS=1`, 60 s at the edge, the engine's 5-picture consumer modelled):
+
+| | 1080p | 1440p |
+|---|---|---|
+| pool + staging, warm | **58.1 MB** (6 pics + staging) | **103.2 MB** (6 + staging) |
+| pool + staging, 60 s idle | **16.6 MB** (1 + staging) | **29.5 MB** (1 + staging) |
+| released (exact) | **41.5 MB** (5 pics) | **73.7 MB** (5 pics) |
+| process private bytes | **175.6 → 134.2 MB** | **221.8 → 147.8 MB** |
+| resume to the first frame | 0.0–13.5 ms | 6.0–9.5 ms |
+| static window, no frames at all | 58.1 → 16.6 MB, resume 9.2 ms | — |
+
+Before the edge the pool is untouched (400 ms hidden: still six pictures — the old behaviour).
+The resumed picture is the window's *current* content, every pixel below the animation strip, so the
+recycled buffer is fully rewritten and no stale row can show; the capture thread id is unchanged and
+`delivered == accepted` (no dropped picture). DXGI desktop duplication cannot be sampled on this box
+(`0x887A0004`), so the DXGI half is the same `CpuPool` measured through WGC, and its test skips with
+that reason. The pool's own bytes are exact; private bytes also carry the allocator's own variance.

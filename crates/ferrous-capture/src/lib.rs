@@ -17,6 +17,7 @@ mod gpu_ring;
 #[cfg(windows)]
 mod hdr;
 pub mod obs;
+mod pool;
 pub mod resolve;
 #[cfg(windows)]
 mod screen;

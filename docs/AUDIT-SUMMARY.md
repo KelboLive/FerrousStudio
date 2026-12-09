@@ -86,7 +86,7 @@ Status vocabulary:
 | 23 | Quit can hold the process 17.5 s after the window closes | shutdown | **17.5 s** + an unbounded render join (was 51 s) | medium | needs owner (recommend keep 17.5 s) | `AUDIT-PERSISTENCE` P5, `DECISIONS-OPEN` #6 | bound `render.join()`; report it |
 | 24 | Spare and Fx pools bounded by count, not bytes | VRAM | spare **265 → 66.4 MB**, Fx **398 → 132 MB**, 1080p unchanged | medium | fixed+verified (harness; two unit tests removed) | `AUDIT-VRAM` V2/V3 §6.2 | 64 MiB / 160 MiB byte caps |
 | 25 | Two BGRA readback slots always allocated and uncounted | memory | **16.6 / 29.5 / 66.4 MB** @1080p/1440p/4K | medium-high | planned | `HUNT-RSS` rank 3 | allocate on first `set_bgra(true)`; count them |
-| 25b | Capture `FramePool` per CPU-read source keeps 7 BGRA pictures | memory | **58 / 103 / 232 MB** per source @1080p/1440p/4K (staging + 6 pool); buffers stay after idle | medium | planned | `HUNT-RSS` rank 4, §13.5 | clear on the same 1 s idle edge |
+| 25b | Capture `FramePool` per CPU-read source keeps 7 BGRA pictures | memory | **58.1 → 16.6 MB** @1080p and **103.2 → 29.5 MB** @1440p per source; **41.5 / 73.7 MB** released after 1 s idle, private bytes **−41.4 / −73.9 MB**, resume 0–13.5 ms on the kept picture, same thread, no dropped frame | medium | fixed+verified (WGC window capture at both sizes; DXGI duplication unavailable here, `0x887A0004`) | `HUNT-RSS` rank 4, §13.5; `CAPTURE-VISIBILITY` §7 | keep one picture (the working set) on the same 1 s idle edge |
 | 26 | Freed textures never lower process VRAM | memory | **173.0 → 429.1 MiB** and stays; every 50-cycle class **0.0 KiB/cycle** | medium | declined (wgpu/DX12 allocator policy) | `AUDIT-VRAM` V4 | none in-app; avoid allocating sizes not kept |
 | 27 | 4K hardware Link holds 133 MB of ring | VRAM | **4 × 33.18 MB = 132.7 MB** per link; 265 MB for two | low | declined (bounded; keep 4 + clamp) | `AUDIT-VRAM` V5, `DECISIONS-OPEN` #10 | keep the slot clamp |
 | 28 | NVENC sink ran while the bitstream was locked | correctness | one **12.5 KB copy (~1.4 µs)** instead of holding a driver buffer across foreign code | medium | fixed+verified (82 nvenc, 93 output, 165 engine) | `AUDIT-OUTPUT` O1 | copy before the sink |
@@ -355,7 +355,8 @@ landed and are no longer next moves. The remaining highest-value open rows are:
    1080p/1440p/4K while a static Link runs; the design is written (`HUNT-RSS` §13) and the receiver's
    equivalent is now verified.
 3. **#25b — trim the per-source capture `FramePool` on the same idle edge.** **58 / 103 / 232 MB per
-   CPU-read source** (staging + six pictures); it is unblocked, unlike #25.
+   CPU-read source** (staging + six pictures); it is unblocked, unlike #25. **Landed 2026-12-09**: the
+   pool keeps one picture and gives the rest back after 1 s of no read-back (see the row's numbers).
 
 The next two after those: **#25** (the two always-allocated BGRA render readback slots, **16.6 / 29.5 /
 66.4 MB**; lazy design written but blocked on `ferrous-render/src/gpu.rs`) and **#35** (one media/camera

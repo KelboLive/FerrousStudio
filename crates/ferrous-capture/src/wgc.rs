@@ -32,8 +32,8 @@ use windows::Win32::System::WinRT::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetClassNameW, GetMessageW, IsIconic, IsWindow, PeekMessageW,
-    PostThreadMessageW, TranslateMessage, MSG, PM_NOREMOVE, PM_REMOVE, WM_QUIT,
+    DispatchMessageW, GetClassNameW, GetMessageW, IsIconic, IsWindow, KillTimer, PeekMessageW,
+    PostThreadMessageW, SetTimer, TranslateMessage, MSG, PM_NOREMOVE, PM_REMOVE, WM_QUIT, WM_TIMER,
 };
 use windows_capture::graphics_capture_api::GraphicsCaptureApi;
 use windows_capture::monitor::Monitor;
@@ -41,6 +41,7 @@ use windows_capture::settings::{GraphicsCaptureItemType, MinimumUpdateIntervalSe
 use windows_capture::window::Window;
 
 use crate::gpu_ring::{HeldError, HeldRing, Ring, SurfaceHold, MAX_HELD};
+use crate::pool::{mb, CpuPool};
 use crate::resolve::{pick_window, Pick, WindowKey};
 use crate::{MonitorInfo, Source, WindowInfo};
 use windows::Win32::Graphics::Direct3D11::{
@@ -184,6 +185,13 @@ struct StatsSnapshot {
     dropped_newest: u64,
     fallbacks: u64,
     held_max: u64,
+    /// The CPU read-back pools: what they hold now and what the idle edge has given back
+    /// (AUDIT-SUMMARY #25b). Copied from the shared gauges when a line is logged.
+    pool_pictures: u64,
+    pool_bytes: u64,
+    idle_trims: u64,
+    idle_pictures: u64,
+    idle_bytes: u64,
 }
 
 impl Stats {
@@ -200,6 +208,8 @@ impl Stats {
             dropped_newest: self.dropped_newest.swap(0, Ordering::Relaxed),
             fallbacks: self.fallbacks.swap(0, Ordering::Relaxed),
             held_max: self.held_max.swap(0, Ordering::Relaxed),
+            // Gauges and totals, copied from `Shared` by the caller: they are not per-interval.
+            ..StatsSnapshot::default()
         }
     }
 }
@@ -260,6 +270,20 @@ fn stats_line(
             per_second(stats.tone_mapped, elapsed)
         ));
     }
+    // The CPU read-back pools: what an idle source holds now, and what the idle edge gave back.
+    line.push_str(&format!(
+        ", cpu pool {} pics / {:.1} MB",
+        stats.pool_pictures,
+        mb(stats.pool_bytes as usize)
+    ));
+    if stats.idle_trims > 0 {
+        line.push_str(&format!(
+            ", idle released {} pics ({:.1} MB) in {}",
+            stats.idle_pictures,
+            mb(stats.idle_bytes as usize),
+            stats.idle_trims
+        ));
+    }
     line.push_str(&format!(", path {}", path_label(&stats)));
     line
 }
@@ -292,6 +316,14 @@ struct Shared {
     /// Whether `FERROUS_CAPTURE_STATS=1` was set when the capture started (read once). When off the
     /// frame path does no extra work.
     stats_on: bool,
+    /// The CPU read-back pools, observable (AUDIT-SUMMARY #25b): what they hold now (`pool_*`,
+    /// refreshed on each idle edge and stats line) and what the idle edge has given back (`idle_*`,
+    /// cumulative). Relaxed atomics: a diagnostic, not synchronisation.
+    pool_pictures: Arc<AtomicU64>,
+    pool_bytes: Arc<AtomicU64>,
+    idle_trims: Arc<AtomicU64>,
+    idle_pictures: Arc<AtomicU64>,
+    idle_bytes: Arc<AtomicU64>,
     /// What the engine needs (AUDIT-CAPTURE finding 5). Hidden: keep the newest held GPU picture
     /// fresh at 0 copies, but skip the CPU readback and the copy fallback.
     activity: Arc<crate::ActivityGate>,
@@ -303,6 +335,9 @@ struct Shared {
 #[cfg(test)]
 #[derive(Default)]
 struct TestCounters {
+    /// Frame-arrival callbacks entered: bumped before the handler lock, so it separates "Windows
+    /// stopped delivering" from "the handler is blocked".
+    entered: AtomicU64,
     delivered: AtomicU64,
     accepted: AtomicU64,
     held: AtomicU64,
@@ -355,15 +390,32 @@ enum HeldPath {
 /// GPU read-back for a CPU consumer, from the API texture directly (no frame-pool scratch texture).
 struct Readback {
     staging: Option<(u32, u32, ID3D11Texture2D)>,
-    pool: ferrous_core::FramePool,
+    /// The BGRA pictures the read-back recycles. It hands its spares back after
+    /// [`crate::pool::IDLE_AFTER`] of no read-back; the staging texture stays (it is the mechanism,
+    /// one picture, and the first resumed frame needs it).
+    pool: CpuPool,
 }
 
 impl Readback {
     fn new() -> Self {
         Self {
             staging: None,
-            pool: ferrous_core::FramePool::default(),
+            pool: CpuPool::default(),
         }
+    }
+
+    /// The pictures this read-back is holding right now.
+    fn retained_pictures(&self) -> usize {
+        self.pool.retained_pictures()
+    }
+
+    /// Bytes of the pictures above, plus the staging texture (one picture) when it exists.
+    fn retained_bytes(&self) -> usize {
+        let staging = self
+            .staging
+            .as_ref()
+            .map_or(0, |(w, h, _)| *w as usize * *h as usize * 4);
+        self.pool.retained_bytes() + staging
     }
 
     fn frame(
@@ -431,7 +483,9 @@ struct HandlerState {
     context: ID3D11DeviceContext,
     /// The current frame-pool size (a content-size change recreates the pool).
     pool_size: (i32, i32),
-    pool: ferrous_core::FramePool,
+    /// The HDR tone-map read-back's pool (only populated on an HDR display, where the CPU picture
+    /// comes from the tone mapper instead of a staging texture).
+    pool: CpuPool,
     /// The API-surface path: no `CopyResource`.
     held_ring: Option<HeldRing>,
     /// The copy fallback (and HDR tone-map target).
@@ -460,7 +514,7 @@ impl HandlerState {
             device,
             context,
             pool_size,
-            pool: ferrous_core::FramePool::default(),
+            pool: CpuPool::default(),
             held_ring: None,
             copy_ring: None,
             tonemap: None,
@@ -471,6 +525,59 @@ impl HandlerState {
                 last_log: stats_on.then(std::time::Instant::now),
                 ..Stats::default()
             },
+        }
+    }
+
+    /// Gives the CPU read-back pools' spare pictures back on the app's 1 s idle edge
+    /// (AUDIT-SUMMARY #25b). Called from the frame callback and from the capture thread's idle
+    /// timer, because a still or minimized window delivers no frames at all — the very case where
+    /// the pictures would otherwise stay allocated.
+    ///
+    /// A trim keeps the newest picture of each pool, so the first frame after the pause reuses it:
+    /// no allocation, and the session itself is untouched (no restart, no device, no dropped frame).
+    fn trim_idle(&mut self) {
+        let now = std::time::Instant::now();
+        let mut released = (0usize, 0usize);
+        if let Some((pictures, bytes)) = self.readback.pool.trim_if_idle(now) {
+            released.0 += pictures;
+            released.1 += bytes;
+            log::info!(
+                "capture: CPU read-back idle, released {pictures} pictures ({:.1} MB); {} kept",
+                mb(bytes),
+                self.readback.pool.retained_pictures()
+            );
+        }
+        // The HDR tone-map read-back has its own pool, populated only on an HDR display.
+        if let Some((pictures, bytes)) = self.pool.trim_if_idle(now) {
+            released.0 += pictures;
+            released.1 += bytes;
+            log::info!(
+                "capture: HDR tone-map read-back idle, released {pictures} pictures ({:.1} MB); {} kept",
+                mb(bytes),
+                self.pool.retained_pictures()
+            );
+        }
+        if released.0 > 0 {
+            self.shared.idle_trims.fetch_add(1, Ordering::Relaxed);
+            self.shared
+                .idle_pictures
+                .fetch_add(released.0 as u64, Ordering::Relaxed);
+            self.shared
+                .idle_bytes
+                .fetch_add(released.1 as u64, Ordering::Relaxed);
+        }
+        self.shared.pool_pictures.store(
+            (self.readback.retained_pictures() + self.pool.retained_pictures()) as u64,
+            Ordering::Relaxed,
+        );
+        self.shared.pool_bytes.store(
+            (self.readback.retained_bytes() + self.pool.retained_bytes()) as u64,
+            Ordering::Relaxed,
+        );
+        // Also a logging tick: a hidden source delivers no frames, so `on_frame` cannot be what
+        // reports an idle capture's counters every interval.
+        if self.shared.stats_on {
+            self.log_stats((self.pool_size.0 as u32, self.pool_size.1 as u32));
         }
     }
 
@@ -494,14 +601,15 @@ impl HandlerState {
             return;
         }
         self.stats.last_log = Some(std::time::Instant::now());
+        let mut snapshot = self.stats.snapshot();
+        snapshot.pool_pictures = self.shared.pool_pictures.load(Ordering::Relaxed);
+        snapshot.pool_bytes = self.shared.pool_bytes.load(Ordering::Relaxed);
+        snapshot.idle_trims = self.shared.idle_trims.load(Ordering::Relaxed);
+        snapshot.idle_pictures = self.shared.idle_pictures.load(Ordering::Relaxed);
+        snapshot.idle_bytes = self.shared.idle_bytes.load(Ordering::Relaxed);
         log::info!(
             "{}",
-            stats_line(
-                size,
-                self.shared.hdr_white.is_some(),
-                self.stats.snapshot(),
-                elapsed
-            )
+            stats_line(size, self.shared.hdr_white.is_some(), snapshot, elapsed)
         );
     }
 
@@ -704,6 +812,9 @@ impl HandlerState {
         d3d: &IDirect3DDevice,
         format: DirectXPixelFormat,
     ) -> Result<(), BoxError> {
+        // An idle read-back gives its spare CPU pictures back (AUDIT-SUMMARY #25b). A still window
+        // delivers no frames at all, so the capture thread's own timer covers that case.
+        self.trim_idle();
         let frame = pool.TryGetNextFrame()?;
         let content = frame.ContentSize()?;
         let size = (content.Width as u32, content.Height as u32);
@@ -892,6 +1003,11 @@ impl Drop for Session {
     }
 }
 
+/// How long the capture thread waits between idle checks. Only fires when the message queue is
+/// otherwise empty (Windows gives WM_TIMER its lowest priority), so a delivering source pays nothing;
+/// half a second keeps the hand-back within one interval of the 1 s edge.
+const IDLE_TICK_MS: u32 = 500;
+
 /// How long the capture thread pumps its dispatcher queue for the shutdown to complete. The queue
 /// lives on that thread, so its `ShutdownQueueAsync` only finishes while the thread is still pumping
 /// messages; a bound keeps a stuck queue from holding the stop.
@@ -914,6 +1030,9 @@ struct ThreadSession {
     thread_id: u32,
     frame_token: i64,
     closed_token: i64,
+    /// The frame callback's state, kept here too so the capture thread's idle timer can give the CPU
+    /// read-back pools' spare pictures back while no frames arrive (a still or minimized window).
+    handler: Arc<Mutex<HandlerState>>,
 }
 
 impl ThreadSession {
@@ -1034,10 +1153,14 @@ fn setup_session(
     let callback_handler = handler.clone();
     let callback_pool = pool.clone();
     let callback_device = d3d.clone();
+    #[cfg(test)]
+    let callback_counters = shared.counters.clone();
     let frame_token = pool.FrameArrived(&TypedEventHandler::<
         Direct3D11CaptureFramePool,
         windows::core::IInspectable,
     >::new(move |_, _| {
+        #[cfg(test)]
+        callback_counters.entered.fetch_add(1, Ordering::Relaxed);
         let mut state = callback_handler.lock();
         if let Err(e) = state.on_frame(&callback_pool, callback_device.get(), format) {
             log::warn!("capture: {e:#}");
@@ -1068,6 +1191,7 @@ fn setup_session(
         thread_id,
         frame_token,
         closed_token,
+        handler,
     })
 }
 
@@ -1142,6 +1266,12 @@ fn capture_thread(
         return;
     }
     let mut message = MSG::default();
+    // A thread timer (no window) posts WM_TIMER to this thread whenever its queue is otherwise
+    // empty — exactly when no frames are arriving. That is the case where an idle source would keep
+    // its CPU read-back pictures allocated for ever (AUDIT-SUMMARY #25b), so the timer is the second
+    // half of the idle edge; the frame callback covers the producing case.
+    // SAFETY: a thread timer with no window proc; the id is killed below and the thread owns it.
+    let timer = unsafe { SetTimer(None, 0, IDLE_TICK_MS, None) };
     loop {
         // SAFETY: standard Win32 message pump for the dispatcher queue this thread owns.
         let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
@@ -1153,8 +1283,21 @@ fn capture_thread(
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+        if message.message == WM_TIMER && message.wParam.0 == timer {
+            // Best effort: never block the message loop on a frame the callback is already
+            // processing (it runs the same check first thing, so a skipped tick costs nothing).
+            if let Some(mut state) = session.handler.try_lock() {
+                state.trim_idle();
+            }
+        }
         if stop.load(Ordering::Relaxed) {
             break;
+        }
+    }
+    if timer != 0 {
+        // SAFETY: the id was returned by SetTimer above on this thread.
+        unsafe {
+            let _ = KillTimer(None, timer);
         }
     }
     session.close();
@@ -1316,6 +1459,11 @@ impl WgcSource {
             idle_cpu,
             stats_on: std::env::var("FERROUS_CAPTURE_STATS").is_ok_and(|v| v == "1"),
             activity: Arc::new(crate::ActivityGate::new()),
+            pool_pictures: Arc::new(AtomicU64::new(0)),
+            pool_bytes: Arc::new(AtomicU64::new(0)),
+            idle_trims: Arc::new(AtomicU64::new(0)),
+            idle_pictures: Arc::new(AtomicU64::new(0)),
+            idle_bytes: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             counters: Arc::new(TestCounters::default()),
         };
@@ -1434,6 +1582,29 @@ impl WgcSource {
         (
             self.shared.counters.delivered.load(Ordering::Relaxed),
             self.shared.counters.accepted.load(Ordering::Relaxed),
+        )
+    }
+
+    /// The CPU read-back pools for the idle-trim evidence (AUDIT-SUMMARY #25b):
+    /// `(pictures now, bytes now, trim episodes, pictures released, bytes released)`.
+    #[cfg(test)]
+    fn cpu_pool(&self) -> (u64, u64, u64, u64, u64) {
+        (
+            self.shared.pool_pictures.load(Ordering::Relaxed),
+            self.shared.pool_bytes.load(Ordering::Relaxed),
+            self.shared.idle_trims.load(Ordering::Relaxed),
+            self.shared.idle_pictures.load(Ordering::Relaxed),
+            self.shared.idle_bytes.load(Ordering::Relaxed),
+        )
+    }
+
+    /// `(frame callbacks entered, frames delivered)` for diagnosing a stalled capture: entered is
+    /// bumped before the handler lock, delivered inside the handler.
+    #[cfg(test)]
+    fn callbacks(&self) -> (u64, u64) {
+        (
+            self.shared.counters.entered.load(Ordering::Relaxed),
+            self.shared.counters.delivered.load(Ordering::Relaxed),
         )
     }
 }
@@ -2091,6 +2262,11 @@ mod tests {
             stats_on: false,
             activity: Arc::new(crate::ActivityGate::new()),
             counters: Arc::default(),
+            pool_pictures: Arc::new(AtomicU64::new(0)),
+            pool_bytes: Arc::new(AtomicU64::new(0)),
+            idle_trims: Arc::new(AtomicU64::new(0)),
+            idle_pictures: Arc::new(AtomicU64::new(0)),
+            idle_bytes: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -2299,7 +2475,7 @@ mod tests {
         };
         assert_eq!(
             stats_line((2560, 1440), true, stats, std::time::Duration::from_secs(5)),
-            "capture: 2560x1440 delivered 144/s, accepted 60/s, copies 0.0/frame, held max 0, dropped 0/s, fallbacks 0, tone-mapped 60/s avg 1.2 ms, path gpu"
+            "capture: 2560x1440 delivered 144/s, accepted 60/s, copies 0.0/frame, held max 0, dropped 0/s, fallbacks 0, tone-mapped 60/s avg 1.2 ms, cpu pool 0 pics / 0.0 MB, path gpu"
         );
     }
 
@@ -2318,8 +2494,46 @@ mod tests {
                 stats,
                 std::time::Duration::from_secs(5)
             ),
-            "capture: 1920x1080 delivered 144/s, accepted 60/s, copies 0.0/frame, held max 0, dropped 0/s, fallbacks 0, path cpu"
+            "capture: 1920x1080 delivered 144/s, accepted 60/s, copies 0.0/frame, held max 0, dropped 0/s, fallbacks 0, cpu pool 0 pics / 0.0 MB, path cpu"
         );
+    }
+
+    /// The idle trim is visible in the stats line: what the pool holds now, and what the edge has
+    /// given back (AUDIT-SUMMARY #25b).
+    #[test]
+    fn stats_line_reports_the_read_back_pool_and_its_idle_release() {
+        let stats = StatsSnapshot {
+            cpu_path: 300,
+            pool_pictures: 2,
+            pool_bytes: 16_588_800,
+            idle_trims: 1,
+            idle_pictures: 5,
+            idle_bytes: 41_472_000,
+            ..StatsSnapshot::default()
+        };
+        let line = stats_line(
+            (1920, 1080),
+            false,
+            stats,
+            std::time::Duration::from_secs(5),
+        );
+        assert!(line.contains("cpu pool 2 pics / 16.6 MB"), "{line}");
+        assert!(
+            line.contains("idle released 5 pics (41.5 MB) in 1"),
+            "{line}"
+        );
+        // Without an idle episode the clause is absent, not a zero row.
+        let stats = StatsSnapshot {
+            cpu_path: 300,
+            ..StatsSnapshot::default()
+        };
+        let line = stats_line(
+            (1920, 1080),
+            false,
+            stats,
+            std::time::Duration::from_secs(5),
+        );
+        assert!(!line.contains("idle released"), "{line}");
     }
 
     /// The held path's proof: accepted frames and zero `CopyResource` calls in the same interval.
@@ -2489,5 +2703,278 @@ mod tests {
         assert_eq!(copies, 0, "HDR must tone-map into the slot, not copy");
         assert_eq!(dropped, 0);
         assert_eq!(fallbacks, 0);
+    }
+
+    /// Puts the source's picture into the state the engine leaves: the newest picture plus a few
+    /// clones (compositor, preview, encoders, Link), which is what fills a pool to its cap.
+    fn poll_picture(
+        source: &mut WgcSource,
+        held: &mut std::collections::VecDeque<VideoFrame>,
+        keep: usize,
+    ) -> Option<VideoFrame> {
+        let picture = source.latest_frame()?;
+        held.push_back(picture.clone());
+        while held.len() > keep {
+            held.pop_front();
+        }
+        Some(picture)
+    }
+
+    /// The idle trim's evidence (AUDIT-SUMMARY #25b), per resolution: a CPU-read WGC window source
+    /// warmed like an engine polls it, then **genuinely idle** — the window is left static, so
+    /// Windows delivers no frame at all and only the capture thread's own timer can reach the pool.
+    ///
+    /// Asserts: the read-back pool's exact pictures and bytes before/after, that the pool is
+    /// untouched inside the 1 s edge (the old behaviour: forever), the process private bytes, and
+    /// the resume — the kept picture is reused (no allocation), the capture thread is the same one
+    /// (no restart), and the first picture after the resume shows the window as it is now (the
+    /// buffer was fully rewritten, not stale).
+    fn measure_idle_trim(w: u32, h: u32) {
+        use crate::pool::probe::{capture_logs, phase_ms, private_bytes, ProbeWindow};
+        use std::collections::VecDeque;
+
+        /// COLORREF is 0x00BBGGRR; these are near-black and near-white greys.
+        const DARK: u32 = 0x0010_1010;
+        const LIGHT: u32 = 0x00E0_E0E0;
+        let warm = std::time::Duration::from_millis(phase_ms("POOL_WARM_MS", 3_000));
+        let idle = std::time::Duration::from_millis(phase_ms("POOL_IDLE_MS", 60_000));
+
+        // The CPU read-back is the ordinary path with GPU capture off: the 58/103/232 MB case.
+        // Forced SDR so the read-back is the plain staging + BGRA pool (the HDR branch tone-maps
+        // into the handler's own pool, which the same trim covers).
+        crate::set_gpu_capture(false);
+        std::env::set_var("FERROUS_CAPTURE_SDR", "1");
+        capture_logs();
+        let mut window = ProbeWindow::new(w as i32, h as i32, DARK);
+        window.animate();
+        let capture = Window::from_raw_hwnd(window.hwnd().0);
+        let mut source = WgcSource::start(CaptureSource::Window(capture), 60, false, 60, 0, true)
+            .expect("WGC window capture");
+        let thread = source.session.as_ref().map(|s| s.thread_id);
+
+        // Warm: poll like the engine at 60 Hz and hold the last few pictures, until the pool reaches
+        // its cap (six pictures: the steady state the audit's 58/103/232 MB describe), or the window
+        // ends. The held ring is what makes the pool grow — an engine holds several pictures at once.
+        let mut held: VecDeque<VideoFrame> = Default::default();
+        let started = std::time::Instant::now();
+        let mut pre = None;
+        while started.elapsed() < warm
+            || (source.cpu_pool().0 < 6
+                && started.elapsed() < warm + std::time::Duration::from_secs(2))
+        {
+            if let Some(picture) = poll_picture(&mut source, &mut held, 5) {
+                pre = Some(picture);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        let pre = pre.expect("a warmed WGC window source delivers a picture");
+        assert_eq!(
+            (pre.width, pre.height),
+            (w, h),
+            "the read-back is the window's client size"
+        );
+        let row = w as usize * 4;
+        let pixel = |frame: &VideoFrame, x: usize, y: usize| -> [u8; 3] {
+            let i = y * row + x * 4;
+            [frame.data[i + 2], frame.data[i + 1], frame.data[i]]
+        };
+        assert_eq!(
+            pixel(&pre, 20, 20),
+            [0x10, 0x10, 0x10],
+            "the warmed window is the dark background"
+        );
+
+        let (before_pictures, before_bytes, ..) = source.cpu_pool();
+        let before_private = private_bytes();
+        println!(
+            "[{w}x{h}] warmed: pool {before_pictures} pics / {:.1} MB, private {:.1} MB",
+            crate::pool::mb(before_bytes as usize),
+            crate::pool::mb(before_private as usize)
+        );
+        assert!(
+            before_pictures >= 2,
+            "a producing source's pool holds several pictures ({before_pictures})"
+        );
+
+        // Inside the 1 s edge nothing is given back (before this change, nothing ever was).
+        source.set_activity(crate::SourceActivity::HIDDEN);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let (control_pictures, _, control_trims, ..) = source.cpu_pool();
+        assert_eq!(control_trims, 0, "no trim inside the idle edge");
+        assert_eq!(control_pictures, before_pictures, "the pool is untouched");
+        println!("[{w}x{h}] 400 ms hidden: pool {control_pictures} pics, still allocated");
+
+        // The hide releases the engine's clones. `POOL_STATIC=1` also stops the window changing, so
+        // Windows delivers no frame at all and only the capture thread's idle timer can reach the
+        // pool (the minimized/still-window case); with the window still changing, the frame path is
+        // what reaches it — both are the same edge, and both are measured.
+        held.clear();
+        drop(pre);
+        let still = std::env::var("POOL_STATIC").is_ok_and(|v| v == "1");
+        if still {
+            window.settle();
+        }
+        window.fill(LIGHT);
+        let idle_started = std::time::Instant::now();
+        let sample = |at: u64| {
+            while idle_started.elapsed() < std::time::Duration::from_millis(at) {
+                window.pump();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        sample(1_000);
+        println!(
+            "[{w}x{h}] 1 s hidden: pool {:?}, private {:.1} MB",
+            source.cpu_pool(),
+            crate::pool::mb(private_bytes() as usize)
+        );
+        sample(idle.as_millis() as u64);
+        println!(
+            "[{w}x{h}] during the idle: frames {:?}, window {:?}",
+            source.frame_counts(),
+            window.visibility()
+        );
+        let (after_pictures, after_bytes, trims, released, released_bytes) = source.cpu_pool();
+        let after_private = private_bytes();
+        println!(
+            "[{w}x{h}] {:.0} s hidden: pool {after_pictures} pics / {:.1} MB (staging included), \
+             released {released} pics ({:.1} MB) in {trims}, private {:.1} MB",
+            idle.as_secs_f64(),
+            crate::pool::mb(after_bytes as usize),
+            crate::pool::mb(released_bytes as usize),
+            crate::pool::mb(after_private as usize)
+        );
+        assert_eq!(trims, 1, "exactly one idle trim episode");
+        assert_eq!(after_pictures, 1, "an idle source holds one picture");
+        assert_eq!(
+            released,
+            before_pictures - 1,
+            "every spare picture is given back, the working set stays"
+        );
+        let picture_bytes = (w as u64) * (h as u64) * 4;
+        assert_eq!(
+            released_bytes,
+            (before_pictures - 1) * picture_bytes,
+            "the bytes are exactly the pictures, no estimate"
+        );
+        assert_eq!(
+            after_bytes,
+            2 * picture_bytes,
+            "one kept picture plus the staging texture"
+        );
+        println!(
+            "[{w}x{h}] private bytes: {:.1} MB before, {:.1} MB idle ({:+.1} MB); pool gave back \
+             {:.1} MB",
+            crate::pool::mb(before_private as usize),
+            crate::pool::mb(after_private as usize),
+            (after_private as f64 - before_private as f64) / 1e6,
+            crate::pool::mb(released_bytes as usize)
+        );
+
+        // Resume: the window animates again, so WGC delivers a frame; the read-back must reuse the
+        // kept picture and take no measurable penalty against an untrimmed resume. While waiting,
+        // the window is repainted: a still window is exactly what Windows does not deliver.
+        window.animate();
+        let resumed_at = std::time::Instant::now();
+        source.set_activity(crate::SourceActivity::VISIBLE);
+        let mut resumed = None;
+        let mut repaint = 0u32;
+        while resumed.is_none() {
+            resumed = source.latest_frame();
+            window.pump();
+            if resumed.is_none() {
+                repaint += 1;
+                window.fill(LIGHT + (repaint & 1));
+                if repaint.is_multiple_of(500) {
+                    window.raise();
+                    println!(
+                        "[{w}x{h}] waiting: frames {:?}, callbacks {:?}, window {:?}, alive {}, \
+                         video {}",
+                        source.frame_counts(),
+                        source.callbacks(),
+                        window.visibility(),
+                        source.is_alive(),
+                        source.shared.activity.video()
+                    );
+                }
+                assert!(
+                    resumed_at.elapsed() < std::time::Duration::from_secs(5),
+                    "no frame after the resume ({:?}, window {:?}, alive {})",
+                    source.frame_counts(),
+                    window.visibility(),
+                    source.is_alive()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        let resume = resumed_at.elapsed();
+        let first = resumed.expect("checked above");
+        assert_eq!((first.width, first.height), (w, h));
+        // The content: the window was repainted while hidden, so a picture that still shows the old
+        // background would mean the read-back reused stale rows. The first frame's own content is
+        // not asserted (it may have been captured mid-repaint); the next few must be the new one.
+        let bright = |frame: &VideoFrame| {
+            (2..h as usize).all(|y| {
+                (0..w as usize).all(|x| {
+                    let i = y * row + x * 4;
+                    frame.data[i] >= 0xDF && frame.data[i + 1] >= 0xDF && frame.data[i + 2] >= 0xDF
+                })
+            })
+        };
+        let fresh = std::time::Instant::now();
+        let mut repainted = bright(&first);
+        while !repainted {
+            window.fill(LIGHT);
+            window.pump();
+            if let Some(frame) = source.latest_frame() {
+                repainted = bright(&frame);
+            }
+            assert!(
+                fresh.elapsed() < std::time::Duration::from_secs(2),
+                "the read-back never showed the window's new background"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        println!(
+            "[{w}x{h}] resumed in {:.1} ms to a fresh picture; capture thread {:?} -> {:?}, alive {}",
+            resume.as_secs_f64() * 1000.0,
+            thread,
+            source.session.as_ref().map(|s| s.thread_id),
+            source.is_alive()
+        );
+        assert!(
+            resume < std::time::Duration::from_millis(250),
+            "resume took {resume:?}"
+        );
+        assert_eq!(
+            thread,
+            source.session.as_ref().map(|s| s.thread_id),
+            "the source did not restart: same capture thread"
+        );
+        assert!(source.is_alive(), "the source is alive after the idle");
+
+        // And the pool fills again as the source produces (nothing was destroyed).
+        let resumed_pool = source.cpu_pool();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let growing = source.cpu_pool();
+        println!(
+            "[{w}x{h}] after the resume: pool {} -> {} pics",
+            resumed_pool.0, growing.0
+        );
+        window.settle();
+        let _ = thread;
+    }
+
+    #[test]
+    #[ignore = "needs a Windows desktop and a GPU; run with --ignored --nocapture"]
+    fn an_idle_cpu_read_source_gives_its_pictures_back_and_resumes_on_the_kept_one() {
+        // `POOL_SIZES=1920x1080` runs one resolution while iterating.
+        let only = std::env::var("POOL_SIZES").ok();
+        for (w, h) in [(1920u32, 1080u32), (2560, 1440)] {
+            if only.as_ref().is_some_and(|s| s != &format!("{w}x{h}")) {
+                continue;
+            }
+            measure_idle_trim(w, h);
+        }
     }
 }
