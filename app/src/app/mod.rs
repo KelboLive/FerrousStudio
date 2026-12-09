@@ -19,6 +19,25 @@ use crate::settings_ui::{self, ProbeState, SettingsAction, SettingsWindow, Share
 use crate::theme;
 use crate::widgets::{self, fmt_duration, Tone};
 
+thread_local! {
+    /// How long the last `ui()` pass took on this thread, in milliseconds.
+    ///
+    /// The shell's own CPU work is only half of a frame: eframe then tessellates, records the egui
+    /// pass, submits and waits for the present. Logging this next to the frame interval is what
+    /// separates "our frame" from "the display's frame" in the perf line, which is the difference
+    /// between an optimisation we can make and a counter we cannot move.
+    static UI_PASS_MS: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+}
+
+/// Records the `ui()` pass's duration when the pass ends, however it ends.
+struct UiPassTimer(Instant);
+
+impl Drop for UiPassTimer {
+    fn drop(&mut self) {
+        UI_PASS_MS.with(|c| c.set(self.0.elapsed().as_secs_f32() * 1000.0));
+    }
+}
+
 mod commands;
 mod controls;
 mod dialogs;
@@ -1160,10 +1179,14 @@ impl FerrousApp {
             } else {
                 String::new()
             };
+            let ui_ms = UI_PASS_MS.with(|c| c.get());
+            let gap_ms = self.pace.frame_gap().as_secs_f32() * 1000.0;
             log::info!(
-                "UI redraws: {:.1}/s; frame {:.1} ms; window {:.0}x{:.0} points at {:.2}x; fonts atlas {:?}{causes}",
+                "UI redraws: {:.1}/s; frame {:.1} ms (ui {:.1} ms, outside {:.1} ms); window {:.0}x{:.0} points at {:.2}x; fonts atlas {:?}{causes}",
                 (passes - p0) as f32 / dt,
-                self.pace.frame_gap().as_secs_f32() * 1000.0,
+                gap_ms,
+                ui_ms,
+                (gap_ms - ui_ms).max(0.0),
                 size.x,
                 size.y,
                 ctx.pixels_per_point(),
@@ -1539,6 +1562,7 @@ impl eframe::App for FerrousApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         crate::startup::begin_frame();
+        let _ui_pass = UiPassTimer(Instant::now());
         self.frames_seen = self.frames_seen.saturating_add(1);
         self.tick_wait = None;
         self.viewport = ui.ctx().content_rect().size();

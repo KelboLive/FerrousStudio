@@ -24,7 +24,7 @@ pub use gpu::{
     canvas_texture_size, device_creations, prune_retired_shared_rings, rebuild_experiments,
     retired_shared_rings, share_window_device, CanvasTarget, DeviceHandoff, DeviceTeardown,
     EncoderAttachment, EncoderGroupKey, EncoderGroupOptions, EncoderSlotFormat, GpuCompositor,
-    MultiviewTile, PipelineCounters, RetiredRingInfo,
+    MultiviewTile, PipelineCounters, RetiredRingInfo, SEGMENTS,
 };
 pub use health::{
     classify_uncaptured, is_device_removal, DeviceHealth, DeviceOps, ErrorAction, ForceLoss,
@@ -1102,6 +1102,18 @@ impl Renderer {
     pub fn take_perf_total_ms(&mut self) -> Option<f32> {
         match &mut self.backend {
             Backend::Gpu(g) => g.take_perf_total_ms(),
+            Backend::Cpu(_) => None,
+        }
+    }
+
+    /// The last submission's segment spans in milliseconds, once:
+    /// `[copy+restore, read-back copy, preview, encoder feed]`.
+    ///
+    /// `take_perf_total_ms` spans the whole submission; these say where that time went, so the perf
+    /// log's `other` bucket stops being a residual.
+    pub fn take_perf_segments_ms(&mut self) -> Option<[f32; gpu::SEGMENTS]> {
+        match &mut self.backend {
+            Backend::Gpu(g) => g.take_perf_segments_ms(),
             Backend::Cpu(_) => None,
         }
     }

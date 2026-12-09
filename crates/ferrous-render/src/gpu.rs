@@ -2884,6 +2884,18 @@ const TOTAL_TS_INDEX: u32 = 2 + 2 * YUV_TIMED;
 const TOTAL_TS_OFFSET: u64 = 512;
 /// Where the compose pair lands in a slot's read buffer (after the main pair and the NV12 pairs).
 const TOTAL_TS_SLOT: u64 = 16 + 16 * YUV_TIMED as u64;
+/// Segment marks inside one compose submission: after the compose passes, after the shared-canvas
+/// copy and its restore, after the BGRA read-back copy, and after the preview. `compose total`
+/// already spans the whole submission, so `other` in the perf line is what the named passes do not
+/// cover; these marks split that remainder into work a reader can name, instead of leaving it as a
+/// residual nobody can attribute (see `PERF-3D-ENGINE.md` and the `other 36.22` line).
+const SEG_TS_INDEX: u32 = TOTAL_TS_INDEX + 2;
+/// Resolve offset for the segment marks (after the compose pair), 256-aligned like the others.
+const SEG_TS_OFFSET: u64 = 768;
+/// Where the segment marks land in a slot's read buffer (after the compose pair).
+const SEG_TS_SLOT: u64 = TOTAL_TS_SLOT + 16;
+/// How many spans the marks produce: copy+restore, read-back, NV12, preview, encoder feed.
+pub const SEGMENTS: usize = 5;
 
 /// Cache keys at or above this are shared GPU textures (the rest are frame buffer addresses).
 const SHARED_KEY: usize = 1 << (usize::BITS - 1);
@@ -4184,6 +4196,9 @@ pub struct GpuCompositor {
     /// NV12 conversion passes together.
     perf_pass_ms: Option<f32>,
     perf_yuv_ms: Option<f32>,
+    /// The four segment spans of the last submission (copy+restore, read-back, preview, feed), in
+    /// milliseconds, handed out once like the pass times.
+    perf_seg_ms: Option<[f32; SEGMENTS]>,
     /// The whole compose submission (passes, copies, encoder feed), handed out once (see
     /// `take_perf_total_ms`).
     /// `None` when the device cannot write timestamps on an encoder.
@@ -4467,11 +4482,11 @@ impl GpuCompositor {
             let qs = device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("pass time"),
                 ty: wgpu::QueryType::Timestamp,
-                count: TOTAL_TS_INDEX + 2,
+                count: SEG_TS_INDEX + SEGMENTS as u32,
             });
             let resolve = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ts resolve"),
-                size: TOTAL_TS_OFFSET + 16,
+                size: SEG_TS_OFFSET + 8 * SEGMENTS as u64,
                 usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
@@ -4563,7 +4578,7 @@ impl GpuCompositor {
                 bgra: map_buffer(&device, "readback", (padded_row * height) as u64),
                 ts: timing
                     .is_some()
-                    .then(|| map_buffer(&device, "ts read", TOTAL_TS_SLOT + 16)),
+                    .then(|| map_buffer(&device, "ts read", SEG_TS_SLOT + 8 * SEGMENTS as u64)),
                 yuv_timed: 0,
                 planes: None,
                 done: Arc::new(AtomicUsize::new(0)),
@@ -4667,6 +4682,7 @@ impl GpuCompositor {
             perf_pass_ms: None,
             perf_yuv_ms: None,
             perf_total_ms: None,
+            perf_seg_ms: None,
             encoder_timestamps,
             yuv_timed_now: 0,
             last_wait_ms: 0.0,
@@ -4730,6 +4746,7 @@ impl GpuCompositor {
             self.perf_pass_ms = None;
             self.perf_yuv_ms = None;
             self.perf_total_ms = None;
+            self.perf_seg_ms = None;
             self.yuv_timed_now = 0;
         }
     }
@@ -4743,6 +4760,19 @@ impl GpuCompositor {
     /// do it. When false, no pass writes, resolve, copy or map is added.
     fn timestamps_on(&self) -> bool {
         self.timestamp_collection && self.timing.is_some()
+    }
+
+    /// Write one segment mark on the command encoder, when this submission is being timed.
+    ///
+    /// The marks are only read when the slot has a timestamp buffer, so a missing buffer makes them
+    /// free rather than wrong.
+    fn segment_mark(&self, enc: &mut wgpu::CommandEncoder, index: u32) {
+        if !(self.encoder_timestamps && self.timestamps_on()) {
+            return;
+        }
+        if let Some((qs, ..)) = &self.timing {
+            enc.write_timestamp(qs, index);
+        }
     }
 
     /// Timestamp writes for a frame's main pass, or `None` when collection is off.
@@ -4775,6 +4805,15 @@ impl GpuCompositor {
     /// encoder.
     pub fn take_perf_total_ms(&mut self) -> Option<f32> {
         self.perf_total_ms.take()
+    }
+
+    /// The last submission's segment spans in milliseconds, handed out once:
+    /// `[copy+restore, read-back copy, NV12 conversion, preview, encoder feed]`.
+    ///
+    /// `compose total` spans the whole submission, so these are what a reader can subtract from it
+    /// to see where the remainder (`other` in the perf line) actually went.
+    pub fn take_perf_segments_ms(&mut self) -> Option<[f32; SEGMENTS]> {
+        self.perf_seg_ms.take()
     }
 
     /// Pipeline work since the last call, with the current encoder/VRAM gauges (D8's counts).
@@ -5134,10 +5173,9 @@ impl GpuCompositor {
                     "readback",
                     u64::from(padded_row) * u64::from(height),
                 ),
-                ts: self
-                    .timing
-                    .is_some()
-                    .then(|| map_buffer(&self.device, "ts read", TOTAL_TS_SLOT + 16)),
+                ts: self.timing.is_some().then(|| {
+                    map_buffer(&self.device, "ts read", SEG_TS_SLOT + 8 * SEGMENTS as u64)
+                }),
                 yuv_timed: 0,
                 planes: None,
                 done: Arc::new(AtomicUsize::new(0)),
@@ -5192,6 +5230,7 @@ impl GpuCompositor {
         self.perf_pass_ms = None;
         self.perf_yuv_ms = None;
         self.perf_total_ms = None;
+        self.perf_seg_ms = None;
         self.yuv_timed_now = 0;
         // R2b: the canvas is a new texture (and the picture is gone), so no slot's copy may be
         // skipped until it has been copied again.
@@ -7410,6 +7449,10 @@ impl GpuCompositor {
             // Tint only the output: the restore pass below puts the canvas back exactly.
             self.tint_damage_tiles(&mut enc, &tile);
         }
+        // The first segment mark goes here, not inside the branch below: a branch that is not taken
+        // would leave the previous frame's timestamp in the query and the span would read as one
+        // whole frame (16.7 ms at 60 fps) of work that never happened.
+        self.segment_mark(&mut enc, SEG_TS_INDEX);
         if tile_mode || compose_to_canvas {
             // The persistent canvas is the source of the picture. A ring slot rotates, so each slot
             // needs the whole picture: one texel copy per published slot (R2 of
@@ -7508,6 +7551,7 @@ impl GpuCompositor {
                 });
             }
         }
+        self.segment_mark(&mut enc, SEG_TS_INDEX + 1);
         let bgra = self.want_bgra;
         let s = &self.slots[slot];
         if bgra {
@@ -7533,6 +7577,7 @@ impl GpuCompositor {
                 },
             );
         }
+        self.segment_mark(&mut enc, SEG_TS_INDEX + 2);
         if nv12 {
             if let (Some(n), Some((yb, uvb))) = (&self.nv12, &s.planes) {
                 let (nw, nh) = n.dst;
@@ -7541,6 +7586,7 @@ impl GpuCompositor {
                 self.pipe.nv12_passes += 2;
             }
         }
+        self.segment_mark(&mut enc, SEG_TS_INDEX + 3);
         self.preview_drawn = false;
         if let (true, Some((pw, ph))) = (self.on_window, preview) {
             // Drawn where the window reads it: the queue orders this against the window's own drawing.
@@ -7583,6 +7629,7 @@ impl GpuCompositor {
         } else {
             0
         };
+        self.segment_mark(&mut enc, SEG_TS_INDEX + 4);
         #[cfg(windows)]
         let fed = self.feed_encoders(&mut enc);
         if collect_timestamps {
@@ -7603,6 +7650,21 @@ impl GpuCompositor {
                         TOTAL_TS_OFFSET,
                     );
                     enc.copy_buffer_to_buffer(resolve, TOTAL_TS_OFFSET, ts, TOTAL_TS_SLOT, 16);
+                    self.pipe.timestamp_resolves += 1;
+                    // The segment marks: the same submission, split where a reader can name the work.
+                    enc.resolve_query_set(
+                        qs,
+                        SEG_TS_INDEX..SEG_TS_INDEX + SEGMENTS as u32,
+                        resolve,
+                        SEG_TS_OFFSET,
+                    );
+                    enc.copy_buffer_to_buffer(
+                        resolve,
+                        SEG_TS_OFFSET,
+                        ts,
+                        SEG_TS_SLOT,
+                        8 * SEGMENTS as u64,
+                    );
                     self.pipe.timestamp_resolves += 1;
                 }
                 // A zero-damage tile frame records no pass to timestamp; the query set then still
@@ -8511,6 +8573,30 @@ impl GpuCompositor {
                             );
                             self.perf_total_ms =
                                 (b > a).then(|| (b - a) as f32 * period / 1_000_000.0);
+                            // The segment marks, read the same way: copy+restore, read-back,
+                            // preview, feed. A mark the device did not write reads as zero and the
+                            // span collapses to 0 rather than a negative.
+                            let mark = |k: usize| {
+                                let at = SEG_TS_SLOT as usize + 8 * k;
+                                u64::from_le_bytes(data[at..at + 8].try_into().unwrap_or_default())
+                            };
+                            let to_ms = |from: u64, to: u64| {
+                                (from > 0 && to > from)
+                                    .then(|| (to - from) as f32 * period / 1_000_000.0)
+                            };
+                            let mut segs = [0.0f32; SEGMENTS];
+                            for (k, slot) in segs.iter_mut().enumerate() {
+                                let from = mark(k);
+                                let to = if k + 1 < SEGMENTS { mark(k + 1) } else { b };
+                                *slot = to_ms(from, to).unwrap_or(0.0);
+                            }
+                            if std::env::var_os("FERROUS_SEG_DEBUG").is_some() {
+                                let marks: Vec<u64> = (0..SEGMENTS).map(mark).collect();
+                                log::info!(
+                                    "seg raw: a={a} b={b} marks={marks:?} period={period} segs={segs:?}"
+                                );
+                            }
+                            self.perf_seg_ms = Some(segs);
                         }
                     }
                 }
@@ -12536,8 +12622,8 @@ mod tests {
         let c = g.take_pipeline_counters();
         assert_eq!(
             c.timestamp_resolves,
-            if g.encoder_timestamps { 2 } else { 1 },
-            "the timed passes, plus the whole submission when the encoder can carry a timestamp"
+            if g.encoder_timestamps { 3 } else { 1 },
+            "the timed passes, plus the whole submission and its segments when the encoder can carry a timestamp"
         );
         assert_eq!(c.timestamp_reads, 1, "the timing buffer is read back once");
         let ms = g.last_gpu_ms().expect("a pass time while collecting");
@@ -12560,6 +12646,28 @@ mod tests {
             Some(ms),
             "the perf log gets the same value"
         );
+        // The segments are the submission split into named spans; together they cannot exceed it.
+        if g.encoder_timestamps {
+            let segs = g
+                .take_perf_segments_ms()
+                .expect("the segments of the submission, once");
+            assert_eq!(segs.len(), SEGMENTS);
+            let sum: f32 = segs.iter().sum();
+            assert!(
+                sum <= total.unwrap() + 0.001,
+                "the spans cannot add up to more than the submission: {sum} > {:?}",
+                total
+            );
+            assert!(
+                segs.iter().all(|s| (0.0..1000.0).contains(s)),
+                "sane spans: {segs:?}"
+            );
+            assert_eq!(
+                g.take_perf_segments_ms(),
+                None,
+                "handed out once, like the pass times"
+            );
+        }
 
         // Turning the consumer off drops the reading and the timestamp work with it.
         g.set_timestamp_collection(false);

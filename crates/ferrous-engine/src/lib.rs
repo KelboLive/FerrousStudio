@@ -27,7 +27,7 @@ pub use ferrous_output::{
     gap_note_for, OutputPhase, ReplayBuffer, StopOutcome, StopReport, StopStatus, STOP_BOUND,
 };
 use ferrous_output::{Output, OutputConfig, Target};
-use ferrous_render::{Layer, PipelineCounters, Renderer};
+use ferrous_render::{Layer, PipelineCounters, Renderer, SEGMENTS};
 use parking_lot::Mutex;
 
 pub use ferrous_output::OutputStats;
@@ -642,6 +642,11 @@ struct PerfLog {
     main_reasons: [u32; MAIN_REASONS.len()],
     /// GPU time sums and sample counts (see [`GPU_PASSES`]); a pass is only timed on frames it ran.
     gpu: [(f32, u32); GPU_PASSES.len()],
+    /// The compose submission's segment spans summed over the interval, in the order the marks are
+    /// written: copy+restore, read-back copy, NV12 conversion, preview, encoder feed. These are what
+    /// `other` used to swallow; `seg_frames` counts the frames that reported one.
+    segs: [f32; SEGMENTS],
+    seg_frames: u32,
     /// Pipeline work counters summed over the interval (see [`ferrous_render::PipelineCounters`]).
     pipe: PipelineCounters,
     /// Frames in which each kind of consumer needed an NV12 surface (E10).
@@ -935,6 +940,8 @@ impl PerfLog {
             main_frames: 0,
             main_reasons: [0; MAIN_REASONS.len()],
             gpu: [(0.0, 0); GPU_PASSES.len()],
+            segs: [0.0; SEGMENTS],
+            seg_frames: 0,
             pipe: PipelineCounters::default(),
             nv12_encode: 0,
             nv12_output: 0,
@@ -975,8 +982,29 @@ impl PerfLog {
             (ui + compose + convert, 0.0)
         };
         let pairs: u64 = self.gpu.iter().map(|(_, c)| u64::from(*c)).sum::<u64>() + self.ui_samples;
+        // The segment spans split what used to be `other` into work a reader can name. They are
+        // summed across both canvases, like `compose total`, so they subtract cleanly from it.
+        let seg = |i: usize| self.segs[i] / secs;
+        let seg_sum: f32 = (0..SEGMENTS).map(seg).sum();
+        let other = if self.seg_frames > 0 {
+            (other - seg_sum).max(0.0)
+        } else {
+            other
+        };
+        let segs = if self.seg_frames > 0 {
+            format!(
+                ", copy {:.2}, readback {:.2}, nv12 {:.2}, preview {:.2}, feed {:.2}",
+                seg(0),
+                seg(1),
+                seg(2),
+                seg(3),
+                seg(4)
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "| gpu busy {busy:.2} ms/s (ui {ui:.2}, compose {compose:.2}, encode {convert:.2}, other {other:.2}), ts pairs {pairs} (ui {}) ",
+            "| gpu busy {busy:.2} ms/s (ui {ui:.2}, compose {compose:.2}, encode {convert:.2}{segs}, other {other:.2}), ts pairs {pairs} (ui {}) ",
             self.ui_samples
         )
     }
@@ -1025,6 +1053,22 @@ impl PerfLog {
                 slot.1 += 1;
             }
         }
+    }
+
+    /// The submission's segment spans for this frame, in milliseconds.
+    ///
+    /// A segment is only counted on frames that reported one, so a canvas that submits nothing does
+    /// not dilute the average.
+    fn gpu_segments(&mut self, segs: [Option<f32>; SEGMENTS]) {
+        if segs.iter().all(Option::is_none) {
+            return;
+        }
+        for (slot, t) in self.segs.iter_mut().zip(segs) {
+            if let Some(ms) = t {
+                *slot += ms;
+            }
+        }
+        self.seg_frames += 1;
     }
 
     fn frame(
@@ -1737,8 +1781,7 @@ fn video_items_for(
                 None => item.visible,
                 Some(c) => {
                     (c.main && item.visible)
-                        || (c.vertical
-                            && sc.vertical_layout_in(item, &group, (1, 1), (1, 1)).1)
+                        || (c.vertical && sc.vertical_layout_in(item, &group, (1, 1), (1, 1)).1)
                 }
             };
             if !video {
@@ -9233,18 +9276,28 @@ fn render_loop(
         let mut pipe = compositor.take_pipeline_counters();
         let (main_pass, main_yuv) = compositor.take_perf_ms();
         let main_total = compositor.take_perf_total_ms();
-        let (vert_pass, vert_yuv, vert_total, vpipe) = match vertical.as_mut() {
+        let main_segs = compositor.take_perf_segments_ms();
+        let (vert_pass, vert_yuv, vert_total, vert_segs, vpipe) = match vertical.as_mut() {
             Some((_, vr)) => {
                 let (pass, yuv) = vr.take_perf_ms();
                 (
                     pass,
                     yuv,
                     vr.take_perf_total_ms(),
+                    vr.take_perf_segments_ms(),
                     vr.take_pipeline_counters(),
                 )
             }
-            None => (None, None, None, PipelineCounters::default()),
+            None => (None, None, None, None, PipelineCounters::default()),
         };
+        // The segment spans, summed across both canvases like `compose total` (a canvas that
+        // reported nothing contributes nothing).
+        let mut segs = [None::<f32>; SEGMENTS];
+        for src in [main_segs, vert_segs].into_iter().flatten() {
+            for (i, v) in src.into_iter().enumerate() {
+                segs[i] = Some(segs[i].unwrap_or(0.0) + v);
+            }
+        }
         // Both canvases submit their own compose work: sum the two submission timings (a canvas
         // without one contributes nothing; `None` only when neither has it).
         let compose_total = match (main_total, vert_total) {
@@ -9277,6 +9330,7 @@ fn render_loop(
         pipe_frames += 1;
         if let Some(p) = &mut perf_log {
             p.gpu_passes([main_pass, vert_pass, compose_total, main_yuv, vert_yuv]);
+            p.gpu_segments(segs);
             p.ui(ui_us, ui_samples);
             p.pipeline(pipe);
             p.frame(interval_ms, ms, laps.ms, compositor.gpu_wait_ms(), lagged);
@@ -15624,6 +15678,34 @@ mod perf_log_tests {
         // 40 ms of submission - 30 compose - 5 convert = 5 ms of untimed submission work.
         assert!(line.contains("other 5.00"), "{line}");
         assert!(line.contains("ts pairs 50 (ui 10)"), "{line}");
+    }
+
+    /// The segment spans name the work `other` used to swallow, and are subtracted from it: what is
+    /// left is the part no mark covers.
+    #[test]
+    fn gpu_segments_split_other_into_named_spans() {
+        let mut p = PerfLog::new();
+        for _ in 0..10 {
+            p.gpu_passes([Some(2.0), Some(1.0), Some(4.0), Some(0.5), None]);
+            // copy+restore, read-back, NV12, preview, feed: 0.05 ms each, 0.25 ms per submission.
+            p.gpu_segments([Some(0.05); SEGMENTS]);
+            p.ui(2000, 1);
+        }
+        let line = p.gpu_busy_line(1.0);
+        for (name, want) in [
+            ("copy", "0.50"),
+            ("readback", "0.50"),
+            ("nv12", "0.50"),
+            ("preview", "0.50"),
+            ("feed", "0.50"),
+        ] {
+            assert!(
+                line.contains(&format!("{name} {want}")),
+                "{name} missing from: {line}"
+            );
+        }
+        // 40 ms/s of submission - 30 compose - 5 convert = 5 ms unnamed; the spans take 2.5 of it.
+        assert!(line.contains("other 2.50"), "{line}");
     }
 
     /// Without the encoder feature there is no submission total: busy is the sum of the timed

@@ -460,3 +460,46 @@ fast link. The recommendation is: **q85 is the knee** (the value default), **q92
 ~1.56× the bytes, and **q75** gives back q92's SSIM gain but loses a visible 2.44 dB against q85. Whether q92 fits a real 1 GbE link with game content is still
 the pair's question (`LINK-PAIR-MATRIX.md` row 2 now included). **The product default is still q92
 pending the owner's decision** — the measurement changed no setting.
+
+---
+
+## 2026-12-09 - the GPU cost of a frame is now fully attributed
+
+**Why.** The owner's 8-20 % "3D usage" could not be reconciled with `gpu busy` at 1.8-2.2 ms/s, and
+the perf line's largest term was `other` at **36.22 of 37.09 ms/s (97.6 %)** - a residual nobody had
+split. Every lane that night optimised passes (0.14-2 ms/s) while the number being watched was
+unexplained. This closes the instrument gap; it changes no behaviour.
+
+**What changed.** Five timestamp marks inside one compose submission (`SEG_TS_INDEX` in
+`crates/ferrous-render/src/gpu.rs`), resolved and copied with the existing pair, so `gpu busy` now
+reads:
+
+```
+| gpu busy ... (ui, compose, encode, copy, readback, nv12, preview, feed, other), ts pairs ...
+```
+
+`other` is now the residual **after** subtracting the spans, so it must stay near zero; a non-zero
+`other` is unmarked work in the submission, which is a finding rather than a shrug. The shell's 5 s
+line gained the other half of the frame:
+
+```
+UI redraws: 15.4/s; frame 66.5 ms (ui 1.9 ms, outside 64.6 ms)
+```
+
+`ui` is the time inside the shell's `ui()` pass; `outside` is tessellation + egui render + submit +
+present + the DXGI frame-latency wait + pacing. A present-bound frame shows up in `outside` and
+nowhere else, which is why no pass timestamp could ever have found it.
+
+**Evidence.** `cargo test -p ferrous-render --lib` **188 passed**; `-p ferrous-engine --lib` **168
+passed** (incl. the new `gpu_segments_split_other_into_named_spans`); `-p ferrous` **439 passed**.
+clippy `-D warnings` clean on render + app; fmt clean. The render-side test asserts the spans are
+sane, sum to no more than the submission, and are handed out once.
+
+**Also corrected:** `GPU-BUDGET.md` §6.1 - the OS "GPU Engine" counter was documented as reading
+"10-30x high"; measured against `nvidia-smi` it is **4.87x, unstable, and can exceed 100 %** for a
+single instance (164.12 % observed). `tools/gpu-engine-sample.ps1` records both instruments with the
+ratio.
+
+**Still not measurable from inside:** DWM's composition of the window and the display's scanout.
+`outside` bounds them together with eframe's render and the present; separating those needs a DXGI
+present-duration query or a GPUView trace.

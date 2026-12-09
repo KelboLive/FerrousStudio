@@ -664,9 +664,11 @@ fn compare_block(ui: &mut egui::Ui) {
             |r| format!("{}×{}, generation {}", r.width, r.height, r.generation),
         );
         ui.label(
-            RichText::new(format!("The comparison is live in the preview ring ({facts})."))
-                .small()
-                .color(theme::muted()),
+            RichText::new(format!(
+                "The comparison is live in the preview ring ({facts})."
+            ))
+            .small()
+            .color(theme::muted()),
         );
     }
     ui.add_space(4.0);

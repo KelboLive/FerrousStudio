@@ -260,3 +260,94 @@ Windows engine counter, labelled *scheduling time, not utilisation*). A missing 
 is still useful for "is another process using the card", but its per-process percentage is scheduled
 time: it cannot gate this budget (§1) and it must not be quoted as the app's utilisation.
 
+### 6.1 Calibrated, not inferred (2026-12-09)
+
+The "10-30x" above was an inference from one session. It has now been measured directly, by sampling
+the OS counter and `nvidia-smi` in the same window against a process whose real cost is known:
+
+| window | OS `engtype_3d` for the process | `nvidia-smi` whole GPU | ratio |
+|---|---|---|---|
+| `render_bench` (continuous offscreen composition) | 68.24 % mean, **129.03 % max** | 14 % | **4.87x** |
+| `render_bench`, second run | 99.76 % | 0 % | not a ratio at all |
+| desktop idle, no GPU process | 0.00 % (all instances, `dwm` included) | 2 % | — |
+
+Two things follow that the earlier text did not say:
+
+1. **The inflation factor is ~5x here, not 10-30x**, and it is not stable — the same binary produced
+   68 % and 99.76 % in consecutive runs while the driver read 14 % and 0 %.
+2. **A single instance can exceed 100 %** (a 3D instance was seen at 164.12 %). A percentage above
+   100 is not a share of anything; it is a count of scheduled windows, and once that is understood the
+   counter's whole scale is uninterpretable as utilisation.
+
+The counter still earns its place in the Stats dock, because *scheduled time is the thing that
+competes with a game* — but it must be read as "the engine was occupied", never as "the app did this
+much work", and never converted into a percentage of the card.
+
+**To reproduce**: `tools/gpu-engine-sample.ps1` records both instruments side by side with the ratio
+and the count of instances above 100 %:
+
+```powershell
+pwsh -File tools/gpu-engine-sample.ps1 -Label preview-open   -Seconds 30
+pwsh -File tools/gpu-engine-sample.ps1 -Label preview-hidden -Seconds 30
+```
+
+`nvidia-smi pmon -c N -s u` gives a driver-side per-process SM figure that does not have the
+scheduling artefact, but it prints `-` when a process did no work in the sample window, so it is only
+useful while the thing under test is actually running.
+
+
+---
+
+## 7. The instrument: every term of a frame is now named (2026-12-09)
+
+The `other 36.22` bucket in the `encode-mixed` line was 97.6 % of all measured GPU time and had never
+been split: `other = compose total - the named passes`, and the doc described it as "the copies and
+restore passes between them, and the encoder feed" without ever measuring which. That is the hole the
+3D-usage question kept falling into, so it is closed with timestamp marks rather than estimates.
+
+**`gpu busy` now reads:**
+
+```
+| gpu busy 4.12 ms/s (ui 1.06, compose 0.45, encode 0.14, copy 0.21, readback 0.03,
+  nv12 0.14, preview 0.30, feed 0.08, other 0.00), ts pairs 45 (ui 15)
+```
+
+| term | what it times |
+|---|---|
+| `ui` | the shell's own egui pass, reported back by `report_ui_gpu` |
+| `compose` | the named compose passes (`main canvas` + `vertical canvas`) |
+| `encode` | the NV12 conversion passes |
+| `copy` | the shared-canvas copy **and its restore pass** |
+| `readback` | the BGRA read-back copy to the CPU |
+| `nv12` | the NV12 conversion, measured as a span so it can be checked against `encode` |
+| `preview` | the preview pass — the one that runs when a preview is on screen |
+| `feed` | `feed_encoders`: handing the composed picture to the encoder ring |
+| `other` | whatever no mark covers. **This is the number that must stay near zero** |
+
+`other` is now the residual *after* subtracting the spans, so a non-zero `other` is a real finding
+(unmarked work in the submission) rather than a shrug.
+
+**The shell's side of the frame is split too.** The 5 s line now reads:
+
+```
+UI redraws: 15.4/s; frame 66.5 ms (ui 1.9 ms, outside 64.6 ms); window 1278x1360 points at 1.00x
+```
+
+`ui` is the time inside the shell's `ui()` pass. `outside` is everything else in the interval —
+eframe's tessellation and egui render, the submit, the present, the DXGI frame-latency wait, and any
+deliberate pacing sleep. **`outside` is where a present-bound frame shows up**, and it is the number
+that could never be seen from a pass timestamp.
+
+### Reading it
+
+1. `gpu busy` near `ui + compose` and `other` near 0 → the passes are the cost, optimise passes.
+2. `gpu busy` small but `outside` large → the frame is bound outside our work: present, vsync/VRR, or
+   pacing. No pass optimisation can move it.
+3. `other` large → unmarked work in the submission; that is a bug in the instrument, and it is now
+   visible instead of hidden.
+
+### What is still not measurable from inside
+
+DWM's own composition of the window, and the display's scanout. `outside` bounds them together with
+eframe's render and the present; separating those three would need a DXGI present-duration query or an
+ETW/GPUView trace, which is the next step if `outside` turns out to be the whole story.
