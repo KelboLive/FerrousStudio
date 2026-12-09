@@ -160,6 +160,97 @@ fn baked_layers<'a>(layers: &[Layer<'a>], baked: &'a [Option<VideoFrame>]) -> Ve
         .collect()
 }
 
+/// Whether `layer` can paint at least one pixel on a `canvas`-sized picture.
+///
+/// This is an exact premultiplication of the CPU `draw`'s early-outs for the common case: the same
+/// crop/scale/opacity checks, then the same rounded rectangle (`floor` of the top-left, `ceil` of
+/// the bottom-right, clipped to the canvas) that decides whether any row is drawn at all. So a layer
+/// this rejects would have cost an upload, filter passes and a draw call to paint nothing.
+///
+/// Two cases are deliberately left in even when their unrotated box is off the canvas:
+///
+/// - a **rotated** layer: the box turns about its centre, so its real bounds reach outside the
+///   unrotated one; only the box would be a wrong (not just conservative) answer, and the rotated
+///   rasteriser also softens edges a pixel past it;
+/// - a **filtered** layer: a filter may read or bleed past the layer's box (a matte, or a future
+///   blur), so the box is not a safe bound for what it can paint.
+///
+/// Non-finite geometry is kept: the shader stays the authority on what it draws.
+fn layer_contributes(layer: &Layer<'_>, canvas: (u32, u32)) -> bool {
+    let t = &layer.transform;
+    if t.opacity <= 0.0 {
+        return false;
+    }
+    let [cl, ct, cr, cb] = t.crop;
+    let src_w = layer.frame.width.saturating_sub(cl.saturating_add(cr));
+    let src_h = layer.frame.height.saturating_sub(ct.saturating_add(cb));
+    if src_w == 0 || src_h == 0 || t.scale_x <= 0.0 || t.scale_y <= 0.0 {
+        return false;
+    }
+    if t.is_rotated() || !layer.filters.is_empty() {
+        return true;
+    }
+    let dst_w = src_w as f32 * t.scale_x;
+    let dst_h = src_h as f32 * t.scale_y;
+    if !(dst_w.is_finite() && dst_h.is_finite()) {
+        return true;
+    }
+    // The rectangle `Compositor::draw` would actually fill, in whole pixels.
+    let x0 = t.x.max(0.0).floor();
+    let y0 = t.y.max(0.0).floor();
+    let x1 = (t.x + dst_w).ceil().min(canvas.0 as f32);
+    let y1 = (t.y + dst_h).ceil().min(canvas.1 as f32);
+    x1 > x0 && y1 > y0
+}
+
+/// The layers of `layers` that can paint a pixel on `canvas`, in order (see [`layer_contributes`]).
+///
+/// The result is a subsequence of the input, so the picture is unchanged: the dropped layers would
+/// have drawn nothing over it. Callers keep their own z-order and memo keys: the kept list depends
+/// only on the frames' sizes, the transforms, whether a layer has filters, and the canvas, all of
+/// which are part of the memo key.
+fn cull_layers<'a>(layers: &[Layer<'a>], canvas: (u32, u32)) -> Vec<Layer<'a>> {
+    layers
+        .iter()
+        .filter(|l| layer_contributes(l, canvas))
+        .map(|l| Layer {
+            frame: l.frame,
+            transform: l.transform,
+            filters: l.filters,
+        })
+        .collect()
+}
+
+/// `FERROUS_NO_LAYER_CULL=1` hands every layer to the backend, as builds before the cull did.
+///
+/// The cull only removes layers that paint nothing, so this is not a user setting: it exists for
+/// A/B measurement and for bisecting a "my source disappeared" report without a rebuild.
+fn layer_cull_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| match std::env::var_os("FERROUS_NO_LAYER_CULL") {
+        None => true,
+        Some(v) => v.is_empty() || v == "0",
+    })
+}
+
+/// Expands timings measured for the culled (drawn) layers back to one entry per input layer, zero
+/// for the culled ones, so `Composed`'s vectors stay aligned with the caller's layers.
+fn expand_ms(all: &[Layer<'_>], canvas: (u32, u32), ms: Vec<f32>) -> Vec<f32> {
+    if ms.len() == all.len() {
+        return ms;
+    }
+    let mut ms = ms.into_iter();
+    all.iter()
+        .map(|l| {
+            if layer_contributes(l, canvas) {
+                ms.next().unwrap_or(0.0)
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
 pub enum Backend {
     Cpu(Compositor),
     Gpu(Box<GpuCompositor>),
@@ -917,6 +1008,21 @@ impl Renderer {
         // A memoised frame only counts if it has what this frame needs.
         let gpu = matches!(self.backend, Backend::Gpu(_));
         self.memoized = false;
+        let canvas = self.size();
+        // Drop layers that cannot paint a pixel before the backend sees them: no upload, no filter
+        // pass, no draw, and a hidden live source no longer defeats the memo. `drawn` is a
+        // subsequence of `layers`, so the picture (and its z-order) is unchanged, and every input
+        // that can change the cull is part of the key used everywhere below.
+        //
+        // Not while sprites are drawn: a `Sprite::after` is an index into this list, so dropping a
+        // layer would move the cursor to another layer's z-order (and a sprite whose index no
+        // longer exists is dropped by the backend). A sprite-bearing picture never hits the memo
+        // anyway, so there is nothing for the cull to win there.
+        let culled = (layer_cull_enabled()
+            && sprites.is_empty()
+            && layers.iter().any(|l| !layer_contributes(l, canvas)))
+        .then(|| cull_layers(layers, canvas));
+        let drawn = culled.as_deref().unwrap_or(layers);
         // A preview on the window's own device is the texture drawn by the last real composition:
         // an unchanged scene can reuse it as-is, so a memo hit is allowed once one exists. A
         // read-back preview needs the picture itself, hence the BGRA requirement below.
@@ -932,7 +1038,7 @@ impl Renderer {
             || self
                 .preview_inputs
                 .as_ref()
-                .is_some_and(|p| same_inputs(p, layers));
+                .is_some_and(|p| same_inputs(p, drawn));
         let forced = std::mem::take(&mut self.force_draw);
         // A live shared preview must draw every composition: a memo hit would skip the queue submit
         // the Qt consumer waits on (and the first frame would never reach the ring).
@@ -940,7 +1046,7 @@ impl Renderer {
         if sprites.is_empty() && !forced && !shared_live {
             if let Some(frame) = self
                 .memo
-                .get(false, layers)
+                .get(false, drawn)
                 .filter(|_| preview_ready && preview_matches)
                 .filter(|f| {
                     (!need_bgra || !f.data.is_empty())
@@ -966,12 +1072,12 @@ impl Renderer {
         }
         let out = match &mut self.backend {
             Backend::Cpu(c) => {
-                let baked = bake_filters(layers);
-                let plain = baked_layers(layers, &baked);
+                let baked = bake_filters(drawn);
+                let plain = baked_layers(drawn, &baked);
                 let (frame, cpu_ms) = c.compose_timed_with_sprites(&plain, sprites, &mut self.pool);
                 Composed {
                     frame,
-                    cpu_ms,
+                    cpu_ms: expand_ms(layers, canvas, cpu_ms),
                     gpu_ms: Vec::new(),
                     gpu_total_ms: None,
                 }
@@ -992,21 +1098,21 @@ impl Renderer {
                 };
                 let frame = if self.pipelined {
                     let (frame, is_current) =
-                        g.compose_pipelined_sprites(layers, sprites, buf, self.nv12);
+                        g.compose_pipelined_sprites(drawn, sprites, buf, self.nv12);
                     // The frame that came back belongs to the inputs it was
                     // submitted with; remember it under those. A sprite-bearing
                     // picture is never memoised: the cursor moved since it was
                     // drawn.
                     if sprites.is_empty() {
                         let owner = if is_current {
-                            Some(inputs_of(layers))
+                            Some(inputs_of(drawn))
                         } else {
                             self.in_flight.take()
                         };
                         if let Some(inputs) = owner {
                             self.memo.put_inputs(false, inputs, &frame);
                         }
-                        self.in_flight = Some(inputs_of(layers));
+                        self.in_flight = Some(inputs_of(drawn));
                     } else {
                         self.in_flight = None;
                     }
@@ -1019,10 +1125,10 @@ impl Renderer {
                     // frame belongs to, so it is handed back without being memoised (the memo is a
                     // cache, not a correctness path).
                     self.in_flight = None;
-                    g.compose_into_sprites(layers, sprites, buf, self.nv12)
+                    g.compose_into_sprites(drawn, sprites, buf, self.nv12)
                 };
                 let wall = t.elapsed().as_secs_f32() * 1000.0;
-                let areas: Vec<f32> = layers
+                let areas: Vec<f32> = drawn
                     .iter()
                     .map(|l| {
                         let (w, h) = l.transform.output_size(l.frame.width, l.frame.height);
@@ -1032,29 +1138,37 @@ impl Renderer {
                 let total_area: f32 = areas.iter().sum::<f32>().max(1.0);
                 let gpu_total = g.last_gpu_ms();
                 let share = |a: &f32| a / total_area;
+                let cpu_ms = expand_ms(
+                    layers,
+                    canvas,
+                    areas.iter().map(|a| wall * share(a)).collect(),
+                );
+                let gpu_ms = gpu_total
+                    .map(|g| {
+                        expand_ms(layers, canvas, areas.iter().map(|a| g * share(a)).collect())
+                    })
+                    .unwrap_or_default();
                 Composed {
                     frame,
                     // Upload + submit + readback CPU time, shared the same way.
-                    cpu_ms: areas.iter().map(|a| wall * share(a)).collect(),
-                    gpu_ms: gpu_total
-                        .map(|g| areas.iter().map(|a| g * share(a)).collect())
-                        .unwrap_or_default(),
+                    cpu_ms,
+                    gpu_ms,
                     gpu_total_ms: gpu_total,
                 }
             }
         };
         if sprites.is_empty() && (!self.pipelined || matches!(self.backend, Backend::Cpu(_))) {
-            self.memo.put(false, layers, &out.frame);
+            self.memo.put(false, drawn, &out.frame);
         }
         // A passed-through source frame isn't ours to recycle.
-        if !layers
+        if !drawn
             .iter()
             .any(|l| std::sync::Arc::ptr_eq(&l.frame.data, &out.frame.data))
         {
             self.pool.track(&out.frame);
         }
         if window_preview {
-            self.preview_inputs = Some(inputs_of(layers));
+            self.preview_inputs = Some(inputs_of(drawn));
         }
         out
     }
@@ -1062,10 +1176,15 @@ impl Renderer {
     /// Composes onto a transparent canvas (for nested scenes, which must
     /// let what's beneath show through). Always on the CPU path.
     pub fn compose_transparent(&mut self, layers: &[Layer<'_>]) -> VideoFrame {
+        // Same cull as `compose_timed`: nothing that cannot paint a pixel on this canvas reaches
+        // the compositor, and the memo is keyed on exactly the layers that are drawn.
+        let (w, h) = self.size();
+        let culled = (layer_cull_enabled() && layers.iter().any(|l| !layer_contributes(l, (w, h))))
+            .then(|| cull_layers(layers, (w, h)));
+        let layers = culled.as_deref().unwrap_or(layers);
         if let Some(frame) = self.memo.get(true, layers) {
             return frame;
         }
-        let (w, h) = self.size();
         let mut c = Compositor::new(w, h);
         c.background = [0, 0, 0, 0];
         let baked = bake_filters(layers);
@@ -1273,6 +1392,7 @@ impl Memo {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct Layer<'a> {
     pub frame: &'a VideoFrame,
     pub transform: Transform,
@@ -2254,6 +2374,587 @@ mod tests {
             unreachable!()
         };
         assert_eq!(g.cached_textures(), 2);
+    }
+
+    /// The cull keeps exactly the layers that can paint: invisible and fully offscreen unrotated
+    /// layers go, while anything on the edge, filtered, or rotated stays (a filter can bleed past its
+    /// box and a rotated box turns outside the unrotated one). Order is preserved.
+    #[test]
+    fn cull_layers_keeps_exactly_what_can_paint() {
+        use crate::filters::GpuFilter;
+        let canvas = (64u32, 48u32);
+        let f = VideoFrame::solid(32, 24, [255, 0, 0, 255]);
+        let one = |x: f32, y: f32, t: Transform| Layer {
+            frame: &f,
+            transform: Transform { x, y, ..t },
+            filters: &[],
+        };
+
+        // Entirely right of, left of, below and above the canvas: not a pixel.
+        for (x, y) in [
+            (64.0, 0.0),
+            (-32.0, 0.0),
+            (0.0, 48.0),
+            (0.0, -24.0),
+            (500.0, 500.0),
+        ] {
+            let l = one(x, y, Transform::default());
+            assert!(!layer_contributes(&l, canvas), "offscreen at {x},{y}");
+            assert!(
+                cull_layers(std::slice::from_ref(&l), canvas).is_empty(),
+                "culled at {x},{y}"
+            );
+        }
+
+        // Partly on the canvas (a fraction of an edge pixel still rounds into one): kept.
+        for (x, y) in [(63.0, 10.0), (10.0, 47.0), (-31.5, 10.0), (10.0, -23.5)] {
+            let l = one(x, y, Transform::default());
+            assert!(layer_contributes(&l, canvas), "partly visible at {x},{y}");
+        }
+
+        // Zero opacity paints nothing, even with a filter plan.
+        let scroll = GpuFilter::Scroll { dx: 1.0, dy: 0.0 };
+        for filters in [&[][..], std::slice::from_ref(&scroll)] {
+            let l = Layer {
+                frame: &f,
+                transform: Transform {
+                    opacity: 0.0,
+                    ..Default::default()
+                },
+                filters,
+            };
+            assert!(!layer_contributes(&l, canvas), "zero opacity");
+        }
+
+        // A crop that eats the whole picture, or a zero scale, has no area.
+        let cropped = Layer {
+            frame: &f,
+            transform: Transform {
+                crop: [32, 0, 0, 0],
+                ..Default::default()
+            },
+            filters: &[],
+        };
+        assert!(!layer_contributes(&cropped, canvas), "empty crop");
+        let flat = Layer {
+            frame: &f,
+            transform: Transform {
+                scale_y: 0.0,
+                ..Default::default()
+            },
+            filters: &[],
+        };
+        assert!(!layer_contributes(&flat, canvas), "zero height");
+
+        // A filtered layer offscreen is kept: filter bleed is not modelled by the box.
+        let filtered = Layer {
+            frame: &f,
+            transform: Transform {
+                x: 500.0,
+                ..Default::default()
+            },
+            filters: std::slice::from_ref(&scroll),
+        };
+        assert!(layer_contributes(&filtered, canvas), "filtered stays");
+
+        // A rotated layer offscreen is kept: its box turns outside the unrotated one.
+        let rotated = one(
+            500.0,
+            500.0,
+            Transform {
+                rotation: 33.0,
+                ..Default::default()
+            },
+        );
+        assert!(layer_contributes(&rotated, canvas), "rotated stays");
+
+        // Mixed list: only the droppable ones go, and the rest keep their z-order.
+        let off = one(500.0, 0.0, Transform::default());
+        let a = one(1.0, 2.0, Transform::default());
+        let hidden = one(
+            3.0,
+            4.0,
+            Transform {
+                opacity: 0.0,
+                ..Default::default()
+            },
+        );
+        let b = one(5.0, 6.0, Transform::default());
+        let mixed = [off, a, hidden, filtered, rotated, b];
+        let kept = cull_layers(&mixed, canvas);
+        let order: Vec<(f32, f32)> = kept
+            .iter()
+            .map(|l| (l.transform.x, l.transform.y))
+            .collect();
+        assert_eq!(
+            order,
+            vec![(1.0, 2.0), (500.0, 0.0), (500.0, 500.0), (5.0, 6.0)],
+            "kept layers stay in order"
+        );
+    }
+
+    /// Culling is invisible: a scene with offscreen and zero-opacity layers composes exactly like
+    /// the same scene without them, on the CPU, and GPU and CPU still agree with them present.
+    #[test]
+    fn offscreen_layers_do_not_change_the_picture() {
+        let (w, h) = (96u32, 72u32);
+        let base = VideoFrame::solid(w, h, [30, 60, 90, 255]);
+        let red = VideoFrame::solid(20, 16, [0, 0, 255, 255]);
+        let blue = VideoFrame::solid(24, 18, [255, 0, 0, 255]);
+        let off = VideoFrame::solid(20, 16, [0, 255, 0, 255]);
+        let visible = [
+            Layer {
+                frame: &base,
+                transform: Transform::default(),
+                filters: &[],
+            },
+            Layer {
+                frame: &red,
+                transform: Transform {
+                    x: 10.0,
+                    y: 8.0,
+                    opacity: 0.6,
+                    ..Default::default()
+                },
+                filters: &[],
+            },
+            Layer {
+                frame: &blue,
+                transform: Transform {
+                    x: 40.0,
+                    y: 30.0,
+                    rotation: 30.0,
+                    ..Default::default()
+                },
+                filters: &[],
+            },
+        ];
+        let mut with_offscreen = visible.to_vec();
+        with_offscreen.extend([
+            Layer {
+                frame: &off,
+                transform: Transform {
+                    x: 500.0,
+                    y: 10.0,
+                    ..Default::default()
+                },
+                filters: &[],
+            },
+            Layer {
+                frame: &off,
+                transform: Transform {
+                    opacity: 0.0,
+                    ..Default::default()
+                },
+                filters: &[],
+            },
+            Layer {
+                frame: &off,
+                transform: Transform {
+                    x: -40.0,
+                    y: -40.0,
+                    rotation: 45.0,
+                    ..Default::default()
+                },
+                filters: &[],
+            },
+            Layer {
+                frame: &off,
+                transform: Transform {
+                    x: 0.0,
+                    y: 72.0,
+                    ..Default::default()
+                },
+                filters: &[],
+            },
+        ]);
+
+        let (mut cpu, _) = Renderer::new(w, h, false);
+        let reference = cpu.compose(&visible).data.to_vec();
+        let culled = cpu.compose(&with_offscreen).data.to_vec();
+        assert_eq!(
+            culled, reference,
+            "the offscreen layers must not change the CPU picture"
+        );
+        // The memo is keyed on the visible layers, so an offscreen layer coming and going between
+        // otherwise identical scenes still hits it (a hidden live source no longer forces redraws).
+        let mut with_culled = visible.to_vec();
+        with_culled.extend([
+            Layer {
+                frame: &off,
+                transform: Transform {
+                    x: 500.0,
+                    y: 10.0,
+                    ..Default::default()
+                },
+                filters: &[],
+            },
+            Layer {
+                frame: &off,
+                transform: Transform {
+                    opacity: 0.0,
+                    ..Default::default()
+                },
+                filters: &[],
+            },
+        ]);
+        // The memo is keyed on the visible layers, so an offscreen layer coming and going between
+        // otherwise identical scenes still hits it (a hidden live source no longer forces redraws).
+        let first = cpu.compose(&visible);
+        let second = cpu.compose(&with_culled);
+        assert_eq!(first.data.as_slice(), second.data.as_slice());
+        assert!(
+            cpu.last_was_memoized(),
+            "the visible scene was not memoised"
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&first.data, &second.data),
+            "a culled layer must not defeat the memo"
+        );
+
+        std::env::set_var("FERROUS_FORCE_GPU", "1");
+        let (mut gpu, err) = Renderer::new(w, h, true);
+        if err.is_some() || !matches!(gpu.backend, Backend::Gpu(_)) {
+            eprintln!("no GPU; skipping the GPU half");
+            return;
+        }
+        let on_gpu = gpu.compose(&with_offscreen).data.to_vec();
+        let diffs: Vec<i32> = reference
+            .iter()
+            .zip(&on_gpu)
+            .map(|(a, b)| (*a as i32 - *b as i32).abs())
+            .collect();
+        let mean = diffs.iter().sum::<i32>() as f32 / diffs.len() as f32;
+        let max = *diffs.iter().max().unwrap();
+        assert!(mean < 0.5, "GPU vs CPU mean diff {mean}");
+        assert!(max <= 8, "GPU vs CPU max diff {max}");
+    }
+
+    /// The parity contract for every layer shape the cull can meet: composed through the renderer
+    /// (which culls) and through the bare compositor (what builds before the cull did), byte for
+    /// byte. The partly offscreen and rotated layers must survive the cull; the entirely offscreen
+    /// and zero-opacity ones must not.
+    #[test]
+    fn the_cull_is_invisible_for_every_layer_shape() {
+        let (w, h) = (160u32, 120u32);
+        let backdrop = VideoFrame::solid(w, h, [30, 60, 90, 255]);
+        let red = VideoFrame::solid(24, 18, [0, 0, 255, 255]);
+        let blue = VideoFrame::solid(20, 16, [255, 0, 0, 255]);
+
+        let plain = |layers: &[Layer<'_>]| Compositor::new(w, h).compose(layers).data.to_vec();
+        let through = |layers: &[Layer<'_>]| {
+            let (mut r, _) = Renderer::new(w, h, false);
+            r.compose(layers).data.to_vec()
+        };
+        fn layer<'a>(frame: &'a VideoFrame, transform: Transform) -> Layer<'a> {
+            Layer {
+                frame,
+                transform,
+                filters: &[],
+            }
+        }
+        let base = layer(&backdrop, Transform::default());
+
+        // (a) entirely off the canvas: dropped, and the picture is the backdrop alone.
+        let offscreen = layer(
+            &red,
+            Transform {
+                x: 900.0,
+                y: 40.0,
+                ..Default::default()
+            },
+        );
+        assert!(!layer_contributes(&offscreen, (w, h)));
+        let scene = [base, offscreen];
+        assert_eq!(
+            through(&scene),
+            plain(&scene),
+            "an offscreen layer changed the picture"
+        );
+
+        // (b) zero opacity, on the canvas: paints nothing, dropped.
+        let clear = layer(
+            &red,
+            Transform {
+                x: 8.0,
+                y: 8.0,
+                opacity: 0.0,
+                ..Default::default()
+            },
+        );
+        assert!(!layer_contributes(&clear, (w, h)));
+        let scene = [base, clear];
+        assert_eq!(
+            through(&scene),
+            plain(&scene),
+            "a transparent layer changed the picture"
+        );
+
+        // (c) partly offscreen: kept, and drawn exactly as before.
+        let partly = layer(
+            &blue,
+            Transform {
+                x: -10.0,
+                y: 20.0,
+                ..Default::default()
+            },
+        );
+        assert!(
+            layer_contributes(&partly, (w, h)),
+            "a partly visible layer was culled"
+        );
+        let scene = [base, partly];
+        assert_eq!(
+            through(&scene),
+            plain(&scene),
+            "a partly offscreen layer changed the picture"
+        );
+
+        // (d) rotated: one wholly off the unrotated box, one partly on the canvas. Both kept - the
+        // box turns outside the unrotated one, and the rotated rasteriser softens a pixel past it.
+        let spun_off = layer(
+            &blue,
+            Transform {
+                x: 170.0,
+                y: 130.0,
+                rotation: 45.0,
+                ..Default::default()
+            },
+        );
+        let spun_on = layer(
+            &blue,
+            Transform {
+                x: 140.0,
+                y: 100.0,
+                rotation: 33.0,
+                ..Default::default()
+            },
+        );
+        assert!(
+            layer_contributes(&spun_off, (w, h)),
+            "a rotated layer was culled"
+        );
+        assert!(
+            layer_contributes(&spun_on, (w, h)),
+            "a rotated layer was culled"
+        );
+        let scene = [base, spun_off, spun_on];
+        assert_eq!(
+            through(&scene),
+            plain(&scene),
+            "a rotated layer changed the picture"
+        );
+
+        // (e) a nested scene, composed transparently: its own offscreen and transparent items go,
+        // the child picture is byte-identical to the pre-cull one, and the parent is unchanged.
+        let child = [
+            layer(&backdrop, Transform::default()),
+            layer(
+                &red,
+                Transform {
+                    x: 400.0,
+                    ..Default::default()
+                },
+            ),
+            layer(
+                &blue,
+                Transform {
+                    opacity: 0.0,
+                    ..Default::default()
+                },
+            ),
+        ];
+        let mut reference = Compositor::new(w, h);
+        reference.background = [0, 0, 0, 0];
+        let reference_child = reference.compose(&child);
+        let (mut nested, _) = Renderer::new(w, h, false);
+        let child_frame = nested.compose_transparent(&child);
+        assert_eq!(
+            child_frame.data.as_slice(),
+            reference_child.data.as_slice(),
+            "a nested scene's child picture changed"
+        );
+        let nested_layer = layer(
+            &child_frame,
+            Transform {
+                x: 50.0,
+                y: 30.0,
+                ..Default::default()
+            },
+        );
+        let scene = [base, nested_layer];
+        assert_eq!(
+            through(&scene),
+            plain(&scene),
+            "a nested scene changed the parent picture"
+        );
+
+        // The same contract on the device: the full list and the culled list must produce the same
+        // bytes. (A missing GPU is a skip, like every other device test here.)
+        let Ok(mut gpu) = GpuCompositor::new(w, h) else {
+            eprintln!("no GPU; skipping the device half");
+            return;
+        };
+        let mixed = [base, offscreen, clear, partly, spun_off, spun_on];
+        let visible = cull_layers(&mixed, (w, h));
+        assert_eq!(
+            visible.len(),
+            4,
+            "base, partly and both rotated layers stay"
+        );
+        let full = gpu.compose(&mixed);
+        let culled = gpu.compose(&visible);
+        assert_eq!(
+            full.data.as_slice(),
+            culled.data.as_slice(),
+            "the cull changed the GPU picture"
+        );
+    }
+
+    /// Measure for the cull: 20 layers at 1440p, half of them entirely offscreen. "before" draws
+    /// all 20 through a bare `Compositor` (what the renderer did before the pre-pass); "after" is
+    /// `Renderer::compose_timed`, which drops the offscreen half. Median of 50 draws after warmup.
+    /// Run with:
+    /// `cargo test -p ferrous-render --lib measure_cull_offscreen_layers -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn measure_cull_offscreen_layers() {
+        use std::time::Instant;
+
+        fn picture(seed: u32, w: u32, h: u32) -> VideoFrame {
+            let mut d = vec![255u8; (w * h * 4) as usize];
+            for (i, p) in d.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let (x, y) = (i as u32 % w, i as u32 / w);
+                p[0] = ((x + seed * 37) % 256) as u8;
+                p[1] = ((y + seed * 53) % 256) as u8;
+                p[2] = ((x + y + seed * 71) % 256) as u8;
+            }
+            VideoFrame::new(w, h, d)
+        }
+
+        let (w, h) = (2560u32, 1440u32);
+        let frames: Vec<VideoFrame> = (0..20).map(|i| picture(i, 640, 360)).collect();
+        let layers: Vec<Layer<'_>> = frames
+            .iter()
+            .enumerate()
+            .map(|(i, frame)| Layer {
+                frame,
+                transform: if i % 2 == 0 {
+                    Transform {
+                        x: 3000.0 + (i as f32) * 60.0,
+                        y: 1900.0 + (i as f32) * 40.0,
+                        ..Default::default()
+                    }
+                } else {
+                    Transform {
+                        x: ((i as f32) * 233.0) % 1800.0,
+                        y: ((i as f32) * 157.0) % 1000.0,
+                        ..Default::default()
+                    }
+                },
+                filters: &[],
+            })
+            .collect();
+        assert_eq!(
+            cull_layers(&layers, (w, h)).len(),
+            10,
+            "half the layers must be culled"
+        );
+
+        fn median(mut v: Vec<f32>) -> f32 {
+            v.sort_by(f32::total_cmp);
+            v[v.len() / 2]
+        }
+
+        // Before: the compositor sees all 20.
+        let plain = Compositor::new(w, h);
+        let mut pool = FramePool::default();
+        let mut before = Vec::with_capacity(50);
+        for i in 0..60 {
+            let t = Instant::now();
+            let (f, _) = plain.compose_timed_with(&layers, &mut pool);
+            let ms = t.elapsed().as_secs_f32() * 1000.0;
+            pool.track(&f);
+            if i >= 10 {
+                before.push(ms);
+            }
+        }
+
+        // After: the renderer culls the offscreen half. Forced draws keep the memo out of it.
+        let (mut r, _) = Renderer::new(w, h, false);
+        let mut after = Vec::with_capacity(50);
+        for i in 0..60 {
+            r.force_next_draw();
+            let t = Instant::now();
+            let out = r.compose_timed(&layers);
+            let ms = t.elapsed().as_secs_f32() * 1000.0;
+            drop(out);
+            if i >= 10 {
+                after.push(ms);
+            }
+        }
+        let (b, a) = (median(before), median(after));
+        println!(
+            "20 layers at 1440p, 10 offscreen: before {b:.2} ms, after {a:.2} ms ({:.2}x)",
+            b / a
+        );
+
+        // The other payoff: the memo is keyed on the visible layers, so a hidden *live* source
+        // changing every tick no longer forces a recomposition. `before` is the same scene through
+        // the bare compositor (which never memoises); `after` is the renderer, which hits the memo
+        // from the second frame on because the visible layer did not change.
+        let visible = Layer {
+            frame: &frames[1],
+            transform: layers[1].transform,
+            filters: &[],
+        };
+        let off = Transform {
+            x: 3000.0,
+            y: 1900.0,
+            ..Default::default()
+        };
+        let live: Vec<VideoFrame> = (0..60).map(|i| picture(200 + i, 640, 360)).collect();
+        let mut live_before = Vec::with_capacity(50);
+        for (i, hidden) in live.iter().enumerate() {
+            let scene = [
+                visible,
+                Layer {
+                    frame: hidden,
+                    transform: off,
+                    filters: &[],
+                },
+            ];
+            let t = Instant::now();
+            let (f, _) = plain.compose_timed_with(&scene, &mut pool);
+            let ms = t.elapsed().as_secs_f32() * 1000.0;
+            pool.track(&f);
+            if i >= 10 {
+                live_before.push(ms);
+            }
+        }
+        let mut live_after = Vec::with_capacity(50);
+        for (i, hidden) in live.iter().enumerate() {
+            let scene = [
+                visible,
+                Layer {
+                    frame: hidden,
+                    transform: off,
+                    filters: &[],
+                },
+            ];
+            let t = Instant::now();
+            let out = r.compose_timed(&scene);
+            let ms = t.elapsed().as_secs_f32() * 1000.0;
+            drop(out);
+            if i >= 10 {
+                live_after.push(ms);
+            }
+        }
+        let (lb, la) = (median(live_before), median(live_after));
+        println!(
+            "hidden live source (its buffer changes every tick): before {lb:.2} ms, after {la:.3} ms ({:.2}x)",
+            lb / la
+        );
     }
 
     fn noise(seed: u64, n: usize) -> Vec<u8> {
