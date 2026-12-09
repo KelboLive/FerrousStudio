@@ -32,6 +32,7 @@ step or shrinks the gate that later steps run against.
 | 13 | `perf/nv12-off-3d` (`4f45db8`) | Docs only. |
 | 14 | `perf/ui-3d-cost` (`d04a615`) | Docs only. |
 | 15 | `docs/perf-3d-reconcile` (`bab385e`) | **Last**, and it replaces the `docs/PERF-3D-ENGINE.md` from #12–#14 (see §2). |
+| 16 | `opt/compose-size` (`f8b72f1`, `ec3aa61`) | `engine/lib.rs` (`compose_size`). Conflicts with #1, #8 and #11 in that file; the policy change is independent of all three. Land after #11. |
 
 ---
 

@@ -114,8 +114,9 @@ lock file described in `docs/QT-CI.md` before verifying, and the merge runs the 
 **Landed — do not re-open without checking the code first:** output lifecycle
 (`ferrous-output/src/lifecycle.rs`: `StopOutcome`, `StopReport`, `bytes_written`), the vertical canvas
 and its demand gate (`vertical_demanded`), the startup budget (#34), the source "unchanged" serial
-(`frame_serial` on basic/browser/dxgi), the egui A/B ring sizing (#10 — the code is in, the screen
-claim is owed), the output converter's scale/convert allocations, and the Qt shell (removed; the tag
+(`frame_serial` on basic/browser/dxgi), the egui A/B ring sizing (#10 —
+`SHELL_DRAWS_THE_PREVIEW_RING = false` is in, the screen claim is owed), the output converter's
+scale/convert allocations, and the Qt shell (removed; the tag
 `qt-dogfood-2026-12-08-b2` is the record).
 
 **Ambiguous — read the row's source document before acting:** #25 (laziness unproven),

@@ -305,6 +305,9 @@ been split: `other = compose total - the named passes`, and the doc described it
 restore passes between them, and the encoder feed" without ever measuring which. That is the hole the
 3D-usage question kept falling into, so it is closed with timestamp marks rather than estimates.
 
+The marks are `SEG_TS_INDEX` in `crates/ferrous-render/src/gpu.rs`: five writes on the command
+encoder, resolved and copied with the existing pair, and read back as spans.
+
 **`gpu busy` now reads:**
 
 ```
