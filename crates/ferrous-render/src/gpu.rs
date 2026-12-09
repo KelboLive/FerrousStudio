@@ -9703,6 +9703,17 @@ mod tests {
         }
     }
 
+    /// NV12 output and its quality checks need a real adapter; a software rasteriser can return no
+    /// NV12 plane or a grey picture, which would fail a hardware test for the wrong reason.
+    fn nv12_gpu(w: u32, h: u32) -> Option<GpuCompositor> {
+        let g = gpu(w, h)?;
+        if g.is_software() {
+            eprintln!("software adapter; skipping the NV12 hardware test");
+            return None;
+        }
+        Some(g)
+    }
+
     fn scene() -> Vec<VideoFrame> {
         let mut a = vec![0u8; 64 * 48 * 4];
         for (i, px) in a.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -10412,7 +10423,9 @@ mod tests {
 
     #[test]
     fn nv12_matches_a_reference_conversion() {
-        let Some(mut g) = gpu(64, 48) else { return };
+        let Some(mut g) = nv12_gpu(64, 48) else {
+            return;
+        };
         let frames = scene();
         let out = g.compose_into(&[layer(&frames[0])], Vec::new(), true);
         let nv12 = out.nv12.expect("nv12 requested");
@@ -10468,7 +10481,7 @@ mod tests {
     #[test]
     fn the_nv12_encode_overwrites_every_texel_of_both_planes() {
         let (w, h) = (64u32, 48u32);
-        let Some(mut g) = gpu(w, h) else { return };
+        let Some(mut g) = nv12_gpu(w, h) else { return };
         let red = VideoFrame::solid(w, h, [0, 0, 255, 255]);
         let blue = VideoFrame::solid(w, h, [255, 0, 0, 255]);
         let encode = |g: &mut GpuCompositor, f: &VideoFrame| {
@@ -10972,7 +10985,9 @@ mod tests {
     /// what it was before the scale uniforms existed (one bilinear tap at texel centres).
     #[test]
     fn nv12_default_output_is_unchanged_by_the_scale_uniforms() {
-        let Some(mut g) = gpu(64, 48) else { return };
+        let Some(mut g) = nv12_gpu(64, 48) else {
+            return;
+        };
         let frames = scene();
         let plain = g.compose_into(&[layer(&frames[0])], Vec::new(), true);
         let plain = plain.nv12.expect("nv12 requested");
@@ -11090,7 +11105,7 @@ mod tests {
     #[test]
     fn the_area_mode_is_bit_identical_to_the_tap_at_and_below_two_to_one() {
         let (w, h) = (64u32, 48u32);
-        let Some(mut g) = gpu(w, h) else { return };
+        let Some(mut g) = nv12_gpu(w, h) else { return };
         let frame = scene()[0].clone();
         let encode = |g: &mut GpuCompositor, size: (u32, u32), mode: Nv12Scale| {
             g.nv12_scale = mode;
@@ -11134,7 +11149,9 @@ mod tests {
         {
             let (cw, ch) = (96u32, 48u32);
             let (ow, oh) = (32u32, 16u32);
-            let Some(mut g) = gpu(cw, ch) else { return };
+            let Some(mut g) = nv12_gpu(cw, ch) else {
+                return;
+            };
             g.set_want_bgra(false);
             let lines = line_pairs(cw, ch);
             let y = |g: &mut GpuCompositor, mode: Nv12Scale| {
@@ -11169,7 +11186,9 @@ mod tests {
         // yardstick for a box; the encoder-level VMAF/SSIM pair is the quality gate.
         let (cw, ch) = (96u32, 48u32);
         let (ow, oh) = (32u32, 16u32);
-        let Some(mut g) = gpu(cw, ch) else { return };
+        let Some(mut g) = nv12_gpu(cw, ch) else {
+            return;
+        };
         g.set_want_bgra(false);
         let text = text_scene(cw, ch, 2);
         let ys = |g: &mut GpuCompositor, mode: Nv12Scale| {
@@ -11221,7 +11240,9 @@ mod tests {
     fn the_area_mode_is_the_exact_box_average() {
         let (cw, ch) = (96u32, 48u32);
         let (ow, oh) = (32u32, 16u32);
-        let Some(mut g) = gpu(cw, ch) else { return };
+        let Some(mut g) = nv12_gpu(cw, ch) else {
+            return;
+        };
         g.set_want_bgra(false);
         let y = |g: &mut GpuCompositor, src: &VideoFrame, mode: Nv12Scale| {
             g.nv12_scale = mode;
@@ -11311,7 +11332,9 @@ mod tests {
     fn the_escape_hatch_restores_the_pre_q1_tap_at_three_to_one() {
         let (cw, ch) = (96u32, 48u32);
         let (ow, oh) = (32u32, 16u32);
-        let Some(mut g) = gpu(cw, ch) else { return };
+        let Some(mut g) = nv12_gpu(cw, ch) else {
+            return;
+        };
         g.set_want_bgra(false);
         let text = text_scene(cw, ch, 2);
         let y = |g: &mut GpuCompositor, scale: Nv12Scale| {
@@ -11343,7 +11366,9 @@ mod tests {
     fn nv12_bicubic_matches_a_reference_conversion() {
         let (cw, ch) = (128u32, 72u32);
         let (ow, oh) = (64u32, 36u32);
-        let Some(mut g) = gpu(cw, ch) else { return };
+        let Some(mut g) = nv12_gpu(cw, ch) else {
+            return;
+        };
         let src = text_scene(cw, ch, 2);
         g.set_want_bgra(false);
         g.set_nv12_size(Some((ow, oh)));
@@ -11392,7 +11417,9 @@ mod tests {
     fn the_vertical_target_can_take_the_fused_nv12_pass() {
         let (vw, vh) = (108u32, 192u32);
         let (ow, oh) = (54u32, 96u32);
-        let Some(mut g) = gpu(vw, vh) else { return };
+        let Some(mut g) = nv12_gpu(vw, vh) else {
+            return;
+        };
         let src = text_scene(vw, vh, 1);
         // The old vertical path: the canvas as BGRA, no NV12 (what an FFmpeg output used to get).
         let plain = g.compose_into(&[layer(&src)], Vec::new(), false);
@@ -11453,7 +11480,9 @@ mod tests {
     fn nv12_bicubic_is_closer_to_a_quality_downscale_than_bilinear() {
         let (cw, ch) = (512u32, 288u32);
         let (ow, oh) = (256u32, 144u32);
-        let Some(mut g) = gpu(cw, ch) else { return };
+        let Some(mut g) = nv12_gpu(cw, ch) else {
+            return;
+        };
         let src = text_scene(cw, ch, 2);
         g.set_want_bgra(false);
         g.set_nv12_size(Some((ow, oh)));
@@ -11528,7 +11557,9 @@ mod tests {
                 Nv12Scale::Tap,
             ),
         ] {
-            let Some(mut g) = gpu(3840, 2160) else { return };
+            let Some(mut g) = nv12_gpu(3840, 2160) else {
+                return;
+            };
             let src = text_scene(3840, 2160, 4);
             g.set_want_bgra(false);
             g.nv12_scale = scale;
@@ -11605,7 +11636,9 @@ mod tests {
         let (cw, ch) = (3840u32, 2160u32);
         let three = (1280u32, 720u32);
         let two = (1920u32, 1080u32);
-        let Some(mut g) = gpu(cw, ch) else { return };
+        let Some(mut g) = nv12_gpu(cw, ch) else {
+            return;
+        };
         let dir = std::env::temp_dir().join("ferrous-nv12-scale");
         let _ = std::fs::create_dir_all(dir.join("reference"));
         g.set_want_bgra(false);
@@ -11783,7 +11816,9 @@ mod tests {
     fn the_scale_dump_writes_both_modes() {
         let (cw, ch) = (96u32, 48u32);
         let dst = (32u32, 16u32);
-        let Some(mut g) = gpu(cw, ch) else { return };
+        let Some(mut g) = nv12_gpu(cw, ch) else {
+            return;
+        };
         let dir = std::env::temp_dir().join("ferrous-nv12-scale-test");
         let text = text_scene(cw, ch, 1);
         let auto = write_nv12_stream(
@@ -11915,7 +11950,7 @@ mod tests {
         let dir = std::env::temp_dir().join("ferrous-nv12-siting");
         let _ = std::fs::create_dir_all(&dir);
         for (w, h) in [(1920u32, 1080u32), (3840, 2160)] {
-            let Some(mut g) = gpu(w, h) else { return };
+            let Some(mut g) = nv12_gpu(w, h) else { return };
             g.set_want_bgra(true);
             g.set_nv12_size(None);
             g.set_nv12_filter(ferrous_core::ScaleFilter::Bilinear);
@@ -11978,7 +12013,7 @@ mod tests {
     #[test]
     fn nv12_chroma_is_the_2x2_block_average_not_the_top_left_texel() {
         let (w, h) = (64u32, 48u32);
-        let Some(mut g) = gpu(w, h) else { return };
+        let Some(mut g) = nv12_gpu(w, h) else { return };
         let edge = red_edge(w, h, true, w / 2 + 1);
         let out = g.compose_into(&[layer(&edge)], Vec::new(), true);
         let nv12 = out.nv12.as_ref().expect("nv12 requested");
@@ -18221,6 +18256,18 @@ mod jfif_full_chroma_tests {
         }
     }
 
+    /// 4:4:4 NV12 output needs a real adapter for the same reason as the main suite's tests: a
+    /// software rasteriser can return no NV12 plane, which would fail a hardware test for the wrong
+    /// reason.
+    fn nv12_gpu(w: u32, h: u32) -> Option<GpuCompositor> {
+        let g = gpu(w, h)?;
+        if g.is_software() {
+            eprintln!("software adapter; skipping the NV12 hardware test");
+            return None;
+        }
+        Some(g)
+    }
+
     fn layer(f: &VideoFrame) -> Layer<'_> {
         Layer {
             frame: f,
@@ -18263,7 +18310,7 @@ mod jfif_full_chroma_tests {
     #[test]
     fn nv12_full_chroma_writes_one_cb_cr_pair_per_pixel() {
         let (w, h) = (64u32, 48u32);
-        let Some(mut g) = gpu(w, h) else {
+        let Some(mut g) = nv12_gpu(w, h) else {
             return;
         };
         g.set_nv12_jfif(true);
