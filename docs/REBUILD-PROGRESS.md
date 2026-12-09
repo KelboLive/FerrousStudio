@@ -7,6 +7,22 @@ logs and the measurement reports they cite.
 
 ## Status
 
+### 2026-12-09 — `perf/obs-render` classification: two ports, the rest superseded
+
+The last unmerged branch (`perf/obs-render` @ `15d7601`, 60 commits off `405ebbdb`) is an older
+lineage of the same work, not a divergent design: its render, NV12, encoder-sharing, converter,
+culling, timings and docs groups are all already in this tree under different names (see
+`docs/OBS-RENDER-REVIEW.md`). Three items were genuinely absent and cheap; they are ported here as
+new commits on `opt/obs-render-review`, not by merging the branch. No benchmark: none of the ports
+changes a pixel, a GPU pass or a frame path, so `render_bench`/`pipeline-budget` would measure
+noise (the reclassification is the task).
+
+| Landed | Commit / doc | Result |
+|---|---|---|
+| A text source re-reads its file on a watcher thread, not on the render thread | this branch, `crates/ferrous-capture/src/text.rs` (from `perf/obs-render` `49919d0`) | `TextSource::latest_frame` was called from the compositor's scene walk (`engine/lib.rs` `item_frame_with`) and, once a second per file-backed text source, ran `std::fs::read_to_string` **on the render thread** — a slow or antivirus-scanned volume stalls a composed frame, against the brief's "render thread never blocks". The read now happens on a `text-watch` thread that publishes an `Arc<str>`; the render thread compares pointers and re-rasterises only on a change. Same 1 s cadence, same "unreadable file keeps the last good text" behaviour, same `frame_serial`. Test: `text::tests::the_watcher_reloads_off_the_source_and_republishes_only_on_change` (unchanged file returns the same allocation; an edit publishes a new one; a deleted file keeps the last text). Worth: removes a per-second disk I/O call from the frame path; no pixel, GPU or timing change to measure. |
+| The app process joins a kill-on-close job object, so helpers cannot outlive it | this branch, `app/src/job.rs` (from `perf/obs-render` `7264e9b` + `dfea09c`) | FFmpeg, obs-host and the VST3 scanner are killed on their normal stop paths (`ferrous-output` `Drop`, `child.kill()`), but a crash or Task Manager exit skips all of them: the child survives with a dead parent, holding the camera, the capture API and the output file. `docs/wip/leak/ANALYSIS.md` §3 (candidate C3) recommends exactly this fix. `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` on this process covers every child at spawn time, including an abrupt exit; assignment failure (an outer job that forbids nesting) is logged and the app carries on. `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK` is deliberately absent, and a browser dock's own job nests inside this one. **app/ exception (soft maintenance):** crash-safety/lifecycle fix, no UI, settings, panel or behaviour change. Tests: `job::tests::helpers_are_killed_and_cannot_leave_the_job` and `flags_match_the_windows_constants`. Worth: no orphaned encoder holding a capture device or an unfinished recording after a crash; no measurable per-frame effect. |
+| A network media probe is time-bounded; a local one is unchanged | this branch, `crates/ferrous-capture/src/ffsource.rs` (from `perf/obs-render` `419e82f`, probe half only) | `FfmpegSource::start` runs `ffmpeg -i <input>` synchronously to learn the stream list, and a URL that accepts the connection and then never answers parks that call for as long as FFmpeg's own default allows — before the start path's existing 20 s frame-size deadline is even reached. Network schemes now get `-rw_timeout` (5 s) plus the protocol's own socket timeout (`-timeout` for http/hls/tcp/udp/srt, `-stimeout` for rtsp); local paths, UNC paths and a Windows path that happens to spell a URL get no new arguments, so the local probe is byte-identical. Test: `ffsource::tests::a_network_probe_is_bounded_and_a_local_one_is_unchanged`. Worth: a dead or black-holed stream URL fails in seconds instead of hanging a source start; no per-frame effect. The branch's concat-list reuse was not ported: today's list is already keyed by the input's hash, so the same file reuses one path. |
+
 ### Batch of 2026-12-09 — the CPU source copy (`AUDIT-CPU` #16)
 
 **Where the ~1.7 ms actually is.** Reading the paths (and verifying the copies-per-frame table
