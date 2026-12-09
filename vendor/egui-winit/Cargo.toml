@@ -348,3 +348,9 @@ check-cfg = ["cfg(web_sys_unstable_apis)"]
 
 [lints.rustdoc]
 all = "warn"
+
+# Local addition (Ferrous Studio): `bytemuck` is an optional dependency reached only through the
+# feature of the same name (`bytemuck = ["egui/bytemuck", "dep:bytemuck"]`), so no source file names
+# it and `cargo machete` reports it as unused in CI. Removing it would break the feature passthrough.
+[package.metadata.cargo-machete]
+ignored = ["bytemuck"]
