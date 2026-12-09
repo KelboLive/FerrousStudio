@@ -17,7 +17,10 @@ pub(super) fn hex_to_color(s: &str) -> Option<Color32> {
     if s.len() != 6 {
         return None;
     }
-    let byte = |i: usize| u8::from_str_radix(&s[i..i + 2], 16).ok();
+    let byte = |i: usize| {
+        s.get(i..i + 2)
+            .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+    };
     Some(Color32::from_rgb(byte(0)?, byte(2)?, byte(4)?))
 }
 

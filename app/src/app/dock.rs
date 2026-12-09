@@ -192,14 +192,29 @@ impl FerrousApp {
                 self.properties_dock(ui)
             }
             Dock::Stats => {
+                // The engine's counters move at 1 Hz; rebuild the owned input (channel names, Link
+                // vectors, destination rows) on that clock, not on every redraw.
+                let now = Instant::now();
+                if self.stats_gate.due(now, crate::docks::INPUT_PERIOD) {
+                    let mixer = self.engine.mixer();
+                    self.stats_data = crate::docks::StatsData {
+                        channels: mixer
+                            .channels()
+                            .iter()
+                            .map(|c| (c.name.lock().clone(), c.buffered_ms(), c.active()))
+                            .collect(),
+                        links: self.engine.link_stats(),
+                        receivers: self.engine.link_receivers(),
+                        destinations: self.engine.destination_status(),
+                    };
+                }
                 let status = self.engine.status();
                 let sys = self.engine.system();
-                let destinations = self.engine.destination_status();
-                let mixer = self.engine.mixer();
+                let data = &self.stats_data;
                 let input = crate::docks::StatsInput {
                     status: &status,
                     sys: &sys,
-                    destinations: &destinations,
+                    destinations: &data.destinations,
                     record_kbps_setting: match self.settings.effective_record_encoder().rate_control
                     {
                         ferrous_core::RateControl::Cbr | ferrous_core::RateControl::Vbr => {
@@ -208,54 +223,57 @@ impl FerrousApp {
                         _ => 40_000,
                     },
                     replay_active: self.engine.is_replay_active(),
-                    channels: mixer
-                        .channels()
-                        .iter()
-                        .map(|c| (c.name.lock().clone(), c.buffered_ms(), c.active()))
-                        .collect(),
-                    links: self.engine.link_stats(),
-                    receivers: self.engine.link_receivers(),
+                    channels: &data.channels,
+                    links: &data.links,
+                    receivers: &data.receivers,
                     remote_clients: self.remote.as_ref().map(|r| r.server.client_count()),
                     fps_target: self.settings.video.fps,
                 };
                 crate::docks::stats_dock(ui, &input, &mut self.settings.ui, &mut self.smooth);
-                self.want_tick(Duration::from_millis(250));
+                self.want_tick(crate::docks::INPUT_PERIOD);
             }
             Dock::Performance => {
-                let perf = self.engine.perf();
-                let only_current = self.settings.ui.perf_current_scene_only;
-                let program = self.scenes.current;
-                let mut rows = Vec::new();
-                for (si, sc) in self.scenes.scenes.iter().enumerate() {
-                    if only_current && si != program && si != self.edit_index() {
-                        continue;
-                    }
-                    for it in &sc.items {
-                        if let Some(p) = perf.get(&it.id) {
-                            rows.push(crate::docks::PerfRow {
-                                id: it.id,
-                                scene: sc.name.clone(),
-                                name: it.name.clone(),
-                                kind: it.source.kind_label(),
-                                perf: p.clone(),
-                            });
+                // Same 1 Hz owned-input clock: the perf map and the per-source name strings were
+                // cloned every tick before.
+                let now = Instant::now();
+                if self.perf_gate.due(now, crate::docks::INPUT_PERIOD) {
+                    let perf = self.engine.perf();
+                    let only_current = self.settings.ui.perf_current_scene_only;
+                    let program = self.scenes.current;
+                    let mut rows = Vec::new();
+                    for (si, sc) in self.scenes.scenes.iter().enumerate() {
+                        if only_current && si != program && si != self.edit_index() {
+                            continue;
+                        }
+                        for it in &sc.items {
+                            if let Some(p) = perf.get(&it.id) {
+                                rows.push(crate::docks::PerfRow {
+                                    id: it.id,
+                                    scene: sc.name.clone(),
+                                    name: it.name.clone(),
+                                    kind: it.source.kind_label(),
+                                    perf: p.clone(),
+                                });
+                            }
                         }
                     }
+                    self.perf_rows = rows;
                 }
                 let sys = self.engine.system();
                 let outputs = self.engine.output_pids();
                 let fps = self.engine.status().fps.max(1.0);
+                let rows = &self.perf_rows;
                 crate::docks::perf_dock(
                     ui,
                     &mut self.perf_state,
-                    &rows,
+                    rows,
                     &outputs,
                     &sys,
                     fps,
                     &mut self.settings.ui,
                     &mut self.smooth,
                 );
-                self.want_tick(Duration::from_millis(250));
+                self.want_tick(crate::docks::INPUT_PERIOD);
             }
         }
     }

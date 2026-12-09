@@ -317,8 +317,14 @@ pub(super) fn share_window_device(
     )));
     // Evidence for the S1 measurement (`docs/wip/perf/AUDIT-PREVIEW.md`): a launch that logs this
     // line must show `0` preview uploads and no preview read-back in the pipeline counters.
+    //
+    // This is a **loan, not a result**: the compositor is built later (`Engine::start`) and may
+    // decline the device — it logs `couldn't composite on the window's device (…); using a device
+    // of its own` and keeps its own — in which case `engine.window_preview()` stays `None`, the
+    // pane falls back to the uploaded `preview_tex`, and the perf log's `program preview:` line
+    // turns non-zero. That line is the signal; this one only says the device was offered.
     log::info!(
-        "GPU preview: the compositor draws on the window's {backend:?} device; the preview pane samples its texture (no read-back, no upload)"
+        "GPU preview: lent the window's {backend:?} device to the compositor; if it is used the preview pane samples its texture (no read-back, no upload), if it declines the compositor warns and `program preview` uploads again"
     );
 }
 
@@ -342,7 +348,21 @@ pub(super) fn register_window_preview(
     wp: Option<ferrous_engine::WindowPreview>,
     slot: &mut Option<(u64, egui::TextureId)>,
 ) {
-    let Some(wp) = wp else { return };
+    let Some(wp) = wp else {
+        // The engine stopped producing this picture (a CPU renderer, a device rebuild, a lost
+        // device, the render thread stopping). Drop the registration so `program_texture` falls back
+        // to the uploaded CPU frame — or to "Starting…" when there is none — instead of sampling a
+        // texture nothing draws into any more.
+        //
+        // Freeing is safe: egui-wgpu owns only the *view/bind group* it made plus its own handle to
+        // the texture, and the engine dropped its handle before this slot went `None`. A frame that
+        // still samples it was submitted last pass, and `Texture::destroy` is deferred until the GPU
+        // is done with it; `register_window_preview` runs in `tick()`, before this frame is encoded.
+        if let Some((_, id)) = slot.take() {
+            rs.renderer.write().free_texture(&id);
+        }
+        return;
+    };
     if slot.is_some_and(|(g, _)| g == wp.generation) {
         return;
     }
@@ -412,6 +432,32 @@ fn paint_canvas_image(painter: &egui::Painter, rect: Rect, rounding: f32, tex: e
     painter.add(egui::Shape::Rect(
         egui::epaint::RectShape::filled(rect, rounding, Color32::WHITE).with_texture(tex, uv),
     ));
+}
+
+/// `rect` snapped to whole physical pixels (at `ppp`), moving each edge by at most half a pixel.
+///
+/// The preview picture is a texture whose pixel size is decided elsewhere: the shared ring is laid
+/// out at canvas size, and the CPU-upload preview is composed at a 64-px-quantised width
+/// (`sync_preview_config`). Either way it is drawn into a pane measured in points that changes by a
+/// whole point per step of a drag, so the draw is usually a fractional scale of the texture. Snapping
+/// the quad does not remove that resample (it cannot: the texture size is fixed between requests),
+/// but it keeps the quad's edges and its sampling phase on the pixel grid, so the picture does not
+/// shimmer sub-pixel by sub-pixel while the dock moves, and a pane within half a pixel of the
+/// texture's size is drawn 1:1 instead of ~0.99×. Text inside the captured picture is what shows the
+/// difference.
+fn snap_to_pixels(rect: Rect, ppp: f32) -> Rect {
+    use egui::emath::GuiRounding as _;
+    Rect::from_min_max(rect.min.round_to_pixels(ppp), rect.max.round_to_pixels(ppp))
+}
+
+/// The picture's rect inside `avail` for a `cw × ch` canvas: fitted to the pane keeping the canvas
+/// shape, centred, and snapped to whole physical pixels (see [`snap_to_pixels`]).
+pub(super) fn picture_rect(avail: Rect, cw: f32, ch: f32, ppp: f32) -> Rect {
+    let scale = (avail.width() / cw).min(avail.height() / ch).max(0.01);
+    snap_to_pixels(
+        Rect::from_center_size(avail.center(), Vec2::new(cw * scale, ch * scale)),
+        ppp,
+    )
 }
 
 impl FerrousApp {
@@ -550,8 +596,7 @@ impl FerrousApp {
 
     fn program_view(&mut self, ui: &mut egui::Ui, avail: Rect) {
         let (cw, ch) = self.canvas_size();
-        let scale = (avail.width() / cw).min(avail.height() / ch).max(0.01);
-        let rect = Rect::from_center_size(avail.center(), Vec2::new(cw * scale, ch * scale));
+        let rect = picture_rect(avail, cw, ch, ui.ctx().pixels_per_point());
         let rounding = (theme::radius() - 4.0).max(2.0);
         let painter = ui.painter_at(rect.expand(4.0));
         painter.rect_filled(rect, rounding, Color32::BLACK);
@@ -816,9 +861,10 @@ impl FerrousApp {
         } else {
             self.canvas_size()
         };
-        let scale = (avail.width() / cw).min(avail.height() / ch).max(0.01);
-        let size = Vec2::new(cw * scale, ch * scale);
-        let rect = Rect::from_center_size(avail.center(), size);
+        // Fitted to the pane, centred, and on whole physical pixels (see `picture_rect`). `scale`
+        // comes back from the snapped rect, so the hit-test transform and the drawn picture agree.
+        let rect = picture_rect(avail, cw, ch, ui.ctx().pixels_per_point());
+        let scale = (rect.width() / cw).min(rect.height() / ch).max(0.01);
         let rounding = (theme::radius() - 4.0).max(2.0);
         // Interact over the whole pane so handles that stick out past the
         // canvas (the rotation knob of an item at the top edge) still work.
@@ -1279,6 +1325,42 @@ mod tests {
     use crate::canvas_handles::{self, HandleKind, HandleMode};
     use eframe::egui::{pos2, vec2, Rect};
     use ferrous_core::Transform;
+
+    /// The preview picture is a texture drawn into a point rect. [`picture_rect`] must put its edges
+    /// on whole physical pixels — so the sampling phase does not drift sub-pixel by sub-pixel while
+    /// a splitter is dragged — while keeping the canvas shape and the pane's centre.
+    #[test]
+    fn the_picture_rect_snaps_to_whole_pixels_and_keeps_the_canvas_shape() {
+        for ppp in [1.0, 1.25, 1.5] {
+            for (w, h) in [
+                (300.0, 180.0),
+                (321.0, 181.0),
+                (641.0, 361.0),
+                (853.0, 480.0),
+            ] {
+                let avail = Rect::from_min_size(pos2(12.0, 7.5), vec2(w, h));
+                let rect = picture_rect(avail, 1920.0, 1080.0, ppp);
+                for edge in [rect.min.x, rect.min.y, rect.max.x, rect.max.y] {
+                    let px = edge * ppp;
+                    assert!(
+                        (px - px.round()).abs() < 1e-3,
+                        "ppp {ppp}, pane {w}x{h}: {edge} pt = {px} px is not on a whole pixel"
+                    );
+                }
+                assert!(
+                    avail.expand(0.5 / ppp).contains_rect(rect),
+                    "ppp {ppp}, pane {w}x{h}: {rect:?} is not inside {avail:?}"
+                );
+                assert!((rect.center().x - avail.center().x).abs() <= 0.5 / ppp);
+                assert!((rect.center().y - avail.center().y).abs() <= 0.5 / ppp);
+                let shape = rect.width() / rect.height();
+                assert!(
+                    (shape - 1920.0 / 1080.0).abs() < 0.01,
+                    "ppp {ppp}, pane {w}x{h}: snapped shape {shape}"
+                );
+            }
+        }
+    }
 
     /// A mode change names its canvas dock(s), Preview first; a load (or an apply that did not
     /// move the mode) wants nothing, so a saved layout and a manually opened dock survive.

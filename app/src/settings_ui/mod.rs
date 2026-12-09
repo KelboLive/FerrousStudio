@@ -184,6 +184,8 @@ pub struct SettingsWindow {
     /// Settings as they were when the dialog opened. The pending-changes bar diffs the draft
     /// against this; a tab switch does not touch it, and closing/opening captures a fresh one.
     baseline: Option<settings_diff::Baseline>,
+    /// The cached pending diff: recomputed only when the draft or the baseline moved.
+    diff_cache: settings_diff::CachedDiff,
     /// The expanded pending list (the compact summary is always shown while there is one).
     show_diff: bool,
     /// "Show all N" past the first six rows.
@@ -240,6 +242,7 @@ impl SettingsWindow {
             goxlr: None,
             presets: Default::default(),
             baseline: None,
+            diff_cache: Default::default(),
             show_diff: false,
             show_all_rows: false,
             jump_highlight: None,
@@ -355,10 +358,10 @@ impl SettingsWindow {
         if !self.open {
             return action;
         }
-        // The draft against the snapshot taken when the dialog opened. Cheap (one serialize of a
-        // few-kilobyte document) and only while the window is visible.
+        // The draft against the snapshot taken when the dialog opened. The cached diff is recomputed
+        // only when a widget changed the draft (a typed `Settings` compare), not on every frame.
         let changes = match self.baseline.as_ref() {
-            Some(baseline) => settings_diff::diff(baseline, &self.draft),
+            Some(baseline) => self.diff_cache.take(baseline, &self.draft),
             None => Vec::new(),
         };
         let mut open = self.open;
@@ -644,6 +647,7 @@ impl SettingsWindow {
         } else if self.highlight_active() || self.pending_field_path().is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+        self.diff_cache.restore(changes);
         action
     }
 

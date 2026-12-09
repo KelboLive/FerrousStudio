@@ -1,25 +1,89 @@
 //! Undo and redo for scene edits: snapshots of the scene collection, taken
 //! once an edit has settled (button released, field left), so dragging a
 //! source or a slider is one step, not hundreds.
+//!
+//! **Ownership.** The live collection stays `Vec<Scene>`: every caller keeps
+//! its `&mut Scene`, and no global `Arc` refactor is needed. A history entry
+//! stores a `skeleton` (the collection-level fields, no scenes) plus
+//! `Vec<Arc<Scene>>` built by *deep-cloning every scene that differs from the
+//! previous entry*. The clones are private to the history: a later mutation of
+//! the live `Scene` cannot reach them, and nothing ever calls `Arc::get_mut` /
+//! `make_mut` on a stored scene. Restoring a step materialises the Arcs back
+//! into a plain `SceneCollection` (one deep clone, only on undo/redo).
 
+use std::collections::HashSet;
+use std::mem::size_of;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ferrous_core::SceneCollection;
+use ferrous_core::{Scene, SceneCollection};
 
 const LIMIT: usize = 100;
+/// Accounted-byte ceiling for every retained entry (`undo` + `redo` + `base`). The oldest undo
+/// steps are evicted first; if the undo stack is empty, the farthest redo steps follow. It is a
+/// backstop for a plugin state larger than a sane session, not the primary limit: with per-scene
+/// sharing a 100-step, 499-item history is under 1 MB.
+const BYTE_LIMIT: usize = 32 * 1024 * 1024;
 /// How often the collection is compared with the last snapshot.
 const CHECK_EVERY: Duration = Duration::from_millis(150);
 
 pub struct History {
-    undo: Vec<SceneCollection>,
-    redo: Vec<SceneCollection>,
-    base: SceneCollection,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    base: Snapshot,
     checked: Instant,
+    /// The accounted-byte ceiling; a field so a test can force the eviction path.
+    byte_limit: usize,
+    evicted: u64,
+}
+
+/// One retained edit: the cheap collection-level state plus shared, immutable scenes.
+struct Snapshot {
+    /// Empty `scenes`, but carries `current`, the id cursor, the collection transition and the
+    /// schema marker (`SceneCollection::skeleton`).
+    skeleton: SceneCollection,
+    scenes: Vec<Arc<Scene>>,
+}
+
+impl Snapshot {
+    /// Build a snapshot from the live collection, reusing the previous entry's `Arc` for every
+    /// scene that is deeply equal. Comparison is by index: a scene inserted/removed/reordered
+    /// clones the scenes from that point on, which is correct (and one rare step).
+    fn from_collection(now: &SceneCollection, previous: Option<&Snapshot>) -> Self {
+        let scenes = now
+            .scenes
+            .iter()
+            .enumerate()
+            .map(|(i, scene)| match previous.and_then(|p| p.scenes.get(i)) {
+                Some(shared) if shared.as_ref() == scene => Arc::clone(shared),
+                _ => Arc::new(scene.clone()),
+            })
+            .collect();
+        Self {
+            skeleton: now.skeleton(),
+            scenes,
+        }
+    }
+
+    /// A real collection for `History::undo`/`redo` to install. `next_id`, the collection
+    /// transition and the schema marker come from the skeleton; the scenes are deep-cloned so
+    /// the next live edit cannot touch this snapshot.
+    fn materialize(&self) -> SceneCollection {
+        let mut c = self.skeleton.clone();
+        c.scenes = self.scenes.iter().map(|s| s.as_ref().clone()).collect();
+        c
+    }
 }
 
 /// Which scene is live isn't an edit, so it isn't compared or undone.
-fn same(a: &SceneCollection, b: &SceneCollection) -> bool {
-    a.scenes == b.scenes && a.transition == b.transition
+fn same(now: &SceneCollection, base: &Snapshot) -> bool {
+    now.transition == base.skeleton.transition
+        && now.scenes.len() == base.scenes.len()
+        && now
+            .scenes
+            .iter()
+            .zip(&base.scenes)
+            .all(|(live, saved)| live == saved.as_ref())
 }
 
 impl History {
@@ -27,8 +91,10 @@ impl History {
         Self {
             undo: Vec::new(),
             redo: Vec::new(),
-            base: now.clone(),
+            base: Snapshot::from_collection(now, None),
             checked: Instant::now(),
+            byte_limit: BYTE_LIMIT,
+            evicted: 0,
         }
     }
 
@@ -36,7 +102,8 @@ impl History {
     pub fn reset(&mut self, now: &SceneCollection) {
         self.undo.clear();
         self.redo.clear();
-        self.base = now.clone();
+        self.base = Snapshot::from_collection(now, None);
+        self.evicted = 0;
     }
 
     /// Call every frame. `busy` while the user is still dragging or typing.
@@ -46,12 +113,14 @@ impl History {
         }
         self.checked = Instant::now();
         if !same(now, &self.base) {
-            self.undo
-                .push(std::mem::replace(&mut self.base, now.clone()));
+            let next = Snapshot::from_collection(now, Some(&self.base));
+            let old = std::mem::replace(&mut self.base, next);
+            self.undo.push(old);
             if self.undo.len() > LIMIT {
                 self.undo.remove(0);
             }
             self.redo.clear();
+            self.trim();
         }
     }
 
@@ -78,35 +147,137 @@ impl History {
         self.step(now, next, false)
     }
 
-    fn step(&mut self, now: &mut SceneCollection, target: SceneCollection, undoing: bool) -> bool {
-        // Edits not yet snapshotted go onto the opposite stack with the rest.
-        let current = std::mem::replace(&mut self.base, target.clone());
-        let from = if same(now, &current) {
-            current
+    fn step(&mut self, now: &mut SceneCollection, target: Snapshot, undoing: bool) -> bool {
+        // Edits not yet snapshotted go onto the opposite stack with the rest. Building `from`
+        // before replacing `base` is what keeps the pre-undo live state in the redo stack.
+        let from = if same(now, &self.base) {
+            None
         } else {
-            now.clone()
+            Some(Snapshot::from_collection(now, Some(&self.base)))
         };
+        let old_base = std::mem::replace(&mut self.base, target);
+        let pushed = from.unwrap_or(old_base);
         if undoing {
             &mut self.redo
         } else {
             &mut self.undo
         }
-        .push(from);
+        .push(pushed);
+        let target = self.base.materialize();
         let live = now.current;
         *now = target;
         now.current = live.min(now.scenes.len().saturating_sub(1));
+        self.trim();
         true
+    }
+
+    /// Accounted bytes of every retained entry, counting each shared scene allocation once.
+    ///
+    /// This is the number the byte cap uses and the tests assert. It is not RSS: it counts the
+    /// payload (`capacity`) plus the inline struct/Arc-header/pointer-vector costs, so it stays
+    /// deterministic across allocators.
+    pub fn accounted_bytes(&self) -> usize {
+        let mut seen: HashSet<*const Scene> = HashSet::new();
+        let mut total = 0usize;
+        let mut add = |s: &Snapshot| {
+            total += size_of::<Snapshot>()
+                + s.scenes.capacity() * size_of::<Arc<Scene>>()
+                + s.skeleton.transition.heap_bytes();
+            for scene in &s.scenes {
+                if seen.insert(Arc::as_ptr(scene)) {
+                    total += size_of::<Scene>() + 2 * size_of::<usize>() + scene.heap_bytes();
+                }
+            }
+        };
+        add(&self.base);
+        for s in &self.undo {
+            add(s);
+        }
+        for s in &self.redo {
+            add(s);
+        }
+        total
+    }
+
+    /// How many edits the byte cap has evicted in this session.
+    pub fn evicted_steps(&self) -> u64 {
+        self.evicted
+    }
+
+    /// A sentence for the shell when the cap has fired: what was lost and what is left.
+    pub fn evicted_note(&self) -> Option<String> {
+        (self.evicted > 0).then(|| {
+            format!(
+                "Undo history trimmed: the oldest {} edit(s) were dropped to keep it under {} MB; \
+                 undo now reaches back {} step(s).",
+                self.evicted,
+                self.byte_limit / (1024 * 1024),
+                self.undo.len()
+            )
+        })
+    }
+
+    /// Enforce the byte cap after every change to the retained set. One huge plugin state can
+    /// exceed the cap by itself; the current state (`base`) is never dropped, so the cap can only
+    /// bound the history around it.
+    fn trim(&mut self) {
+        if self.accounted_bytes() <= self.byte_limit {
+            return;
+        }
+        let mut evicted = 0usize;
+        while self.accounted_bytes() > self.byte_limit && !self.undo.is_empty() {
+            self.undo.remove(0);
+            evicted += 1;
+        }
+        while self.accounted_bytes() > self.byte_limit && !self.redo.is_empty() {
+            self.redo.remove(0);
+            evicted += 1;
+        }
+        if evicted > 0 {
+            self.evicted += evicted as u64;
+            log::warn!(
+                "undo history: evicted {evicted} oldest step(s) to stay under {} MB (now {} step(s))",
+                self.byte_limit / (1024 * 1024),
+                self.undo.len()
+            );
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferrous_core::SourceConfig;
+    use ferrous_core::{Scene, SourceConfig};
 
     fn settle(h: &mut History, c: &SceneCollection) {
         h.checked -= CHECK_EVERY;
         h.observe(c, false);
+    }
+
+    /// A project with `items` colour sources spread over scenes of five, the shape of the
+    /// measured 499-item audit project.
+    fn project(items: usize) -> SceneCollection {
+        let scenes = items.div_ceil(5).max(1);
+        let mut c = SceneCollection::default();
+        c.scenes = (0..scenes)
+            .map(|i| Scene::new(format!("Scene {i}")))
+            .collect();
+        for i in 0..items {
+            c.add_item_to(
+                i % scenes,
+                format!("Source {i}"),
+                SourceConfig::Color {
+                    bgra: [0; 4],
+                    width: 4,
+                    height: 4,
+                },
+            );
+        }
+        c
+    }
+
+    fn same_collection(a: &SceneCollection, b: &SceneCollection) -> bool {
+        a.scenes == b.scenes && a.transition == b.transition
     }
 
     #[test]
@@ -182,5 +353,100 @@ mod tests {
         c.current = 1;
         settle(&mut h, &c);
         assert!(!h.can_undo());
+    }
+
+    /// The ownership rule, asserted as deep equality: mutating the live scene after a snapshot
+    /// must not change what that snapshot restores.
+    #[test]
+    fn a_later_live_mutation_never_reaches_an_older_snapshot() {
+        let mut c = project(10);
+        let mut h = History::new(&c);
+        c.scenes[0].items[0].name = "first edit".into();
+        settle(&mut h, &c);
+        let saved = h.undo[0].materialize();
+        let saved_name = saved.scenes[0].items[0].name.clone();
+        assert_eq!(saved_name, "Source 0");
+
+        c.scenes[0].items[0].name = "second edit".into();
+        c.scenes[0].items[0].transform.x = 123.0;
+        let old = h.undo[0].materialize();
+        assert_eq!(old.scenes[0].items[0].name, saved_name);
+        assert_eq!(old.scenes[0].items[0].transform.x, 0.0);
+        assert_ne!(old.scenes[0], c.scenes[0]);
+    }
+
+    /// 100 retained steps at 100 items must fit the COW budget, not the full-snapshot one.
+    #[test]
+    fn one_hundred_steps_at_one_hundred_items_stay_inside_the_cow_budget() {
+        let mut c = project(100);
+        let mut h = History::new(&c);
+        for i in 1..=100 {
+            c.scenes[0].items[0].transform.x = i as f32;
+            settle(&mut h, &c);
+        }
+        assert_eq!(h.undo.len(), 100);
+        let bytes = h.accounted_bytes();
+        assert!(
+            bytes > 100_000,
+            "the test must measure real payload: {bytes}"
+        );
+        assert!(
+            bytes < 2 * 1024 * 1024,
+            "COW history should stay well under 2 MB at 100 items, got {bytes}"
+        );
+        assert!(h.evicted_steps() == 0, "the 32 MB cap must not fire here");
+    }
+
+    #[test]
+    fn undo_and_redo_restore_an_added_removed_and_reordered_scene() {
+        let mut c = project(10);
+        let mut h = History::new(&c);
+        let s0 = c.clone();
+
+        c.scenes.push(Scene::new("Bonus"));
+        settle(&mut h, &c);
+        let s1 = c.clone();
+
+        c.scenes.remove(0);
+        settle(&mut h, &c);
+        let s2 = c.clone();
+
+        c.scenes.swap(0, 1);
+        settle(&mut h, &c);
+        let s3 = c.clone();
+
+        assert!(h.undo(&mut c));
+        assert!(same_collection(&c, &s2));
+        assert!(h.undo(&mut c));
+        assert!(same_collection(&c, &s1));
+        assert!(h.undo(&mut c));
+        assert!(same_collection(&c, &s0));
+        assert!(!h.can_undo());
+
+        assert!(h.redo(&mut c));
+        assert!(same_collection(&c, &s1));
+        assert!(h.redo(&mut c));
+        assert!(same_collection(&c, &s2));
+        assert!(h.redo(&mut c));
+        assert!(same_collection(&c, &s3));
+        assert!(!h.can_redo());
+    }
+
+    #[test]
+    fn the_byte_cap_evicts_the_oldest_steps_and_reports_it() {
+        let mut c = project(20);
+        let mut h = History::new(&c);
+        h.byte_limit = 1; // force the cap on every entry
+        for i in 1..=5 {
+            c.scenes[0].items[0].transform.x = i as f32;
+            settle(&mut h, &c);
+        }
+        assert!(h.evicted_steps() > 0);
+        assert!(h.undo.len() < 5, "{:?}", h.undo.len());
+        let note = h.evicted_note().expect("the shell is told");
+        assert!(
+            note.contains("trimmed") && note.contains("dropped"),
+            "{note}"
+        );
     }
 }

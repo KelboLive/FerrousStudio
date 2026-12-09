@@ -179,13 +179,54 @@ pub(crate) fn fit_to_area(size: egui::Vec2, area: Option<egui::Vec2>) -> egui::V
     size * scale
 }
 
+/// Whether this machine has at least one DX12 adapter wgpu can enumerate.
+///
+/// Used once, before eframe creates the real instance, to decide whether it is safe to restrict
+/// the backend list to DX12. A machine with no DX12 adapter falls back to wgpu's full set, so the
+/// Vulkan/GL path still works. The probe initialises only the DX12 backend, so it does not pay for
+/// the Vulkan instance this restriction exists to avoid. Any failure (a driver panic, no runtime)
+/// answers `false`, i.e. the safe full-set fallback.
+fn dx12_adapter_available() -> bool {
+    use eframe::wgpu;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    catch_unwind(AssertUnwindSafe(|| {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::DX12;
+        let instance = wgpu::Instance::new(descriptor);
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread().build() else {
+            return false;
+        };
+        !runtime
+            .block_on(instance.enumerate_adapters(wgpu::Backends::DX12))
+            .is_empty()
+    }))
+    .unwrap_or(false)
+}
+
 /// The window draws with Direct3D 12 on Windows, like the compositor, instead of Vulkan (eframe's
 /// first choice): one graphics API fewer sharing the GPU with the game, as OBS does. Vulkan stays as
 /// the fallback, and `WGPU_BACKEND` still overrides.
+///
+/// This is a **preference, not a pin**: `WGPU_BACKEND` also selects the instance's backend list
+/// (`WgpuSetupCreateNew::without_display_handle`), and when it is set the selector below is not
+/// installed at all, so wgpu's own choice wins. The backend actually picked is logged by the
+/// selector ("window drawn with").
 fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
     use eframe::wgpu;
     let mut config = WgpuConfiguration::default();
+    // The present path. eframe's default surface is `HIGH_THROUGHPUT`: `AutoVsync` at a frame
+    // latency of 2 (egui-wgpu 0.37 `SurfaceConfig`). On DX12 that resolves to `Fifo` — DXGI
+    // `FLIP_DISCARD`, `Present(1, …)` — a 3-buffer flip chain, and wgpu waits on DXGI's frame
+    // latency object before each acquire. None of that appears in the `ui` timestamp pair (the
+    // pair brackets the egui pass; the acquire wait and the present are outside it), and eframe
+    // subtracts the measured wait from its frame time without reporting it, so record what was
+    // asked for once, at launch, next to the backend line.
+    log::info!(
+        "window surface: present mode {:?}, frame latency {:?} (AutoVsync resolves per backend; DX12 = Fifo/vsync, queue depth latency+1)",
+        config.surface.present_mode,
+        config.surface.desired_maximum_frame_latency
+    );
     if let WgpuSetup::CreateNew(create) = &mut config.wgpu_setup {
         // With *GPU preview* the compositor runs on this device too, and times its passes with these.
         let base = create.device_descriptor.clone();
@@ -205,6 +246,18 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     }
     if cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none() {
         if let WgpuSetup::CreateNew(create) = &mut config.wgpu_setup {
+            // Startup audit: eframe's default backend list includes Vulkan and DX12, and wgpu
+            // initialised both (the launch log printed a Vulkan adapter before the DX12 pick).
+            // This product only uses DX12 on Windows, so restrict the instance to it. If the probe
+            // cannot find a DX12 adapter, keep the default full set: a machine without DX12 still
+            // gets Vulkan (or GL) instead of no renderer. `WGPU_BACKEND` overrides both, as before.
+            if dx12_adapter_available() {
+                create.instance_descriptor.backends = wgpu::Backends::DX12;
+            } else {
+                log::warn!(
+                    "no DX12 adapter found; leaving wgpu's full backend set (Vulkan/GL fallback)"
+                );
+            }
             create.native_adapter_selector = Some(std::sync::Arc::new(
                 |adapters: &[wgpu::Adapter], surface: Option<&wgpu::Surface<'_>>| {
                     let usable =

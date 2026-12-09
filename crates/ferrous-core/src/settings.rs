@@ -1802,7 +1802,7 @@ pub const STREAM_SERVICES: &[(&str, &str)] = &[
 /// save, so a present `true` moves to `false` and is reported; a present `false` is the new default
 /// and is left alone.
 mod migration {
-    use super::{preset_correction, OutputMode, Settings, SettingsMigration, SCHEMA_VERSION};
+    use super::{OutputMode, Settings, SettingsMigration, SCHEMA_VERSION};
     use serde_json::Value;
 
     /// Parses `text` and applies every migration and repair the document needs. `Some` carries the
@@ -1905,23 +1905,15 @@ mod migration {
         }
         // Not version-gated: a preset its encoder does not accept is wrong at every version (the
         // engine's start funnel now patches it, but the profile must not hold the pairing either).
-        for (root, path, encoder) in [
-            (
-                "stream",
-                "stream.encoder.preset",
-                &mut settings.stream.encoder,
-            ),
-            (
-                "record",
-                "record.encoder.preset",
-                &mut settings.record.encoder,
-            ),
-        ] {
-            if let Some(default) = preset_correction(&encoder.encoder, &encoder.preset) {
-                encoder.preset = default.to_string();
-                put(document, &[root, "encoder", "preset"], Value::from(default));
-                changed.push((path, default));
-            }
+        // The rule lives in exactly one place, `Settings::repair_encoder_presets`; this loop only
+        // mirrors what that moved into the document it is about to write.
+        for (path, default) in settings.repair_encoder_presets() {
+            let root = path
+                .split('.')
+                .next()
+                .expect("a dotted settings path from repair_encoder_presets");
+            put(document, &[root, "encoder", "preset"], Value::from(default));
+            changed.push((path, default));
         }
         if from == SCHEMA_VERSION && changed.is_empty() {
             // Nothing moved and the version is already current: the document is not rewritten.

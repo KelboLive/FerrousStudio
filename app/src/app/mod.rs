@@ -170,6 +170,8 @@ pub struct FerrousApp {
     startup_scan_done: bool,
     /// Update passes seen; used only to defer that first-frame work.
     frames_seen: u64,
+    /// The FFmpeg probes have been started after the first frame (see `logic`).
+    ffmpeg_warmed: bool,
     windows: Vec<WindowInfo>,
     video_devices: Vec<String>,
     dshow_audio_devices: Vec<String>,
@@ -183,6 +185,13 @@ pub struct FerrousApp {
     smooth: crate::docks::Smooth,
     setup_dismissed: bool,
     perf_state: crate::docks::PerfState,
+    /// 1 Hz owned inputs for Stats/Performance: the engine's counters move at 1 Hz, so the docks
+    /// rebuild their clones and strings on this clock instead of on every redraw (see
+    /// `docks::RefreshGate`).
+    stats_gate: crate::docks::RefreshGate,
+    stats_data: crate::docks::StatsData,
+    perf_gate: crate::docks::RefreshGate,
+    perf_rows: Vec<crate::docks::PerfRow>,
     /// Animated meter/fader state per mixer channel.
     strips: HashMap<String, crate::mixer::Strip>,
     /// The mixer meters' edge wake: a settled meter asks for no frame at all, and this wakes one
@@ -477,6 +486,7 @@ impl FerrousApp {
             monitors: Vec::new(),
             startup_scan_done: false,
             frames_seen: 0,
+            ffmpeg_warmed: false,
             windows: Vec::new(),
             video_devices: Vec::new(),
             dshow_audio_devices: Vec::new(),
@@ -489,6 +499,10 @@ impl FerrousApp {
             tick_wait: None,
             setup_dismissed: false,
             perf_state: Default::default(),
+            stats_gate: Default::default(),
+            stats_data: Default::default(),
+            perf_gate: Default::default(),
+            perf_rows: Vec::new(),
             remote: None,
             library,
             active,
@@ -1495,6 +1509,17 @@ impl FerrousApp {}
 impl FerrousApp {}
 
 impl eframe::App for FerrousApp {
+    /// The first frame is on screen by the second pass. The FFmpeg probes are not needed to draw
+    /// it and cost ~5 ms warm / ~120 ms cold, so start them here once; an output start runs them
+    /// inline if Go Live beats this. No repaint is requested: the next natural pass of an idle
+    /// shell is soon enough, and requesting one here would keep a hidden tray app awake.
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.ffmpeg_warmed && self.frames_seen > 0 {
+            self.ffmpeg_warmed = true;
+            self.engine.warm_ffmpeg();
+        }
+    }
+
     fn on_exit(&mut self) {
         self.save_settings();
         if let Some(t) = &mut self.tiktok {

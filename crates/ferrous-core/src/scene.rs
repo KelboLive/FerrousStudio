@@ -910,6 +910,136 @@ impl Scene {
             transition: None,
         }
     }
+
+    /// Heap bytes owned by this scene's `Vec`s, `String`s, paths and nested filter/source
+    /// payloads (not `size_of::<Scene>()`, which is counted by the caller).
+    ///
+    /// Uses `capacity()`, not `len()`, because a retained snapshot's allocation is what the
+    /// process pays for. A `PathBuf`'s capacity is not exposed, so its byte length is used.
+    pub fn heap_bytes(&self) -> usize {
+        string_bytes(&self.name)
+            + self.items.capacity() * std::mem::size_of::<SceneItem>()
+            + self.items.iter().map(item_heap_bytes).sum::<usize>()
+            + self.vertical.capacity() * std::mem::size_of::<VerticalPlacement>()
+            + self.transition.as_ref().map_or(0, Transition::heap_bytes)
+    }
+}
+
+fn string_bytes(s: &String) -> usize {
+    s.capacity()
+}
+
+fn path_bytes(p: &Path) -> usize {
+    p.as_os_str().len()
+}
+
+fn opt_path_bytes(p: &Option<PathBuf>) -> usize {
+    p.as_deref().map_or(0, path_bytes)
+}
+
+fn opt_string_capacity(s: &Option<String>) -> usize {
+    s.as_ref().map_or(0, |v| v.capacity())
+}
+
+fn display_id_bytes(id: &Option<crate::source_id::DisplayId>) -> usize {
+    id.as_ref().map_or(0, |v| {
+        opt_string_capacity(&v.path) + opt_string_capacity(&v.device_name)
+    })
+}
+
+fn window_id_bytes(id: &Option<crate::source_id::WindowId>) -> usize {
+    id.as_ref().map_or(0, |v| {
+        opt_string_capacity(&v.class)
+            + opt_string_capacity(&v.process)
+            + opt_string_capacity(&v.title)
+    })
+}
+
+fn video_filter_heap_bytes(f: &crate::filters::VideoFilter) -> usize {
+    use crate::filters::VideoFilter;
+    match f {
+        VideoFilter::Lut { path, .. } => path_bytes(path),
+        VideoFilter::Plugin { plugin, settings } => plugin.capacity() + settings.capacity(),
+        _ => 0,
+    }
+}
+
+fn audio_filter_heap_bytes(f: &crate::filters::AudioFilter) -> usize {
+    use crate::filters::AudioFilter;
+    match f {
+        AudioFilter::Plugin { plugin, settings } => plugin.capacity() + settings.capacity(),
+        AudioFilter::Vst3 {
+            path,
+            cid,
+            name,
+            state,
+        } => path.capacity() + cid.capacity() + name.capacity() + state.capacity(),
+        _ => 0,
+    }
+}
+
+fn video_filter_vec_bytes(v: &Vec<crate::filters::Filter<crate::filters::VideoFilter>>) -> usize {
+    v.capacity() * std::mem::size_of::<crate::filters::Filter<crate::filters::VideoFilter>>()
+        + v.iter()
+            .map(|f| video_filter_heap_bytes(&f.filter))
+            .sum::<usize>()
+}
+
+fn audio_filter_vec_bytes(v: &Vec<crate::filters::Filter<crate::filters::AudioFilter>>) -> usize {
+    v.capacity() * std::mem::size_of::<crate::filters::Filter<crate::filters::AudioFilter>>()
+        + v.iter()
+            .map(|f| audio_filter_heap_bytes(&f.filter))
+            .sum::<usize>()
+}
+
+fn source_heap_bytes(source: &SourceConfig) -> usize {
+    match source {
+        SourceConfig::DisplayCapture { display_id: id, .. }
+        | SourceConfig::DxgiDisplayCapture { display_id: id, .. } => display_id_bytes(id),
+        SourceConfig::WindowCapture {
+            title_contains,
+            window_id: id,
+            ..
+        } => string_bytes(title_contains) + window_id_bytes(id),
+        SourceConfig::GameCapture { program, .. } => string_bytes(program),
+        SourceConfig::Image { path } => path_bytes(path),
+        SourceConfig::Color { .. } | SourceConfig::TestPattern { .. } => 0,
+        SourceConfig::VideoDevice {
+            device,
+            device_path,
+            audio_device,
+            ..
+        } => {
+            string_bytes(device)
+                + opt_string_capacity(device_path)
+                + opt_string_capacity(audio_device)
+        }
+        SourceConfig::Text {
+            text,
+            from_file,
+            font,
+            ..
+        } => string_bytes(text) + opt_path_bytes(from_file) + string_bytes(font),
+        SourceConfig::Scene { name } => string_bytes(name),
+        SourceConfig::Clone { .. } | SourceConfig::Group => 0,
+        SourceConfig::Browser { url, css, .. } => string_bytes(url) + string_bytes(css),
+        SourceConfig::LinkReceiver { sender, pin } => string_bytes(sender) + string_bytes(pin),
+        SourceConfig::Plugin { plugin, settings } => string_bytes(plugin) + string_bytes(settings),
+        SourceConfig::ObsPlugin {
+            type_id,
+            name,
+            settings,
+        } => string_bytes(type_id) + string_bytes(name) + string_bytes(settings),
+        SourceConfig::ApplicationAudio { process } => string_bytes(process),
+        SourceConfig::Media { input, .. } => string_bytes(input),
+    }
+}
+
+fn item_heap_bytes(item: &SceneItem) -> usize {
+    string_bytes(&item.name)
+        + source_heap_bytes(&item.source)
+        + video_filter_vec_bytes(&item.video_filters)
+        + audio_filter_vec_bytes(&item.audio_filters)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1040,6 +1170,24 @@ pub struct Transition {
     pub duration_ms: u32,
 }
 
+impl Transition {
+    /// Heap bytes owned by the transition's optional paths/strings (the kind is otherwise
+    /// inline). Used by snapshot accounting; `size_of::<Transition>()` is counted separately.
+    pub fn heap_bytes(&self) -> usize {
+        match &self.kind {
+            TransitionKind::Stinger { path, .. } | TransitionKind::Matte { path, .. } => {
+                path_bytes(path)
+            }
+            TransitionKind::Luma { wipe, image, .. } => string_bytes(wipe) + opt_path_bytes(image),
+            TransitionKind::Cut
+            | TransitionKind::Fade
+            | TransitionKind::FadeToColor { .. }
+            | TransitionKind::Swipe { .. }
+            | TransitionKind::Slide { .. } => 0,
+        }
+    }
+}
+
 impl Default for Transition {
     fn default() -> Self {
         Self {
@@ -1112,6 +1260,24 @@ impl Default for SceneCollection {
 }
 
 impl SceneCollection {
+    /// An empty document carrying every collection-level field (`current`, the id cursor,
+    /// the collection transition and the schema marker) and **no scenes**.
+    ///
+    /// This is for snapshot storage: a history entry can keep the cheap scalar/transition
+    /// state here and the scenes as shared `Arc<Scene>` values, then rebuild a real
+    /// `SceneCollection` when it is restored. It is not a valid document to compose or save
+    /// (callers must fill `scenes` first); keeping the id cursor is what stops a redo from
+    /// reusing an id that an older snapshot still names.
+    pub fn skeleton(&self) -> Self {
+        Self {
+            scenes: Vec::new(),
+            current: self.current,
+            next_id: self.next_id,
+            transition: self.transition.clone(),
+            schema_version: self.schema_version,
+        }
+    }
+
     pub fn alloc_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -2339,5 +2505,71 @@ mod source_id_tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"display_id\"") && text.contains("adapter_luid"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod snapshot_support_tests {
+    use super::*;
+    use crate::filters::{AudioFilter, Filter, VideoFilter};
+    use std::path::PathBuf;
+
+    /// A skeleton is the cheap collection-level state a history entry keeps beside its shared
+    /// scenes: no scenes, but the id cursor, current scene, transition and schema marker survive.
+    #[test]
+    fn a_skeleton_carries_the_collection_fields_and_no_scenes() {
+        let mut c = SceneCollection::default();
+        c.scenes.push(Scene::new("B"));
+        c.current = 1;
+        c.schema_version = 2;
+        c.transition = Transition {
+            kind: TransitionKind::Luma {
+                wipe: "clock".into(),
+                image: Some(PathBuf::from(r"D:\masks\clock.png")),
+                softness: 0.1,
+                invert: false,
+            },
+            duration_ms: 450,
+        };
+        let next_id = c.alloc_id();
+        let s = c.skeleton();
+        assert!(s.scenes.is_empty());
+        assert_eq!(s.current, 1);
+        assert_eq!(s.schema_version, 2);
+        assert_eq!(s.transition, c.transition);
+        assert_eq!(s.next_id, next_id + 1, "the id cursor is kept");
+    }
+
+    /// The accounting must include heap payloads, not only `size_of`: strings, paths and a VST3
+    /// state are what make a plugin-heavy snapshot expensive.
+    #[test]
+    fn scene_heap_bytes_counts_strings_paths_and_filter_state() {
+        let mut c = SceneCollection::default();
+        c.add_item(
+            "n",
+            SourceConfig::Media {
+                input: "p".repeat(200),
+                looping: true,
+                hw_decode: true,
+            },
+        );
+        let s = &mut c.scenes[0];
+        s.name = "s".repeat(64);
+        s.items[0].name = "i".repeat(100);
+        s.items[0].video_filters.push(Filter::new(VideoFilter::Lut {
+            path: PathBuf::from("L".repeat(128)),
+            amount: 0.5,
+        }));
+        s.items[0]
+            .audio_filters
+            .push(Filter::new(AudioFilter::Vst3 {
+                path: "a".repeat(32),
+                cid: "b".repeat(32),
+                name: "c".repeat(32),
+                state: "d".repeat(1024),
+            }));
+        let heap = s.heap_bytes();
+        assert!(heap >= 64 + 100 + 200 + 128 + 1024, "{heap}");
+        assert!(heap > std::mem::size_of::<Scene>(), "{heap}");
     }
 }

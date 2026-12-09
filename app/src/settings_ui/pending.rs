@@ -394,16 +394,27 @@ pub(super) fn split_unit<'a>(text: &'a str, unit: Option<&str>) -> (&'a str, Opt
 }
 
 pub(super) fn cost_chip(ui: &mut egui::Ui, cost: settings_diff::Cost) {
+    // A warn chip is for a change that stops or restarts something. An in-place change (fps/canvas,
+    // Link quality/audio) still says what happens, in the muted chip, because it needs no decision.
+    let (fill, stroke, ink) = if cost.interrupts() {
+        (
+            theme::warn().linear_multiply(0.10),
+            theme::warn().linear_multiply(0.40),
+            theme::warn(),
+        )
+    } else {
+        (theme::control_fill(), theme::line_soft(), theme::muted())
+    };
     egui::Frame::new()
-        .fill(theme::warn().linear_multiply(0.10))
-        .stroke(egui::Stroke::new(1.0, theme::warn().linear_multiply(0.40)))
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, stroke))
         .corner_radius(egui::CornerRadius::same(theme::radius_control() as u8))
         .inner_margin(egui::Margin::symmetric(theme::SPACE_S as i8, 1))
         .show(ui, |ui| {
             ui.label(
                 RichText::new(cost.label())
                     .font(theme::font_ui(theme::TYPE_MICRO))
-                    .color(theme::warn()),
+                    .color(ink),
             );
         })
         .response

@@ -147,10 +147,12 @@ impl FerrousApp {
                     .show_inside(root, |ui| {
                         let (cw, ch) = self.canvas_size();
                         let avail = ui.max_rect();
-                        let scale = (avail.width() / cw).min(avail.height() / ch).max(0.01);
-                        let rect = Rect::from_center_size(
-                            avail.center(),
-                            Vec2::new(cw * scale, ch * scale),
+                        // Fitted, centred and on whole physical pixels (see `picture_rect`).
+                        let rect = super::preview::picture_rect(
+                            avail,
+                            cw,
+                            ch,
+                            ui.ctx().pixels_per_point(),
                         );
                         // Ask the engine for a picture as big as this window shows it.
                         self.note_preview_drawn(ui, rect, false);
@@ -238,12 +240,12 @@ impl FerrousApp {
                         let avail = ui.max_rect();
                         if let Some((_, tex)) = &self.source_tex {
                             let [w, h] = tex.size();
-                            let scale = (avail.width() / w as f32)
-                                .min(avail.height() / h as f32)
-                                .max(0.01);
-                            let rect = Rect::from_center_size(
-                                avail.center(),
-                                Vec2::new(w as f32 * scale, h as f32 * scale),
+                            // Fitted, centred and on whole physical pixels (see `picture_rect`).
+                            let rect = super::preview::picture_rect(
+                                avail,
+                                w as f32,
+                                h as f32,
+                                ui.ctx().pixels_per_point(),
                             );
                             ui.painter().image(
                                 tex.id(),

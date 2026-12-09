@@ -195,6 +195,41 @@ pub enum Tone {
     Ghost,
 }
 
+/// A label that fits `room`: **body** when the whole label fits, **micro** when only that fits, and
+/// micro with a trailing `…` when neither does.
+///
+/// Both sizes are the ramp's integers. The button used to shrink the font continuously
+/// (`font * room / width`), so a splitter drag re-rasterised the glyphs at a new *fractional* size
+/// on every frame and the label visibly squashed; and it could still overrun at the 11 pt floor.
+/// Discrete sizes never look like rubber, and the ellipsis is the only way the text can be cut.
+pub(crate) fn fitted_label(
+    painter: &egui::Painter,
+    text: &str,
+    room: f32,
+    colour: Color32,
+) -> std::sync::Arc<egui::Galley> {
+    let at =
+        |s: &str, size: f32| painter.layout_no_wrap(s.to_owned(), theme::font_ui(size), colour);
+    let body = at(text, theme::TYPE_BODY);
+    if body.size().x <= room {
+        return body;
+    }
+    let micro = at(text, theme::TYPE_MICRO);
+    if micro.size().x <= room {
+        return micro;
+    }
+    let ellipsis = at("…", theme::TYPE_MICRO).size().x;
+    let mut end = 0;
+    for (i, ch) in text.char_indices() {
+        let next = i + ch.len_utf8();
+        if at(&text[..next], theme::TYPE_MICRO).size().x + ellipsis > room {
+            break;
+        }
+        end = next;
+    }
+    at(&format!("{}…", text[..end].trim_end()), theme::TYPE_MICRO)
+}
+
 /// The full action button: an optional icon (or record dot), a centred label, and
 /// hover, pressed, disabled and keyboard-focus states.
 pub fn action_button(
@@ -272,17 +307,9 @@ pub fn action_button(
         p.rect_stroke(rect, radius, focus_stroke(), egui::StrokeKind::Inside);
     }
 
-    // Icon (or dot), then the label, as one group centred on both axes. The
-    // label shrinks rather than being clipped when the dock is narrow. Every
-    // action label is body size: the primary is distinguished by its gradient
-    // and its height, not by a fifth type size.
-    let mut font = theme::TYPE_BODY;
-    let mut galley = p.layout_no_wrap(label.to_owned(), theme::font_ui(font), ink);
-    let room = rect.width() - theme::icon_column();
-    if galley.size().x > room && room > 0.0 {
-        font = (font * room / galley.size().x).max(theme::TYPE_MICRO);
-        galley = p.layout_no_wrap(label.to_owned(), theme::font_ui(font), ink);
-    }
+    // Icon (or dot), then the label, as one group centred on both axes. The label keeps the ramp's
+    // integer sizes (see `fitted_label`): body when it fits, micro when only that fits, micro with
+    // an ellipsis when neither does. It never shrinks by a fraction of a point.
     let lead = if icon.is_some() {
         14.0
     } else if dot.is_some() {
@@ -291,6 +318,11 @@ pub fn action_button(
         0.0
     };
     let gap = if lead > 0.0 { theme::SPACE_S } else { 0.0 };
+    // The label owns everything the lead and the gap do not: at the Controls column's documented
+    // minimum (120 pt of content) the 11 pt "Start Streaming" is meant to fit exactly, so no extra
+    // inset is taken here.
+    let room = (rect.width() - lead - gap).max(1.0);
+    let galley = fitted_label(p, label, room, ink);
     let total = lead + gap + galley.size().x;
     let left = rect.center().x - total / 2.0;
     let cy = rect.center().y;
@@ -403,5 +435,112 @@ pub fn tip(r: egui::Response, label: &str) -> egui::Response {
     match hint(label) {
         Some(t) => r.on_hover_text(t),
         None => r,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The action label keeps the type ramp's whole sizes: body when it fits, micro when only that
+    /// fits, and micro + `…` when neither does. It never picks a size between the two, so dragging a
+    /// splitter cannot re-rasterise the glyphs at a new fractional size on every frame.
+    #[test]
+    fn an_action_label_uses_whole_sizes_and_elides_instead_of_squashing() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        // Measure with the face the shell paints with. `fonts::install` is once per process, so a
+        // context that never gets the definitions falls back to a face whose advances do not track
+        // the size (it measured 8 pt per character at both 11 and 12 pt). Same reason and pattern as
+        // `app/src/app/status.rs:764-775`.
+        ctx.set_fonts(crate::fonts::definitions());
+        let text = "Start Streaming";
+        let mut got = None;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let p = ui.painter();
+            let body = p.layout_no_wrap(
+                text.to_owned(),
+                theme::font_ui(theme::TYPE_BODY),
+                egui::Color32::WHITE,
+            );
+            let micro = p.layout_no_wrap(
+                text.to_owned(),
+                theme::font_ui(theme::TYPE_MICRO),
+                egui::Color32::WHITE,
+            );
+            let roomy = body.size().x + 2.0;
+            let between = (body.size().x + micro.size().x) / 2.0;
+            let tight = micro.size().x / 2.0;
+            let at_body = fitted_label(p, text, roomy, egui::Color32::WHITE);
+            let at_micro = fitted_label(p, text, between, egui::Color32::WHITE);
+            let at_tight = fitted_label(p, text, tight, egui::Color32::WHITE);
+            got = Some((at_body, at_micro, at_tight, body.size().x, micro.size().x));
+        });
+        out.textures_delta.clear();
+        let (at_body, at_micro, at_tight, body_w, micro_w) = got.expect("a painter pass");
+        let size = |g: &egui::Galley| g.job.sections[0].format.font_id.size;
+        assert_eq!(size(&at_body), theme::TYPE_BODY);
+        assert!((at_body.size().x - body_w).abs() < 0.01);
+        assert_eq!(size(&at_micro), theme::TYPE_MICRO);
+        assert!(
+            (at_micro.size().x - micro_w).abs() < 0.01,
+            "the whole label must fit at micro, not be squeezed"
+        );
+        assert_eq!(size(&at_tight), theme::TYPE_MICRO);
+        assert!(
+            at_tight.job.text.ends_with('…'),
+            "tight room elides: {}",
+            at_tight.job.text
+        );
+        assert!(at_tight.size().x <= micro_w / 2.0 + 0.01);
+        assert!(body_w > micro_w);
+    }
+
+    /// The Controls column's documented minimum leaves room for "Start Streaming" at the 11 pt
+    /// floor. Font metrics decide that, so assert it instead of trusting the comment.
+    #[test]
+    fn the_controls_minimum_fits_start_streaming_at_micro() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        // The app's own face: without it the family is unresolved and the fallback measures 8 pt per
+        // character regardless of size (see `app/src/app/status.rs:764-775`).
+        ctx.set_fonts(crate::fonts::definitions());
+        let mut got = None;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let p = ui.painter();
+            let micro = p
+                .layout_no_wrap(
+                    "Start Streaming".to_owned(),
+                    theme::font_ui(theme::TYPE_MICRO),
+                    egui::Color32::WHITE,
+                )
+                .size()
+                .x;
+            let body = p
+                .layout_no_wrap(
+                    "Start Streaming".to_owned(),
+                    theme::font_ui(theme::TYPE_BODY),
+                    egui::Color32::WHITE,
+                )
+                .size()
+                .x;
+            got = Some((micro, body));
+        });
+        out.textures_delta.clear();
+        let (label, body) = got.expect("a painter pass");
+        // The primary action has an icon: 14 pt lead + 8 pt gap (see `action_button`), inside the
+        // dock body's two 12 pt paddings.
+        let room =
+            crate::layout::CONTROLS_COLUMN_MIN_W - 2.0 * theme::SPACE_M - 14.0 - theme::SPACE_S;
+        eprintln!(
+            "Start Streaming: body {body:.2} pt, micro {label:.2} pt, room {room:.2} pt \
+             (button needed: body {:.2}, micro {:.2})",
+            body + 14.0 + theme::SPACE_S,
+            label + 14.0 + theme::SPACE_S
+        );
+        assert!(
+            label <= room + 0.01,
+            "Start Streaming is {label} pt at 11 pt but the Controls minimum leaves {room} pt"
+        );
     }
 }

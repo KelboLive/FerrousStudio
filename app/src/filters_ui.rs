@@ -14,14 +14,21 @@
 //! `FerrousApp::update` (see its docs). **Without that call the toggle still works as a control but
 //! there is no request and no picture**: the pane says so. The docks themselves never touch the
 //! engine; they write the intent into [`COMPARE`] and read back what the engine last reported.
+//! **A ring request is engine demand, not a hint** (`any_shared_wanted` -> `force_base` in
+//! `crates/ferrous-engine/src/lib.rs`), so a shell requests one only while it can draw it:
+//! [`SHELL_DRAWS_THE_PREVIEW_RING`] is this shell's answer, and it is `false` (see below).
 //!
 //! The serial rule (§4.3) lives in [`commit_chain`]: it advances only when the staged chain really
 //! changed, so an edit that was not committed (the list is unchanged) can never make an older
 //! picture look like the newest edit's result.
 //!
 //! The ring's picture cannot be sampled by egui (it is a shared D3D12 texture opened by a consumer
-//! lease), so the pane draws the frame the window already uploads — the program preview — labelled
-//! as **not** the comparison, and reports the hook that would make it the real thing.
+//! lease), so this shell is **not** a consumer of the `preview` ring and does not request it. The
+//! pane draws the frame the window already uploads — the program preview — labelled as **not** the
+//! comparison, and says the ring is unavailable; a shell that can sample the ring flips
+//! [`SHELL_DRAWS_THE_PREVIEW_RING`]. Asking for a ring this window never reads would pin the
+//! program compose at the full canvas (P0-6's `force_base`) and hold a 3-slot ring for a picture
+//! nobody can see. The Qt shell is unaffected: its own bridge requests the ring through the FFI.
 
 use std::time::{Duration, Instant};
 
@@ -340,6 +347,20 @@ const AB_RING: SharedPreviewConfig = SharedPreviewConfig {
 
 const NO_HOST_REASON: &str = "this window has not connected the engine preview";
 
+/// Whether **this** shell can draw a `preview` ring's picture, i.e. whether it is a consumer.
+///
+/// The egui window cannot: the pane would have to sample a lease's shared D3D12 texture and egui
+/// has no path to one. So the shell must not request the ring either — the request is the engine's
+/// demand signal (`Engine::set_shared_target` puts the target into `compose_size`'s `force_base`
+/// list, `any_shared_wanted`), so it keeps the program composing at the full canvas and allocates a
+/// 3-slot ring (23.7 MB at 1080p) for a picture this window never reads. That silently defeats
+/// P0-6's "compose at the consumer's size" for the one pane that asks for it.
+///
+/// Flip this to `true` when the pane can sample the ring: the request, the staged-chain send and
+/// the `Live` pane state are all still here behind it. The Qt shell has its own bridge and is not
+/// affected by this flag.
+const SHELL_DRAWS_THE_PREVIEW_RING: bool = false;
+
 /// FILTERS-AB: the app's one-line hook into the comparison.
 ///
 /// `FerrousApp::update` calls this once per frame, before the docks draw (right after
@@ -378,7 +399,12 @@ pub fn preview_frame(
         c.program = program_preview.map(|tex| (tex, engine.preview().map(|p| (p.width, p.height))));
 
         note_item(c, selected);
-        let live = c.on
+        // A ring this window cannot sample is not demand: see `SHELL_DRAWS_THE_PREVIEW_RING`.
+        // With the flag false, `live` is false, so neither the shared target nor a staged-chain
+        // request is sent and the pane reports the ring as unavailable (the program picture is
+        // still drawn as context).
+        let live = SHELL_DRAWS_THE_PREVIEW_RING
+            && c.on
             && preview_enabled
             && selected.is_some()
             && c.drawn.is_some_and(|at| at.elapsed() < DOCK_STALE);
@@ -469,12 +495,32 @@ enum PaneState {
     Off,
     /// The app never called [`preview_frame`]: no request, no picture.
     NoHost,
+    /// This shell cannot draw a `preview` ring, so there is no request and nothing to wait for.
+    CannotDraw,
     /// The engine has not composed this request yet.
     NotComposed,
     /// The engine holds the request but cannot show this chain's result, and says why.
     Unavailable(String),
-    /// The ring holds the requested picture. This shell cannot draw it (see the pane).
+    /// The ring holds the requested picture (this shell can draw it:
+    /// [`SHELL_DRAWS_THE_PREVIEW_RING`]).
     Live { side: CompareSide, serial: u64 },
+}
+
+/// [`pane_state`] with the shell's one extra fact: whether it can draw the ring at all. With
+/// [`SHELL_DRAWS_THE_PREVIEW_RING`] false no request is sent, so the pane must say that rather than
+/// "Not composed yet" (which would promise a picture that is never coming).
+fn pane_state_for(
+    drawable: bool,
+    on: bool,
+    hosted: bool,
+    item: Option<u64>,
+    serial: u64,
+    status: &FilterPreviewStatus,
+) -> PaneState {
+    if on && !drawable {
+        return PaneState::CannotDraw;
+    }
+    pane_state(on, hosted, item, serial, status)
 }
 
 /// The states FILTERS-AB §4.4/§10.3 define, in one place: never a picture older than the request,
@@ -531,6 +577,10 @@ fn status_line(state: &PaneState) -> String {
     match state {
         PaneState::Off => "Comparison off".to_string(),
         PaneState::NoHost => format!("live comparison unavailable: {NO_HOST_REASON}"),
+        PaneState::CannotDraw => {
+            "live comparison unavailable: this window cannot draw the shared preview ring"
+                .to_string()
+        }
         PaneState::NotComposed => "Not composed yet".to_string(),
         PaneState::Unavailable(reason) => format!("live comparison unavailable: {reason}"),
         PaneState::Live { side, serial } => format!("{} · edit {serial}", side.caption()),
@@ -584,7 +634,14 @@ fn compare_block(ui: &mut egui::Ui) {
             c.program,
         )
     });
-    let state = pane_state(on, hosted, item, serial, &status);
+    let state = pane_state_for(
+        SHELL_DRAWS_THE_PREVIEW_RING,
+        on,
+        hosted,
+        item,
+        serial,
+        &status,
+    );
     if on {
         // The frame the window already uploads. It is the program's picture, not the comparison's,
         // and the caption below says so: the ring's texture needs app.rs (see `preview_frame`).
@@ -596,7 +653,7 @@ fn compare_block(ui: &mut egui::Ui) {
         );
     }
     let tone = match &state {
-        PaneState::Off | PaneState::NotComposed => theme::muted(),
+        PaneState::Off | PaneState::NotComposed | PaneState::CannotDraw => theme::muted(),
         PaneState::NoHost | PaneState::Unavailable(_) => theme::warn(),
         PaneState::Live { .. } => theme::ok(),
     };
@@ -607,11 +664,9 @@ fn compare_block(ui: &mut egui::Ui) {
             |r| format!("{}×{}, generation {}", r.width, r.height, r.generation),
         );
         ui.label(
-            RichText::new(format!(
-                "The comparison is live in the preview ring ({facts}), but this window cannot draw that ring: app.rs must pass its texture to filters_ui::preview_frame. The picture above is the program preview."
-            ))
-            .small()
-            .color(theme::muted()),
+            RichText::new(format!("The comparison is live in the preview ring ({facts})."))
+                .small()
+                .color(theme::muted()),
         );
     }
     ui.add_space(4.0);
@@ -954,6 +1009,55 @@ mod tests {
         assert_eq!(
             status_line(&state),
             "live comparison unavailable: this window has not connected the engine preview"
+        );
+    }
+
+    /// A shell that cannot draw the ring sends no request (see `SHELL_DRAWS_THE_PREVIEW_RING`), so
+    /// the pane says that instead of "Not composed yet" - which would promise a picture that is not
+    /// coming. The expected state is what pins the flag: `pane_state_for(true, ..)` is never
+    /// `CannotDraw`, so flipping `SHELL_DRAWS_THE_PREVIEW_RING` fails here and has to bring this
+    /// test with it. The request itself is gated in `preview_frame`.
+    #[test]
+    fn a_shell_that_cannot_draw_the_ring_says_so() {
+        let state = pane_state_for(
+            SHELL_DRAWS_THE_PREVIEW_RING,
+            true,
+            true,
+            Some(7),
+            1,
+            &status(7, FilterPreviewSide::Filtered, 1),
+        );
+        assert_eq!(state, PaneState::CannotDraw);
+        assert_eq!(
+            status_line(&state),
+            "live comparison unavailable: this window cannot draw the shared preview ring"
+        );
+        // Off still reads off (the toggle is a real control), and a shell that can draw keeps the
+        // engine states. No request is sent in either case here: this test only pins the wording.
+        assert_eq!(
+            pane_state_for(
+                false,
+                false,
+                true,
+                Some(7),
+                1,
+                &status(7, FilterPreviewSide::Filtered, 1)
+            ),
+            PaneState::Off
+        );
+        assert_eq!(
+            pane_state_for(
+                true,
+                true,
+                true,
+                Some(7),
+                1,
+                &status(7, FilterPreviewSide::Filtered, 1)
+            ),
+            PaneState::Live {
+                side: CompareSide::Filtered,
+                serial: 1
+            }
         );
     }
 

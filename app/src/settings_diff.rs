@@ -17,19 +17,25 @@
 //! The cost table is derived from what `Engine::apply_settings` (and the two follow-ups in
 //! `app.rs`) actually do, not from what a settings window usually does:
 //!
-//! * any `video.*` change makes `pipeline_changed` true: the render thread is stopped and respawned
-//!   (the compositor, and with it every capture, is rebuilt) and the apply is refused outright while
-//!   an output is live;
+//! * `video.renderer` rebuilds the device: the render thread is stopped, the compositor and every
+//!   capture are rebuilt, and the apply is refused outright while an output is live;
+//! * `video.fps`, the canvas size, `vertical`, Link frames and GPU priority are handed to the running
+//!   loop and applied at its next frame boundary (R7f): nothing is stopped and the apply is not
+//!   refused. Output size and zero-copy are next-start values (encoder cost), not loop state;
 //! * a device-shape change under `audio.*` also recreates the audio engine and the Soundboard, and
 //!   triggers the same compositor rebuild;
 //! * stream/record encoder settings are snapshotted into `OutputConfig` when an output starts, so a
 //!   running output keeps its encoder: the cost is "the next start", not a live recreation;
-//! * `links.*` makes `sync_links` stop and restart every Link sender immediately;
+//! * `links.*` is applied to the running sender when only the JPEG quality or the audio on/off flag
+//!   changed (receivers stay connected); every session fact (codec, size, fps, port, PIN, name,
+//!   encoder source, target, track) stops and starts the sender, which reconnects its receivers;
 //! * `remote.*` makes `app.rs::tick_remote` restart the obs-websocket server immediately;
 //! * `video.gpu_preview` only changes the window's shared device at launch (`share_window_device`),
 //!   so it needs an app restart even though the compositor is also rebuilt.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use ferrous_core::Settings;
 use serde_json::Value;
@@ -122,18 +128,23 @@ impl Section {
     }
 }
 
-/// What applying a change costs, beyond writing the value. Only changes that interrupt something
-/// carry one; a volume, a theme or a hotkey is free.
+/// What applying a change costs, beyond writing the value. `interrupts` says whether it stops or
+/// restarts something; a change that is applied in place still carries a [`Cost`] so the row can say
+/// what will happen, but it is not counted as a side effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cost {
-    /// `Engine::apply_settings` stops and respawns the render thread.
+    /// `Engine::apply_settings` stops and respawns the render thread (`video.renderer`).
     Compositor,
+    /// The running render loop takes the change at its next frame (`video.fps`, canvas, vertical).
+    VideoInPlace,
     /// The next stream/recording start builds a new FFmpeg or NVENC encoder.
     Encoder,
     /// `AudioEngine::start` runs again (all devices reopen) and the Soundboard is rebuilt.
     AudioDevices,
-    /// `sync_links` stops and starts every Ferrous Link sender.
+    /// `sync_links` stops and starts the Ferrous Link sender: its receivers reconnect.
     Links,
+    /// `LinkSender::apply` takes it on the running sender: receivers stay connected.
+    LinkHot,
     /// The obs-websocket server is stopped and started again.
     Remote,
     /// The window's shared GPU device is only chosen at launch.
@@ -141,13 +152,22 @@ pub enum Cost {
 }
 
 impl Cost {
+    /// Whether applying the change stops or restarts something (the "side effects" the header
+    /// counts and the warn chip marks). The two in-place costs answer `false`: they are shown so the
+    /// operator knows the change lands immediately, not to warn them off.
+    pub fn interrupts(self) -> bool {
+        !matches!(self, Self::VideoInPlace | Self::LinkHot)
+    }
+
     /// One-line text for the row.
     pub fn label(self) -> &'static str {
         match self {
             Self::Compositor => "re-initialises the compositor",
+            Self::VideoInPlace => "applies at the next frame",
             Self::Encoder => "recreates the encoder on the next start",
             Self::AudioDevices => "reopens the audio devices",
             Self::Links => "restarts Ferrous Link outputs",
+            Self::LinkHot => "applies to the live sender",
             Self::Remote => "restarts remote control",
             Self::Restart => "takes effect after a restart",
         }
@@ -161,18 +181,30 @@ impl Cost {
                  source's capture. Apply is refused while streaming or recording is live: stop them \
                  first."
             }
+            Self::VideoInPlace => {
+                "The running render loop takes the new frame rate or canvas at its next frame \
+                 boundary. A stream or recording keeps running: nothing is stopped and Apply is not \
+                 refused. A live preview ring or an in-process encoder can hold the change until it \
+                 releases the old surfaces, and turning GPU scheduling priority off takes effect at \
+                 the next launch."
+            }
             Self::Encoder => {
                 "A stream or recording that is already running keeps the encoder it started with; \
                  the next start uses this value. Nothing is interrupted now."
             }
             Self::AudioDevices => {
                 "Desktop, microphone, monitoring and extra channels are reopened, which can drop a \
-                 moment of sound, and the compositor is rebuilt (stop streaming and recording \
-                 first)."
+                 moment of sound, and the compositor is rebuilt. Apply is refused while streaming \
+                 or recording is live: stop them first."
             }
             Self::Links => {
-                "Every Ferrous Link sender stops and starts again on the new settings; receivers \
-                 reconnect. A live stream or recording is not touched."
+                "The Link sender is stopped and started again on the new settings, so its receivers \
+                 reconnect. A codec, size, frame rate, port, PIN, name, encoder source, target or \
+                 track change is one of these. A live stream or recording is not touched."
+            }
+            Self::LinkHot => {
+                "JPEG quality and the audio on/off flag are applied to the running Ferrous Link \
+                 sender; its receivers stay connected. A live stream or recording is not touched."
             }
             Self::Remote => {
                 "The obs-websocket server restarts; connected remote clients (Stream Deck, Touch \
@@ -180,7 +212,9 @@ impl Cost {
             }
             Self::Restart => {
                 "The window either shares its GPU device with the compositor or does not, and that \
-                 is decided when the app starts, so this one needs a restart."
+                 is decided when the app starts. The change also rebuilds the compositor, so Apply \
+                 is refused while streaming or recording is live: stop them first, then restart \
+                 the app."
             }
         }
     }
@@ -250,16 +284,27 @@ pub struct Change {
 /// nothing.
 #[derive(Clone, Debug)]
 pub struct Baseline {
+    /// A serial, so a cached diff can tell "the same baseline" from a re-captured one without
+    /// comparing the whole document.
+    id: u64,
     value: Value,
     settings: Settings,
 }
 
+static BASELINE_IDS: AtomicU64 = AtomicU64::new(1);
+
 impl Baseline {
     pub fn capture(settings: &Settings) -> Self {
         Self {
+            id: BASELINE_IDS.fetch_add(1, Ordering::Relaxed),
             value: serde_json::to_value(settings).unwrap_or(Value::Null),
             settings: settings.clone(),
         }
+    }
+
+    /// Identifies this snapshot; a new capture gets a new id.
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     pub fn value(&self) -> &Value {
@@ -281,7 +326,10 @@ pub fn diff(baseline: &Baseline, live: &Settings) -> Vec<Change> {
     if !baseline.value().is_object() {
         return Vec::new();
     }
-    let defaults = serde_json::to_value(Settings::default()).ok();
+    // The schema-default document is process-wide and immutable: serialize it once, not on every
+    // pass (the window diffs while open, and this was two whole-document serializations per frame).
+    static DEFAULTS: OnceLock<Option<Value>> = OnceLock::new();
+    let defaults = DEFAULTS.get_or_init(|| serde_json::to_value(Settings::default()).ok());
     match serde_json::to_value(live) {
         Ok(live) => diff_with(
             baseline.value(),
@@ -289,6 +337,47 @@ pub fn diff(baseline: &Baseline, live: &Settings) -> Vec<Change> {
             defaults.as_ref().filter(|d| d.is_object()),
         ),
         Err(_) => Vec::new(),
+    }
+}
+
+/// A diff that is only recomputed when the draft or the baseline actually moved.
+///
+/// `SettingsWindow::show` used to serialize and diff the whole document every visible frame. The
+/// draft is a typed `Settings` (PartialEq), so the unchanged case is a structural compare; only a
+/// touched widget (or a fresh baseline) pays the serialization + tree walk. `take` moves the cached
+/// list out for the frame and `restore` puts it back, so an idle frame allocates nothing.
+#[derive(Default)]
+pub struct CachedDiff {
+    baseline_id: Option<u64>,
+    diffed: Option<Settings>,
+    changes: Vec<Change>,
+    #[cfg(test)]
+    rebuilds: u64,
+}
+
+impl CachedDiff {
+    /// The pending changes for this frame; recomputed only when `live` or the baseline changed.
+    pub fn take(&mut self, baseline: &Baseline, live: &Settings) -> Vec<Change> {
+        if self.baseline_id != Some(baseline.id()) || self.diffed.as_ref() != Some(live) {
+            self.changes = diff(baseline, live);
+            self.diffed = Some(live.clone());
+            self.baseline_id = Some(baseline.id());
+            #[cfg(test)]
+            {
+                self.rebuilds += 1;
+            }
+        }
+        std::mem::take(&mut self.changes)
+    }
+
+    /// Puts the frame's list back after the caller is done with it (no clone on the common path).
+    pub fn restore(&mut self, changes: Vec<Change>) {
+        self.changes = changes;
+    }
+
+    #[cfg(test)]
+    pub fn rebuilds(&self) -> u64 {
+        self.rebuilds
     }
 }
 
@@ -374,7 +463,10 @@ pub fn summary(changes: &[Change]) -> Summary {
 
 /// The rows that are not free, in the same order.
 pub fn expensive(changes: &[Change]) -> Vec<&Change> {
-    changes.iter().filter(|c| c.cost.is_some()).collect()
+    changes
+        .iter()
+        .filter(|c| c.cost.is_some_and(Cost::interrupts))
+        .collect()
 }
 
 /// Rows grouped by section, in tab order, each with its index in `changes` (for revert).
@@ -580,7 +672,7 @@ fn build_change(
         label: label_for(&segments),
         before: value_parts(&primary, before),
         after: after_value,
-        cost: cost_for_segments(&segments),
+        cost: cost_for_change(&segments, before, after),
         note,
         paths: paths.to_vec(),
     });
@@ -2135,19 +2227,45 @@ fn is_set_path(path: &[String]) -> bool {
 // ---------------------------------------------------------------------------------------------
 // Costs
 
+/// The per-row cost. A Link's quality/audio is hot only when the field exists on both sides: adding
+/// or removing it is the codec (or the Link) changing, which restarts the sender, so it reports the
+/// restart, not a hot apply that will not happen.
+fn cost_for_change(
+    segments: &[String],
+    before: Option<&Value>,
+    after: Option<&Value>,
+) -> Option<Cost> {
+    match cost_for_segments(segments) {
+        Some(Cost::LinkHot) if before.is_none() || after.is_none() => Some(Cost::Links),
+        cost => cost,
+    }
+}
+
 fn cost_for_segments(segments: &[String]) -> Option<Cost> {
     match segments.first().map(String::as_str)? {
-        // The engine compares the whole `VideoSettings` struct: any change rebuilds the render
-        // thread. GPU preview is the exception: its device is chosen at launch.
+        // `video_change_path`: only a `renderer` triage rebuilds the device here; `gpu_preview` wants
+        // a device the window only picks at launch. Everything `VideoActions` carries (fps, canvas,
+        // vertical, GPU priority, Link frames) is published to the running loop and applied at its
+        // next frame; output size and zero-copy are read when the next output starts.
         "video" => Some(match segments.get(1).map(String::as_str) {
             Some("gpu_preview") => Cost::Restart,
+            Some("renderer") => Cost::Compositor,
+            Some(
+                "fps" | "base_width" | "base_height" | "vertical" | "gpu_link_frames"
+                | "gpu_priority",
+            ) => Cost::VideoInPlace,
+            Some("output_width" | "output_height" | "zero_copy_encoding") => Cost::Encoder,
+            // A video field added later: assume the device is rebuilt rather than promise a hot
+            // apply the engine may not implement.
             _ => Cost::Compositor,
         }),
         "audio" => match segments.get(1).map(String::as_str) {
-            Some(
-                "desktop_device" | "mic_device" | "monitor_device" | "desktop_enabled"
-                | "mic_enabled",
-            ) => Some(Cost::AudioDevices),
+            Some("desktop_device" | "mic_device" | "desktop_enabled" | "mic_enabled") => {
+                Some(Cost::AudioDevices)
+            }
+            // The monitoring device is switched on the audio thread (§14.15) and is deliberately
+            // absent from `audio_devices_changed`, so it is a live change like a volume.
+            Some("monitor_device") => None,
             // An extra channel's device shape reopens streams; its volume, mute, tracks, monitor
             // and filters are applied live (`apply_device_audio`).
             Some("extra_inputs") => {
@@ -2181,7 +2299,14 @@ fn cost_for_segments(segments: &[String]) -> Option<Cost> {
         // The mode decides the primary canvas and the session count: the next start builds its
         // encoder plan from it, and nothing running now is interrupted.
         "output" => Some(Cost::Encoder),
-        "links" => Some(Cost::Links),
+        "links" => Some(match segments.last().map(String::as_str) {
+            // A running sender absorbs these two: JPEG quality is read per picture and the audio
+            // flag is a gate on its own feed (`diff_config`), so no receiver reconnects.
+            Some("quality" | "audio") => Cost::LinkHot,
+            // Codec (kind and chroma), size, fps, port, PIN, name, encoder source, target, track,
+            // enabled: a session fact or a new/removed sender. `sync_links` restarts it.
+            _ => Cost::Links,
+        }),
         "remote" => Some(Cost::Remote),
         // `ui`, `hotkeys`, `soundboard` (ducking), `replay`, `recording_presets` and `cpu_mode`
         // are applied live or at the next output start without interrupting anything.
@@ -2196,7 +2321,7 @@ fn encoder_at(segments: &[String], index: usize) -> Option<Cost> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferrous_core::{Hotkey, HotkeyAction, LinkOutputSettings, RateControl};
+    use ferrous_core::{Hotkey, HotkeyAction, LinkCodec, LinkOutputSettings, RateControl};
     use serde_json::json;
     use std::path::PathBuf;
 
@@ -2379,13 +2504,22 @@ mod tests {
     #[test]
     fn cost_classification_matches_the_engine() {
         let cases = [
-            ("video.fps", Some(Cost::Compositor)),
-            ("video.base_width", Some(Cost::Compositor)),
-            ("video.zero_copy_encoding", Some(Cost::Compositor)),
+            // `video_change_path`/`video_apply`: only the renderer and the launch-time device
+            // restart; the loop fields are applied in place; output size/zero-copy are next start.
+            ("video.renderer", Some(Cost::Compositor)),
+            ("video.fps", Some(Cost::VideoInPlace)),
+            ("video.base_width", Some(Cost::VideoInPlace)),
+            ("video.vertical", Some(Cost::VideoInPlace)),
+            ("video.gpu_priority", Some(Cost::VideoInPlace)),
+            ("video.gpu_link_frames", Some(Cost::VideoInPlace)),
+            ("video.output_width", Some(Cost::Encoder)),
+            ("video.zero_copy_encoding", Some(Cost::Encoder)),
             ("video.gpu_preview", Some(Cost::Restart)),
             ("audio.mic_device", Some(Cost::AudioDevices)),
             ("audio.desktop_enabled", Some(Cost::AudioDevices)),
             ("audio.extra_inputs.0.device", Some(Cost::AudioDevices)),
+            // Not in `audio_devices_changed`: switched on the audio thread, no pipeline restart.
+            ("audio.monitor_device", None),
             ("audio.extra_inputs.0.volume", None),
             ("audio.mic_volume", None),
             ("stream.encoder.bitrate_kbps", Some(Cost::Encoder)),
@@ -2397,6 +2531,13 @@ mod tests {
             ("destinations.0.encoder.preset", Some(Cost::Encoder)),
             ("destinations", None),
             ("links.0.enabled", Some(Cost::Links)),
+            ("links.0.codec.quality", Some(Cost::LinkHot)),
+            ("links.0.audio", Some(Cost::LinkHot)),
+            ("links.0.codec.codec", Some(Cost::Links)),
+            ("links.0.codec.full_chroma", Some(Cost::Links)),
+            ("links.0.port", Some(Cost::Links)),
+            ("links.0.target", Some(Cost::Links)),
+            ("links.0.audio_track", Some(Cost::Links)),
             ("remote.password", Some(Cost::Remote)),
             ("remote.enabled", Some(Cost::Remote)),
             ("ui.theme", None),
@@ -2408,6 +2549,129 @@ mod tests {
         for (path, expected) in cases {
             assert_eq!(cost_for(path), expected, "{path}");
         }
+    }
+
+    #[test]
+    fn the_pending_costs_only_promise_what_the_engine_does() {
+        // fps and the canvas: `video_apply` -> `InPlace` (R7f). The row may say what happens, but it
+        // must not tell the operator to stop an output and must not count as a side effect.
+        let fps = changes_after(|s| s.video.fps = s.video.fps.saturating_sub(1).max(1));
+        let fps_row = fps
+            .iter()
+            .find(|c| c.key_path == "video.fps")
+            .expect("fps row");
+        assert_eq!(fps_row.cost, Some(Cost::VideoInPlace), "fps is in place");
+        let text = format!(
+            "{} {}",
+            fps_row.cost.unwrap().label(),
+            fps_row.cost.unwrap().detail()
+        );
+        assert!(!text.contains("stops the render thread"), "{text}");
+        assert!(!text.contains("Apply is refused"), "{text}");
+        assert!(!text.contains("stop them first"), "{text}");
+        assert!(!text.contains("reconnect"), "{text}");
+        assert!(text.contains("next frame"), "{text}");
+        assert!(text.contains("keeps running"), "{text}");
+        assert!(
+            expensive(&fps).is_empty(),
+            "an in-place change is not a side effect"
+        );
+
+        let canvas = changes_after(|s| {
+            s.video.base_width = 2560;
+            s.video.base_height = 1440;
+        });
+        let canvas_row = canvas
+            .iter()
+            .find(|c| c.key_path == "video.base_width")
+            .expect("canvas row");
+        assert_eq!(canvas_row.cost, Some(Cost::VideoInPlace));
+        assert!(expensive(&canvas).is_empty());
+
+        // The renderer really does rebuild: the row must keep the true warning.
+        let renderer = changes_after(|s| s.video.renderer = ferrous_core::RendererMode::Cpu);
+        let renderer_row = renderer
+            .iter()
+            .find(|c| c.key_path == "video.renderer")
+            .expect("renderer row");
+        assert_eq!(renderer_row.cost, Some(Cost::Compositor));
+        let text = format!(
+            "{} {}",
+            renderer_row.cost.unwrap().label(),
+            renderer_row.cost.unwrap().detail()
+        );
+        assert!(text.contains("stops the render thread"), "{text}");
+        assert!(text.contains("Apply is refused"), "{text}");
+        assert!(text.contains("stop them first"), "{text}");
+        assert_eq!(expensive(&renderer).len(), 1);
+
+        // An audio device change restarts the pipeline too, with the same wording.
+        let audio = changes_after(|s| s.audio.mic_device = Some("Some Microphone".into()));
+        let audio_row = audio
+            .iter()
+            .find(|c| c.key_path == "audio.mic_device")
+            .expect("mic row");
+        let text = format!(
+            "{} {}",
+            audio_row.cost.unwrap().label(),
+            audio_row.cost.unwrap().detail()
+        );
+        assert_eq!(audio_row.cost, Some(Cost::AudioDevices));
+        assert!(text.contains("Apply is refused"), "{text}");
+        assert!(text.contains("stop them first"), "{text}");
+
+        // A Link's quality and audio flag go into the running sender: no reconnect, no side effect.
+        let base = {
+            let mut s = Settings::default();
+            let link = LinkOutputSettings {
+                enabled: true,
+                ..LinkOutputSettings::default()
+            };
+            s.links.push(link);
+            s
+        };
+        let between = |edit: &dyn Fn(&mut Settings)| {
+            let mut live = base.clone();
+            edit(&mut live);
+            diff(&Baseline::capture(&base), &live)
+        };
+        let quality = between(&|s| {
+            s.links[0].codec = LinkCodec::Jpeg {
+                quality: 80,
+                full_chroma: false,
+            }
+        });
+        let quality_row = quality
+            .iter()
+            .find(|c| c.key_path == "links.0.codec.quality")
+            .expect("quality row");
+        assert_eq!(quality_row.cost, Some(Cost::LinkHot));
+        let text = format!(
+            "{} {}",
+            quality_row.cost.unwrap().label(),
+            quality_row.cost.unwrap().detail()
+        );
+        assert!(!text.contains("reconnect"), "{text}");
+        assert!(text.contains("receivers stay connected"), "{text}");
+        assert!(expensive(&quality).is_empty(), "quality must not warn");
+
+        let audio_flag = between(&|s| s.links[0].audio = false);
+        let audio_row = audio_flag
+            .iter()
+            .find(|c| c.key_path == "links.0.audio")
+            .expect("link audio row");
+        assert_eq!(audio_row.cost, Some(Cost::LinkHot));
+        assert!(expensive(&audio_flag).is_empty());
+
+        // A codec change is a session fact: every row it produces says restart/reconnect.
+        let codec = between(&|s| s.links[0].codec = LinkCodec::Lossless);
+        assert!(!codec.is_empty());
+        for row in &codec {
+            assert_eq!(row.cost, Some(Cost::Links), "{}", row.key_path);
+        }
+        let text = format!("{} {}", Cost::Links.label(), Cost::Links.detail());
+        assert!(text.contains("receivers reconnect"), "{text}");
+        assert!(!expensive(&codec).is_empty());
     }
 
     #[test]
@@ -2436,14 +2700,19 @@ mod tests {
     #[test]
     fn cost_rows_are_the_ones_with_a_cost() {
         let changes = changes_after(|s| {
-            s.video.fps = 30;
-            s.audio.mic_volume = 0.5;
-            s.remote.port = 4460;
+            s.video.renderer = ferrous_core::RendererMode::Cpu; // rebuilds: counted
+            s.video.fps = 30; // in place: shown, not counted
+            s.audio.mic_volume = 0.5; // free
+            s.remote.port = 4460; // restarts the server: counted
         });
         let expensive = expensive(&changes);
         assert_eq!(expensive.len(), 2);
-        assert_eq!(expensive[0].key_path, "video.fps");
-        assert_eq!(expensive[1].key_path, "remote.port");
+        assert!(expensive.iter().any(|c| c.key_path == "video.renderer"));
+        assert!(expensive.iter().any(|c| c.key_path == "remote.port"));
+        assert!(
+            !expensive.iter().any(|c| c.key_path == "video.fps"),
+            "an in-place change is not a side effect"
+        );
     }
 
     #[test]
@@ -3074,5 +3343,79 @@ mod tests {
             .find(|hit| hit.field.key_path == "video.base_width")
             .expect("canvas resolution hit");
         assert_eq!(hit.value, "2560 × 1440 (1440p)");
+    }
+
+    /// The Settings window's diff is cached: an idle frame compares the draft and serializes
+    /// nothing; a touched widget recomputes once; a new baseline recomputes once even without an
+    /// edit.
+    #[test]
+    fn the_cached_diff_runs_once_per_change_not_per_frame() {
+        let base = Settings::default();
+        let baseline = Baseline::capture(&base);
+        let mut live = base.clone();
+        live.ui.max_fps = 120;
+        let mut cache = CachedDiff::default();
+
+        let first = cache.take(&baseline, &live);
+        assert_eq!(first.len(), 1);
+        assert_eq!(cache.rebuilds(), 1);
+        cache.restore(first);
+
+        for _ in 0..10 {
+            let again = cache.take(&baseline, &live);
+            assert_eq!(again.len(), 1, "the cached rows are unchanged");
+            cache.restore(again);
+        }
+        assert_eq!(cache.rebuilds(), 1, "an idle frame does not diff");
+
+        live.ui.max_fps = 240;
+        let changed = cache.take(&baseline, &live);
+        assert_eq!(changed.len(), 1);
+        assert!(
+            changed[0].after.text.contains("240"),
+            "{:?}",
+            changed[0].after.text
+        );
+        assert_eq!(cache.rebuilds(), 2, "a touched widget diffs once");
+        cache.restore(changed);
+
+        let fresh = Baseline::capture(&live);
+        let _ = cache.take(&fresh, &live);
+        assert_eq!(cache.rebuilds(), 3, "a new baseline recomputes");
+    }
+
+    /// Before/after of one Settings pass on a 3.1 KB document: the old path serialised the draft
+    /// and walked the tree; the cached path compares the typed draft (and does nothing when equal).
+    #[test]
+    fn settings_diff_cost_per_pass() {
+        let base = Settings::default();
+        let baseline = Baseline::capture(&base);
+        let mut live = base.clone();
+        live.ui.max_fps = 120;
+        const PASSES: u32 = 200;
+
+        let started = std::time::Instant::now();
+        for _ in 0..PASSES {
+            let changes = diff(&baseline, &live);
+            std::hint::black_box(&changes);
+        }
+        let before = started.elapsed().as_secs_f64() * 1e6 / f64::from(PASSES);
+
+        let mut cache = CachedDiff::default();
+        let first = cache.take(&baseline, &live);
+        cache.restore(first);
+        let started = std::time::Instant::now();
+        for _ in 0..PASSES {
+            let changes = cache.take(&baseline, &live);
+            cache.restore(changes);
+        }
+        let after = started.elapsed().as_secs_f64() * 1e6 / f64::from(PASSES);
+
+        let doc = serde_json::to_string(&live).map(|s| s.len()).unwrap_or(0);
+        println!(
+            "settings diff: {before:.2} us/pass before, {after:.3} us/pass idle after \
+             ({doc} B document, {PASSES} passes)"
+        );
+        assert!(after < before, "the cached path must be cheaper");
     }
 }

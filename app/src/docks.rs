@@ -343,16 +343,61 @@ fn fmt_bytes(b: u64) -> String {
 
 // ---------------------------------------------------------------- stats
 
+/// The rate the docks' owned inputs are rebuilt at. Every value they show moves at 1 Hz or slower
+/// (the engine's counters and the system sampler), so sampling faster only rebuilds strings and
+/// vectors that cannot have changed. The window used to rebuild and repaint at 4 Hz.
+pub const INPUT_PERIOD: Duration = Duration::from_secs(1);
+
+/// A sampling clock for a dock's owned input: `due` is true once per period, so a frame that lands
+/// in between reuses the cached data instead of calling `engine.link_stats()`/`perf()` again.
+#[derive(Default)]
+pub struct RefreshGate {
+    last: Option<Instant>,
+    builds: u64,
+}
+
+impl RefreshGate {
+    /// Whether this frame should rebuild. The first call is always due.
+    pub fn due(&mut self, now: Instant, period: Duration) -> bool {
+        if self
+            .last
+            .is_none_or(|last| now.saturating_duration_since(last) >= period)
+        {
+            self.last = Some(now);
+            self.builds += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// How many times the input was rebuilt (the test's counter).
+    #[cfg(test)]
+    pub fn builds(&self) -> u64 {
+        self.builds
+    }
+}
+
+/// The owned part of the Stats input: the clones the dock used to make on every tick. Rebuilt at
+/// [`INPUT_PERIOD`] by the caller and borrowed by [`StatsInput`] in between.
+#[derive(Default)]
+pub struct StatsData {
+    pub channels: Vec<(String, f32, bool)>,
+    pub links: Vec<LinkSenderStats>,
+    pub receivers: Vec<LinkReceiverQuality>,
+    pub destinations: Vec<(String, bool, bool, f32, u64)>,
+}
+
 pub struct StatsInput<'a> {
     pub status: &'a EngineStatus,
     pub sys: &'a Snapshot,
     pub destinations: &'a [(String, bool, bool, f32, u64)],
     pub record_kbps_setting: u32,
     pub replay_active: bool,
-    pub channels: Vec<(String, f32, bool)>,
-    pub links: Vec<LinkSenderStats>,
+    pub channels: &'a [(String, f32, bool)],
+    pub links: &'a [LinkSenderStats],
     /// Running Link receivers (the sources on this PC): hand-off window, drops, timers.
-    pub receivers: Vec<LinkReceiverQuality>,
+    pub receivers: &'a [LinkReceiverQuality],
     pub remote_clients: Option<usize>,
     pub fps_target: u32,
 }
@@ -831,6 +876,65 @@ fn gpu_engines_line(engines: &HashMap<String, f32>) -> Option<String> {
 }
 
 const GPU_ENGINES_HINT: &str = "Ferrous Studio's shares of the same Task Manager \"GPU Engine\" counters. 3D is render and composite work, Copy is texture copies and readbacks, and Video Encode/Decode are the graphics card's hardware codec engines.";
+
+/// The OS per-engine row's value and note. `None` (not Windows, or the counter is missing) reads
+/// **unknown**, never 0: a 0 would claim the app scheduled no GPU work, which is a different fact
+/// from "this machine cannot report it".
+fn gpu_os_engine_text(os: Option<f32>) -> (String, String) {
+    match os {
+        Some(v) => (
+            format!("{v:.0} %"),
+            "scheduling time, not utilisation".to_string(),
+        ),
+        None => (
+            "unknown".to_string(),
+            "OS engine counter unavailable".to_string(),
+        ),
+    }
+}
+
+/// The OS per-engine figure for this process: Windows' `\GPU Engine(*)\Utilization Percentage`, the
+/// source Task Manager's GPU graph draws. It is the **scheduled time** of an engine, not
+/// utilisation, so it reads 10–30× high for a compositor presenting a large window.
+fn gpu_os_engine_row(os: Option<f32>) -> Stat {
+    let (value, note) = gpu_os_engine_text(os);
+    Stat::Pair(
+        "GPU (OS engine)".into(),
+        RichText::new(value).color(if os.is_some() {
+            theme::text()
+        } else {
+            theme::muted()
+        }),
+        Some(note),
+    )
+    .hint(GPU_OS_ENGINE_HINT)
+}
+
+const GPU_OS_ENGINE_HINT: &str = "The two GPU numbers, side by side. The GPU row above is the graphics card's whole-GPU utilisation from the driver — the same figure nvidia-smi reports, and the one the GPU budget is judged by. This row is Ferrous Studio's share of Windows' \"GPU Engine\" counters, the source Task Manager's GPU graph draws: it measures how much of each window an engine had a context scheduled, including present and queue time, so a compositor presenting a large window reads 10-30x high (35 % here while the whole card is at 3 %). It is scheduling time, not utilisation. Judge this app by the GPU row above and by GPU compositing (the app's own pass time), never by this number or Task Manager's graph.";
+
+/// The GPU group's two headline rows, in draw order: the driver's whole-GPU utilisation first (the
+/// trustworthy number the budget is judged by), then the OS per-engine figure for this process. The
+/// priority/clock/encoder rows follow outside this helper.
+fn gpu_rows(gpu: Option<f32>, os_engine: Option<f32>) -> Vec<Stat> {
+    let mut rows = Vec::with_capacity(2);
+    match gpu {
+        Some(v) => rows.push(Stat::Bar(
+            "GPU".into(),
+            format!("{v:.0}%"),
+            "busiest engine".into(),
+            v / 100.0,
+            theme::ok(),
+            Level::of(v, 80.0, 95.0),
+        )),
+        None => rows.push(Stat::Pair(
+            "GPU".into(),
+            RichText::new("n/a on this system"),
+            None,
+        )),
+    }
+    rows.push(gpu_os_engine_row(os_engine));
+    rows
+}
 
 // ---------------------------------------------------------------- Ferrous Link
 
@@ -1981,13 +2085,10 @@ pub fn stats_dock(
 
         let mut g = Vec::new();
         if on("gpu") {
-            match sys.gpu {
-                Some(v) => {
-                    let v = smooth.get("gpu", v);
-                    g.push(Stat::Bar("GPU".into(), format!("{v:.0}%"), "busiest engine".into(), v / 100.0, theme::ok(), Level::of(v, 80.0, 95.0)));
-                }
-                None => g.push(Stat::Pair("GPU".into(), RichText::new("n/a on this system"), None)),
-            }
+            let gpu = sys.gpu.map(|v| smooth.get("gpu", v));
+            // The trustworthy whole-GPU number first, then the OS per-engine figure (scheduled time)
+            // beside it, so nobody reads Task Manager's graph as this app's utilisation again.
+            g.extend(gpu_rows(gpu, sys.own.gpu));
             if sys.elevated == Some(false) {
                 g.push(Stat::Pair("GPU priority".into(), RichText::new("limited (not administrator)").color(theme::live()), None).hint("Windows only gives a program the top GPU scheduling priority when it runs as administrator. When a game uses the whole GPU, Ferrous Studio can then fall behind. Close it and start it again with right-click, Run as administrator."));
             }
@@ -2178,7 +2279,7 @@ pub fn stats_dock(
             ui.add_space(theme::SPACE_XS);
             ui.scope(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                for (name, ms, active) in &s.channels {
+                for (name, ms, active) in s.channels {
                     let value = if *active {
                         RichText::new(audio_buffer_text(*ms))
                             .color(audio_buffer_level(*ms).ink(theme::text()))
@@ -2193,7 +2294,7 @@ pub fn stats_dock(
             // AUDIT-LINK-FULL L12: one honest summary line, and the per-Link detail opens on hover
             // or as soon as anything asks for attention. Nothing here is green unless a session is
             // actually live (C10).
-            let health = link_health(&s.links, &s.receivers);
+            let health = link_health(s.links, s.receivers);
             ui.add_space(theme::SPACE_M);
             let resp = link_health_row(ui, &health);
             let expanded = !health.compact || resp.hovered();
@@ -2203,7 +2304,7 @@ pub fn stats_dock(
                     stat_header(ui, "Ferrous Link outputs");
                     ui.add_space(theme::SPACE_XS);
                     if ui.available_width() < 520.0 {
-                        for (name, port, st) in &s.links {
+                        for (name, port, st) in s.links {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = theme::SPACE_S;
                                 ui.add(egui::Label::new(RichText::new(format!("{name} :{port}")).font(theme::font_ui(theme::TYPE_BODY)).strong().color(theme::text())).truncate());
@@ -2228,7 +2329,7 @@ pub fn stats_dock(
                                 }
                             }
                             ui.end_row();
-                            for (name, port, st) in &s.links {
+                            for (name, port, st) in s.links {
                                 ui.label(RichText::new(format!("{name} :{port}")).font(theme::font_ui(theme::TYPE_BODY)).color(theme::text()));
                                 ui.label(RichText::new(st.clients.load(Relaxed).to_string()).font(theme::font_mono(theme::TYPE_MICRO)).color(theme::text()));
                                 ui.label(RichText::new(format!("{:.1} Mbps", st.kbps.load(Relaxed) as f32 / 1000.0)).font(theme::font_mono(theme::TYPE_MICRO)).color(theme::text()));
@@ -2241,8 +2342,8 @@ pub fn stats_dock(
                             }
                         });
                     }
-                    for (name, port, st) in &s.links {
-                        link_detail(ui, name, *port, st, link_peer_receiver(name, &s.receivers));
+                    for (name, port, st) in s.links {
+                        link_detail(ui, name, *port, st, link_peer_receiver(name, s.receivers));
                     }
                 }
                 if s.receivers.is_empty() {
@@ -2254,7 +2355,7 @@ pub fn stats_dock(
                     ui.add_space(theme::SPACE_M);
                     stat_header(ui, "Ferrous Link receivers");
                     ui.add_space(theme::SPACE_XS);
-                    for r in &s.receivers {
+                    for r in s.receivers {
                         link_receiver_detail(ui, r);
                     }
                 }
@@ -2311,11 +2412,8 @@ pub fn perf_dock(
     cfg: &mut UiSettings,
     smooth: &mut Smooth,
 ) {
-    // Sample histories at 4 Hz.
-    if st
-        .last_sample
-        .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
-    {
+    // Sample histories at the input period (1 Hz, the rate the counters move).
+    if st.last_sample.is_none_or(|t| t.elapsed() >= INPUT_PERIOD) {
         st.last_sample = Some(Instant::now());
         for r in rows {
             let helper: f32 = r
@@ -4319,6 +4417,76 @@ mod tests {
         assert_eq!(gpu_engines_line(&e).as_deref(), Some("3D 0% · Copy 0%"));
     }
 
+    /// The two GPU rows, in order: the driver's whole-GPU number (the one the budget trusts) stays
+    /// first and unchanged; the OS per-engine figure sits beside it and says it is scheduled time.
+    /// A missing counter is "unknown", not a fabricated 0.
+    #[test]
+    fn the_gpu_rows_keep_the_trustworthy_number_first() {
+        let rows = gpu_rows(Some(3.0), Some(35.0));
+        assert_eq!(rows.len(), 2, "one row per number, no extra column");
+        match &rows[0] {
+            Stat::Bar(label, value, caption, frac, _, _) => {
+                assert_eq!(label, "GPU");
+                assert_eq!(value, "3%", "the existing whole-GPU value is unchanged");
+                assert_eq!(caption, "busiest engine");
+                assert!((frac - 0.03).abs() < 1e-6);
+            }
+            _ => panic!("the first GPU row must stay the existing bar"),
+        }
+        match &rows[1] {
+            Stat::Hinted(inner, hint) => {
+                assert!(hint.contains("scheduling time, not utilisation"), "{hint}");
+                assert!(hint.contains("nvidia-smi"), "{hint}");
+                match inner.as_ref() {
+                    Stat::Pair(label, value, note) => {
+                        assert_eq!(label, "GPU (OS engine)");
+                        assert_eq!(value.text(), "35 %");
+                        assert_eq!(note.as_deref(), Some("scheduling time, not utilisation"));
+                    }
+                    _ => panic!("the OS row must be a pair"),
+                }
+            }
+            _ => panic!("the OS row must carry its hover"),
+        }
+
+        // No counter (not Windows, or PDH missing): say unknown; 0 would be a claim about the app.
+        let unknown = gpu_rows(None, None);
+        assert_eq!(unknown.len(), 2);
+        match &unknown[1] {
+            Stat::Hinted(inner, _) => match inner.as_ref() {
+                Stat::Pair(_, value, note) => {
+                    assert_eq!(value.text(), "unknown");
+                    assert_eq!(note.as_deref(), Some("OS engine counter unavailable"));
+                }
+                _ => panic!("the OS row must be a pair"),
+            },
+            _ => panic!("the OS row must carry its hover"),
+        }
+    }
+
+    /// The dock's OS figure is the sysmon's per-process busiest engine. Feed the real parser a
+    /// synthetic counter instance of the shape Windows publishes (Task Manager's source).
+    #[test]
+    fn the_os_engine_row_reads_a_synthetic_counter_instance() {
+        let pid = std::process::id();
+        let (per_pid, _) = ferrous_sysmon::aggregate_gpu(&[(
+            format!("pid_{pid}_luid_0x00000000_0x0000C5A7_phys_0_eng_0_engtype_3D"),
+            43.0,
+        )]);
+        let own = per_pid[&pid];
+        assert_eq!(own, 43.0);
+        assert_eq!(gpu_os_engine_text(Some(own)).0, "43 %");
+        // Another process's instance must not become ours.
+        let (other, _) = ferrous_sysmon::aggregate_gpu(&[(
+            format!(
+                "pid_{}_luid_0x00000000_0x0000C5A7_phys_0_eng_0_engtype_3D",
+                pid.wrapping_add(1)
+            ),
+            99.0,
+        )]);
+        assert!(!other.contains_key(&pid));
+    }
+
     #[test]
     fn link_codec_line_names_the_published_codec_chroma_size_and_rate() {
         let jpeg = SenderCodec {
@@ -5169,5 +5337,113 @@ mod tests {
         assert_eq!(Level::High.glyph(), Some("!"));
         assert_eq!(Level::Over.glyph(), Some("!"));
         assert_eq!(Level::Normal.glyph(), None);
+    }
+
+    /// The Stats/Performance owned input is rebuilt once per sampling period, not per frame: the
+    /// three extra 4 Hz frames the old tick forced do no work and keep the same strings.
+    #[test]
+    fn the_dock_input_gate_rebuilds_once_per_period_not_per_frame() {
+        let mut gate = RefreshGate::default();
+        let t0 = Instant::now();
+        assert!(gate.due(t0, INPUT_PERIOD), "the first frame builds");
+        assert_eq!(gate.builds(), 1);
+        for ms in [250, 500, 750] {
+            assert!(
+                !gate.due(t0 + Duration::from_millis(ms), INPUT_PERIOD),
+                "a frame inside the period must not rebuild"
+            );
+        }
+        assert_eq!(gate.builds(), 1, "no rebuild between samples");
+        assert!(
+            gate.due(t0 + INPUT_PERIOD, INPUT_PERIOD),
+            "the next sample rebuilds once"
+        );
+        assert_eq!(gate.builds(), 2);
+    }
+
+    /// A tick with no rebuild keeps the cached rows (same `String` allocation), and the next sample
+    /// replaces them with the changed value.
+    #[test]
+    fn a_skipped_tick_keeps_the_cached_rows_and_a_sample_changes_them() {
+        let mut gate = RefreshGate::default();
+        let mut data = StatsData::default();
+        let t0 = Instant::now();
+        if gate.due(t0, INPUT_PERIOD) {
+            data = StatsData {
+                channels: vec![("Mic/Aux".to_string(), 12.0, true)],
+                ..Default::default()
+            };
+        }
+        let cached = data.channels[0].0.as_ptr();
+        if gate.due(t0 + Duration::from_millis(250), INPUT_PERIOD) {
+            data = StatsData {
+                channels: vec![("Mic/Aux".to_string(), 12.0, true)],
+                ..Default::default()
+            };
+        }
+        assert_eq!(
+            data.channels[0].0.as_ptr(),
+            cached,
+            "no rebuild, no new string"
+        );
+        assert_eq!(data.channels[0].0, "Mic/Aux");
+        if gate.due(t0 + INPUT_PERIOD, INPUT_PERIOD) {
+            data = StatsData {
+                channels: vec![("Mic/Aux".to_string(), 62.0, true)],
+                ..Default::default()
+            };
+        }
+        assert_eq!(data.channels[0].1, 62.0, "the changed sample is carried");
+        assert_eq!(gate.builds(), 2);
+    }
+
+    /// The Stats dock's per-frame cost: four 4 Hz passes vs one 1 Hz pass over the same synthetic
+    /// input (8 channels, 2 links). The point is the ratio the tick change removes; the absolute
+    /// numbers are this machine's (egui layout included, no GPU).
+    #[test]
+    fn stats_dock_frame_cost_4hz_vs_1hz() {
+        let channels: Vec<(String, f32, bool)> = (0..8)
+            .map(|i| (format!("Channel {i}"), 12.0 + i as f32, true))
+            .collect();
+        let status = EngineStatus::default();
+        let sys = Snapshot::default();
+        let input = StatsInput {
+            status: &status,
+            sys: &sys,
+            destinations: &[],
+            record_kbps_setting: 6000,
+            replay_active: false,
+            channels: &channels,
+            links: &[],
+            receivers: &[],
+            remote_clients: None,
+            fps_target: 30,
+        };
+        let mut cfg = UiSettings::default();
+        let mut smooth = Smooth::default();
+        let ctx = egui::Context::default();
+        let mut pass = |n: usize| {
+            let started = Instant::now();
+            for _ in 0..n {
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    stats_dock(ui, &input, &mut cfg, &mut smooth);
+                });
+                // We are not a renderer: acknowledge the font/texture deltas so dropping the
+                // output does not trip epaint's "unapplied deltas" guard.
+                output.textures_delta.clear();
+            }
+            started.elapsed()
+        };
+        pass(3); // warm fonts/layout
+        let four = pass(4);
+        let one = pass(1);
+        println!(
+            "stats dock (8 channels): 4 Hz {:.3} ms/s (4 passes), 1 Hz {:.3} ms/s (1 pass); \
+             per pass {:.3} ms",
+            four.as_secs_f64() * 1000.0,
+            one.as_secs_f64() * 1000.0,
+            one.as_secs_f64() * 1000.0
+        );
+        assert!(one <= four, "one pass cannot cost more than four");
     }
 }

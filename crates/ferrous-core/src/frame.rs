@@ -210,6 +210,36 @@ impl FramePool {
         }
         self.handed_out.push(buf.clone());
     }
+
+    /// Pictures this pool is holding (including any a consumer still references, so this is what
+    /// the pool would forget in [`Self::clear`], not necessarily what it alone keeps alive).
+    pub fn retained_buffers(&self) -> usize {
+        self.handed_out.len()
+    }
+
+    /// Bytes of the pictures this pool is holding, by their frame length.
+    pub fn retained_bytes(&self) -> usize {
+        self.handed_out.iter().map(|a| a.len()).sum()
+    }
+
+    /// Drops every picture this pool holds. Returns `(pictures, bytes)` that **only this pool** was
+    /// keeping alive, i.e. the memory the call actually releases: a buffer a consumer still
+    /// references stays alive (and is simply forgotten by the pool, so it is not reused later).
+    ///
+    /// Used to give back a worker's idle pixels; the next [`Self::take`] allocates fresh, which is
+    /// the measured 0.5–1.5 ms first-touch cost per 8 MB picture.
+    pub fn clear(&mut self) -> (usize, usize) {
+        let mut pictures = 0;
+        let mut bytes = 0;
+        for a in &self.handed_out {
+            if Arc::strong_count(a) == 1 {
+                pictures += 1;
+                bytes += a.len();
+            }
+        }
+        self.handed_out.clear();
+        (pictures, bytes)
+    }
 }
 
 #[cfg(test)]

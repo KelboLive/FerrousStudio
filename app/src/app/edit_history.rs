@@ -49,6 +49,13 @@ impl FerrousApp {
             }
         }
         let busy = typing || ctx.input(|i| i.pointer.any_down());
+        let was_evicted = self.history.evicted_steps() > 0;
         self.history.observe(&self.scenes, busy);
+        if !was_evicted && self.history.evicted_steps() > 0 {
+            // The byte cap dropped the oldest steps; say so once when it first fires; the log records every trim.
+            if let Some(note) = self.history.evicted_note() {
+                self.toast(note, false);
+            }
+        }
     }
 }
