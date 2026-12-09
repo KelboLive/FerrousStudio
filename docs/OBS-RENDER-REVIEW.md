@@ -4,12 +4,12 @@
 `ui/modern-shell`; history was rewritten, so `git cherry`/`-S` equivalence cannot judge it).
 **Read on:** `opt/obs-render-review`, from `ui/modern-shell` @ `e6b386c` (2026-12-09).
 **Method:** every group below was answered by reading *this* tree's code, not the branch's messages.
-No merge. Three small ports, listed at the end.
+No merge. Four small ports, listed at the end.
 
 ## Verdict in one line
 
 **Archive it.** The branch is a parallel solution to the same problems, and the rewritten tree has
-already solved almost all of them — often further along and with tests. Three items were genuinely
+already solved almost all of them — often further along and with tests. Four items were genuinely
 missing and cheap; they are ported (below). Everything else is superseded, already present under a
 different name, or obsolete.
 
@@ -25,7 +25,7 @@ different name, or obsolete.
 | 6 | Output / muxer | `0f19b2a` `15de495` `2d9daff` | **already present** |
 | 7 | Link | `f72061a` `7425bdf` `76f2a43` `8aabf1a` `b78fe45` `6b7e6bc` | mostly **already present**; one micro-optimisation left |
 | 8 | Audio | `369f7c2` `dfcc3b7` `a6a933e` `cbddbdb` `ff3574e` | **already present** in a different design, or obsolete |
-| 9 | App / UI thread and lifecycle | `6e90ed0` `6410e66` `ed88b71` `7264e9b` `dfea09c` `47a1b0f` | job object **ported**; the rest obsolete (Qt-era shell) or a new UI we may not add |
+| 9 | App / UI thread and lifecycle | `6e90ed0` `6410e66` `ed88b71` `7264e9b` `dfea09c` `47a1b0f` `8c0b2bd` | job object and the crash filter **ported**; the rest obsolete (Qt-era shell) or a new UI we may not add |
 | 10 | Runtime plumbing | `039c823` `24a4143` | probe cache **present**; log rotation genuinely missing (not ported: see §10) |
 | 11 | Docs / tests / release | `db8330f` `e9d0e86` `864d146` `52636a6` `fd8c857` `2aaa58a` `ef4db1b` `660da1a` `4262fc7` `aa9d3cb` `df02d01` `95c8b4d` `1090ac0` `d94990f` `15d7601` `77a2a4f` | docs **already ported**; the release bump is **obsolete**; the bench harnesses are **superseded** |
 
@@ -152,6 +152,14 @@ Two items are genuinely missing and were **not** ported:
 
 `7264e9b`/`dfea09c` (kill-on-close job object) is **genuinely missing → ported**.
 
+`8c0b2bd`'s three items: the gift-image download bound is already there in coarser form (the TikTok
+API client has a 30 s timeout, `ferrous-tiktok/api.rs:129`); the virtual camera starts Media
+Foundation once per process and never shuts it down by design (`ferrous-vcam/win.rs:13–19`), so
+there is no per-path balance to add; **the crash filter was the live one** — today's
+`app/crash.rs` called `log::error!` and `log::logger().flush()` *inside* the unhandled-exception
+filter, and `env_logger`'s pipe target writes behind a mutex, so a crash that happened while another
+thread held it would hang the filter instead of writing the report. **Genuinely missing → ported.**
+
 ## 10. Runtime plumbing
 
 - `039c823`'s cached encoder probe: **already present** (`ferrous-encode/probe.rs:193–360`,
@@ -186,13 +194,14 @@ Two items are genuinely missing and were **not** ported:
 - **Release:** `77a2a4f` bumps to 1.1.2 and `db8330f` drafts its notes. Obsolete (this tree is
   1.1.6, and `1.1.6` artifacts predate the current merge set anyway).
 
-## What was ported (three commits on `opt/obs-render-review`)
+## What was ported (four commits on `opt/obs-render-review`)
 
 | From | Change | Worth |
 |---|---|---|
 | `49919d0` | a text source re-reads its file on a watcher thread, not on the render thread | removes a per-second blocking disk read from a composed frame |
 | `7264e9b` + `dfea09c` | the app process joins a kill-on-close job object | no FFmpeg/obs-host left holding a camera or an output file after a crash |
 | `419e82f` (probe half) | a network media probe gets a 5 s I/O bound; local probes are unchanged | a dead URL fails in seconds instead of parking a source start |
+| `8c0b2bd` (crash half) | the native crash filter writes its report directly and refuses re-entry, with no logger call inside it | the crash report is actually written instead of deadlocking on the logger's lock |
 
 Each is in `REBUILD-PROGRESS.md` (2026-12-09) with its test. Nothing else was taken.
 
