@@ -303,7 +303,9 @@ impl std::error::Error for AttachError {}
 /// One compressed packet, owned by the fan-out hub and shared (one allocation) by every consumer.
 #[derive(Debug)]
 pub struct OwnedPacket {
-    data: Box<[u8]>,
+    /// The packet's bytes. `Arc<[u8]>` so a consumer that must hold the packet past the sink call
+    /// (a queue, the output's muxer channel) shares it with a refcount instead of copying it.
+    data: Arc<[u8]>,
     pub pts: u64,
     pub dts: i64,
     pub keyframe: bool,
@@ -312,7 +314,7 @@ pub struct OwnedPacket {
 impl OwnedPacket {
     fn copy(p: Packet<'_>) -> Self {
         Self {
-            data: p.data.to_vec().into_boxed_slice(),
+            data: Arc::from(p.data),
             pts: p.pts,
             dts: p.dts,
             keyframe: p.keyframe,
@@ -321,6 +323,12 @@ impl OwnedPacket {
 
     pub fn data(&self) -> &[u8] {
         &self.data
+    }
+
+    /// The shared bytes, for a consumer that keeps the packet after the sink returns. Cloning this
+    /// is a refcount increment; the bytes are freed when the hub and every consumer have dropped it.
+    pub fn data_arc(&self) -> Arc<[u8]> {
+        Arc::clone(&self.data)
     }
 
     pub fn len(&self) -> usize {
@@ -1208,7 +1216,30 @@ mod tests {
         assert!(pa.keyframe && pb.keyframe);
         // The packet bytes are allocated once and shared, not copied per consumer.
         assert!(Arc::ptr_eq(&pa, &pb));
+        // O2: the *payload* is shared too, not just the packet wrapper around it.
+        assert!(Arc::ptr_eq(&pa.data_arc(), &pb.data_arc()));
         assert_eq!(hub.published(), 1);
+    }
+
+    #[test]
+    fn a_queued_packet_holds_its_bytes_after_the_publish_call_returns() {
+        let control = MockControl::new();
+        let hub = hub_with(&control, base(), None);
+        let c = hub.attach(&base(), AttachOptions::new()).unwrap();
+        assert!(hub.publish(packet(9, false)));
+        // The publisher has returned and its borrowed `Packet` is gone. The queued bytes are still
+        // owned by the hub's `Arc`, which is what a consumer that queues (the output's packet
+        // channel, the pre-muxer `Waiting` list) relies on: the bytes outlive the call.
+        let p = c.try_recv().expect("queued packet");
+        assert_eq!(p.pts, 9);
+        assert_eq!(p.data(), &[0xaa, 9][..]);
+        let shared = p.data_arc();
+        drop(p);
+        assert_eq!(
+            &shared[..],
+            &[0xaa, 9][..],
+            "the bytes outlive the packet wrapper"
+        );
     }
 
     #[test]

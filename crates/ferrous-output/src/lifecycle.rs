@@ -353,11 +353,31 @@ impl StartCancel {
     }
 }
 
+/// How long a replay ring's directory reading is reused by the display path.
+///
+/// A status snapshot may be read every frame (the multiview dock does), while the ring's contents
+/// change once per segment (seconds). Two seconds matches the output's own low-space poll
+/// (`LOW_SPACE_POLL` in `lib.rs`), so the ring is inspected at the cadence the output already uses
+/// for the disk: at most one `read_dir` per 2 s per replay output, rather than one per status call.
+pub(crate) const REPLAY_USAGE_REFRESH: Duration = Duration::from_secs(2);
+
+/// The last reading of a [`Target::Replay`] directory, and when it was taken.
+#[derive(Default)]
+struct ReplayUsageCache {
+    /// `None` until the first read, and again after a stop: both make the next read fresh.
+    at: Option<Instant>,
+    segments: u32,
+    bytes: u64,
+}
+
 /// The shared, cheaply-cloneable half of an output: phase, event channel and terminal report.
 pub(crate) struct Lifecycle {
     phase: AtomicU8,
     stop: Mutex<Option<StopReport>>,
     events: (Sender<OutputEvent>, Receiver<OutputEvent>),
+    /// The replay ring's last directory reading (see [`REPLAY_USAGE_REFRESH`]). Only a
+    /// [`Target::Replay`] output ever fills it.
+    replay: Mutex<ReplayUsageCache>,
 }
 
 impl Lifecycle {
@@ -367,6 +387,7 @@ impl Lifecycle {
             phase: AtomicU8::new(OutputPhase::Starting as u8),
             stop: Mutex::new(None),
             events: (tx, rx),
+            replay: Mutex::new(ReplayUsageCache::default()),
         }
     }
 
@@ -387,6 +408,42 @@ impl Lifecycle {
             bytes_written,
             stop,
         });
+    }
+
+    /// The replay ring's contents from the cache, refreshed at most once per
+    /// [`REPLAY_USAGE_REFRESH`]. This is what a status snapshot reads: it never walks the directory
+    /// on every call, only on the first call after the interval.
+    fn replay_usage(&self, dir: &Path) -> (u32, u64) {
+        self.replay_usage_with(dir, false)
+    }
+
+    /// A fresh reading for a decision rather than a display (the terminal report's byte count).
+    /// The reading replaces the cached one, so a later status shows what the decision saw.
+    fn replay_usage_fresh(&self, dir: &Path) -> (u32, u64) {
+        self.replay_usage_with(dir, true)
+    }
+
+    fn replay_usage_with(&self, dir: &Path, fresh: bool) -> (u32, u64) {
+        let mut cache = self.replay.lock();
+        let stale = fresh
+            || cache
+                .at
+                .is_none_or(|at| at.elapsed() >= REPLAY_USAGE_REFRESH);
+        if stale {
+            let (segments, bytes) = replay_usage(dir);
+            *cache = ReplayUsageCache {
+                at: Some(Instant::now()),
+                segments,
+                bytes,
+            };
+        }
+        (cache.segments, cache.bytes)
+    }
+
+    /// A stopped ring is closed and final: drop the reading so a post-stop snapshot reads again
+    /// instead of serving the last pre-stop figure as if it were now.
+    fn clear_replay_usage(&self) {
+        *self.replay.lock() = ReplayUsageCache::default();
     }
 }
 
@@ -450,6 +507,8 @@ impl OutputHandle {
     /// point: a later stop returns the same report without doing any work.
     pub(crate) fn finished(&self, report: &StopReport) {
         *self.life.stop.lock() = Some(report.clone());
+        // The ring is final now (and may already be gone): never serve the pre-stop reading again.
+        self.life.clear_replay_usage();
         self.life
             .emit(report.phase(), report.bytes_written, Some(report.clone()));
     }
@@ -497,8 +556,10 @@ impl OutputHandle {
 
     /// The replay ring's current contents, or `None` for a file/stream output.
     ///
-    /// Reads the segment directory on demand: this is called by a status snapshot, never by a
-    /// timer, so an idle engine does no I/O. The directory holds a handful of small entries.
+    /// **Cached for display.** The directory is read at most once per [`REPLAY_USAGE_REFRESH`]
+    /// (2 s) and the cached reading is served in between, so a status snapshot read every frame does
+    /// not walk the ring. A decision that needs the exact figure (the terminal report) goes through
+    /// `final_bytes`, which reads fresh. The first call, and the first after a stop, read from disk.
     pub fn replay(&self) -> Option<ReplayBuffer> {
         let Target::Replay {
             dir,
@@ -508,7 +569,7 @@ impl OutputHandle {
         else {
             return None;
         };
-        let (segments, bytes) = replay_usage(dir);
+        let (segments, bytes) = self.life.replay_usage(dir);
         Some(ReplayBuffer {
             segment_secs: *segment_secs,
             segments_retained: *count,
@@ -531,11 +592,16 @@ impl OutputHandle {
                 .ok()
                 .filter(|len| *len > 0)
                 .unwrap_or(muxed),
-            Target::Replay { .. } => self
-                .replay()
-                .map(|r| r.bytes)
-                .filter(|bytes| *bytes > 0)
-                .unwrap_or(muxed),
+            // The ring's total is a decision (the report's final bytes), not a display: read it now,
+            // and leave that reading in the cache so a later status agrees with the report.
+            Target::Replay { dir, .. } => {
+                let (_, bytes) = self.life.replay_usage_fresh(dir);
+                if bytes > 0 {
+                    bytes
+                } else {
+                    muxed
+                }
+            }
             Target::Stream { .. } => muxed,
         };
         if bytes > 0 {
@@ -571,4 +637,94 @@ fn replay_usage(dir: &Path) -> (u32, u64) {
         }
     }
     (segments, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn replay_handle(dir: &Path) -> OutputHandle {
+        OutputHandle::new(
+            Arc::new(OutputStats::default()),
+            Target::Replay {
+                dir: dir.to_path_buf(),
+                segment_secs: 1,
+                count: 4,
+            },
+            Instant::now(),
+        )
+    }
+
+    fn ring(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrous-replay-cache-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_status_read_does_not_touch_the_directory_when_the_cache_is_warm() {
+        let dir = ring("warm");
+        std::fs::write(dir.join("seg000.ts"), vec![0u8; 4096]).unwrap();
+        let h = replay_handle(&dir);
+        let first = h.replay().expect("a replay ring");
+        assert_eq!((first.segments, first.bytes), (1, 4096));
+        // Deleted under it: an uncached read would report 0 files and 0 bytes.
+        std::fs::remove_dir_all(&dir).unwrap();
+        let second = h.replay().expect("a replay ring");
+        assert_eq!(
+            (second.segments, second.bytes),
+            (1, 4096),
+            "the cached reading is served"
+        );
+        assert_eq!(
+            h.state().replay.expect("a replay ring").bytes,
+            4096,
+            "state() uses the cache too"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_reading_is_re_taken_once_the_interval_has_passed() {
+        let dir = ring("expiry");
+        std::fs::write(dir.join("seg000.ts"), vec![0u8; 4096]).unwrap();
+        let h = replay_handle(&dir);
+        assert_eq!(h.replay().expect("a replay ring").segments, 1);
+        std::fs::write(dir.join("seg001.ts"), vec![0u8; 2048]).unwrap();
+        assert_eq!(
+            h.replay().expect("a replay ring").segments,
+            1,
+            "inside the window the cache is served"
+        );
+        // Expire the cache without sleeping out the whole interval.
+        h.life.replay.lock().at = Some(
+            Instant::now()
+                .checked_sub(REPLAY_USAGE_REFRESH + Duration::from_millis(1))
+                .expect("now is past the refresh interval"),
+        );
+        let held = h.replay().expect("a replay ring");
+        assert_eq!((held.segments, held.bytes), (2, 6144));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_terminal_byte_count_reads_the_ring_fresh() {
+        let dir = ring("fresh");
+        std::fs::write(dir.join("seg000.ts"), vec![0u8; 4096]).unwrap();
+        let h = replay_handle(&dir);
+        assert_eq!(h.replay().expect("a replay ring").bytes, 4096);
+        std::fs::write(dir.join("seg001.ts"), vec![0u8; 2048]).unwrap();
+        assert_eq!(
+            h.final_bytes(),
+            6144,
+            "a decision must not use the display cache"
+        );
+        // The decision's reading is what a later status sees.
+        assert_eq!(h.replay().expect("a replay ring").bytes, 6144);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

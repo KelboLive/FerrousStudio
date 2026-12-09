@@ -1429,7 +1429,13 @@ impl Worker {
                 .ok_or_else(|| anyhow::anyhow!("no unmap entry"))?,
         );
         // SAFETY: the buffer belongs to a picture submitted to this session; locking waits for it.
-        let keep_going = unsafe {
+        //
+        // The picture is copied **while the bitstream is locked** and the lock is released **before**
+        // the sink runs. The sink is foreign code (the fan-out hub today, a direct writer or a pipe
+        // elsewhere) and may block or panic; it must never run with a driver buffer pinned, and a
+        // panic in it must not leave the bitstream locked. The copy is one `Vec` of
+        // `bitstreamSizeInBytes` per picture - the bytes the sink used to borrow from the lock.
+        let (owned, pts, dts, keyframe, unlock_status) = unsafe {
             let mut l: NV_ENC_LOCK_BITSTREAM = std::mem::zeroed();
             l.version = struct_ver(2) | (1 << 31);
             l.outputBitstream = self.bitstreams[step.bitstream];
@@ -1451,28 +1457,37 @@ impl Worker {
             let dts = self.submissions.collected as i64 - self.output_delay;
             let keyframe = l.pictureType == _NV_ENC_PIC_TYPE_NV_ENC_PIC_TYPE_IDR
                 || l.pictureType == _NV_ENC_PIC_TYPE_NV_ENC_PIC_TYPE_I;
-            let ok = data.is_empty()
-                || (self.sink)(crate::Packet {
-                    data,
-                    pts,
-                    dts,
-                    keyframe,
-                });
-            check(
+            // The one copy that makes the unlock possible: bounded by the packet size, never by the
+            // sink.
+            let owned = data.to_vec();
+            let unlock_status = check(
                 "unlock bitstream",
                 unlock(self.enc.enc, self.bitstreams[step.bitstream]),
-            )?;
-            let release = self.submissions.collect_finish(step);
-            if release {
-                if let Some(input) = self.inputs.get_mut(step.input).and_then(|i| i.as_mut()) {
-                    if !input.mapped.is_null() {
-                        check("unmap input", unmap(self.enc.enc, input.mapped))?;
-                        input.mapped = std::ptr::null_mut();
-                    }
+            );
+            (owned, pts, dts, keyframe, unlock_status)
+        };
+        // The bitstream is unlocked here. Everything below is either our own bookkeeping or the sink.
+        let keep_going = owned.is_empty()
+            || (self.sink)(crate::Packet {
+                data: owned.as_slice(),
+                pts,
+                dts,
+                keyframe,
+            });
+        // The packet is handed over before the unlock's status is checked, exactly as before: a
+        // delivered packet is not withdrawn because the driver reported an error afterwards.
+        unlock_status?;
+        let release = self.submissions.collect_finish(step);
+        if release {
+            if let Some(input) = self.inputs.get_mut(step.input).and_then(|i| i.as_mut()) {
+                if !input.mapped.is_null() {
+                    // SAFETY: the mapped input belongs to this session and no submission reads it
+                    // (the last one using it was just collected).
+                    check("unmap input", unsafe { unmap(self.enc.enc, input.mapped) })?;
+                    input.mapped = std::ptr::null_mut();
                 }
             }
-            ok
-        };
+        }
         // One reference per submission: the shared slot is one step closer to being rewritable.
         self.ring.release(step.input);
         if !keep_going {

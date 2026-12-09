@@ -856,7 +856,10 @@ enum VideoIn {
 
 /// One compressed frame from Ferrous's own encoder, in decode order (see [`es_mux::EsMux::frame`]).
 pub struct EncodedFrame {
-    pub data: Vec<u8>,
+    /// The packet's bytes, shared with the encoder's fan-out. Building one from a packet is a
+    /// refcount clone (`OwnedPacket::data_arc`), not a copy: the bytes exist once no matter how many
+    /// outputs are attached, and stay alive until the last of them (and the hub) drops them.
+    pub data: std::sync::Arc<[u8]>,
     pub pts: u64,
     pub dts: i64,
     pub keyframe: bool,
