@@ -24,6 +24,53 @@ noise (the reclassification is the task).
 | A network media probe is time-bounded; a local one is unchanged | this branch, `crates/ferrous-capture/src/ffsource.rs` (from `perf/obs-render` `419e82f`, probe half only) | `FfmpegSource::start` runs `ffmpeg -i <input>` synchronously to learn the stream list, and a URL that accepts the connection and then never answers parks that call for as long as FFmpeg's own default allows — before the start path's existing 20 s frame-size deadline is even reached. Network schemes now get `-rw_timeout` (5 s) plus the protocol's own socket timeout (`-timeout` for http/hls/tcp/udp/srt, `-stimeout` for rtsp); local paths, UNC paths and a Windows path that happens to spell a URL get no new arguments, so the local probe is byte-identical. Test: `ffsource::tests::a_network_probe_is_bounded_and_a_local_one_is_unchanged`. Worth: a dead or black-holed stream URL fails in seconds instead of hanging a source start; no per-frame effect. The branch's concat-list reuse was not ported: today's list is already keyed by the input's hash, so the same file reuses one path. |
 | The native crash filter writes its report without the logger, and refuses re-entry | this branch, `app/src/crash.rs` (from `perf/obs-render` `8c0b2bd`, crash half) | The filter behind `SetUnhandledExceptionFilter` called `log::error!` + `log::logger().flush()`; the release logger is `env_logger`'s pipe target behind a mutex, so a crash that happened while any thread was mid-log blocks the filter forever — no `native-crash.txt`, and the process hangs instead of dying. The report is now written straight to the file (no lock, no logger), and a one-shot `CrashFilterGuard` refuses a second entry so a fault inside the filter cannot recurse. **app/ exception (soft maintenance):** crash-path only. Test: `crash::tests::the_crash_filter_admits_one_entry`. Worth: the one artefact a hard crash produces is now actually written; no per-frame effect. |
 
+### Batch of 2026-12-09 — the two BGRA read-back slots are lazy (`AUDIT-SUMMARY` #25)
+
+**What was eager.** `GpuCompositor`'s two read-back `Slot`s were built with a full `map_buffer` each
+in the constructor (`gpu.rs:4576-4578`) and again on every canvas rebuild (`:5169-5175`):
+`2 x padded_row x height` of `COPY_DST | MAP_READ` host memory — **16.59 / 29.49 / 66.36 MB** at
+1080p/1440p/4K (exact from the formula; the audit's 16.6/29.5/66.4 confirmed). `set_want_bgra(false)`
+gated only the copy, never the allocation, so a main canvas with no BGRA consumer (no preview, no CPU
+output, nothing reading the picture) held them for the canvas's life. `dcb3abe` had already made the
+slots follow the canvas, so a vertical-only session paid 0 before this change.
+
+**What is lazy now.** `Slot.bgra` is `Option<wgpu::Buffer>`. The constructor and `reconfigure` make
+`None`; `record` allocates the slot's buffer **before recording the copy** on the first BGRA frame,
+and `release_canvas`/`reconfigure` drop it with the rest of the slot. The first frame after a consumer
+appears therefore carries its whole picture — `the_first_frame_after_a_bgra_consumer_appears_has_its_picture`
+flips `set_want_bgra(true)` mid-run and asserts the very next frame's `data.len()` is `w*h*4` and its
+first pixel is the composed colour, with `bgra_readbacks == 1`; a companion test releases the canvas
+and sees the slots go back to `None`. The slots are counted as a new gauge,
+`host_readback {n} MB ({k} slots)`, in the `pipe/frame` line — **not** in `vram_bytes`, which stays
+GPU-only.
+
+**The measurement corrects the row's number.** `crates/ferrous-render/examples/readback_slots` (main
+canvas live, `want_bgra` false, 60 s at 60 fps, one compositor, dev profile, bench lock held for all
+four runs, no contention) before vs after, on the RTX 4070 Ti SUPER / DX12:
+
+| canvas | slots' own bytes (before → after) | private bytes after construction (before → after) | private after 60 s |
+|---|---|---|---|
+| 1920x1080 | **16.59 MB → 0** | 570.55 → 571.44 MB | 586.13 → 585.54 MB |
+| 2560x1440 | **29.49 MB → 0** | 572.67 → 571.33 MB | 592.52 → 590.99 MB |
+
+So the allocation bytes are exactly as the audit derived, but the **process private-byte saving is
+~0 MB, not 16.6/29.5**. The reason is in `readback_heap_probe`: the D3D12 allocator places all
+host-visible buffers in one 64 MiB block, and the *first* one commits the whole block — two 208-byte
+timestamp read buffers (one per slot, created in **both** builds when the adapter has
+`TIMESTAMP_QUERY`) commit it, after which the 16.59 MB slots cost +0.09 MB; the 66.36 MB 4K pair is
+the first thing that needs a second block. A 64 MiB touched heap vector moves private bytes by
+67.24 MB in the same process, so the metric does see ordinary memory; the slots simply live inside a
+block that was already committed. What laziness buys, then, is the 16.6-63.3 MiB of host-visible
+**capacity** the slots occupy inside that block (at 4K they fill 63.3 of 64 MiB, so the next read-back
+of any kind grows it by a block), and, on a device without timestamps — where nothing else would have
+created the block — the 64 MiB block itself. `readback_slots` also shows the consumer probe adds only
++2.05 / +2.22 MB (metadata) and the slots reappear at 16.59/29.49 MB in the gauge, so a session that
+does read the picture still reports what it holds.
+
+| Landed | Commit / doc | Result |
+|---|---|---|
+| `Slot.bgra: Option<Buffer>`, lazy in `record`, dropped with the canvas; `host_readback_bytes`/`host_readback_slots` gauge | this commit; `AUDIT-SUMMARY` #25 | allocation bytes **16.59 / 29.49 / 66.36 MB → 0** with no BGRA consumer; process private bytes **~0 MB** saved (the 64 MiB host-visible block is already committed by the 208 B timestamp reads — measured, with a heap control); first frame after `set_want_bgra(true)` is complete (pixel-asserted); `vram` does not include the slots; 197 render + 179 engine + 439 app tests, workspace clippy `-D warnings`, fmt clean. Bench was **not contended** (lock taken first attempt, held across the four runs). |
+
 ### Batch of 2026-12-09 — the CPU source copy (`AUDIT-CPU` #16)
 
 **Where the ~1.7 ms actually is.** Reading the paths (and verifying the copies-per-frame table

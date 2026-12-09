@@ -9420,6 +9420,10 @@ fn render_loop(
         pipe.vram_canvas_bytes += vpipe.vram_canvas_bytes;
         pipe.vram_cache_bytes += vpipe.vram_cache_bytes;
         pipe.vram_bytes += vpipe.vram_bytes;
+        // #25: the read-back slots are host-visible, kept out of the VRAM gauge, so they are summed
+        // here instead of inside it. Each live canvas owns at most its two slots.
+        pipe.host_readback_bytes += vpipe.host_readback_bytes;
+        pipe.host_readback_slots += vpipe.host_readback_slots;
         // R11: the program ring's own accounting for this frame (the gate's answer, and the two
         // publication facts behind it). Loop-counted, not compositor-counted: the rate gate and the
         // still-scene gate are the loop's decisions (see `ring_frame` and `static_scene`).

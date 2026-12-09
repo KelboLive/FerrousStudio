@@ -220,7 +220,7 @@ re-allocation on the next picture.
 |---|---|---|---|---|
 | **1** | **Receiver `FramePool` per worker**: 8 × 6 pictures, never shrunk; C5 does not clear it | **133–200 MB typical, 398 MB ceiling @1080p; 708 MB @1440p** | `codec.rs:257-264`, `receiver.rs:3559`, `frame.rs:180` | one 8–15 MB alloc + first-touch per worker on the next picture: **0.5–1.5 ms/frame** (C6 measured page-fault cost) |
 | **2** | **Sender JPEG scratch per worker**: 14 × (1.5 + 1.5 B/px), always full while a Link runs | **87 / 155 / 348 MB** @1080p/1440p/4K | `sender.rs:1524,1543`, `codec.rs:108-145` | one planar + one jpeg alloc (~1–3 ms) on the next burst per worker |
-| **3** | **BGRA readback slots always allocated**, and absent from the `vram` gauge | **16.6 / 29.5 / 66.4 MB** | `gpu.rs:4450-4452`, gauge `:4800-4918` | allocate at first BGRA request: a few ms at output start, none per frame |
+| **3** | **BGRA readback slots always allocated**, and absent from the `vram` gauge — **landed 2026-12-09 (#25): lazy, and printed as `host readback`; measured private-byte saving is ~0 MB, because the 208 B timestamp reads already commit the 64 MiB host-visible block (capacity freed, not commit)** | **16.6 / 29.5 / 66.4 MB** | `gpu.rs:4450-4452`, gauge `:4800-4918` | allocate at first BGRA request: a few ms at output start, none per frame |
 | **4** | **Capture `FramePool` per CPU-read source**: 6 pictures + one staging texture | **58 / 103 / 232 MB** per source | `wgc.rs:343-410`, `dxgi.rs:872-940`, `frame.rs:180` | one frame alloc at the next capture; **<1 ms** |
 | **5** | **Undo history**: 100 full collection snapshots, no byte cap | up to **50 MB** for a 500-item project | `app/src/history.rs:9`, `AUDIT-PERSISTENCE.md:243` | none (just fewer undos) |
 | 6 | `Renderer` BGRA pool of 6 composed pictures | 50 / 88 / 199 MB | `ferrous-render/src/lib.rs:62,988-992,1054` | one compose buffer at next frame |
@@ -343,8 +343,11 @@ and the two-buffer lossless scratch; it would **not** change the recommendations
 3. **Release the sender worker's scratch after N seconds without a job** (or shrink the worker set on
    a static scene). Saves 87–348 MB while a Link is up. **Design in §13; blocked on `sender.rs`
    (another lane's uncommitted work), so not patched.**
-4. **Allocate the BGRA readback slots on first `set_bgra(true)`**, and add them to the `vram` gauge.
-   Saves 16.6–66.4 MB at rest.
+4. **Allocate the BGRA readback slots on first `set_bgra(true)`**, and report them as **host
+   read-back** — *not* in the `vram` gauge, because `map_buffer` makes them `COPY_DST | MAP_READ`
+   host memory. **Landed 2026-12-09 (#25).** Saves 16.6–66.4 MB of allocation *capacity*; the
+   measured process private-byte saving is ~0 MB, since the 208 B timestamp reads already commit the
+   allocator's 64 MiB host-visible block (`AUDIT-SUMMARY` #25, `REBUILD-PROGRESS.md` 2026-12-09).
 5. **Byte-cap the undo history** (e.g. 64 MB) instead of 100 snapshots. Bounds a large project.
 6. **Trim capture/`Renderer` pools on the same idle edge** as (1).
 
