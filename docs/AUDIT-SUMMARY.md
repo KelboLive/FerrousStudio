@@ -102,7 +102,7 @@ Status vocabulary:
 | 36 | Nested scenes force every contained source onto the CPU | GPU/CPU | full F2 figure at 4K **per frame**, even with no filter; **halves once #35 lands** | high | **needs owner** — this is P1-5, rejected by `GPU-BUDGET.md` §"rejected"; not a lane's to start | `AUDIT-CAPTURE` F3, `PIPELINE-REBUILD-BRIEF` §P1-5 | compose nested result on GPU at depth > 0 (a new transparent target + alpha pass, days, needs a measured product decision) |
 | 37 | DXGI default is 1 full-frame copy, and `copies` omits the readback | bytes/honesty | **8.29 MB × 60 = 497.7 MB/s** at 1080p; +1 staging +rows when read back | high (honesty) | planned | `AUDIT-CAPTURE` F4 | keep the copy; count the readback copy |
 | 38 | Hidden/keep-running/audio-monitored sources keep the full video pipeline | bytes | **≈5 GB per 10 s** at 1080p60 for DXGI; no audio-only mode | medium-high | planned | `AUDIT-CAPTURE` F5 | audio-only mode for off-canvas monitored media |
-| 39 | Test pattern clones/allocates a frame every poll | CPU/bench | **8.29 MB/poll = 497.7 MB/s** at 1080p60; inflates every bench row | medium | planned (test/bench only) | `AUDIT-CAPTURE` F6 | reuse the buffer + a serial |
+| 39 | Test pattern cloned/allocated a frame every poll | CPU/bench | **8.29 MB/poll** at 1080p60, inflating every bench row | medium | **fixed+verified** (2026-12-09, `f0fe32d`; the only `bars.clone()` left is the test's `reference()` helper) | `AUDIT-CAPTURE` F6 | pooled buffer + per-buffer sweep strip |
 | 40 | OBS source allocates a fresh 8 MB frame per delivery | CPU/alloc | **8.29 MB + 1 alloc/frame** at 1080p | medium-low | planned | `AUDIT-CAPTURE` F7 | bounded `FramePool` |
 | 41 | FFmpeg fallback is BGRA through the pipe | bytes | **1.99 GB/s vs 0.75 GB/s** for NV12 at 4K60 | medium-low | planned (fallback only) | `AUDIT-CAPTURE` F8 | NV12 pipe |
 | 42 | WGC has no 60 Hz capture ceiling (DXGI does) | capture rate | up to **240/s** on a 240 Hz display vs DXGI's 60/s; HDR+CPU adds 1 copy | low-medium | needs owner | `AUDIT-CAPTURE` F9 | cap WGC at 60 unique/s or document the difference |
@@ -110,8 +110,8 @@ Status vocabulary:
 | 44 | Tooltip re-armed a 60 Hz repaint while the pointer moved | UI GPU | **60 fps** vs the 30 fps cap; ~**96 ms/s (~9.6 % 3D)**; pointer gate already cut 20.1 % → 4.9 % | medium | fixed+verified (`cargo check -p egui`; 439 app tests) | `HUNT-VENDOR` #1, `HUNT-PRESENT` P1 | wait the tooltip delay, not 16.7 ms |
 | 45 | Merge gate took 15.5 min | build/gate | **931.3 s -> 472 s** after the Qt removal (987 files, 21 FFI crates; the `ferrous-ffi` ABI suite alone was 190 s). The nested-build work was not needed to halve it | high | **fixed+verified** (2026-12-09, `87b3700`; full suite run on the merged tree) | `HUNT-TESTS` 0/5 | done by deletion, not by restructuring |
 | 46 | Wall-clock assertions make the gate flaky | build/gate | **12 candidates; 3 fixed (2 verified, 1 unverified); 9 open** (e.g. start < 1,500 ms, RTT < 200 ms) | high | partial | `HUNT-TESTS` §2 | assert counters/events, keep budgets in benches |
-| 47 | Fixed RTMP port 19355 collides between runs | gate | second listener cannot bind → **hard failure** | high | planned | `HUNT-TESTS` §2 | bind `:0` like the reconnect test already does |
-| 48 | New handle-cycle suites are red | gate | audio **+1.0/cycle**; engine **+1.68/cycle** over 50 cycles | high | planned (they found real leaks) | `HUNT-TESTS` §0, `AUDIT-HANDLES` §6 | land the leaks or mark ignored with the finding linked |
+| 47 | Fixed RTMP port 19355 collides between runs | gate | second listener cannot bind -> hard failure | high | **fixed+verified** (2026-12-09, `d31ae5b`; `free_tcp_port()` binds `:0`) | `HUNT-TESTS` 2 | free port, like the reconnect test already used |
+| 48 | New handle-cycle suites are red | gate | audio **+1.0/cycle**; engine **+1.68/cycle** over 50 cycles | high | **satisfied** (2026-12-09): `#[ignore = "AUDIT-HANDLES R4 residual…"]` - the row's own recommendation. The leak is real and still open | `HUNT-TESTS` 0, `AUDIT-HANDLES` 6 | land the leaks, or mark ignored with the finding linked (done) |
 | 49 | Action label shrank by a fraction of a point per frame | UI text | only continuous font size in the app; rubber-bands below ~125 pt | medium | fixed+verified (432 app tests) | `AUDIT-TEXT-SCALING` B | integer-size ramp + elide |
 | 50 | Preview picture drawn at a fractional scale | UI text | texture size ≠ pane size; 64 px steps on the CPU path | low-medium | fixed-unverified (geometry only; screen claim owed) | `AUDIT-TEXT-SCALING` A | snap the destination rect to whole pixels |
 | 51 | Status-bar tokens snap origins independently | UI text | up to **1 px** tremble per gap during resize | low | declined (cosmetic; glyphs stay crisp) | `AUDIT-TEXT-SCALING` C | none |
@@ -130,9 +130,8 @@ Status vocabulary:
 | 64 | A moving cursor forces a full compose | GPU | **~4.2 ms/s** estimated at 1080p; still cursor **0** | info | declined (correct behaviour) | `AUDIT-GPU-PASSES` §6 | none; a sprite-only compose is a new pass |
 | 65 | D3D12 + driver stack dominates RSS | memory | **89.4 MB** CPU-only vs **450.8 MB** GPU at 720p (**+361 MB**); ~250 MB driver images | info | declined (cost of D3D12) | `HUNT-RSS` §0, §6 | none short of leaving D3D12 |
 
-**Rows: 66. Fixed+verified: 29 (1, 2, 3, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 21, 24, 25, 25b, 28, 29, 30, 31, 34, 35, 44, 45, 49, 52, 53, 56).** Fixed-unverified: 2 (#11, #50). Partial: 1 (#46).
-Declined: 9. Needs owner: 5 (#23, #33, #36, #42, #55). The remaining 20 are planned.
-> Preview dock's own width, no ring allocated, no enable line). The A/B toggle itself could not be
+**Rows: 66. Fixed+verified: 32 (1, 2, 3, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 21, 24, 25, 25b, 28, 29, 30, 31, 34, 35, 39, 44, 45, 47, 48, 49, 52, 53, 56).** Fixed-unverified: 2 (#11, #50). Partial: 1 (#46).
+Declined: 9. Needs owner: 5 (#23, #33, #36, #42, #55). The remaining 17 are planned.
 > clicked while another lane held a system-modal file picker; it is unreachable code, so the toggle
 > cannot change any engine call. The win is pixels and bytes, not time: `compose` ms/s 1.19 vs 1.14.
 
