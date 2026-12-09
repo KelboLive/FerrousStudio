@@ -714,6 +714,14 @@ mod tests {
     use std::process::Command;
 
     fn have_ffmpeg() -> bool {
+        // Probed once per process. Every test in an e2e binary calls this, so a full-parallel run
+        // spawned ~74 `ffmpeg -version` processes at the same moment - a load spike exactly when the
+        // first tests start, and a false red waiting to happen (`HUNT-TESTS` 2, environment flakes).
+        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AVAILABLE.get_or_init(have_ffmpeg_uncached)
+    }
+
+    fn have_ffmpeg_uncached() -> bool {
         Command::new("ffmpeg").arg("-version").output().is_ok()
             && Command::new("ffprobe").arg("-version").output().is_ok()
     }

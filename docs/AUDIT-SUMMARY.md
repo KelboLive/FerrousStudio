@@ -106,7 +106,7 @@ Status vocabulary:
 | 42 | WGC has no 60 Hz capture ceiling (DXGI does) | capture rate | up to **240/s** on a 240 Hz display vs DXGI's 60/s; HDR+CPU adds 1 copy | low-medium | needs owner | `AUDIT-CAPTURE` F9 | cap WGC at 60 unique/s or document the difference |
 | 43 | Media `gpu_failed` latched for the session | lifetime | one transient error permanently downgrades a 4K source to 2×3.11 MB + `to_bgra` | low-medium | planned | `AUDIT-CAPTURE` F10 | retry/retire instead of latching |
 | 44 | Tooltip re-armed a 60 Hz repaint while the pointer moved | UI GPU | **60 fps** vs the 30 fps cap; ~**96 ms/s (~9.6 % 3D)**; pointer gate already cut 20.1 % → 4.9 % | medium | fixed+verified (`cargo check -p egui`; 439 app tests) | `HUNT-VENDOR` #1, `HUNT-PRESENT` P1 | wait the tooltip delay, not 16.7 ms |
-| 45 | Merge gate takes 15.5 min | build/gate | **931.3 s**; 21 suites **830.4 s (89 %)**; nested builds **226.8 s (24 %)** | high | planned | `HUNT-TESTS` §0/§5 | missing-only nested builds, engine without audio, bound preflight (→ ~550–600 s) |
+| 45 | Merge gate took 15.5 min | build/gate | **931.3 s -> 472 s** after the Qt removal (987 files, 21 FFI crates; the `ferrous-ffi` ABI suite alone was 190 s). The nested-build work was not needed to halve it | high | **fixed+verified** (2026-12-09, `87b3700`; full suite run on the merged tree) | `HUNT-TESTS` 0/5 | done by deletion, not by restructuring |
 | 46 | Wall-clock assertions make the gate flaky | build/gate | **12 candidates; 3 fixed (2 verified, 1 unverified); 9 open** (e.g. start < 1,500 ms, RTT < 200 ms) | high | partial | `HUNT-TESTS` §2 | assert counters/events, keep budgets in benches |
 | 47 | Fixed RTMP port 19355 collides between runs | gate | second listener cannot bind → **hard failure** | high | planned | `HUNT-TESTS` §2 | bind `:0` like the reconnect test already does |
 | 48 | New handle-cycle suites are red | gate | audio **+1.0/cycle**; engine **+1.68/cycle** over 50 cycles | high | planned (they found real leaks) | `HUNT-TESTS` §0, `AUDIT-HANDLES` §6 | land the leaks or mark ignored with the finding linked |
@@ -128,9 +128,8 @@ Status vocabulary:
 | 64 | A moving cursor forces a full compose | GPU | **~4.2 ms/s** estimated at 1080p; still cursor **0** | info | declined (correct behaviour) | `AUDIT-GPU-PASSES` §6 | none; a sprite-only compose is a new pass |
 | 65 | D3D12 + driver stack dominates RSS | memory | **89.4 MB** CPU-only vs **450.8 MB** GPU at 720p (**+361 MB**); ~250 MB driver images | info | declined (cost of D3D12) | `HUNT-RSS` §0, §6 | none short of leaving D3D12 |
 
-**Rows: 66. Fixed+verified: 25 (1, 2, 3, 9, 10, 12, 13, 14, 16, 17, 18, 19, 21, 24, 25b, 28, 29, 30, 31,
-34, 44, 49, 52, 53, 56).** Fixed-unverified: 3 (#11, 15, 50). Partial: 1 (#46). Declined: 9.
-Needs owner: 5 (#23, #33, #36, #42, #55). The remaining 23 are planned.
+**Rows: 66. Fixed+verified: 26 (1, 2, 3, 9, 10, 12, 13, 14, 16, 17, 18, 19, 21, 24, 25b, 28, 29, 30, 31, 34, 44, 45, 49, 52, 53, 56).** Fixed-unverified: 3 (#11, 15, 50). Partial: 1 (#46).
+Declined: 9. Needs owner: 5 (#23, #33, #36, #42, #55). The remaining 22 are planned.
 
 > #10's "verified" is the app session in `HUNT-SHARED-RING` 8 (a 1080p canvas composes at the
 > Preview dock's own width, no ring allocated, no enable line). The A/B toggle itself could not be
