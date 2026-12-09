@@ -104,12 +104,25 @@ lock file described in `docs/QT-CI.md` before verifying, and the merge runs the 
   A change touching `app/` must name its exception in the commit message.
 - Commit messages explain the measured change. Update the task log/result line in the brief.
 
-## Current queue (check REBUILD-PROGRESS for the live version)
+## Current queue (the live list is `docs/AUDIT-SUMMARY.md` §6; this is the short version)
 
-P1 remainder (scale/convert, filter overhead); output lifecycle hooks (stop completion, replay/vcam
-status, bytes, cancellable starts); Qt Settings, Stats/Performance and the rest of the docks;
-vertical canvas; startup-budget remainder; hardware validation matrix. 1.1.6 artifacts predate all
-of this and are rebuilt only when preparing a release.
+**Open and measured, in the audit's order:** **#16** stop cloning and uploading the source frame
+(~1.7 of the 2.6 ms CPU-source composition), **#14** release the Link sender's JPEG scratch on idle
+(87/155/348 MB), **#25b** trim the per-source capture `FramePool` on idle (58/103/232 MB), then
+**#25** the two always-allocated BGRA readback slots and **#35** the media double conversion.
+
+**Landed — do not re-open without checking the code first:** output lifecycle
+(`ferrous-output/src/lifecycle.rs`: `StopOutcome`, `StopReport`, `bytes_written`), the vertical canvas
+and its demand gate (`vertical_demanded`), the startup budget (#34), the source "unchanged" serial
+(`frame_serial` on basic/browser/dxgi), the egui A/B ring sizing (#10 — the code is in, the screen
+claim is owed), the output converter's scale/convert allocations, and the Qt shell (removed; the tag
+`qt-dogfood-2026-12-08-b2` is the record).
+
+**Ambiguous — read the row's source document before acting:** #25 (laziness unproven),
+#35 (cameras covered by `cpu_wanted`; media unclear), #36 (nested-scene GPU compose).
+
+Owner decisions live in `docs/DECISIONS-OPEN.md`; the hardware validation matrix is the owner's.
+1.1.6 artifacts predate all of this and are rebuilt only when preparing a release.
 
 ## Gotchas
 
