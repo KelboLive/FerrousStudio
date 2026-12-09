@@ -56,6 +56,12 @@ Dev profile, 8 s measured + 3 s warm-up, one row at a time under the bench lock,
 
 `zeroed` bytes/frame are 0.00 on every row except `static` (0.12 MB: the 320x180 pattern box is re-drawn into a recycled buffer about every other frame - the compositor's memo holds the frame in between). What is left of `light`'s 3.49 MB/frame is the bench's own 1280x720 CPU-preview read-back (the app's GPU preview has no read-back), and `heavy`'s 5.57 MB is two of those plus the Link sink. Process CPU, read with `GetProcessTimes` over the window: **heavy 9.066 -> 7.990 ms/frame**, `light` 3.061 -> 3.183 (inside this box's ±0.15 run-to-run band).
 
+### Batch of 2026-12-09 - audit #10 verified (egui A/B ring sizing; no code change)
+
+| Landed | Commit / doc | Result |
+|---|---|---|
+| #10 egui A/B ring sizing: the screen claim | `641f0a0` (the code), evidence in `HUNT-SHARED-RING.md` §8 | **Verified on a live 1920x1080 session** (dev build, throw-away config, Preview dock open, `FERROUS_PERF_LOG=1`): `pipe/frame: compose 512x288` at 30 fps (the dock's own width, rounded up to 64 px), `kept on by: preview readback`, `GPU stats: shared 0, fences 0` over 4500 frames, no `shared preview target enabled` line, `compose 1.25 ms/s`. The 1080p canvas is **not** pinned any more. Same-binary engine pair (`render_bench 6 gpu`, dev, serialised on `D:\fs-bench.lock`): no request = **1280x720, 0 ring**; the pre-fix shape (request, no consumer) = **1920x1080, 23.7 MiB ring + 4 MB canvas = +27.7 MiB**, `compose` **1.19 vs 1.14 ms/s** (noise on the light layout: the cost is the 2.25x-9x pixels and the bytes, not the ms). No pixel can change: the pane draws `program_texture()` (the window/CPU preview), never the ring, so only its status line changed ("live comparison unavailable: this window cannot draw the shared preview ring"). The A/B toggle itself could not be clicked on this desktop (another lane's `PickerHost.exe` system-modal shield blocked synthetic input); it is unreachable code - `live` is false whatever the toggle says. |
+
 ### Batch of 2026-12-07 — preview C1/C2, studio A1/B4, loudness, stream health, platform shell
 
 | Landed | Commit / doc | Result |
