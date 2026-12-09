@@ -1,4 +1,8 @@
-# Release checklist — Ferrous Studio Qt beta
+# Release checklist — Ferrous Studio Qt beta (historical)
+
+> **Historical record. Do not run this checklist.** The Qt shell was removed on 2026-12-09; every
+> `ferrous_qt.exe`, `--verify`, `package-qt` and Qt-installer step below refers to a tree that only
+> exists at tag `qt-dogfood-2026-12-08-b2`. The classic app ships through `tools/package-app.ps1`.
 
 One ordered list for cutting a Qt beta (`ferrous_qt.exe`) from this repository. Every item has the
 command, the pass line to read, the evidence to keep, and whether that evidence already exists. It
@@ -12,12 +16,8 @@ does not replace the binding documents it cites:
 
 - [BETA-RELEASE.md](BETA-RELEASE.md) — process, beta scope (§1.1/§1.2), soft freeze (§1.3), signing
   decision (§4), go/no-go (§5.2).
-- [QT-PACKAGING.md](QT-PACKAGING.md) — payload, audit, installer mechanics.
-- [QT-INSTALLER.md](QT-INSTALLER.md) — install/uninstall acceptance.
 - [VALIDATION.md](VALIDATION.md) — validation day, soak, accessibility.
-- [BENCH-AUTOMATION.md](BENCH-AUTOMATION.md) — `bench-all.ps1`, baseline policy.
 - [KNOWN-ISSUES.md](KNOWN-ISSUES.md) — the tester-facing list.
-- [QT-LICENSING.md](QT-LICENSING.md), [FFMPEG_SOURCE.md](FFMPEG_SOURCE.md) — licence obligations.
 
 Branch `ui/modern-shell`. The Qt shell is **not** the `dist` payload. Nothing in this list publishes,
 tags or uploads anything, and no step writes `release/`, `dist/` or `dist-redist/`. Local self-signing

@@ -25,11 +25,11 @@
     cutoff, so a directory with a fresh log inside is held back even if its own
     timestamp is old.
 
-    Refuses to touch release\, dist\, dist-redist\, crates\, ui-qt\, docs\,
+    Refuses to touch release\, dist\, dist-redist\, crates\, docs\,
     installer\, or any other path in the repository outside target\; refuses
     drive roots, %TEMP% itself and the user profile; skips reparse points; never
     matches another application's %TEMP% entries. Refuses to run while cargo,
-    rustc, ferrous_qt or ninja is running unless -Force.
+    rustc or ninja is running unless -Force.
 
     Prints free space before and after. Exit 0 when there is nothing to do (or
     everything requested was removed); exit 1 only on a real error. Items that
@@ -100,7 +100,7 @@ $Sep = [IO.Path]::DirectorySeparatorChar
 
 # Repository trees a cleanup must never touch, even by accident.
 $ProtectedNames = @(
-    'release', 'dist', 'dist-redist', 'crates', 'ui-qt', 'docs', 'installer',
+    'release', 'dist', 'dist-redist', 'crates', 'docs', 'installer',
     'app', 'plugins', 'vendor', 'tools', 'assets', 'winget', 'fuzz', '.git'
 )
 # Whole trees that are never a candidate, and directories whose contents may be
@@ -268,7 +268,7 @@ function Add-PathCandidate {
 # Pre-flight
 # ---------------------------------------------------------------------------
 
-$busy = @(Get-Process -Name 'cargo', 'rustc', 'ferrous_qt', 'ninja' -ErrorAction SilentlyContinue)
+$busy = @(Get-Process -Name 'cargo', 'rustc', 'ninja' -ErrorAction SilentlyContinue)
 if ($busy.Count -gt 0 -and -not $Force) {
     $names = ($busy | ForEach-Object { "$($_.ProcessName)($($_.Id))" } | Sort-Object -Unique) -join ', '
     Write-Host "Refusing to clean while a build or the Qt shell is running: $names" -ForegroundColor Red

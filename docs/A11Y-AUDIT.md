@@ -1278,8 +1278,7 @@ is parsed as a signal handler and its binding is silently dropped, so `Theme.onA
 had been **black** in all three themes (the palette tokens were never reached). The
 resolved token is now `Theme.accentInk` (bound to `active.onAccentInk`), which is the value
 the component already read as `accentInk`, so the intent of the palette is finally what
-renders: 7.78 / 7.13 / 5.67 on the accent fills. The `qt-theme-spike` copy of Theme.qml
-has the same shape and was left untouched (out of scope).
+renders: 7.78 / 7.13 / 5.67 on the accent fills.
 
 KDDW chrome (§1.5 item 1 only): `Ctrl+W` / `Ctrl+Shift+W` plus View → "Close/Float focused
 dock" act on the focused dock and park focus on the toolbar's View button. The dock is

@@ -1,5 +1,10 @@
 # Release mechanics: source offer, redistribution, publish order, egui retirement
 
+> **Partly historical.** The Qt shell and its payload tooling were removed on 2026-12-09; commands in
+> this page that name `package-qt.ps1`, `FerrousQt.iss` or `ferrous_qt.exe` refer to tag
+> `qt-dogfood-2026-12-08-b2` and must not be run from this tree. The classic payload path is
+> `tools/package-app.ps1` and `installer/FerrousStudio.iss`.
+
 **Written 2026-12-07.** This closes the mechanics left open by
 [`PRODUCT-DECISIONS.md`](PRODUCT-DECISIONS.md) ("what these decisions do not settle") and is the
 procedure behind [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) Phase 7/8. Nothing here is executed by
@@ -262,7 +267,7 @@ publishes nothing (`docs/QT-CI.md:264-279`); its artifacts expire after 7 days.
 
 1. `FerrousStudio-Qt-1.2.0-beta.1-Setup.exe`
 2. `FerrousStudio-Qt-1.2.0-beta.1-win64.zip`
-3. `SHA256SUMS` — lowercase hex, **two spaces**, name, for the zip, the Setup, `ferrous_qt.exe` and
+3. `SHA256SUMS` — lowercase hex, **two spaces**, name, for the zip, the Setup, `ferrous.exe` and
    `ffmpeg.exe` (format: `RELEASE-CHECKLIST.md` §7.3)
 4. `ferrous-codesign.cer` — so a tester can opt into the publisher name (`SIGNING.md`)
 5. Source: the tag's GitHub source archives (or a `-src.tar.gz` next to the binaries)
@@ -384,12 +389,12 @@ A bare section number ("§7.3", "Phase 4") is in [`RELEASE-CHECKLIST.md`](RELEAS
 1. **Freeze:** `git status --porcelain` empty; record branch, SHA, timestamp — `RELEASE-CHECKLIST.md` 0.1.
 2. **Scope:** release note and `BETA-SCOPE.md` agree; no post-beta feature promised — 0.5, §9.1–9.3.
 3. **Version:** `Cargo.toml`, `/DAppVersion`, zip/Setup names all `1.2.0-beta.1` — §7.1–7.2.
-4. **Source gates:** `cargo test --workspace`, clippy `-D warnings`, fmt, FFI header — Phase 1.
+4. **Source gates:** `cargo test --workspace`, clippy `-D warnings`, fmt — Phase 1.
 5. **Performance:** `pwsh -File tools/pipeline-budget.ps1` exit 0 in six scenes — §2.3.
-6. **Scripted evidence:** `ui-qt\build\ferrous_qt.exe --verify --verify-dir ui-qt\build\verify` — §2.1.
+6. **Scripted evidence:** `pwsh -File tools/package-app.ps1` (its staged-payload launch/verify is the gate) — §2.1.
 7. **Soak:** 30-minute A/V on the packaged build — §6.2, `VALIDATION.md`.
-8. **Payload:** `pwsh -File tools/package-qt.ps1 -Sign`; parity/audit checks pass — Phase 3.
-9. **Installer:** `ISCC /DAppVersion=1.2.0-beta.1 installer\FerrousQt.iss` — §4.1.
+8. **Payload:** `pwsh -File tools/package-app.ps1 -Sign` — Phase 3.
+9. **Installer:** `ISCC /DAppVersion=1.2.0-beta.1 installer\FerrousStudio.iss` — §4.1.
 10. **Sign the Setup:** `pwsh -File tools/ferrous-sign.ps1 Sign -SetupOnly`.
 11. **Verify:** `pwsh -File tools/ferrous-sign.ps1 Verify` → `RESULT=PASS` — `SIGNING.md`.
 12. **Hash:** `SHA256SUMS` for zip, Setup, exe, `ffmpeg.exe` — §7.3.

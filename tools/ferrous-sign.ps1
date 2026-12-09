@@ -1,7 +1,7 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    Self-signed Authenticode signing for the Ferrous Studio Qt shell.
+    Self-signed Authenticode signing for the Ferrous Studio app.
 
 .DESCRIPTION
     The owner's decision (2026-12-07) is to SELF-SIGN: no CA, no paid
@@ -32,12 +32,12 @@
 
 .PARAMETER Path
     Files (or wildcard patterns) to sign/verify. Default: the development exe,
-    the staged payload's ferrous_qt.exe, every ferrous_*.dll in it,
+    the staged payload's ferrous.exe, every ferrous_*.dll in it,
     ferrous-obs-host.exe, and the newest Setup.exe in -OutputDir when present.
     Relative paths resolve against the repository root.
 
 .PARAMETER SetupOnly
-    Sign/verify only the newest FerrousStudio-Qt-<version>-Setup.exe in
+    Sign/verify only the newest FerrousStudio-<version>-Setup.exe in
     -OutputDir. This is the companion step to run AFTER ISCC; the installer is
     never signed inside Inno Setup.
 
@@ -120,8 +120,8 @@ param(
     # hand-written list:  ferrous-sign.ps1 Sign a.dll b.dll c.exe
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$AdditionalPath,
-    [string]$OutputDir = 'target\qt-package',
-    [string]$PayloadDir = 'target\qt-package\FerrousStudio-Qt',
+    [string]$OutputDir = 'dist',
+    [string]$PayloadDir = 'target\app-package',
     [switch]$SetupOnly,
 
     [string]$Thumbprint,
@@ -321,7 +321,7 @@ function Get-RequestedPatterns {
 function Get-NewestSetup {
     $root = ConvertTo-FullPath $OutputDir
     if (-not (Test-Path -LiteralPath $root)) { return $null }
-    return Get-ChildItem -LiteralPath $root -File -Filter 'FerrousStudio-Qt-*-Setup.exe' `
+    return Get-ChildItem -LiteralPath $root -File -Filter 'FerrousStudio-*-Setup.exe' `
                 -ErrorAction SilentlyContinue |
         Sort-Object LastWriteTime -Descending |
         Select-Object -First 1
@@ -333,7 +333,7 @@ function Get-DefaultTargets {
     if ($SetupOnly) {
         $setup = Get-NewestSetup
         if (-not $setup) {
-            throw ("No FerrousStudio-Qt-*-Setup.exe in $(ConvertTo-FullPath $OutputDir). " +
+            throw ("No FerrousStudio-*-Setup.exe in $(ConvertTo-FullPath $OutputDir). " +
                 'Compile it with ISCC first, then sign it (never inside ISCC).')
         }
         return @($setup.FullName)
@@ -341,7 +341,7 @@ function Get-DefaultTargets {
 
     $targets = New-Object System.Collections.Generic.List[string]
 
-    $buildExe = Join-Path $RepoRoot 'ui-qt\build\ferrous_qt.exe'
+    $buildExe = Join-Path $RepoRoot 'target\release\ferrous.exe'
     if (Test-Path -LiteralPath $buildExe) {
         $targets.Add($buildExe)
     } else {
@@ -350,11 +350,11 @@ function Get-DefaultTargets {
 
     $payload = ConvertTo-FullPath $PayloadDir
     if (Test-Path -LiteralPath $payload) {
-        $stagedExe = Join-Path $payload 'ferrous_qt.exe'
+        $stagedExe = Join-Path $payload 'ferrous.exe'
         if (Test-Path -LiteralPath $stagedExe) { $targets.Add($stagedExe) }
 
-        # ferrous_ffi.dll, the fourteen feature FFI DLLs and ferrous_vcam.dll.
-        # Deliberately does NOT match Qt6*.dll, kddockwidgets*, WebView2Loader or
+        # ferrous_vcam.dll and the other packaged sidecars.
+        # Deliberately does NOT match WebView2Loader or
         # ffmpeg.exe: those ship as their upstream produced them.
         foreach ($dll in @(Get-ChildItem -LiteralPath $payload -File -Filter 'ferrous_*.dll' |
                 Sort-Object Name)) {

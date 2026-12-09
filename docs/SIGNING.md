@@ -1,4 +1,4 @@
-# Signing the Qt shell (self-signed)
+# Signing Ferrous Studio (self-signed)
 
 **Owner decision, 2026-12-07: self-sign. No CA, no paid certificate, no
 timestamp/CA account.** This supersedes the "ships unsigned" decision in
@@ -8,7 +8,7 @@ triggers SmartScreen. Read the "what it does not buy" table before writing any
 download-page copy.
 
 The pipeline is `tools/ferrous-sign.ps1` (behind `-Sign` in
-`tools/package-qt.ps1`). It creates the certificate, signs the first-party
+`tools/package-app.ps1`). It creates the certificate, signs the first-party
 binaries and the Setup, verifies them, and can trust the certificate on one
 machine. The private key never enters the repository.
 
@@ -116,7 +116,7 @@ suspected compromised:
    date-suffixed subject such as `CN=Ferrous Studio (Kelbo Live) 2030` so the
    two are distinguishable. Do not reuse the old PFX password.
 2. Record the new thumbprint/fingerprint in this document and the release note.
-3. Sign the new build (`package-qt.ps1 -Sign`, then `Sign -SetupOnly`), verify
+3. Sign the new build (`package-app.ps1 -Sign`, then `Sign -SetupOnly`), verify
    it, and publish the new `.cer` (and its SHA-256) beside the download.
 4. Tell testers to `Trust` the new CER and `Untrust` the old thumbprint.
 5. Old signatures stay valid where the old certificate is still trusted; that is
@@ -142,15 +142,14 @@ pwsh -File tools/ferrous-sign.ps1 Untrust       # remove those two entries
 pwsh -File tools/ferrous-sign.ps1 Sign -SetupOnly
 ```
 
-`Sign`/`Verify` default to the development exe (`ui-qt\build\ferrous_qt.exe`),
-the staged payload (`target\qt-package\FerrousStudio-Qt\ferrous_qt.exe`,
-`ferrous_*.dll`, `ferrous-obs-host.exe`) and the newest
-`target\qt-package\FerrousStudio-Qt-*-Setup.exe`, if each exists. Pass files or
-wildcards positionally or with `-Path` to override:
+`Sign`/`Verify` default to the development exe (`target\release\ferrous.exe`),
+the staged payload (`target\app-package\ferrous.exe`, `ferrous_*.dll`,
+`ferrous-obs-host.exe`) and the newest `dist\FerrousStudio-*-Setup.exe`, if each
+exists. Pass files or wildcards positionally or with `-Path` to override:
 
 ```powershell
-pwsh -File tools/ferrous-sign.ps1 Verify target\qt-package\FerrousStudio-Qt\ferrous_ffi.dll
-pwsh -File tools/ferrous-sign.ps1 Sign 'target\qt-package\FerrousStudio-Qt\ferrous_*.dll' -Force
+pwsh -File tools/ferrous-sign.ps1 Verify target\app-package\ferrous_vcam.dll
+pwsh -File tools/ferrous-sign.ps1 Sign 'target\app-package\ferrous_*.dll' -Force
 ```
 
 Under the hood, `Sign` runs one signtool call per file. The exact command line
@@ -185,24 +184,20 @@ pwsh -File tools/ferrous-sign.ps1 Verify -AllowUntrustedChain
 
 ### What is signed, and what is deliberately not
 
-Signed: `ferrous_qt.exe`, `ferrous_ffi.dll`, the fifteen feature
-`ferrous_*_ffi.dll` (including `ferrous_update_ffi.dll`, the update-manifest
-verifier), `ferrous_vcam.dll`, `ferrous-obs-host.exe`, and the Setup.
+Signed: `ferrous.exe`, `ferrous_vcam.dll`, `ferrous-obs-host.exe`, and the Setup.
 
-Not signed: `Qt6*.dll`, `kddockwidgets-qt62.dll`, `WebView2Loader.dll`, the QML
-plugin DLLs, `vc_redist.x64.exe` and `ffmpeg.exe`. Qt/KDDW stay as upstream
-produced them (also required for the LGPLv3 replaceability story -
-`QT-LICENSING.md` §5). `ffmpeg.exe` is a separate third-party GPLv3 program:
-signing it would not make it first-party, so its SHA-256 is published instead.
+Not signed: `WebView2Loader.dll`, `vc_redist.x64.exe` and `ffmpeg.exe`. `ffmpeg.exe`
+is a separate third-party GPLv3 program: signing it would not make it first-party,
+so its SHA-256 is published instead.
 
 ## Packaging and installer wiring
 
 ```powershell
 # 1. package and sign the payload (opt-in; unsigned dogfood builds omit -Sign)
-pwsh -File tools/package-qt.ps1 -SkipBuild -Sign
+pwsh -File tools/package-app.ps1 -Sign
 
 # 2. compile the installer from the signed payload
-ISCC /DAppVersion=1.1.6 installer/FerrousQt.iss
+ISCC /DAppVersion=1.1.6 installer/FerrousStudio.iss
 
 # 3. sign the Setup AFTER ISCC (never inside it)
 pwsh -File tools/ferrous-sign.ps1 Sign -SetupOnly
@@ -211,12 +206,12 @@ pwsh -File tools/ferrous-sign.ps1 Sign -SetupOnly
 pwsh -File tools/ferrous-sign.ps1 Verify
 ```
 
-`-Sign` signs the staged exe/DLLs **after** `windeployqt` and **before** the zip,
-so `FerrousStudio-Qt-<version>-win64.zip` contains signed binaries and the Setup
+`-Sign` signs the staged exe/DLLs before the zip, so
+`FerrousStudio-<version>-portable-win64.zip` contains signed binaries and the Setup
 compiled from that payload embeds signed copies. The portable zip itself is not
 Authenticode-signable; publish its SHA-256.
 
-**One `SignTool=` caveat, measured.** `installer/FerrousQt.iss` deliberately has
+**One `SignTool=` caveat, measured.** `installer/FerrousStudio.iss` deliberately has
 no `SignTool=` directive. Referencing an undefined sign tool aborts the compile
 even when no signing is wanted:
 
@@ -238,7 +233,7 @@ show "Unknown publisher" in UAC. Covering it would need Inno's `SignTool=`
 (`RELEASE-CHECKLIST.md` 7.3); a hash quoted from an unsigned build does not match
 the signed file. Recompute and republish.
 
-CI does not sign today (`qt.yml` is `contents: read`, `package-qt.ps1` is local).
+CI does not sign today (`package-app.ps1` is local).
 If CI signing is added later, keep the PFX and password in the CI secret store,
 import them into the job's `CurrentUser\My`, sign, and verify with
 `-AllowUntrustedChain` (the runner has not trusted the root). Never commit the

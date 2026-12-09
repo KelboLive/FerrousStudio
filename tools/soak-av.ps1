@@ -23,33 +23,17 @@
 #     scene can also trip it; re-run on a quiet host. Without nvidia-smi the
 #     guard is reported as unavailable and does not fail the run.
 #
-# Two shells are supported:
+# The shipping app:
 #
-#   -Shell egui (the shipping app): writes an isolated profiles/Default.json and
-#   collections/Default.json (deterministic test scene) and starts recording
-#   through the hotkey in that profile.
+#   -Shell egui: writes an isolated profiles/Default.json and collections/Default.json
+#   (deterministic test scene) and starts recording through the hotkey in that profile.
 #
-#   -Shell qt (the Qt shell): the shell reads its own profile store, so the soak
-#   points FERROUS_QT_PROFILE_DIR at a fresh temp store (empty first run) and
-#   seeds settings through a --settings file only when an encoder is requested.
-#   Nothing at launch is asserted as the run's settings: the shell applies the
-#   engine's compiled Settings::default() and, on a fresh profile, may auto-select
-#   NVENC, so the report prints the measured stream from ffprobe instead. The
-#   scene is the default "Scene" with a Display Capture source, desktop/mic audio,
-#   MKV in the engine's default recording folder (the Videos known folder), named
-#   with the default "%Y-%m-%d %H-%M-%S" pattern. The script polls that folder for
-#   a new .mkv/.mp4 and moves the finished file to -Output. FERROUS_CONFIG_DIR
-#   (preset store), FERROUS_LOG_DIR (engine log) and the Qt profile are all inside
-#   the temp work folder; %APPDATA%\Ferrous\Ferrous Studio Qt Shell is not touched
-#   by the soak.
-#
-# -Shell auto (default) picks qt when the -Exe is/contains ferrous_qt, otherwise
-# egui. The live profile is never modified: -ConfigDir is only a source that is
-# copied to %TEMP%. The app is always stopped before the script exits, even on
-# failure. The pid this script started is killed, and so are the encoder children it spawned: an
-# interrupted run used to leave ffmpeg.exe behind, holding the file and the port (18 were found on
-# 2026-12-05). Stale soak encoders from an earlier interrupted run are swept at start; the sweep only
-# matches the soak's own output names, never 'any ffmpeg'.
+# -Shell auto is accepted for compatibility and always selects egui. The live profile is never
+# modified: -ConfigDir is only a source that is copied to %TEMP%. The app is always stopped before
+# the script exits, even on failure. The pid this script started is killed, and so are the encoder
+# children it spawned: an interrupted run used to leave ffmpeg.exe behind, holding the file and the
+# port (18 were found on 2026-12-05). Stale soak encoders from an earlier interrupted run are swept
+# at start; the sweep only matches the soak's own output names, never 'any ffmpeg'.
 #
 # Usage:
 #   pwsh -File tools/soak-av.ps1
@@ -58,8 +42,7 @@
 #   pwsh -File tools/soak-av.ps1 -Minutes 2 -Width 1280 -Height 720 -Fps 30
 #   pwsh -File tools/soak-av.ps1 -ConfigDir "$env:TEMP\ferrous-rc-config" -Keep
 #   pwsh -File tools/soak-av.ps1 -SelfTest
-#   pwsh -File tools/soak-av.ps1 -Shell qt -Exe .\ui-qt\build\ferrous_qt.exe -Minutes 30
-#   pwsh -File tools/soak-av.ps1 -Shell qt -Exe .\ui-qt\build\ferrous_qt.exe -Minutes 0.5
+#   pwsh -File tools/soak-av.ps1 -Minutes 30
 #
 # Device losses (egui debug builds only):
 #   pwsh -File tools/soak-av.ps1 -Minutes 3 -DeviceLoss "300,600"
@@ -109,8 +92,8 @@ param(
     # Ferrous executable. Relative paths resolve against the repo root.
     [string]$Exe = "target\release\ferrous.exe",
 
-    # Which shell is launched. auto: ferrous_qt in the exe name -> qt, else egui.
-    [ValidateSet("auto", "qt", "egui")]
+    # Which shell is launched. auto is accepted for compatibility and always selects egui.
+    [ValidateSet("auto", "egui")]
     [string]$Shell = "auto",
 
     # Recording length in minutes (fractions are allowed for short runs: 0.5 = 30 s).
@@ -125,9 +108,6 @@ param(
 
     # Keep the isolated temp config and logs after a successful run. The app is
     # still stopped; -Keep never leaves Ferrous running.
-    # Evidence: close this panel after the layout applies (e.g. "preview"). Qt shell only; it
-    # applies to every Qt soak, with or without -Encoder (it used to be dropped without one).
-    [string]$HidePanel = "",
     # Evidence: record this collection instead of the shell's default (schema: collections/Default.json).
     [string]$CollectionFile = "",
     # Evidence: B-frames for the seeded NVENC settings (-1 keeps the engine default, 2).
@@ -1606,17 +1586,7 @@ $script:GpuIdentity = Get-GpuIdentityText
 
 # Which shell is being soaked. Done before the self-test so both paths agree.
 $shellLeaf = [System.IO.Path]::GetFileNameWithoutExtension($ExePath)
-if ($Shell -eq "auto") {
-    if ($shellLeaf -match '(?i)ferrous_qt') { $ShellMode = "qt" }
-    elseif ($shellLeaf -match '(?i)^ferrous$|^Ferrous Studio$') { $ShellMode = "egui" }
-    elseif (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $ExePath) "ferrous_qt.exe")) { $ShellMode = "qt" }
-    else { $ShellMode = "egui" }
-} else {
-    $ShellMode = $Shell
-}
-if ($ShellMode -eq "qt" -and $shellLeaf -notmatch '(?i)ferrous_qt') {
-    Write-Warning ("-Shell qt was requested but '{0}' does not look like the Qt shell; expecting ui-qt\build\ferrous_qt.exe" -f $shellLeaf)
-}
+$ShellMode = "egui"
 
 $HotkeySpec = $null
 $HotkeyError = $null
@@ -1669,10 +1639,6 @@ if ($SelfTest) {
         if ($DeviceLossError) {
             $fails.Add($DeviceLossError)
             Write-Host ("[FAIL] {0}" -f $DeviceLossError) -ForegroundColor Red
-        } elseif ($ShellMode -ne "egui") {
-            $message = ("-DeviceLoss is egui only: the hook is debug_assertions-only and there is no Debug Qt shell with staged debug ferrous_ffi.dll. Use -Shell egui -Exe target\debug\ferrous.exe")
-            $fails.Add($message)
-            Write-Host ("[FAIL] {0}" -f $message) -ForegroundColor Red
         } elseif (Test-Path -LiteralPath $ExePath) {
             $subsystem = Get-PeSubsystem $ExePath
             if (Test-DebugBuild $ExePath) {
@@ -1701,28 +1667,8 @@ if ($SelfTest) {
     }
 
     $exeDir = Split-Path -Parent $ExePath
-    if ($ShellMode -eq "qt") {
-        Write-Host "settings:   engine defaults (the Qt shell does not load profiles/settings.json)"
-        foreach ($dll in @("ferrous_ffi.dll", "ferrous_hotkeys_ffi.dll")) {
-            if (Test-Path -LiteralPath (Join-Path $exeDir $dll)) {
-                Write-Host ("[ok]   {0} next to the exe" -f $dll)
-            } else {
-                $fails.Add("$dll missing next to $ExePath; the shell cannot register the recording hotkey")
-                Write-Host ("[FAIL] {0} missing next to the exe" -f $dll) -ForegroundColor Red
-            }
-        }
-        $videos = [Environment]::GetFolderPath("MyVideos")
-        $testRecordDir = if ($RecordFolder) { Get-FullPath $RecordFolder } else { $videos }
-        Write-Host ("record dir: {0}" -f $testRecordDir)
-        if ($testRecordDir -and (Test-Path -LiteralPath $testRecordDir)) {
-            Write-Host "[ok]   record folder exists (the shell writes <timestamp>.mkv here)"
-        } elseif ($testRecordDir -and (Test-Path -LiteralPath (Split-Path -Parent $testRecordDir))) {
-            $warns.Add("record folder does not exist yet; the engine creates it on the first recording")
-            Write-Host "[warn] record folder missing; the engine creates it on the first recording" -ForegroundColor Yellow
-        } else {
-            $fails.Add("record folder is not resolvable: '$testRecordDir'")
-            Write-Host "[FAIL] record folder is not resolvable" -ForegroundColor Red
-        }
+    if ($false) {
+        # The Qt-shell checks lived here; the shell and its FFI DLLs are gone.
     } else {
         $testConfigDir = Get-FullPath $ConfigDir
         $testProfile = Join-Path $testConfigDir "profiles\Default.json"
@@ -1744,7 +1690,7 @@ if ($SelfTest) {
         Write-Host ("[FAIL] unsupported output extension .{0}" -f $testExt) -ForegroundColor Red
     }
 
-    $running = @(Get-Process -Name "Ferrous Studio", "ferrous", "ferrous_qt" -ErrorAction SilentlyContinue)
+    $running = @(Get-Process -Name "Ferrous Studio", "ferrous" -ErrorAction SilentlyContinue)
     if ($running.Count -gt 0) {
         $warns.Add("Ferrous is already running (pid $((($running | ForEach-Object Id) -join ', '))); close it before a soak")
         Write-Host ("[warn] Ferrous already running (pid {0})" -f (($running | ForEach-Object Id) -join ", ")) -ForegroundColor Yellow
@@ -1775,9 +1721,6 @@ if (-not $HotkeySpec) { throw $HotkeyError }
 
 if ($DeviceLoss) {
     if ($DeviceLossError) { throw $DeviceLossError }
-    if ($ShellMode -ne "egui") {
-        throw ("-DeviceLoss is egui only: the hook is compiled only with debug_assertions and there is no Debug Qt shell with staged debug ferrous_ffi.dll. Use -Shell egui -Exe target\debug\ferrous.exe")
-    }
     if (-not (Test-DebugBuild $ExePath)) {
         throw ("-DeviceLoss needs a debug build (the hook is compiled only with debug_assertions): {0} is a release build. Run 'cargo build -p ferrous' and pass -Exe target\debug\ferrous.exe" -f $ExePath)
     }
@@ -1795,7 +1738,7 @@ if ($DeviceLoss) {
     }
 }
 
-$existing = @(Get-Process -Name "Ferrous Studio", "ferrous", "ferrous_qt" -ErrorAction SilentlyContinue)
+$existing = @(Get-Process -Name "Ferrous Studio", "ferrous" -ErrorAction SilentlyContinue)
 if ($existing.Count -gt 0 -and -not $AllowOtherFerrous -and -not $DryRun) {
     throw ("Ferrous is already running (pid {0}); close it first, or pass -AllowOtherFerrous (only the pid started here is touched)" -f
         (($existing | ForEach-Object Id) -join ", "))
@@ -2119,36 +2062,6 @@ try {
         FilePath         = $ExePath
         WorkingDirectory = (Split-Path -Parent $ExePath)
         PassThru         = $true
-    }
-    if ($ShellMode -eq "qt" -and $PSBoundParameters.ContainsKey("Encoder")) {
-        # The Qt profile store is a fresh temp store (below), so an encoder chosen here arrives as a
-        # settings seed. The shell merges it over the live document and applies it through the same
-        # call the Settings dialog uses.
-        $encCommon = @{ encoder = $Encoder; preset = $Preset; quality = $Quality
-            effort = $(if ($Encoder -like '*nvenc*') { 'balanced' } else { 'auto' }) }
-        if ($BFrames -ge 0) { $encCommon.b_frames = $BFrames }
-        $seed = @{
-            stream = @{ encoder = $encCommon }
-            record = @{ same_as_stream = $false
-                encoder = $encCommon }
-        } | ConvertTo-Json -Depth 6
-        $seedPath = Join-Path $WorkDir "soak-settings.json"
-        [System.IO.File]::WriteAllText($seedPath, $seed)
-        $startParams.ArgumentList = @("--settings", $seedPath)
-        Write-Step ("settings seed: {0} preset {1} quality {2} -> {3}" -f $Encoder, $Preset, $Quality, $seedPath)
-    }
-    # --hide-panel is a Qt-shell argument (ui-qt/main.cpp). This block used to sit inside the
-    # encoder-seed branch above, so a `qt` soak without -Encoder silently dropped the flag; it now
-    # applies to every Qt soak. The egui shell has no such argument, so it stays Qt-only, which is
-    # also what the old code did for egui (ignore it).
-    if ($ShellMode -eq "qt" -and $HidePanel) {
-        $hideArgs = @("--hide-panel", $HidePanel)
-        $startParams.ArgumentList = if ($startParams.ContainsKey("ArgumentList")) {
-            @($startParams.ArgumentList) + $hideArgs
-        } else {
-            $hideArgs
-        }
-        Write-Step ("hidden panel: {0} (evidence: an unshown preview must not compose)" -f $HidePanel)
     }
     if ($script:DeviceLossActive) {
         # The hook is process environment and is read once at start. Keep the

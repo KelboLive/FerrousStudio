@@ -1,7 +1,7 @@
 # ENC-PROBE — encode acceptance on real hardware
 
 `tools/encode-probe.ps1` is the hardware proof `docs/wip/perf/AUDIT-ENCODE-OUTPUT.md` owes: it runs
-**one short zero-copy NVENC recording through the real Qt shell**, then compares the file, the
+**one short zero-copy NVENC recording through the real app**, then compares the file, the
 muxer's own stop report and the encoder's own teardown counters, and runs **one 4K row through
 `render_bench`** (never a reimplementation of it). It is a probe, not a soak: 20 s of video by
 default, ~2 minutes wall clock, one PASS/FAIL, no product change.
@@ -21,7 +21,7 @@ comes from, and — importantly — **what the probe has already told us about E
 
 ## 1. What it does
 
-1. Refuses to start while another `ferrous_qt` or `ferrous` is live (the app holds a
+1. Refuses to start while another `ferrous` is live (the app holds a
    single-instance lock), exit 3.
 2. Writes a throwaway profile under `OutDir` — the operator's `%APPDATA%\Ferrous Studio` is never
    read or written — seeding:
@@ -108,7 +108,7 @@ wrong**, and this was settled with hardware before the probe's first full run:
 
 * The reason is in the muxer, not in us: the shipped bundled FFmpeg subtracts **each input's own
   `start_time`** when `-copyts` is off. Our video input is an MPEG-TS whose first PTS is 0.5 s, so its
-  `start_time` is 0.5 s and FFmpeg re-bases it to 0. Measured A/B with `ui-qt\build\ffmpeg.exe` and
+  `start_time` is 0.5 s and FFmpeg re-bases it to 0. Measured A/B with the bundled `ffmpeg.exe` and
   the engine's exact arguments (minus `-thread_queue_size`, which this FFmpeg build rejects on
   inputs — the same reason the engine probes for it):
 
@@ -191,7 +191,7 @@ as a silent zero. The sample above is left as the pre-E4 output it was.
 | 0 | PASS (every gate passed; `UNMEASURED` does not fail) |
 | 1 | setup/launch (missing exe/ffprobe, seed rejected, no window, app died at startup, **not** zero-copy) |
 | 2 | lifecycle (the app survived the close, needed a kill, or left a muxer behind) |
-| 3 | refused (another `ferrous_qt`/`ferrous` is live, or `-DryRun` found one) |
+| 3 | refused (another `ferrous` is live, or `-DryRun` found one) |
 | 4 | E1 (packet timestamps) |
 | 5 | E3 (tail, or the timeline gates) |
 | 6 | dropped work |
@@ -235,7 +235,7 @@ report and exits 1, which was also exercised.
 * **One instance.** The app holds a single-instance lock; the probe refuses (exit 3) rather than
   racing it, in `-DryRun` too.
 * **It owns the app's lifetime.** `WM_CLOSE` first, force only after 30 s (and that is a FAIL). A
-  surviving `ferrous_qt` is a FAIL.
+  surviving `ferrous` process is a FAIL.
 * **No orphan muxers.** `ffmpeg.exe` is snapshotted before launch; any new process naming this run's
   folder is killed in the main flow *and* again in `finally`, and reported.
 * **No `%APPDATA%`.** The profile, config and log dirs all live under `OutDir`.

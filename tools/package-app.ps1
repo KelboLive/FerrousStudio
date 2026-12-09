@@ -1,12 +1,10 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    Build, stage, verify and zip the classic egui application (the shipping shell).
+    Build, stage, verify and zip the classic egui application.
 
 .DESCRIPTION
-    tools/package-qt.ps1 packages the abandoned Qt shell (ferrous_qt.exe, the Qt runtime, KDDW
-    and the ferrous_*_ffi.dll payload). This script is its sibling for the app that actually
-    ships: target\release\ferrous.exe.
+    This packages the app that ships: target\release\ferrous.exe.
 
     It stages only what the egui app needs and loads itself:
 
@@ -18,8 +16,8 @@
       plugins\                    the example plugin (the app scans <exe>\plugins)
       LICENSE, THIRD-PARTY-NOTICES.md, licenses\, README.txt
 
-    It deliberately does not stage Qt, KDDockWidgets, ferrous_qt.exe or the ferrous_*_ffi.dll
-    set: the egui binary links its Rust crates statically and loads none of them.
+    It deliberately stages no foreign runtime or ABI DLLs: the egui binary links its Rust crates
+    statically and loads none of them.
 
     The zip is built and extracted/launched from a temporary directory before anything is put
     in dist\. A failed launch leaves dist\ untouched. Verification uses a throwaway
@@ -101,7 +99,7 @@ if ($Sign -and $SkipSign) {
 }
 
 # ---------------------------------------------------------------------------
-# Small helpers (same shape as tools/package-qt.ps1)
+# Small helpers
 # ---------------------------------------------------------------------------
 
 function Resolve-FullPath {
@@ -383,9 +381,9 @@ Uninstall
     Set-Content -LiteralPath $path -Value $text -Encoding UTF8
 }
 
-# A packaged payload must not quietly pick up the Qt shell's files. These are the things a
-# careless copy from target\release or from the Qt package would add and the egui app never
-# loads (docs/PACKAGING.md; crates/ferrous-ffi is a separate ABI for ui-qt).
+# A packaged payload must not quietly pick up files from a foreign shell. These are the things a
+# careless copy from target\release or from an old Qt package would add and the egui app never
+# loads (docs/PACKAGING.md; the Qt ABI DLLs are gone from this tree).
 function Assert-PayloadAudit {
     param([Parameter(Mandatory)][string]$StagingRoot)
     $files = @(Get-ChildItem -LiteralPath $StagingRoot -Recurse -File -ErrorAction SilentlyContinue)

@@ -157,11 +157,10 @@ For startup tasks, also record:
 For UI tasks, use `log_ui_rate`, `FERROUS_PERF_LOG`, and a 60 s idle capture with the window
 focused and unfocused.
 
-For the vertical preview, `pwsh -File tools/vertical-cost.ps1 -Scene static|animated` measures the
-three states (V visible / V closed / both closed) on a controlled scene, seeded through
-`FERROUS_QT_PROFILE_DIR`, and prints the engine's own vertical-compose time and the dock's
-publication rate. A run whose horizontal preview ends on its local gradient is marked invalid: the
-3D counter is only comparable while both states draw the same program ring.
+For the vertical preview, the historical measurement (`tools/vertical-cost.ps1`, removed with the Qt
+shell on 2026-12-09) compared three states (V visible / V closed / both closed) on a controlled
+scene and printed the engine's own vertical-compose time and the dock's publication rate. The
+numbers above are that record; a new measurement needs a shell that can show the panel.
 
 ---
 

@@ -156,9 +156,9 @@ function Wait-BuildClear([int]$Minutes, [int]$QuietSeconds = 30) {
     Fail "a build lane still holds the machine after $Minutes min"
 }
 function Assert-Clear {
-    $apps = @(Get-Process -Name 'ferrous', 'Ferrous Studio', 'ferrous_qt', 'render_bench', 'nv12-harness' -ErrorAction SilentlyContinue)
+    $apps = @(Get-Process -Name 'ferrous', 'Ferrous Studio', 'render_bench', 'nv12-harness' -ErrorAction SilentlyContinue)
     if ($apps.Count -gt 0) {
-        $keep = @($apps | Where-Object { $_.ProcessName -in @('ferrous_qt', 'render_bench', 'nv12-harness') })
+        $keep = @($apps | Where-Object { $_.ProcessName -in @('render_bench', 'nv12-harness') })
         if ($keep.Count -gt 0) { Fail ("a bench/verify process is running: " + (($keep | ForEach-Object { "$($_.ProcessName)($($_.Id))" }) -join ', ')) }
         if (-not $CloseExisting) { Fail ("another Ferrous instance is running: " + (($apps | ForEach-Object { "$($_.ProcessName)($($_.Id))" }) -join ', ') + '; pass -CloseExisting') }
         foreach ($p in $apps) {

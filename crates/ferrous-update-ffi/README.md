@@ -174,9 +174,9 @@ download is rejected without reading it; then streams the file through SHA-256 i
 depend on the file size; a 300 MB file is tested), reading at most one byte past the expected size so a file that grows
 during the check cannot run away. The comparison is of the lowercase hex digest; the expected value may be either case.
 
-## Qt / packaging recipe
+## Packaging recipe
 
-1. **CI**: build, run `tools/package-qt.ps1` and (as today) sign the exe/installer. When the zip and installer are **final**,
+1. **CI**: build, run `tools/package-app.ps1` and (as today) sign the exe/installer. When the zip and installer are **final**,
    compute each asset's size and SHA-256, write `update.json`, sign **those exact bytes** offline (above), and publish
    `update.json` + `update.json.sig` (and the assets) together, per channel.
 2. **Shell**: download `update.json` and `update.json.sig` (and nothing else yet). Call `check_json(current, channel,

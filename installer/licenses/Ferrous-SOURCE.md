@@ -9,12 +9,12 @@ for the binary it is installed with.
 | | |
 |---|---|
 | Repository | <https://github.com/KelboLive/FerrousStudio> |
-| Release tag | the tag named on the release page for this build (for the first Qt beta, `qt-v1.2.0-beta.1`); the tag names the exact commit |
+| Release tag | the tag named on the release page for this build ; the tag names the exact commit |
 | Source archives | the release page's **Source code (zip)** / **Source code (tar.gz)**, generated from that tag |
-| Build instructions | `CLAUDE.md` (commands and toolchain), `docs/QT-CI.md` (pins and CI steps), `docs/QT-PACKAGING.md` (payload and installer) |
+| Build instructions | `CLAUDE.md` (commands and toolchain), `docs/PACKAGING.md` (payload) |
 
-The tag holds the complete source for this build: the Rust workspace and `Cargo.lock`, the Qt shell
-(`ui-qt/`), the installer scripts (`installer/`, `tools/`), the vendored MIT/Apache crates **with their
+The tag holds the complete source for this build: the Rust workspace and `Cargo.lock`, the egui shell
+(`app/`), the installer scripts (`installer/`, `tools/`), the vendored MIT/Apache crates **with their
 patches** (`vendor/egui/` and `vendor/egui-winit/`, each with `FERROUS-PATCH.md`) and the test VST3
 plugin (`plugins/vst3-test-gain/`). The third-party licence texts that ship beside the binaries are in
 `licenses/` in the same tag.
@@ -29,11 +29,6 @@ KelboLive will provide the complete corresponding source for this build on reque
 
 The bundled third-party components have their own offers beside this file:
 
-- **Qt 6.8.3** (LGPL-3.0-only): `licenses/Qt-SOURCE.md`, with the licence texts
-  `licenses/Qt-LGPL-3.0.txt` and `licenses/Qt-GPL-3.0.txt`.
-- **KDDockWidgets 2.5.1** (GPL-2.0-only OR GPL-3.0-only; this build uses the v3 option): upstream
-  <https://github.com/KDAB/KDDockWidgets>, tag `v2.5.1`, unmodified (evidence in
-  `THIRD-PARTY-NOTICES.md`).
 - **FFmpeg** `N-129398-gbfce5ca571` (GPLv3): `licenses/FFmpeg-SOURCE.txt` and
   `docs/FFMPEG_SOURCE.md`.
 - **Microsoft WebView2 loader** (BSD-3-Clause): `licenses/WebView2-LICENSE.txt` and

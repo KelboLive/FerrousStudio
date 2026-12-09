@@ -492,7 +492,7 @@ function New-StressConfig {
 # ---------------------------------------------------------------- app lifecycle
 function Test-BuildLaneBusy {
     $busy = @()
-    foreach ($n in 'cargo', 'rustc', 'ferrous_qt') {
+    foreach ($n in 'cargo', 'rustc') {
         $p = @(Get-Process -Name $n -ErrorAction SilentlyContinue)
         if ($p.Count -gt 0) { $busy += ("{0} (pid {1})" -f $n, ($p.Id -join ',')) }
     }
@@ -511,10 +511,10 @@ function Wait-GpuClear([int]$Minutes) {
     Fail "a build/verify lane still holds the machine after $Minutes min: $(@(Test-BuildLaneBusy) -join ', ')"
 }
 function Assert-GpuClear {
-    $others = @(Get-Process -Name 'ferrous', 'Ferrous Studio', 'ferrous_qt', 'render_bench', 'nv12-harness' -ErrorAction SilentlyContinue)
+    $others = @(Get-Process -Name 'ferrous', 'Ferrous Studio', 'render_bench', 'nv12-harness' -ErrorAction SilentlyContinue)
     if ($others.Count -gt 0) {
         if ($StopExisting) {
-            $keep = @($others | Where-Object { $_.ProcessName -in @('ferrous_qt', 'render_bench', 'nv12-harness') })
+            $keep = @($others | Where-Object { $_.ProcessName -in @('render_bench', 'nv12-harness') })
             if ($keep.Count -gt 0) { Fail ("a bench/verify process is running: {0}" -f (($keep | ForEach-Object { "$($_.ProcessName)($($_.Id))" }) -join ', ')) }
             foreach ($p in $others) {
                 Write-Log "stopping the existing app pid $($p.Id) (-StopExisting)" 'Yellow'

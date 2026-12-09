@@ -1,4 +1,8 @@
-# Shipping the Qt beta
+# Shipping the Qt beta (historical)
+
+> **Historical record. Do not run these steps.** The Qt shell and its packaging/CI were removed on
+> 2026-12-09; this page describes tag `qt-dogfood-2026-12-08-b2`. The classic app's artefact is built
+> by `tools/package-app.ps1`.
 
 Operational page for putting the Qt shell (`ferrous_qt.exe`) in front of beta users. It is
 written for the owner: what goes out, in what order to check it, what to publish, what to say, and
@@ -10,10 +14,9 @@ what to do when a build is bad. It does not replace the deep documents it cites.
 > documents are [`BETA-NOTES.md`](BETA-NOTES.md), [`BETA-READINESS.md`](BETA-READINESS.md) and
 > [`PACKAGING.md`](PACKAGING.md). Nothing below is rewritten.
 
-Companions: [QT-PACKAGING.md](QT-PACKAGING.md) (payload), [QT-INSTALLER.md](QT-INSTALLER.md)
-(installer), [VALIDATION.md](VALIDATION.md) (validation day), [QT-CI.md](QT-CI.md) (the CI job),
+Companions: [VALIDATION.md](VALIDATION.md) (validation day),
 [KNOWN-ISSUES.md](KNOWN-ISSUES.md) (the page testers read and quote), [USER-GUIDE.md](USER-GUIDE.md)
-(what users read), [QT-LICENSING.md](QT-LICENSING.md) (licence obligations),
+(what users read),
 [FFMPEG-STRATEGY.md](FFMPEG-STRATEGY.md) (the accepted FFmpeg decision and its measured sizes). The
 shipping egui release is a different pipeline: [RELEASING.md](RELEASING.md).
 

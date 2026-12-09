@@ -64,10 +64,7 @@ a number is never invented (`samples == 0` is "no data").
 
 - `.git/worktrees/<name>` gets pruned under us; the files survive, the link does not. Rebuild `gitdir`/`commondir`/`HEAD`
   by hand and `git read-tree HEAD`, or work in the main tree.
-- Never share `CARGO_TARGET_DIR` across trees. A worktree needs its own, plus
-  `-DWEBVIEW2_SDK_DIR=<main tree>\qt-webview-spike\sdk\build\native`.
-- KDDW: no tab reordering, no side bars (crash), non-transactional `LayoutSaver` (the shell validates and rolls back).
-  WebView2, VST3 editors and projector windows are native children and composite above QML.
+- Never share `CARGO_TARGET_DIR` across trees. A worktree needs its own.
 - Use `FERROUS_PERF_LOG=1`, `FERROUS_GPU_STATS=1`, `FERROUS_CAPTURE_STATS=1`, `FERROUS_STARTUP_LOG=1` for numbers.
 
 ## How to work

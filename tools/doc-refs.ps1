@@ -180,7 +180,7 @@ function Get-FileLines {
 
 function Build-RepoIndex {
     if ($script:IndexBuilt) { return }
-    $skipDirs = @('.git', 'target', 'node_modules', 'build', 'dist', 'release', '.vs', '__pycache__', 'qt-webview-spike')
+    $skipDirs = @('.git', 'target', 'node_modules', 'build', 'dist', 'release', '.vs', '__pycache__')
     $stack = [System.Collections.Generic.Stack[string]]::new()
     $stack.Push($Root)
     while ($stack.Count -gt 0) {
@@ -252,7 +252,7 @@ function Resolve-DocRef {
         $lastTwo = (($norm -split '/') | Select-Object -Last 2) -join '/'
         if ($script:Suffix.ContainsKey($lastTwo)) { $candidates = @($script:Suffix[$lastTwo]) }
     }
-    # A bare name that also exists in docs/ is almost always the source copy from ui-qt/ or
+    # A bare name that also exists in docs/ is almost always a source copy from a shell or
     # crates/; prefer the non-docs candidate when exactly one exists.
     if ($candidates.Count -gt 1) {
         $nonDocs = @($candidates | Where-Object { $_ -notlike 'docs/*' })

@@ -19,7 +19,7 @@
     D:\FerrousStudio-Pins\signing\update-ed25519.key by default (outside the repository; this
     script refuses to create it inside the tree). New-Key also restricts its ACL to the current
     user and writes a metadata JSON beside it with the public key hex and key id (the public key is
-    compiled into ui-qt/updatebridge.cpp).
+    compiled into app/src/update.rs).
 
 .PARAMETER Mode
     New-Key  Generate the Ed25519 key (refuses to replace one without -Force).
@@ -188,7 +188,7 @@ function Invoke-NewKey {
         keyId      = [string]$result.key_id
         createdAt  = (Get-Date).ToUniversalTime().ToString('o')
         note       = ('Raw 32-byte Ed25519 seed (private). The public key is compiled into ' +
-            'ui-qt/updatebridge.cpp as the beta-channel update key. Back up the key offline; ' +
+            'app/src/update.rs as the trusted update key. Back up the key offline; ' +
             'never commit it. Rotation: docs/UPDATE-CHANNEL.md.')
     }
     Set-Content -LiteralPath $metadata -Value ($document | ConvertTo-Json -Depth 4) -Encoding UTF8
@@ -202,7 +202,7 @@ function Invoke-NewKey {
     Write-Host ''
     Write-Host '  Next:' -ForegroundColor Cyan
     Write-Host '    1. Back up the key file and metadata somewhere offline (two copies).'
-    Write-Host '    2. Put the public key in the update keys in ui-qt/updatebridge.cpp.'
+    Write-Host '    2. Put the public key in the trusted update keys in app/src/update.rs.'
     Write-Host '    3. Sign a manifest: tools\update-manifest.ps1 Sign -ManifestPath <update.json>'
     Write-Host '  The private key never leaves this machine and must never be committed.'
 }

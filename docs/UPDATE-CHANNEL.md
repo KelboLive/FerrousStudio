@@ -13,7 +13,7 @@ here).
 
 **Implemented 2026-12-07** (this lane):
 [`tools/update-manifest.ps1`](../tools/update-manifest.ps1), the `ferrous-update-tool` bin in
-`crates/ferrous-update-ffi` (`--features tooling`), and `ui-qt/updatebridge.{h,cpp}`. The key, the
+`crates/ferrous-update-ffi` (`--features tooling`), and `app/src/update.rs`. The key, the
 endpoints, the signer command and the rotation procedure are below. What is still **not** done is
 listed under "Remaining work before auto-download".
 
@@ -52,7 +52,7 @@ invisible, and a beta published as a normal release would be offered to every st
 The verifier is `crates/ferrous-update-ffi` (C ABI, `include/ferrous_update.h`,
 `crates/ferrous-update-ffi/README.md`). It does no network, no install and no execution; the shell
 fetches, this crate decides whether the bytes are trustworthy. The Qt shell's bridge
-(`ui-qt/updatebridge.{h,cpp}`) is the fetch half.
+(`app/src/update.rs`) is the fetch half.
 
 ### Format and crypto
 
@@ -79,7 +79,7 @@ fetches, this crate decides whether the bytes are trustworthy. The Qt shell's br
 | Key id | `364410d52fe9f547` (first 8 bytes of SHA-256 of the raw key, hex) |
 | Private key | `D:\FerrousStudio-Pins\signing\update-ed25519.key` (raw 32-byte seed, ACL: owner only) |
 | Metadata | `D:\FerrousStudio-Pins\signing\update-ed25519.json` (public key, key id, creation date; no secret) |
-| Compiled into | `ui-qt/updatebridge.cpp`, `kUpdatePublicKeys` |
+| Compiled into | `app/src/update.rs`, `kUpdatePublicKeys` |
 | Relationship to Authenticode | **separate key and certificate** (`SIGNING.md`). A stolen code-signing key must not sign manifests, and vice versa. |
 
 The key file, its ACL and the metadata are outside the repository; never commit the seed.
@@ -132,7 +132,7 @@ public key and key id).
   public key once. Back up the seed **and** its metadata (`update-ed25519.json`) to two offline
   locations (password manager/envelope, offline disk); never put either in the repository, the
   package, the zip, a chat or a screenshot. The metadata is public, the seed is not.
-- **Rotation (planned, cheap):** `kUpdatePublicKeys` in `ui-qt/updatebridge.cpp` is an array, and
+- **Rotation (planned, cheap):** `kUpdatePublicKeys` in `app/src/update.rs` is an array, and
   `runVerifiedCheck` tries each key in order. The safe sequence is:
   1. Generate the next key (`update-manifest.ps1 New-Key -KeyPath ...\update-ed25519-next.key`).
   2. Ship release **N** with **both** public keys compiled in; sign its manifest with the current key.
@@ -199,7 +199,7 @@ Publishing rules that follow from the schema:
 
 ### The shell side (implemented, notify-only)
 
-`ui-qt/updatebridge.cpp` performs exactly this order:
+`app/src/update.rs` performs exactly this order:
 
 1. Pick the channel (version-derived or `FERROUS_UPDATE_CHANNEL`) and the manifest URL
    (`FERROUS_UPDATE_MANIFEST_URL`, `setManifestUrl()`, or the channel default).
@@ -239,7 +239,7 @@ All of these, not most:
       build also loads it from `target\release` until the CMake `POST_BUILD` copy lands (filters
       lane).
 - [ ] The full `--verify` run on a packaged build (this lane compiled the bridge and drove it
-      directly through `evaluateManifestForVerify`, without launching `ferrous_qt`).
+      directly through `evaluateManifestForVerify`, without launching `ferrous`).
 - [ ] A rotation rehearsal: two keys accepted, a manifest signed by the next key, the old key removed.
 - [ ] Owner accepts **download/install** in writing - the gate in `PRODUCT-DECISIONS.md` #8. The
       notify-only half does not need that approval; auto-download does.

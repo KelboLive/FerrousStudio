@@ -1,6 +1,6 @@
 # Ferrous Studio — encode probe: E1/E3 acceptance on real hardware.
 #
-# One short zero-copy NVENC *recording* through the real Qt shell, then the file, the muxer's report
+# One short zero-copy NVENC *recording* through the real app, then the file, the muxer's report
 # and the encoder's own counters are compared. This is the hardware proof the audit owes:
 #   docs/wip/perf/AUDIT-ENCODE-OUTPUT.md  §E1 (packet timestamps), §E3 (the tail on stop), §E2 (4K
 #   canvas), §5 (dropped work).
@@ -44,7 +44,7 @@
 #       and non-zero, UNMEASURED while the field does not exist yet.
 #
 # Safety:
-#   - refuses to run while another `ferrous_qt` or `ferrous` is live (single-instance lock), exit 3;
+#   - refuses to run while another `ferrous.exe` is live (single-instance lock), exit 3;
 #   - owns the app's lifetime (graceful close, then force), and an app that survives is a FAIL;
 #   - snapshots `ffmpeg.exe` before launch and kills + fails any NEW ffmpeg whose command line names
 #     this run's recording folder (an orphan muxer holds the file open);
@@ -70,7 +70,7 @@
 #   0  PASS
 #   1  setup/launch failure (missing exe/ffprobe, seed rejected, no window, app died at startup)
 #   2  lifecycle failure (app survived the close, needed a kill, or left an ffmpeg child behind)
-#   3  refused (another ferrous_qt/ferrous is live, or a bad OutDir)
+#   3  refused (another ferrous.exe is live, or a bad OutDir)
 #   4  E1 (packet timestamps)
 #   5  E3 (the tail: encoder vs muxer vs file, or the timeline gates)
 #   6  dropped work (audio chunks / encoded packets)
@@ -81,7 +81,7 @@
 
 [CmdletBinding()]
 param(
-    # The Qt shell. Relative paths resolve against the repo root.
+    # The app executable. Relative paths resolve against the repo root.
     [string]$Exe = "target\release\ferrous.exe",
 
     # The built bench (cargo example). Empty or missing = `cargo run --release -p ferrous-engine
@@ -959,8 +959,8 @@ $script:ProfileDir = Join-Path $script:OutDir "profile"
 $script:ConfigDir = Join-Path $script:OutDir "config"
 $script:EngineDir = Join-Path $script:OutDir "engine"
 $script:BenchDir = Join-Path $script:OutDir "bench"
-$script:QtStdout = Join-Path $script:OutDir "app.stdout.log"
-$script:QtStderr = Join-Path $script:OutDir "app.stderr.log"
+$script:AppStdout = Join-Path $script:OutDir "app.stdout.log"
+$script:AppStderr = Join-Path $script:OutDir "app.stderr.log"
 $script:BenchJson = Join-Path $script:BenchDir "encode4k.json"
 $script:BenchPath = if ($BenchExe) { Get-FullPath $BenchExe $RepoRoot } else { "" }
 $script:ExeSha = if ($script:ExePath -and (Test-Path -LiteralPath $script:ExePath)) {
@@ -971,7 +971,7 @@ $script:Ffmpeg = Find-Tool "ffmpeg.exe" $Ffmpeg $script:ExeDir -PreferBeside
 $script:Numbers.requestedSeconds = $Seconds
 
 function Get-LiveShellProcesses {
-    $names = @("ferrous_qt", "ferrous")
+    $names = @("ferrous.exe", "ferrous")
     if ($script:ExePath) {
         $exeName = [System.IO.Path]::GetFileNameWithoutExtension($script:ExePath)
         if ($exeName -and ($names -notcontains $exeName)) { $names += $exeName }
@@ -1128,7 +1128,7 @@ if ($DryRun) {
         Write-Host ("  single instance        REFUSED  {0} live: {1}" -f $live.Count,
             (($live | ForEach-Object { "$($_.ProcessName)#$($_.Id)" }) -join ", ")) -ForegroundColor Red
     } else {
-        Write-Host "  single instance        ok       no ferrous_qt/ferrous running"
+        Write-Host "  single instance        ok       no ferrous.exe running"
     }
     $ffmpegNow = @(Get-Process -Name "ffmpeg" -ErrorAction SilentlyContinue)
     Write-Host ("  ffmpeg baseline        ok       {0} ffmpeg process(es) before" -f $ffmpegNow.Count)
@@ -1168,7 +1168,7 @@ try {
                 (($live | ForEach-Object { "$($_.ProcessName)#$($_.Id)" }) -join ", ")) 3
         throw "refused: another Ferrous Studio instance is live"
     }
-    Add-Check "single instance" "PASS" "0 live" "0" "no ferrous_qt/ferrous running"
+    Add-Check "single instance" "PASS" "0 live" "0" "no ferrous.exe running"
     try {
         $script:FfmpegBefore = @(Get-CimInstance Win32_Process -Filter "Name='ffmpeg.exe'" `
                 -ErrorAction SilentlyContinue | ForEach-Object { $_.ProcessId })
@@ -1201,8 +1201,8 @@ try {
         ForEach-Object { Quote-Arg $_ }) -join " "
     $startParams = @{
         FilePath = $script:ExePath; ArgumentList = $argumentLine; WorkingDirectory = $script:ExeDir
-        PassThru = $true; RedirectStandardOutput = $script:QtStdout
-        RedirectStandardError = $script:QtStderr
+        PassThru = $true; RedirectStandardOutput = $script:AppStdout
+        RedirectStandardError = $script:AppStderr
     }
     if ((Get-Command Start-Process).Parameters.ContainsKey("Environment")) {
         $startParams.Environment = $appEnv
@@ -1219,12 +1219,12 @@ try {
         }
     }
     $script:AppId = $script:App.Id
-    Write-Step ("launched ferrous_qt (pid {0})" -f $script:AppId)
+    Write-Step ("launched ferrous.exe (pid {0})" -f $script:AppId)
 
     $deadline = (Get-Date).AddSeconds($StartupTimeoutSec)
     while ((Get-Date) -lt $deadline) {
         if ($script:App.HasExited) {
-            throw "the app exited during startup (exit code $($script:App.ExitCode)); see $script:QtStderr"
+            throw "the app exited during startup (exit code $($script:App.ExitCode)); see $script:AppStderr"
         }
         if ($script:AppWindow -eq [IntPtr]::Zero) {
             $script:AppWindow = Find-AppWindow $script:AppId
@@ -1244,7 +1244,7 @@ try {
         }
         Start-Sleep -Milliseconds 250
     }
-    if ($script:AppWindow -eq [IntPtr]::Zero) { throw "no visible ferrous_qt window within $StartupTimeoutSec s" }
+    if ($script:AppWindow -eq [IntPtr]::Zero) { throw "no visible ferrous.exe window within $StartupTimeoutSec s" }
     Start-Sleep -Seconds $WarmupSeconds
 
     $engineLog = Get-EngineLogPath

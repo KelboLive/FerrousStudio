@@ -60,7 +60,7 @@
       "detail": "template: no run measured"
     },
     {
-      "name": "no orphan ferrous_qt",
+      "name": "no orphan app",
       "status": "UNMEASURED",
       "measured": null,
       "limit": "0",

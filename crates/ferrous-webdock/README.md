@@ -1,5 +1,9 @@
 # ferrous-webdock
 
+> **The Qt host this crate was written for was removed on 2026-12-09.** The live browser path is
+> `app/src/webdock.rs`; this crate and its ABI remain as the documented alternative and are not built
+> into the classic app.
+
 The production browser-dock host for the Qt shell: a Rust C ABI over **wry 0.58.2 / WebView2**,
 parenting the page to a caller-provided HWND. It replaces the raw C++ WebView2 host in
 `ui-qt/webviewhost.cpp` eventually (`docs/QT-DECISIONS.md`, "Browser docks: keep `wry`").
