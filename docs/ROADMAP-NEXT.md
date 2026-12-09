@@ -74,9 +74,15 @@ From `DECISIONS-OPEN.md`, plus what today added:
 
 - **q92 vs q85** Link quality, **matte in the exe** (38.6 % of the binary), **undo cap**
 - **#36** nested-scene GPU compose — P1-5, rejected by `GPU-BUDGET.md`
-- **`main`** — 89 ahead / 560 behind, and it is the GitHub **default branch**, so a fresh clone gets
-  1.1.4-era code. Options: add `ui/modern-shell` to CI (done, `7a61ef5`) and document the divergence;
-  or make `ui/modern-shell` the default and retire `main` to a tag
+- **`main`** — **decided 2026-12-09: `ui/modern-shell` is now the GitHub default branch**, so an
+  unqualified clone and the Activity/Commits pages show the product rather than 1.1.4-era code. `main`
+  is untouched at `5c2edf6` (1.1.4) as the old line, not a tag yet. The two forked at `405ebbd` on
+  2026-12-01; `git cherry` finds **87 of main's 89 commits are not patch-equivalent** to this branch
+  (most are work re-implemented here rather than missing), but a few are genuinely absent — starting
+  with `4dd84ec`'s `nv12_gpu()` helper that skips NV12 hardware tests on a software adapter, which is
+  the GPU-less CI runner's exact case. Before `main` can become the trunk again it needs those ported:
+  the cheap path is port-then-`push --force ui/modern-shell:main` with `main`'s tip kept as a tag, and
+  that rewrites `main`, so it needs the owner's explicit go-ahead
 - **six `archive/*` tags** — two are the only copies of their commits
 
 ## 5. The 1.1.7 shape
