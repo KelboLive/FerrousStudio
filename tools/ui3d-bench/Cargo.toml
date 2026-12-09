@@ -1,0 +1,15 @@
+[package]
+name = "ui3d-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Detached from the Ferrous workspace: a measurement-only crate, built on demand by the method in
+# `docs/PERF-3D-ENGINE.md`. It adds nothing to the app's dependency graph.
+[workspace]
+
+[dependencies]
+egui = "0.37"
+egui-wgpu = "0.37"
+wgpu = "30"
+pollster = "0.4"
