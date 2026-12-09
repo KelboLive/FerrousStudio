@@ -225,3 +225,38 @@ dock **hidden**: **0.0 %** on all twelve samples. That is the "idle Qt UI at 0 G
 number, and it is the instrument to use for the before/after still owed on U14 and studio A1/B4
 (rebuild the pre-change tree and run the same two states). Memory on the same runs: ~10.3-11.1 GB
 device-wide, not app-attributable.
+
+---
+
+## 6. Task Manager's GPU graph is scheduled time, not utilisation (2026-12-08)
+
+Three instruments read the same 300 s on the same box, while the owner used the app:
+
+| instrument | what it measures | reading |
+|---|---|---|
+| Windows `\GPU Engine(*)\Utilization Percentage`, this process (Task Manager's GPU graph) | the fraction of each window an engine had a context **scheduled** | **25-43 %**, peak **86 %**, 300 s mean **52.6 %** |
+| `nvidia-smi --query-gpu=utilization.gpu` | the whole GPU busy, from the driver | **2-4 %** |
+| the app's `gpu busy` (`GPU compositing` in the Stats dock, `FERROUS_PERF_LOG`) | time the app's instrumented GPU passes actually ran | **0.3-0.8 %** (4.4 ms/s) |
+
+The first row is not a second opinion on the same quantity. The PDH "GPU Engine" counter reports how
+much of each sampling window an engine had a context *scheduled*. A compositor presenting a large
+window keeps its 3D context scheduled while it waits for present/vsync and queue time, so the process
+reads 10-30x high: a 52.6 % average against 4.4 ms/s of instrumented pass time is not a
+contradiction, it is the counter doing exactly what it says.
+
+**How to measure the real number:**
+
+```powershell
+nvidia-smi --query-gpu=utilization.gpu --format=csv -l 1
+```
+
+and the app's own figure: `GPU compositing` in the Stats dock, or `gpu busy` in the perf log with
+`FERROUS_PERF_LOG=1`. The Stats dock now draws both side by side: the `GPU` row first (the driver's
+whole-GPU figure, the same number nvidia-smi reports) and `GPU (OS engine)` second (this process's
+Windows engine counter, labelled *scheduling time, not utilisation*). A missing counter reads
+`unknown`, never 0.
+
+**Rule: judge this app by `gpu busy` and nvidia-smi, never by Task Manager's GPU graph.** The graph
+is still useful for "is another process using the card", but its per-process percentage is scheduled
+time: it cannot gate this budget (§1) and it must not be quoted as the app's utilisation.
+

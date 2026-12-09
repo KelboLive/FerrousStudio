@@ -222,7 +222,8 @@ pre-clear from §3.1 already mirrors `shared_live`, so the keep-alive frame keep
 canvas + blits into the ring; the D1-B frames are full composes.)
 
 This half is the risky one and should be measured with the pane **genuinely painting** (MATRIX's
-`FERROUS_KEEP_RING`/`FERROUS_RING_UNHELD_HZ` bench), because it changes the preview cadence contract, not
+`FERROUS_KEEP_RING` bench — the `FERROUS_RING_UNHELD_HZ` half it used to name has no reader in the
+code and was removed from MATRIX 5 on 2026-12-08), because it changes the preview cadence contract, not
 just where the encoder picture is drawn.
 
 ### What must stay false / true in either variant

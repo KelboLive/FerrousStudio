@@ -1668,7 +1668,7 @@ bool HotkeysBridge::executeAction(const QJsonObject &action, QString *detail)
         return true;
     }
     if (id == QLatin1String("toggle_mute")) {
-        setDetail(QStringLiteral("no shell FFI path for mixer mute yet"));
+        setDetail(QStringLiteral("toggle_mute is not wired to the mixer yet"));
         return false;
     }
     if (id == QLatin1String("transition")) {

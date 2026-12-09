@@ -148,7 +148,7 @@ Class: **L** latency, **T** throughput/CPU, **M** memory, **O** observability, *
 | L6 | Link audio batches every due chunk into one sink call; the mixer keeps ≤60 ms and **silently** drops the rest → an audible gap with `audio_chunks_dropped == 0` | R/L | **S2** | yes | S |
 | L7 | `decode_errors` counts decoder-backlog drops as decode failures, and that is the number the engine/FFI/dock call "decode errors" | O | **S2** | yes | S |
 | L8 | Receiver memory with a Link has never been measured; worst case at 1080p BGRA is ~660 MB (pools 398 + timeline 265) on top of the app's ~900 MB | M | **S3** | yes | S→M |
-| L9 | ~~GPU-resident Link pictures are a one-shot decision~~ **fixed (14.17), measured (14.19)**: per-picture decision, retry schedule, adapter follows the compositor's LUID (rebuilt at a keyframe), a poll is a 2 s request the engine re-asserts - and the loopback A/B puts the receiver-side saving at **-1.4 to -2.0 ms per 1080p picture** (~-7 % to -12 % of a core at 60 fps), for +33.7 MiB of VRAM for the ring | T/R | - | - | - |
+| L9 | ~~GPU-resident Link pictures are a one-shot decision~~ **fixed (14.17), measured (14.19)**: per-picture decision, retry schedule, adapter follows the compositor's LUID (rebuilt at a keyframe), a poll is a 2 s request the engine re-asserts - and the loopback A/B puts the receiver-side saving at **-1.4 to -2.0 ms per 1080p picture** (~-7 % to -12 % of a core at 60 fps), for +33.7 MiB of VRAM for the ring. The `slot_busy` tail is handled by the timeline cap (index: `slot_busy` tracks the ring depth). **§14.20**: the cap is clamped to `ring - 2`, so the fallback went **13 -> 0 per 1000** and drops *fell* with it, at no VRAM | T/R | - | - | - |
 | L10 | ~~GPU Link path does video-processor Blt → BGRA texture → `CopyResource` into the ring slot~~ **fixed (14.18), measured (14.19)**: the blit writes the ring slot itself (`direct 1.00/frame`, `slot copies 0.00`), with the old path as a driver fallback; forcing that path back costs **+8.5 MiB of dedicated VRAM** and no measurable CPU (the copy is GPU work) | T | - | - | - |
 | L11 | ~~No bandwidth estimate and no quality adaptation; the product default is **q92** while every measured run is **q85** (and the harness cannot express 92)~~ **closed 2026-12-08 by evidence**: the sender runs a 1 Hz bandwidth EWMA (what the socket accepted vs what was offered) and an adaptive quality controller (`FERROUS_LINK_ADAPT=0` disables it); q92 is measured in `LINK-QUALITY-MEASURED.md` (**+28.7 % bytes, +31 % CPU, no adaptive step** on loopback, contended p95 worse than q85). The default stays q92; whether q92 fits a real 1 GbE link is the pair's (`LINK-PAIR-MATRIX.md`) | T | S3 | post | M (+S harness) |
 | L12 | The Qt/FFI Link entry cannot show what the egui dock shows: no hand-off, no idle/stale, no audio drops, no connect/reconnect | O | S3 | yes | S |
@@ -2790,7 +2790,7 @@ target\debug\examples\link_gpu_bench.exe ab 10 4 1920x1080
 
 ---
 
-### 14.20 C8/L9's `slot_busy`: which one pins the ring, and is a deeper ring worth it? (**measured 2026-12-08; keep 4**)
+### 14.20 C8/L9's `slot_busy`: which one pins the ring, and is a deeper ring worth it? (**measured 2026-12-08; keep 4, and the cap now follows the ring**)
 
 14.19 saw `slot_busy` between 11 and 388 per run and guessed the timeline (then believed to hold ~17
 pictures) was the pinner. That guess was half right and half wrong, so this settles it: what holds a
@@ -2859,10 +2859,9 @@ is cheap, so 4x fewer fallbacks barely moves the CPU - which is the answer to th
   difference in the 40 s one.
 * What the owner gives up by going to 6: VRAM budget for a sub-3 % core saving, *and* the signal that
   the ring is undersized for the timeline it is paired with - the 21 % case would be papered over.
-* The **zero-VRAM lever** is in `receiver.rs` (another lane's this round): size the ring from the
-  timeline's cap, or clamp the cap to `ring - 2`, so the queue can never fill the ring by itself. That
-  is the real fix if the tail ever matters on a real link; it costs a dropped picture in the deepest
-  burst instead of 16.9 MB of VRAM.
+* The **zero-VRAM lever** is in `receiver.rs`: clamp the cap to `ring - 2` so the queue can never fill
+  the ring by itself. **Landed (2026-12-08, the subsection below)**: it removes the fallback tail for no
+  VRAM, and in the runs measured it did not cost a picture - it dropped fewer.
 * `slot_busy` is published (`EngineStatus::link_gpu`, the soak's `--gpu-frames` lines), so the pair can
   watch the bad state on a real network before anything is spent.
 
@@ -2874,6 +2873,49 @@ is cheap, so 4x fewer fallbacks barely moves the CPU - which is the answer to th
 steady state. That is a tuning property, not a bug, and it is *why* short runs look worse than long
 ones. The structural issue that remains is the coincidence `ring == TIMELINE_FLOOR`; the audit's L8
 work made the cap adaptive but left the ring at the floor's value.
+
+#### The zero-VRAM lever, implemented and measured (2026-12-08)
+
+**The rule.** The timeline holds `queue + 1` pictures (the one showing), and publishing the next needs
+one more slot, so a GPU link's cap is limited to `ring slots - 2`: ring 4 -> cap 2, ring 6 -> cap 4,
+ring 8 -> cap 6, and a ring already big enough for the adaptive cap leaves it untouched. It is applied
+when the session starts (a hardware link: `Timeline::set_ring_depth(Some(gpu_ring::slots()))`) and on
+every adapt tick, and only while pictures are actually being kept on the GPU (`gpu_frames()` on) - a
+link that reads every picture back pins no slot and keeps the plain cap. `receiver::set_cap_clamp_for_measurement`
+plus `link_gpu_bench ab <secs> <runs> <size> 4 on,off` is the A/B; the clamp is the shipping rule.
+
+**Measured** (1920x1080, 40 s runs, ring 4, interleaved, 3-7 `cargo`/`rustc` on the box throughout -
+absolute CPU is `[contended]`, the two sessions below are separate):
+
+| arm | cpu ms/picture | `slot_busy` / 1000 | dropped / 1000 | timeline mean / max | cap | VRAM |
+|---|---|---|---|---|---|---|
+| `gpu@4` **no clamp** (the shape before) | 1.37 / 1.65 | **11.3 / 13.0** | 19.8 / **31.2** | 2.7 / 5 | 5 | 68.7 MiB |
+| `gpu@4` **clamp** (shipping) | 1.95 / 1.84 | **0.0 / 0.0** | **7.6 / 15.9** | 2.4 / 3 | 2 | 68.7 MiB |
+
+* **The fallback is gone** in the states these runs reached (1.1-1.3 % -> 0). The 208/1000 state of
+  the first table cannot recur by construction: with a 4-slot ring the timeline's depth is capped at 3,
+  so it can never fill the ring on its own.
+* **No picture is lost to the clamp here - fewer are**: drops *fell* (19.8 -> 7.6 and 31.2 -> 15.9 per
+  1000). A shallow queue cannot accumulate the backlog that `take_due` later drops in one tick, and the
+  overflow path now counts the picture it replaces when the consumer never saw it (a small accounting
+  fix in `Timeline::push`, the same rule `trim_idle` uses), so nothing is silent either way.
+* **VRAM unchanged** (68.7 MiB both arms) and **CPU per picture indistinguishable** (the two sessions
+  disagree on the sign, both inside the contended spread of the CPU arm, 3.4-4.0 ms/picture).
+* The copy arm benefits too: `gpu-copy@4` went from 42-209 busy per 1000 to **0**, at the same
+  +8.4 MiB its private target always cost.
+
+**Where it can cost pictures.** Only on a link whose jitter genuinely needs more than `ring - 2` frames
+of hold - the links whose measured p95 drives the target above the limit. There the clamp turns a
+fallback into a drop, which is the wrong way round. This box's loopback never produced that (p95 0-16 ms
+-> target 2-5, depth 2-4), so the cost is unproven in either direction; the pair's Wi-Fi run is where it
+would show. If `frames_dropped` rises with the clamp there, the knob is the **ring**, and the clamp now
+says exactly how deep it must be (`target + 2`) instead of guessing - which is the cheapest way to buy
+jitter cover.
+
+Tests: `the_cap_never_exceeds_what_the_ring_can_serve` (every depth 2..=16, including after a 200 ms
+p95 pushes the target up), `a_healthy_link_still_reaches_its_normal_depth` (ring 8 -> cap 6, ring 4 ->
+2, no ring -> 6), `a_burst_that_would_have_filled_the_ring_drops_one_and_counts_it` (a 4-picture burst:
+depth 3 and one counted drop at ring 4; nothing at ring 8), `the_clamp_waits_until_pictures_are_kept_on_the_gpu`.
 
 ---
 

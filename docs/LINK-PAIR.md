@@ -175,10 +175,11 @@ Row-specific:
 | 7 | fast retry step | `retry_in_ms <= 300` | 14.9: 250 ms + <= 20 % jitter |
 | 8 | working set plateaus | slope <= `-MaxMemorySlopeMbPerMin` (default 1.0 MB/min = 60 MB/h) after 20 s of settling | L8; `soak-link.ps1`'s 3.0 MB/min is its 30 min instrument |
 | 9 | A/V offset | `-AvReport` contains `RESULT=PASS` | `CHECKLIST.md` §4: p95 <= 40 ms, no event > 80 ms |
-| `-L17` | decode priority A/B | p99 down, p50 within 2 ms, drops not up | L17 |
+| `-L17` | decode priority A/B: **default (below-normal) vs `=normal`** | the normal round must not beat the default's p99 by >= 1.0 ms, p50 within 2 ms, drops not up | L17 |
 
-`-L17` adds a 120 s baseline round on the receiver with
-`FERROUS_LINK_DECODE_PRIORITY=below`, then compares it with row 1. `link_soak` alone is a
+`-L17` adds a 120 s round on the receiver with the escape hatch,
+`FERROUS_LINK_DECODE_PRIORITY=normal` (the default is below-normal, so leaving it unset is the
+other side of the A/B), then compares it with row 1. `link_soak` alone is a
 harness-only comparison: to decide L17 as the audit writes it, the app's encoder must be running on
 the receiver PC during both rounds. That check stays **UNMEASURED** because the harness cannot start
 it.

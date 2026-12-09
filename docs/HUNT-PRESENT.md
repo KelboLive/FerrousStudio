@@ -337,7 +337,7 @@ predicts:
 
 | rank | finding | where | class | action |
 |---|---|---|---|---|
-| **P0** | Window-preview `generation` restarted at 1 in a rebuilt compositor, so the shell could keep a **frozen** preview after a settings change/device rebuild | `crates/ferrous-render/src/gpu.rs` (`WINDOW_PREVIEW_GENERATION`, `:3790`); consumer `app/src/app/preview.rs:346-370` | correctness | **fixed and verified** (§13): process-wide `u64` id, `a_rebuilt_compositor_publishes_a_generation_egui_has_never_seen` fails on the old shape and passes on the new. |
+| **P0** | Window-preview `generation` restarted at 1 in a rebuilt compositor, so the shell could keep a **frozen** preview after a settings change/device rebuild; and the slots were never cleared, so a GPU→CPU switch left the shell sampling a dead texture | `crates/ferrous-render/src/gpu.rs` (`WINDOW_PREVIEW_GENERATION`, `:3790`); `crates/ferrous-engine/src/lib.rs` (`clear_window_previews`, `:2429`); consumer `app/src/app/preview.rs:346-375` | correctness | **fixed and verified** (§13, §14): process-wide `u64` id and one clearing helper on four paths, each with a test that fails on the old behaviour. |
 | **P1** | The tooltip "pointer is moving" re-check pins the window at **60 fps** while the pointer moves over any tooltipped widget (most of the UI), 3× the app's own 20 Hz poll; the delay only needs to notice the pointer stopping within ~500 ms | `vendor/egui/src/containers/tooltip.rs:416-430` (patch), with `frame.rs:52-59` (the 20 Hz poll it duplicates) | repaint rate while interacting | bound it: `1.0/60.0` → `1.0/20.0` (or only for the first 3 passes after motion). Vendor lane; needs a hover A/B (`POLISH-LEDGER.md` §1 method). |
 | **P2** | The glass backdrop rebuilds 3 falloff meshes + a full-window rect **every pass** for a picture that is static by definition | `app/src/theme.rs:962-1015` | per-frame tail (CPU build + raster) | cache the `Shape::Mesh` list keyed on the content-rect size (it depends only on `area`), rebuild on size/theme change. Theme lane. |
 | **P3** | `canvas_pane` rebuilds the hit-test list every pass — one `Vec` + **one engine mutex/clone per scene item** — although the list is only consumed on a click, a drag, or for the one selected item | `app/src/app/preview.rs:929-950` (uses `engine.source_info` `ferrous-engine lib.rs:3896`), consumers `:952-1130` | per-frame cost in **this lane's** file | deferred: build it lazily (`resp.clicked()/secondary_clicked()/drag_started() || self.drag.is_some()`) and keep the selection outline's single lookup separate. **Not done** — it is a ~100-line borrow restructuring and could not be compiled. |
@@ -351,8 +351,8 @@ predicts:
 
 ## 10. Changes made
 
-**Unverified (the app crate is outside this session's gates — `app/src/main.rs` and
-`app/src/app/preview.rs` were not compiled):**
+**Compiled but not behaviourally tested (log/fallback paths in the app; `cargo test -p ferrous`
+builds them, so they are at least type- and borrow-checked):**
 
 1. **`app/src/main.rs:182-216`** — documented that DX12 is a *preference* (the selector is skipped
    when `WGPU_BACKEND` is set) and added one launch log line recording the requested present path:
@@ -363,12 +363,18 @@ predicts:
    "the compositor draws on the window's device" (it said so before the compositor existed). It now
    says the device was **lent**, names the compositor's own fallback warning, and points at
    `program preview: N uploads/s` as the signal.
+3. **`app/src/app/preview.rs:346-375`** — `register_window_preview` now *withdraws* the registration
+   when the engine publishes no preview (frees the egui texture; the pane falls back to the uploaded
+   frame or "Starting…"). The engine-side half is tested (§14); this half is exercised only by the
+   compile.
 
-**Verified (`crates/ferrous-render`, gates in §13):**
+**Verified (`crates/ferrous-render`, `crates/ferrous-engine`; gates in §13/§14):**
 
-3. **`crates/ferrous-render/src/gpu.rs`** — window-preview generations are now process-wide and
-   monotonic (P0). Four mechanical replacements plus a static, a helper and one test; the shell is
-   unchanged.
+4. **`crates/ferrous-render/src/gpu.rs`** — window-preview generations are process-wide and
+   monotonic (P0, §13). Four mechanical replacements plus a static, a helper and one test.
+5. **`crates/ferrous-engine/src/lib.rs`** — `Shared::clear_window_previews()` and its four call
+   sites, so no superannuated window preview stays published (P0, §14). One test drives GPU → CPU →
+   GPU and the thread stop.
 
 **Deliberately not changed:** everything in `vendor/egui` (P1), `theme.rs` (P2), `dock.rs`/`layout.rs`
 (P4), `mod.rs` (P6), and any present-mode/latency setting — a present-path change is a measured
@@ -478,12 +484,10 @@ returns a value no earlier allocation returned, for the life of the process.
 The shell needs no change: it re-points (or registers) whenever `window_preview()` hands it a
 different generation (`app/src/app/preview.rs:346-370`).
 
-**Residual, unrelated to the counter:** `engine.window_preview()` returns `None` when the compositor
-is not on the window device, but the engine never clears the *published* `Shared::window_preview`
-slot (only `*… = Some(…)` at `ferrous-engine lib.rs:8661`). After a Gpu→CPU switch the shell therefore
-keeps its last registration and samples a texture that no longer updates — no generation is compared
-because nothing new is published. That needs an engine-side `None` on a non-window compositor (or an
-app-side slot clear on `None`), and is outside this hunk.
+**The other half of P0 (the slot was never cleared)** is fixed too — see §14. Before that fix,
+`engine.window_preview()` returned `None` when the compositor was not on the window device, but the
+*published* `Shared::window_preview` slot was only ever `= Some(…)` (`ferrous-engine lib.rs:8661`), so
+after a Gpu→CPU switch the shell kept its last registration and sampled a texture no longer drawn.
 
 ### The test (and proof it catches the old shape)
 
@@ -522,4 +526,91 @@ ferrous-engine` until that lane settled; an earlier full render-suite run also c
 run tripped the 250 ms wall-clock assumption in
 `an_auxiliary_compose_leaves_the_pipelined_slot_and_frame_intact` (`PENDING_STALE_AFTER`,
 `gpu.rs:8587`) under parallel GPU load — that test passes in isolation and in the final full run.
+
+---
+
+## 14. P0, second half: no window preview is left published once it stops being produced
+
+The generation fix makes a *new* texture win; it cannot help when nothing new is published. Before
+this change the engine only ever wrote `Some(…)` into the three window-preview slots, so a switch to
+the CPU renderer (or any path after which no window texture would ever be published) left the shell
+sampling the last one forever, with no generation comparison to notice.
+
+### One helper, four paths
+
+`Shared::clear_window_previews()` (`ferrous-engine lib.rs:2429`) sets `window_preview`,
+`window_vertical_preview` and `window_multiview_sheet` to `None`. It is the single place the three
+are cleared; a new path calls it rather than assigning (`rebuild_compositors` used to clear only the
+sheet by hand and now calls it too).
+
+| path | where | what it covers |
+|---|---|---|
+| compositor cannot put a texture on the window's device | `lib.rs:8690` (once per frame, before publication) | a CPU renderer, a compositor on its own device, a device just lost — steady-state guard, so a forgotten call elsewhere cannot leave the slot stale |
+| the compositor is rebuilt (device loss) | `lib.rs:9478` (`rebuild_compositors`, replacing the old sheet-only assignment) | the swap window: the old textures belong to the compositor being dropped, the sheet ring goes with it |
+| a device loss is reported | `lib.rs:9370` (`publish_device_loss`) | a loss whose rebuild the retry policy defers: the pictures are dead now, not N frames from now |
+| the render thread stops | `lib.rs:9325` (after the loop, before the device handoff) | a re-spawn for a settings change, a CPU switch (the old loop is joined inside `apply_settings`), shutdown |
+
+**Not a timer.** A compositor that *can* publish but has nothing new (a still scene, a memoised
+composition) legitimately publishes nothing while its texture is still the current picture; clearing
+on "nothing published for N frames" would blank a static preview. The trigger is *cannot produce*.
+
+**Never clearing a texture in flight.** The slot holds a `WindowPreview` whose `texture` is a
+`wgpu::Texture` handle (an `Arc` internally). Dropping the slot drops the engine's handle only: a
+consumer still drawing owns its own clone (the shell's egui-wgpu registration), and wgpu keeps the
+resource until the submitted work completes. Nothing in the helper frees, rewrites or invalidates a
+texture; the same argument that makes the generation bump safe makes the clear safe.
+
+### What the shell does with `None`
+
+`register_window_preview` (`app/src/app/preview.rs:346`) now treats `None` as "withdraw the
+registration": it takes the `(generation, TextureId)` slot and calls egui-wgpu's `free_texture`
+(`preview.rs:362`) so the map entry and its bind group do not accumulate. Then:
+
+- `program_texture()` (`preview.rs:477`) is `window_preview.or(preview_tex)` → with a CPU renderer
+  the engine publishes an RGBA `PreviewFrame`, the shell uploads it (`mod.rs:936-955`) and the pane
+  draws **the uploaded CPU preview** — the measured fallback path (`program preview: N uploads/s`
+  turns non-zero);
+- with no upload (a compositor that can neither publish nor read back) the pane draws **"Starting…"**
+  (`preview.rs:892-901`) — not the disabled overlay: that is only for `preview_enabled == false`;
+- the vertical canvas behaves the same through `window_vertical`; the multiview window already
+  guards on `status.sheet.is_some()` (`multiview.rs:82`), so withdrawing the sheet cannot draw a
+  dead one;
+
+`free_texture` destroys the registered *handle*, not a resource still in use: the previous frame's
+commands were submitted last pass and `Texture::destroy` is deferred by wgpu until the GPU is done,
+and `register_window_preview` runs in `tick()` before this frame is encoded. (The sheet texture is a
+ring slot; in the egui shell the shell is the ring's only consumer, so destroying the registration
+when the engine withdraws it is safe. A future in-process consumer holding a lease would need a
+"forget, do not destroy" variant.)
+
+### The test (and proof it catches the old behaviour)
+
+`window_preview_clear_tests::a_cpu_switch_unpublishes_the_window_preview_and_a_gpu_switch_publishes_a_new_generation`
+(`lib.rs:13541`), on a real DX12 device lent to the engine the way the shell lends eframe's:
+
+1. `Engine::start` on the lent device, preview enabled → wait for `engine.window_preview()` to be
+   `Some`, record its **generation** (skips only on a machine with no DX12 device);
+2. switch to the CPU renderer (`apply_settings`) → assert `engine.window_preview().is_none()` — the
+   joined loop's exit cleared it and nothing republishes;
+3. switch back to the GPU renderer → wait for `Some`, assert the generation **differs** from step 1;
+4. `drop(engine)` → assert the shared slot is empty (the render thread's exit unpublishes).
+
+**Pre-fix proof:** making `clear_window_previews` a no-op (behind a temporary env switch) makes the
+test fail at step 2 — `a CPU renderer produced no window texture: the last one must not stay
+published`; restoring the helper makes it pass. The switch was removed before the final run.
+
+### Gates (this session)
+
+| gate | result |
+|---|---|
+| `cargo check -p ferrous-engine` | **pass** (1.8 s) |
+| `cargo test -p ferrous-engine --lib` | **pass — 168 passed, 0 failed** (5.5 s) |
+| `cargo test -p ferrous` | **pass — 439 passed, 0 failed** (compiles `main.rs` and `preview.rs`, so §10's app changes are verified too) |
+| `cargo clippy -p ferrous-engine --lib -- -D warnings` | **pass** |
+| `cargo clippy -p ferrous --all-targets -- -D warnings` | **pass** |
+| `cargo fmt --all -- --check` | my hunks clean; remaining diffs are another lane's (`engine/src/lib.rs:1737`, `filters_ui.rs:664`) |
+
+`cargo clippy -p ferrous-engine --all-targets` is blocked by another lane's in-flight
+`tests/record_e2e.rs` (a 2-tuple read from what is now a 5-tuple, `record_e2e.rs:1100`), not by this
+change.
 

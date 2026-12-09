@@ -21,9 +21,12 @@ The same vendored tree also carries a one-token fix in `src/containers/scene.rs`
 (`<f32>::EPSILON` instead of the deprecated `f32::EPSILON`) so `cargo clippy -D warnings` passes
 against the patched crate.
 
-`src/containers/tooltip.rs` asks for the next frame in 16 ms instead of immediately while the
-pointer is moving over a widget with a tooltip; the immediate request redrew the window on every
-pass. Tooltips still appear after the configured still delay.
+`src/containers/tooltip.rs` no longer asks for a 16 ms frame on every pass while the pointer moves
+over a widget with a tooltip. `egui-winit`'s pointer gate and the app's `FramePace` wake hook are the
+only pointer clock; this branch schedules **one** repaint at `tooltip_delay` so the tooltip appears
+after the pointer has been still for the configured delay. Without that wake a very low-frame-rate
+or fully idle app could miss the moment the pointer stops. Re-arming 16.7 ms per pass pinned the
+window at 60 fps and overrode a lower `ui.max_fps` cap whenever a tooltip was hovered.
 
 The change is marked with a `Ferrous patch` comment. Re-vendoring a newer egui means re-applying
 that edit and re-checking the pointer-cost measurement in `docs/RUN-HANDOFF.md`.

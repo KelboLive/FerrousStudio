@@ -38,8 +38,10 @@ see [`docs/SETTINGS-SEARCH.md`](SETTINGS-SEARCH.md).
   Section headers are muted upper case; each row's label is muted title case (matching the model's
   label, so the reference strings in §8 are what the panel shows). Old value a bordered muted pill;
   a thin arrow; new value a filled accent pill (accent at ~14 %); the unit drawn a weight smaller
-  inside the pill. A cost row adds a warn chip (`re-initialises the compositor`, `recreates the
-  encoder on the next start`, …) whose hover text is what will actually happen.
+  inside the pill. A cost row adds a chip whose hover text is what will actually happen: the warn
+  chip for a change that stops or restarts something (`re-initialises the compositor`, `recreates the
+  encoder on the next start`, …), the muted chip for one applied in place (`applies at the next
+  frame`, `applies to the live sender`).
 * At most **6 rows** are shown at first; beyond that a `Show all N changes` button opens the rest in
   a scroll area capped at 200 px (about 40 % of the dialog's default height), so the card never
   grows past that.
@@ -85,7 +87,9 @@ see [`docs/SETTINGS-SEARCH.md`](SETTINGS-SEARCH.md).
   `Hotkeys · #1 · Keys`). Dots inside a map key are escaped (`ui.saved_layouts.My\.Layout`) so a
   layout name cannot break `revert_one`.
 * `summary()` gives the header (`3 changes · Stream (2) · Video (1)`, tab order);
-  `expensive()` is the subset with a cost; `grouped()` gives the section groups for the card.
+  `expensive()` is the subset whose cost interrupts something (`Cost::interrupts`, so the in-place
+  fps/canvas and Link quality/audio rows are not counted); `grouped()` gives the section groups for
+  the card.
 
 ## 3. Value formatter
 
@@ -170,13 +174,21 @@ settings schema.
 
 | trigger | `Cost` | what actually runs |
 | --- | --- | --- |
-| any `video.*` except `gpu_preview` (canvas/output size, fps, renderer, vertical, GPU priority, zero-copy, Link frames) | `Compositor` — “re-initialises the compositor” | `pipeline_changed` is true → `restart_refusal` (bails while an output is live), stop the render thread, `spawn_render` again. Sources/capture restart with the render loop. |
-| `video.gpu_preview` | `Restart` — “takes effect after a restart” | the bit is read by `app.rs::share_window_device` at launch; apply also rebuilds the compositor, but the window device is fixed at startup. |
-| `audio.desktop_device`, `mic_device`, `monitor_device`, `desktop_enabled`, `mic_enabled`, `extra_inputs.*` `id/device/loopback/enabled` | `AudioDevices` — “reopens the audio devices” | `audio_devices_changed` → new `AudioEngine::start` (+ `SoundboardEngine::start`) and the same render rebuild. Volumes, mutes, filters, tracks, monitor modes and delays are `apply_device_audio`: live, no cost. |
+| `video.renderer` | `Compositor` — “re-initialises the compositor” | `video_change_path` returns `Rebuild` for a renderer change: `apply_settings` stops the render thread, re-spawns it and `restart_refusal` bails while an output is live. The row says “stop them first”. |
+| `video.gpu_preview` | `Restart` — “takes effect after a restart” | Also `Rebuild` (the compositor's device owner changes), so Apply is refused while an output is live; and the window's shared device is only chosen at launch, so only a new launch fully applies it. |
+| `video.fps`, `video.base_width`/`base_height`, `video.vertical`, `video.gpu_link_frames`, `video.gpu_priority` | `VideoInPlace` — “applies at the next frame” | R7f: `video_apply` → `InPlace`; `publish_video` hands the snapshot to the running loop and `video_actions` applies it at the next frame boundary. The render thread is not stopped and Apply is **not** refused; a stream or recording keeps running. A live shared ring or in-process encoder can **defer** the change until it releases the old surfaces; turning `gpu_priority` **off** waits for the next launch (Windows has no call that lowers the class). |
+| `video.output_width`/`video.output_height`, `video.zero_copy_encoding` | `Encoder` — “recreates the encoder on the next start” | Not loop state (`VideoActions` omits them): a running output keeps the size/encoder it opened with, and the next start reads the new values. |
+| `audio.desktop_device`, `mic_device`, `desktop_enabled`, `mic_enabled`, `extra_inputs.*` `id/device/loopback/enabled` | `AudioDevices` — “reopens the audio devices” | `audio_devices_changed` → new `AudioEngine::start` (+ `SoundboardEngine::start`) and the same render rebuild; Apply is refused while an output is live. Volumes, mutes, filters, tracks, monitor modes and delays are `apply_device_audio`: live, no cost. |
+| `audio.monitor_device` | none (live) | Deliberately absent from `audio_devices_changed`: the monitoring device is switched on the audio thread (`Mixer::set_device`, §14.15), so it needs neither a restart nor a refusal while an output is live. |
 | `stream.encoder.*`, `record.encoder.*`, `destinations.*.encoder.*`, `record.same_as_stream`, `ffmpeg_path` | `Encoder` — “recreates the encoder on the next start” | encoder settings are copied into `OutputConfig` in `Control::start_streaming` / `start_recording_cancellable`; a running output keeps its encoder, so nothing is interrupted now. |
-| `links.*` (including target, codec, size, port, PIN, audio) | `Links` — “restarts Ferrous Link outputs” | `apply_settings` calls `sync_links`, which stops every sender and starts it again immediately. |
+| `links.*.codec.quality` (JPEG), `links.*.audio` | `LinkHot` — “applies to the live sender” | `LinkSender::apply` → `diff_config`: quality and the audio on/off flag are hot (`ApplyField::Quality`/`Audio`), so the sender keeps running and **no receiver reconnects** (AUDIT-LINK-FULL L14). Adding/removing the field instead (e.g. switching codec kind) is treated as a session fact. |
+| every other `links.*` (`enabled`, codec kind/chroma, size, fps, port, PIN, name, encoder source, target, audio track) | `Links` — “restarts Ferrous Link outputs” | `sync_links` stops and starts the sender, so **its receivers reconnect**. `link_rebuild_reason` covers target, track and the resolved fps; `diff_config` covers codec, size, fps, port, PIN, name and encoder source. A live stream or recording is not touched. |
 | `remote.*` | `Remote` — “restarts remote control” | `app.rs::tick_remote` compares the running config with `settings.remote` and restarts the obs-websocket server (clients reconnect). |
 | `ui.*`, `hotkeys`, `soundboard` ducking, `replay.*`, `recording_presets`, `cpu_mode`, stream service/server/key | none | applied live (theme/zoom/widgets), re-registered (hotkeys), or used at the next start without interrupting anything. `cpu_mode` calls `ferrous_core::cpu::configure` for threads started from then on. |
+
+`VideoInPlace` and `LinkHot` are the only two costs that do **not** interrupt: they are drawn in the
+muted chip, and `settings_diff::expensive` (the header's “N with side effects” count) skips them.
+Every other cost keeps the warn chip.
 
 There is **no capture setting** in `ferrous-core::Settings` (no capture method, cursor or monitor
 option): capture belongs to the render loop's sources, which is why a capture restart is part of

@@ -5,16 +5,16 @@ The shipping build is still the egui app (`Ferrous Studio.exe`, 1.1.x); its guid
 [GUIDE.md](GUIDE.md). Install, do a first recording, go live, edit scenes and filters, read the
 mixer and docks, run the setup dialogs, and fix the common failures.
 
-The beta is deliberately partial. It is a real shell over the real engine, but engine settings and
-the scene collection are not persisted, and some panels are still missing. Read the next section
-before you plan a stream around it.
+The beta is deliberately partial. It is a real shell over the real engine, and engine settings and
+the scene collection persist in the shell's own profile store, but some panels are still missing.
+Read the next section before you plan a stream around it.
 
 ## What this beta does and does not do
 
 Working: engine lifecycle, the program preview, Scenes/Sources/Properties, Controls (record,
 stream, replay, virtual camera), Mixer (solo, master gain, live device switching, per-track
 loudness), Stats, Performance, the Filters tab, the VST3 tab, the Browser dock, the Soundboard dock
-(no audio yet), the TikTok LIVE docks, the Multiview dock (configuration only), the Vertical canvas
+(engine-backed playback), the TikTok LIVE docks, the Multiview dock (configuration only), the Vertical canvas
 dock (live vertical preview through the shared GPU ring, with the placement editor and schematic as
 its fallback), global hotkeys, the obs-websocket remote server, first-run migration,
 Setup & Benchmark, Pre-flight, Import from OBS, Save diagnostics and Settings.
@@ -23,14 +23,14 @@ Not in this build — plainly:
 
 | Missing | What happens today |
 |---|---|
-| Per-source settings editors | **Properties** edits X, Y, uniform scale and opacity only. The per-kind body (monitor, window, game, camera, media file, text/font, browser URL/CSS, application process) is not built; Add Source can create those kinds with sensible defaults and pickers. |
-| Canvas editing | The preview is output only. Move and scale a source from Properties, not by dragging in the preview. |
+| Per-source settings editors | **Properties** generates the per-kind body from the engine catalog (monitor, window, game, camera, media file, text/font, browser URL/CSS, application process) with the matching pickers. A kind the catalog marks read-only shows the engine's own note instead of an editor. |
+| Canvas editing | Both canvases are directly editable: drag to move, the eight handles to resize, the round handle to rotate, plus crop, snapping guides, keyboard nudge and Escape to cancel. Groups stay move-only. |
 | Templates, scene doctor, watchdog incidents, stream-key validation, bitrate ladder, update check | The Rust libraries exist; none of them has a panel in this shell. |
 | Per-source cost in Performance | The engine does not publish it; the dock says so instead of guessing. |
 | Ferrous Link receiver quality | The Link dock shows connected/error state, fps, kbps, RTT, latency, dropped/late/decode counts, and has a Reset that clears the quality window only (lifetime counters keep running). |
 | Multiview / projector output | The Multiview dock edits and previews the configuration only. The renderer that draws it is not built (P1-6). |
 | HDR / 10-bit | Out of scope. Everything is SDR 8-bit; a `RGBA16F` preview request is refused by the engine. |
-| GPU device-loss recovery (M2) | Not implemented. A GPU reset means restarting the app. |
+| GPU device-loss recovery (M2) | Implemented in place: the compositor rebuilds, outputs recover (a zero-copy recording rolls a new segment) and the preview re-opens with a GPU reset banner. After repeated losses the engine falls back to the CPU compositor until restart. A real hardware TDR is still untested here. |
 
 ## 1. Install and first run
 
@@ -643,8 +643,8 @@ confirm.
    through the normal apply path. The profile reader never reads OBS's stream key.
 
 Nothing is written to the OBS folders, and the collection is kept in memory until Confirm. Only one
-collection is imported per pass. Because the collection is not persisted in this build, an import
-lasts until you exit.
+collection is imported per pass. The imported collection is then saved like any other edit (the
+profile store writes 2 s after the change), so it survives a restart.
 
 ### Save diagnostics
 
@@ -692,19 +692,19 @@ else is the engine's or FFmpeg's own text, which the shell shows verbatim.
 | `engine: create failed` / `engine: start failed` | The engine could not start; the reason is in the tooltip and `last error:` | Check the status bar tooltip and the engine log. A start failure after a GPU driver change usually needs a restart. |
 | `Engine not running` in Scenes or Sources | The engine handle is absent or failed | Fix the chip first; this is a symptom, not a separate fault. |
 | `Refused: the engine is not running` (Settings or Setup Apply) | Apply needs a live engine | Restart, confirm `engine: GPU · …`, then apply. |
-| Your scenes and sources are gone after a restart | Nothing is persisted in this build; the engine comes back with its one default scene and a default Display Capture | Expected. Re-add them, or import the OBS collection again. Use the egui build for work you need to keep. |
+| Scenes or sources are missing after a restart | No usable collection file was loaded: a first run, a corrupt file moved aside as `.bad`, or a collection this build refuses | Check the `[profile]` line in the log. The collection lives under `%APPDATA%\Ferrous\Ferrous Studio Qt Shell\collections`; a document this build cannot read is never overwritten. |
 | `NO OUTPUT FFI` chip; `The loaded ferrous_ffi.dll has no output entry points.` | The DLL predates the output ABI | Reinstall the current preview build. |
 | `NO AUDIO FFI` chip; `Audio mixer ABI unavailable` | The DLL predates the mixer ABI | Same: replace the DLL. |
 | `FFmpeg was not found: not in Settings, next to Ferrous Studio, or on PATH.` | FFmpeg is not bundled | Install FFmpeg and add it to PATH, or put `ffmpeg.exe` beside `ferrous_qt.exe`, or set `Settings → Advanced → FFmpeg path`. The fix text is `Install FFmpeg or set its path in Settings.` |
 | Recording or stream goes `FAILED` straight away, pre-flight's encoders row is a warning | FFmpeg is present but has no NVENC, or the encoder name is wrong | Use `libx264`, or install a build with NVENC and type the name exactly (`h264_nvenc`, `hevc_nvenc`). |
 | Preview shows the local gradient, never the engine picture | The engine has not published a frame; the status shows `engine shared starting`. If it stays that way, the LUID differed or the ring is unsupported | Check the chip and the engine log. `Child HWND fallback` is a diagnostic path only. |
 | Preview is black, a game is in **exclusive fullscreen** | The Windows Graphics Capture path can show a short black frame when it switches to an exclusive-fullscreen game, and the picture may stay black | Run the game in **borderless windowed**. Display Capture here is the WGC path; the egui build's DXGI capture is the documented fallback and is not in this shell's Add Source menu. |
-| Display Capture shows the wrong monitor | The shell always adds `monitor_index 0` | Capture monitor 1, or import a collection that already names the monitor. |
+| Display Capture shows the wrong monitor | The source was created with the default `monitor_index 0`, or the saved display id no longer resolves | Edit the source's **Monitor** field (the display picker) and Apply. |
 | `OBS plugin <kind>: host failed 5 times (<error>) - retry the source when the plugin is fixed` | The OBS plugin host died or failed to start five times in a row (0.5/1/2/4/8 s backoff, budget reset after 30 s healthy) | The last frame is held for 5 s, then a slate. Fix or remove the plugin; `ferrous_source_retry` is the manual retry in the ABI, but this shell has no retry button — remove and re-import the source. |
 | Stream card `FAILED` with an FFmpeg/RTMP message | Bad server, bad key, blocked network or no upload headroom | There is no fixed message: the text is FFmpeg's. The key is never echoed. Re-copy the key, confirm the server, and test with a private ingest. The stream-services checks (pasted URL, key in the server field) are not wired in this build. |
 | Stream is `RUNNING` but a destination is dead | Partial start | Read the summary/`error` text: it names each failed destination. Fix that record in Settings → Stream → Multistream destinations. |
 | fps below target, frames missed climbing | No watchdog incident is shown in this build | Read **Stats** (frame rate, worst frame, frames missed) and **Performance** (graphs, stage cost per frame). Lower the frame rate or output size in Settings → Video, use a hardware encoder, remove filter passes. |
-| Preview freezes, outputs fail, `last error:` shows the engine's device-lost message, after a driver update or GPU reset | GPU device loss | **M2 is not implemented: a GPU reset means restarting the app.** There is no automatic rebuild. Save diagnostics, restart, and record what happened (freeze, slate, dialog) so the M2 baseline exists. |
+| Preview freezes, outputs fail, `last error:` shows the engine's device-lost message, after a driver update or GPU reset | GPU device loss | **The engine rebuilds in place:** the compositor comes back, outputs recover and the preview re-opens with a GPU reset banner. If the status stays `CPU fallback`, the rebuilds gave up; restart before a long recording (KI-05). |
 | `TikTok bridge unavailable` | `ferrous_tiktok_ffi.dll` is missing | Reinstall. The rest of the shell is unaffected. |
 | `The stored sign-in was rejected. Sign in again.` | The Streamlabs token expired (401) | **Sign out**, then **Sign in**. |
 | `output FFI not wired: credentials discarded` | The loaded DLL has no `ferrous_stream_start` | Replace the DLL; the room the dock created is ended again. |
@@ -715,9 +715,9 @@ else is the engine's or FFmpeg's own text, which the shell shows verbatim.
 | `dock: restore refused` / `dock: restore failed; previous layout restored` | The saved layout is from an older schema or names a dock this build does not have | Expected. Use **Reset**, then **Save**. |
 | Filters Apply says `not saved: the collection kept the previous filter chains` | The engine refused the write, or the loaded DLL predates filter persistence | Update the DLL. The local chain is kept, so nothing is lost. |
 | `schema defaults (engine not running)` in Settings | Settings opened without a live engine document | Restart the engine; the window is showing schema defaults, not your values. |
-| Settings changes vanish after a restart | No settings persistence in this build | Save a **preset** (footer) and load it next time. |
+| Settings changes vanish after a restart | The profile could not be written (read-only file, full disk, or another shell replaced it) | Read the `[profile] saved settings` / error line in the log. Apply again once the folder is writable; the previous file is kept as `.json.bak`. |
 | A hotkey row shows `UNAVAILABLE` with `1409: Hot key is already registered.` | Another application already holds that chord | Use **Record** to pick another chord, or close the other application. The remaining rows stay registered. |
-| A remote client cannot connect | The server is off (it is not persisted), or the client uses `wss://`, or a LAN client is blocked by the firewall | Enable it in `Settings → Remote control`, use `ws://<address>:<port>`, and allow the port for LAN clients. See §10 and KNOWN-ISSUES KI-17. |
+| A remote client cannot connect | The server is off, or the client uses `wss://`, or a LAN client is blocked by the firewall | Enable it in `Settings → Remote control`, use `ws://<address>:<port>`, and allow the port for LAN clients. See §10 and KNOWN-ISSUES KI-17. |
 | `Refused: fix 1 error first` (or more) in Settings | The document is invalid | Click the error chip to jump to the field, fix it, then Apply. |
 | Something is broken and you want help | — | `View → Save diagnostics…`, add a note and attach the zip. |
 
@@ -869,16 +869,16 @@ for.
 | Signed update check (`ferrous-update-ffi`) | Library only. `Settings → General → Check for updates at startup` has no effect here, and there is no update check at all. |
 | Settings `ui.preflight` ("Check for problems before recording or streaming") | Has no effect: pre-flight is manual only. |
 | Settings `ui.theme`, `ui.glass`, `ui.ui_scale`, `ui.high_contrast`, `ui.meter_patterns`, `ui.max_fps` | Cosmetic settings for the egui shell. The Qt shell has its own theme buttons, OS scaling and dock timers; applying these changes nothing here. |
-| Vertical canvas live preview | The Vertical dock plans, validates and applies placements, but draws a schematic (boxes and safe-area bands), and the program preview shows the horizontal canvas only (KI-02). |
-| Studio Mode, transitions, projector, multiview output | Not implemented. The Multiview dock is configuration only (KI-01, KI-03). |
+| Vertical canvas live preview | The Vertical dock plans, validates and applies placements **and** draws the live vertical shared-ring picture, with the schematic as its fallback. The program preview shows the horizontal canvas unless Studio Mode shows the preview scene. |
+| Studio Mode, transitions, projector, multiview output | Studio Mode (preview/programme pair with a Fade take) and all eight transition kinds are implemented; projector and multiview **output** are not. The Multiview dock is configuration and preview only (KI-01, KI-03). |
 | Remote control limits | Plain `ws://` only, 36 request types, no Studio Mode; network mode has no TLS or firewall rule (KI-17, KI-18). |
 | Hotkey actions without a shell path | `toggle_mute` and `transition` report `not run`; there is no virtual-camera action, and a global Hold pad is one-shot (KI-22). |
-| Soundboard audio | Pads log and persist but play nothing; no file picker. Hotkeys are registered from the engine's Soundboard settings while the Qt dock keeps its own pad file, so a pad triggers only when the ids match; a Hold pad is one-shot globally (KI-14). |
+| Soundboard audio | Pads play through the engine's **SNDBRD** mixer channel (one-shot, loop and hold, plus Stop all, Test and a level meter) and their files are persisted. Unproven: an audible run on a real output device and ducking control, which has no dock control (KI-14). A Hold pad bound to a global hotkey is one-shot. |
 | VST3 as an insert | Plugin hosting and editing only; no audio routing, no filter picker. |
 | Audio device fields | The Settings device fields are free text, not pickers; **Mixer → Devices** switches a device live but does not save it (KI-12, KI-23). |
-| Ferrous Link receiver quality | The engine and the outputs snapshot expose receiver jitter, loss and decode timing, but no dock shows it and there is no reset button. |
+| Ferrous Link receiver quality | The Link dock shows receiver jitter, loss, late pictures and decode p50/p95/p99, with health bands and a Reset that clears the quality window; the lifetime counters keep running. |
 | Per-source cost, GPU engine breakdown | Not exposed by the stats ABI (KI-24). |
 | Projector/multiview window, browser page→host JS bridge, browser downloads/context menus/new windows | Not implemented. |
 | HDR / 10-bit | Out of scope; SDR 8-bit only (KI-04). |
-| GPU device-loss recovery | Not implemented; restart (KI-05). |
+| GPU device-loss recovery | Recovered in place: compositor rebuild, output recovery and a GPU reset banner; repeated losses fall back to the CPU compositor until restart (KI-05). |
 | Keyboard and screen-reader coverage | Incomplete: focus rings, dock title buttons, list arrow keys and accessible names are missing in places, and nothing is tested with NVDA (KI-26). |

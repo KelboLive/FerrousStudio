@@ -90,9 +90,10 @@ Video · Output resolution · 1280 × 720 (720p) → 1920 × 1080 (1080p)
 
 The panel groups the first five under **Stream** and the last three under **Video**. Cost chips:
 `Stream service` and `Stream server` are free; `Stream bitrate`, `Stream keyframe interval` and
-`Stream rate control` carry `recreates the encoder on the next start`; `Canvas resolution`,
-`Frame rate` and `Output resolution` carry `re-initialises the compositor` (stop a live output
-before applying). The summary line reads `8 changes · Stream (5) · Video (3)`.
+`Stream rate control` carry `recreates the encoder on the next start`; `Canvas resolution` and
+`Frame rate` carry `applies at the next frame` (the running loop takes them; a live stream keeps
+running and nothing is refused), and `Output resolution` carries `recreates the encoder on the next
+start`. The summary line reads `8 changes · Stream (5) · Video (3)`.
 
 ## 4. Tests
 

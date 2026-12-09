@@ -198,14 +198,15 @@ Phases (S ≤ 1 week, M 2-4 weeks, L 6-10 weeks, one dev, excludes engine change
 | 5. Extras | Stats/Performance charts, Soundboard, TikTok + chat rewrite, browser docks, VST3, remote, update, diagnostics, accessibility pass | M-L |
 | 6. Polish/cutover | Glass shader/shadows, DPI/zoom, IME, table/list performance, parity QA, packaging, feature flag | M |
 
-**Phase status at HEAD `71eb427`:** 0 and 1 are done (`c07e209` FFI, `d52ac10` dock host + versioned
-persistence, now schema v10); 2 is done for Scenes/Sources/Controls/Mixer/Properties (`c792658`,
-`73b229f`, `6bcce9b`); 3 is **partial** — Preview is live, but canvas editing/Studio Mode/projectors
-are absent and Vertical is schematic (`776cd2a`); 4 is done for Settings, Add Source, Filters,
-Pre-flight, Setup/auto-tune, OBS import, migration and hotkey list (hotkey *capture* is in
-progress); 5 is done for Stats/Performance, VST3, TikTok, browser, remote, diagnostics, with
-Soundboard audio and accessibility still open; 6 is partial — the parity theme/GlassBackdrop and
-packaging exist (`3110309`), while DPI/IME, the accessibility pass and parity QA remain.
+**Phase status at HEAD `71eb427` (updated 2026-12-08):** 0 and 1 are done (`c07e209` FFI, `d52ac10`
+dock host + versioned persistence, now schema v10); 2 is done for Scenes/Sources/Controls/Mixer/
+Properties (`c792658`, `73b229f`, `6bcce9b`); 3 is **partial** - Preview is live, canvas editing and
+Studio Mode are implemented (row above), and Vertical is live through the shared ring; projector,
+source-projector and multiview **output** are absent; 4 is done for Settings, Add Source, Filters,
+Pre-flight, Setup/auto-tune, OBS import, migration and hotkey list with chord capture; 5 is done for
+Stats/Performance, VST3, TikTok, browser, remote, diagnostics and Soundboard (engine-backed audio),
+with the accessibility pass still open; 6 is partial - the parity theme/GlassBackdrop and packaging
+exist (`3110309`), while DPI/IME and parity QA remain.
 
 Top 10 risks:
 
@@ -240,10 +241,10 @@ Rewrite in QML/C++:
 **What actually happened:** the Rust reuse held (the engine crates and settings schema are unchanged); the
 "rewrite" list is now mostly written — Scenes/Sources/Controls/Mixer/Properties/Stats/Performance,
 VST3 (native editor rather than a QML body), TikTok, browser, Settings, Filters, Setup/auto-tune,
-pre-flight, OBS import, diagnostics, migration, remote and hotkeys all exist in `ui-qt`. Still
-unwritten from the list: canvas editing/Studio Mode, projector/source-projector/multiview windows,
-Soundboard audio, and the accessibility/IME pass. `layout::serialize/parse` was replaced by the
-KDDW envelope (`d52ac10`) with the migration plan reporting the old layout rather than applying it
-(`af60515`).
+pre-flight, OBS import, diagnostics, migration, remote, hotkeys and Soundboard (engine-backed audio)
+all exist in `ui-qt`, along with canvas editing and Studio Mode. Still unwritten from the list:
+projector/source-projector/multiview output windows, and the accessibility/IME pass.
+`layout::serialize/parse` was replaced by the KDDW envelope (`d52ac10`) with the migration plan
+reporting the old layout rather than applying it (`af60515`).
 
 Suggested port order for parity: shell/theme → Scenes/Sources/Controls → Mixer → Canvas → Properties + source windows → Settings → Stats/Performance → Soundboard → dialogs/wizards → browser docks → TikTok → accessibility/IME polish.

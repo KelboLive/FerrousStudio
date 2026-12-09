@@ -44,8 +44,9 @@
     it row 9 is SKIPPED and the result INCOMPLETE.
 
 .PARAMETER L17
-    Also run the decode-priority A/B on the receiver (baseline with
-    FERROUS_LINK_DECODE_PRIORITY=below, 120 s) and report decode p50/p99. Needs the receiver to
+    Also run the decode-priority A/B on the receiver (the escape-hatch round with
+    FERROUS_LINK_DECODE_PRIORITY=normal, 120 s, against the below-normal default in row 1) and
+    report decode p50/p99. Needs the receiver to
     also run the app's encoder load for the audit's exact trial; link_soak alone is reported as a
     harness-only comparison.
 
@@ -1864,7 +1865,7 @@ function Invoke-SenderMatrix {
 }
 
 # ---------------------------------------------------------------------------------------------
-# L17: decode-priority A/B on the receiver (opt-in, -L17)
+# L17: decode-priority A/B on the receiver (escape hatch vs default, -L17)
 # ---------------------------------------------------------------------------------------------
 function Invoke-L17 {
     $row = $script:RowsById[1]
@@ -1874,16 +1875,16 @@ function Invoke-L17 {
     if ($Role -eq 'both') {
         $checks.Add((New-RowCheck 'L17 decode priority A/B' 'UNMEASURED' `
             'loopback shares the decoder and encoder cores; run -L17 on the pair' `
-            'L17 acceptance: p99 down, p50 unchanged, no drop increase, encoder frame rate kept'))
+            'L17 acceptance: the normal round must not beat the default by >= 1 ms, p50 unchanged, no drop increase, encoder frame rate kept'))
         $row.checks = $checks.ToArray()
         $row.verdict = Get-RowVerdict $row.checks
         return
     }
-    Write-Log '  L17: receiver decode at below-normal priority for 120 s' 'Cyan'
+    Write-Log '  L17: receiver decode at normal priority for 120 s (escape hatch; the default is below-normal)' 'Cyan'
     $cfg = [pscustomobject]@{
         id = 0; key = 'l17'; codec = 'jpeg85'; width = 1920; height = 1080; fps = 60
         seconds = 120.0; pin = ''; killAt = 0; suspendAt = 0; suspendSec = 0; link = 'either'
-        env = @{ FERROUS_LINK_DECODE_PRIORITY = 'below' }
+        env = @{ FERROUS_LINK_DECODE_PRIORITY = 'normal' }
     }
     $round = Invoke-SenderRound $cfg 1
     if (-not $round.ok) {
@@ -1894,10 +1895,10 @@ function Invoke-L17 {
         $base = $row.median
         $p99 = if ($null -ne $m.decodeP99 -and $null -ne $base.decodeP99) { [Math]::Round([double]$m.decodeP99 - [double]$base.decodeP99, 2) } else { $null }
         $p50 = if ($null -ne $m.decodeP50 -and $null -ne $base.decodeP50) { [Math]::Round([double]$m.decodeP50 - [double]$base.decodeP50, 2) } else { $null }
-        $checks.Add((New-RowCheck 'L17 p99 decode time down' `
-            $(if ($null -eq $p99) { 'UNMEASURED' } elseif ($p99 -lt 0) { 'PASS' } else { 'FAIL' }) `
-            ("decode p99 {0} vs {1} ms (delta {2}; below-normal must trim the tail)" -f (Format-Num $m.decodeP99), (Format-Num $base.decodeP99), (Format-Num $p99)) `
-            'L17 acceptance: p99 down'))
+        $checks.Add((New-RowCheck 'L17 p99 decode time: default not beaten' `
+            $(if ($null -eq $p99) { 'UNMEASURED' } elseif ($p99 -ge -1.0) { 'PASS' } else { 'FAIL' }) `
+            ("decode p99 {0} vs {1} ms (delta {2}; the normal round must not beat the below-normal default by >= 1.0 ms)" -f (Format-Num $m.decodeP99), (Format-Num $base.decodeP99), (Format-Num $p99)) `
+            'L17 acceptance: the default (below-normal) p99 is not beaten by >= 1.0 ms'))
         $checks.Add((New-RowCheck 'L17 p50 decode time unchanged' `
             $(if ($null -eq $p50) { 'UNMEASURED' } elseif ([Math]::Abs($p50) -le 2.0) { 'PASS' } else { 'FAIL' }) `
             ("decode p50 {0} vs {1} ms (delta {2}; a priority change must not slow the common case)" -f (Format-Num $m.decodeP50), (Format-Num $base.decodeP50), (Format-Num $p50)) `

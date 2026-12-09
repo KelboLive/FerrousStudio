@@ -422,10 +422,14 @@ impl Tooltip<'_> {
                 {
                     // wait for mouse to stop
                     //
-                    // Ferrous patch: an immediate repaint here redrew the whole window on every
-                    // pass while the pointer moved over any widget with a tooltip. Re-check on the
-                    // next normal frame instead; 60 Hz is enough to notice the pointer stopping.
-                    response.ctx.request_repaint_after_secs(1.0 / 60.0);
+                    // Ferrous patch: do not re-arm an immediate/60 Hz repaint here. The app's
+                    // FramePace owns pointer-driven frames (the vendored egui-winit gate calls its
+                    // wake hook), and a 16.7 ms deadline every pass overrode a lower `max_fps` and
+                    // pinned the window at 60 fps while hovering. Schedule one wake at the tooltip
+                    // delay instead: if the pointer stops, that is when this branch becomes still
+                    // and the normal delay path shows the tooltip; while it keeps moving the app's
+                    // own frame cadence (or the next pass) re-arms this same deadline.
+                    response.ctx.request_repaint_after_secs(tooltip_delay);
                     return false;
                 }
             }

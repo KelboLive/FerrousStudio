@@ -149,28 +149,31 @@ console summary prints the same before the exit code.
 
 **The question.** On the 3900X the receiver is *also* the encoder. The sender already lowers its
 encode workers (`sender.rs:732`, `:855`, `:1013` → `ferrous-core/src/cpu.rs:110-118`); the receiver's
-decode/presenter threads were left at normal and now have an opt-in,
-`FERROUS_LINK_DECODE_PRIORITY=below`, applied per thread at the top of `link-decode-{i}`,
+decode/presenter threads now do the same **by default** (owner decision 2026-12-08): below-normal,
+applied per thread at the top of `link-decode-{i}`,
 `link-present`, `link-stream-dec` and `link-native-dec` (`receiver.rs:2857-2863`, called at
-`:3248-3249`; the full thread list is in `AUDIT-LINK-FULL.md` §14.13). It is **off by default**, and the audit is explicit that this is
-because loopback cannot attribute it: the decoder and the encoder share cores, so lowering the decode
-threads starves the encoder too and the hand-off p95 moves for the wrong reason (`AUDIT-LINK-FULL.md`
-§L17, §14.13).
+`:3248-3249`; the full thread list is in `AUDIT-LINK-FULL.md` §14.13). The escape hatch is
+`FERROUS_LINK_DECODE_PRIORITY=normal` (or `0`/`off`); any other value keeps the default. The audit
+is explicit that loopback cannot attribute the change: the decoder and the encoder share cores, so
+lowering the decode threads starves the encoder too and the hand-off p95 moves for the wrong reason
+(`AUDIT-LINK-FULL.md` §L17, §14.13). The pair therefore **confirms or reverts the default**; it does
+not decide whether to add a switch.
 
 **What to run.** Two pairs of receiver runs, 120 s each, on the 3900X, with the encode load that the
 answer is *about*: the app capturing + encoding (or a game filling the other cores). Same link, same
 row-1 config, same SMT state.
 
 ```powershell
-# receiver PC, A: today's behaviour (env unset). The app/encoder running.
+# receiver PC, A: the default (env unset) - below-normal decode/orderer.
 target\release\examples\link_soak.exe --role receiver --target <sender-ip>:47900 `
   --state D:\link\l17-a.jsonl --codec jpeg85 --width 1920 --height 1080 --fps 60 `
   --display-fps 60 --seconds 120
-# receiver PC, B: below-normal decode/orderer
-$env:FERROUS_LINK_DECODE_PRIORITY = "below"
+# receiver PC, B: the escape hatch - normal priority.
+$env:FERROUS_LINK_DECODE_PRIORITY = "normal"
 target\release\examples\link_soak.exe --role receiver --target <sender-ip>:47900 `
   --state D:\link\l17-b.jsonl --codec jpeg85 --width 1920 --height 1080 --fps 60 `
   --display-fps 60 --seconds 120
+Remove-Item Env:FERROUS_LINK_DECODE_PRIORITY
 ```
 
 `-L17` on a `-Role sender` run does B automatically against row 1 (`Invoke-L17`) - but
@@ -190,26 +193,27 @@ decode numbers, then repeat by hand with the app encoding for the decision.
 | the app's encode rate | `ferrous-studio.log` perf lines with `FERROUS_PERF_LOG=1` (`outputs`, `fps`) | the half the trade is for |
 | the game's fps | PresentMon invocation in `RUN-HANDOFF.md:244`; avg and 1 % low over the same 120 s | "a starved game is a stutter the user feels" |
 
-**Decision rule (numbers).** Turn it on — make `below` the default, a one-line change — only if B beats
-A on all of:
+**Decision rule (numbers).** Revert to `normal` — the escape hatch is already a one-line env change —
+only if B (the `=normal` round) beats A (the below-normal default) on all of:
 
 | must hold | threshold | why this number |
 |---|---|---|
-| decode p99 down | ≥ **1.0 ms** (≥ 7 % of the 13.72 ms loopback p99) | below that it is inside the window's noise on a 512-picture series |
+| the normal round's decode p99 beats the default | ≥ **1.0 ms** (≥ 7 % of the 13.72 ms loopback p99) | below that it is inside the window's noise on a 512-picture series |
 | decode p50 unchanged | within **±0.5 ms** (4.5 % of 11.04 ms) | the common case must not pay; note the script's own gate is ±2 ms (`Invoke-L17`), which is 18 % of the loopback p50 - too loose to be the decision |
 | hand-off p95 not worse | ≤ A's p95 **+ 2 ms** | one consumer tick of slack, no more |
 | drops not up | 0 additional `frames_dropped` and `decode_backlog_drops` | a priority win that sheds pictures is a loss |
 | encode/game kept | app encode `fps` and game avg fps within **1 %**, 1 % low within **2 %** | the whole point of the trade |
 
-**What makes it not worth it** (record the answer and close L17; the opt-in stays off):
+**What keeps the default** (record the answer and close L17):
 
 * p50 and p99 both unchanged → the contention is not priority but the `Timeline` mutex taken on the
   render thread (L17's secondary note), and a thread priority cannot help;
-* p99 down but hand-off p95 up by more than 2 ms — the tail moved into the display;
-* p99 down but the game/encoder loses more than the thresholds above — the receiver's job is the stream,
+* the normal round's p99 is not ≥ 1.0 ms better → the tail is inside the noise, so the default stands;
+* p99 better on the normal round but hand-off p95 up by more than 2 ms — the tail moved into the display;
+* p99 better on the normal round but the game/encoder loses more than the thresholds above — the receiver's job is the stream,
   but the 3900X's job is also the encode;
-* p99 down and everything else flat: keep it for the *tail* only if the p99 win is ≥ 1.0 ms and repeat
-  it on a second pair of runs (one 120 s pair is a sample, not a result).
+* p99 better and everything else flat: only a ≥ 1.0 ms win that repeats on a second pair of runs
+  justifies reverting (one 120 s pair is a sample, not a result).
 
 ---
 

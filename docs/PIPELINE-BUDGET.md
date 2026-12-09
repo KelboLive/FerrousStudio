@@ -126,7 +126,8 @@ a silently ignored entry):
   (`workMeanMs`, `composeGpuMeanMs`, `composePassesPerFrame`, `filterPassesPerFrame`,
   `nv12PassesPerFrame`, `sourceNv12PassesPerFrame`, `canvasCopiesPerFrame`,
   `encoderSlotCopiesPerFrame`, `repeatCopiesPerFrame`, `readbacksPerFrame`, `vpBlitsPerFrame`,
-  `damageTilesPercent`, `encoderSessions`, `encodeSubmitsPerFrame`). A typo in either is an error.
+  `damageTilesPercent`, `encoderSessions`, `encodeSubmitsPerFrame`, `vramMB`). A typo in either is
+  an error.
 - `reason` must be non-empty; `doc` must point at a file under `docs/` that exists **and contains the
   exact marker** `pipeline-budget:accepts <scene>/<metric>` — the checkable claim that the cited
   document really states this trade. The `#2` anchor is for humans.
@@ -147,6 +148,16 @@ not a WARN.
 The first entry is L3 (`docs/GPU-BUDGET.md` §2): a scaled or 4:4:4 Program JPEG Link is converted on
 the GPU instead of a BGRA read-back, so `heavy` gains two NV12 passes and loses a 8.29 MB/frame
 read-back (sender CPU −87 %, `render_bench` process CPU −70 %, picture better).
+
+**A VRAM trade uses the same list - no separate field.** `vramMB` is a gated metric now, so the
+recipe is exactly the L3 one, with the marker in the document that argues the trade:
+
+```json
+{ "scene": "4k", "metric": "vramMB", "max": 120, "reason": "B7: ...", "doc": "docs/GPU-BUDGET.md#..." }
+```
+
+and `pipeline-budget:accepts 4k/vramMB` in that document. The cap is the measured MB (the check
+still fails above it), so an accepted VRAM budget cannot grow silently either.
 
 ---
 
@@ -170,7 +181,7 @@ It stores the per-scene values in the baseline; `-Csv` writes the same rows.
 | `pipe.encoderSessions` | In-process NVENC sessions | Floor: if the baseline recorded ≥ 1, the run must still have ≥ 1 |
 | `pipe.encodeSubmits` | Encode submits per frame | Floor: if the baseline recorded > 0, the run must still submit |
 | `pipe.prefixHits` | B4 static-prefix reuse per frame | Info (1/frame in `static`/`filters`/`encode`; 0 in `light`/`heavy`/`4k`) |
-| `pipe.vramMB` | Encoder slots + NV12 pool + spare pools | Info (a gauge, not a work counter) |
+| `pipe.vramMB` | The compositor's whole VRAM gauge: encoder slots + NVENC NV12 ring + spare pools + the canvas-shaped targets + the prefix/filter caches + the live source textures | **+10 % or +2 MB** per scene (see "The VRAM gate"); `n/a` against a baseline from an older gauge basis |
 | `frameIntervalMs`, `laggedFrames`, `skippedFrames`, `layerDraws` | Pacing and context | Info |
 
 `work mean` is deliberately the coarse signal. On a normal desktop the run-to-run spread is
@@ -193,6 +204,7 @@ pwsh -File tools/pipeline-budget.ps1 -WorkTolerance 0.10
 | `-CopyTolerance` | `0.0` | Extra copies/readbacks/blits per frame allowed; `0` means any increase fails. |
 | `-PassTolerance` | `0.0` | Extra render passes per frame allowed; `0` means any new pass fails. |
 | `-DamageTolerancePct` | `5.0` | Extra damaged-tile percentage points allowed. |
+| `-VramTolerance` | `0.10` | Relative increase allowed in a scene's `pipe.vramMB`; an absolute `+2 MB` floor also applies (see "The VRAM gate"). |
 | `-Runs` | `3` | Measurements per scene; the median work mean is kept. |
 | `-PriorityClass` | `High` | Bench process priority. The baseline records it. |
 | `-MaxCpuLoad` | `25` | Above this host CPU %, work/compose timing is `n/a`; counters still gate. |
@@ -209,6 +221,57 @@ is reported as a regression. `slotCopies` is optional for compatibility with old
 older prebuilt `render_bench` binaries: when the baseline has no `slotCopies` row the slot-copy
 check is reported `n/a` rather than failing.
 
+### The VRAM gate
+
+`pipe.vramMB` is gated **per scene**, not as a total: the scenes differ by three to four times
+(`light` 25 MB, `heavy` 61 MB, `4k` 77 MB on this box after the source term landed), so a total
+would let one scene's growth hide another's.
+
+The limit is `max(baseline x (1 + -VramTolerance), baseline + 2 MB)`:
+
+- **+10 %** (`-VramTolerance 0.10`). The gauge is *arithmetic* over the allocations a frame makes -
+  not a driver counter - so a same-build run on the same scenes is identical to the byte. The
+  tolerance is therefore not for run-to-run noise (there is none) but for a legitimate rebalance
+  (a spare-pool size change, one extra small target) while still failing for a real allocation:
+  one 1080p canvas is 8.29 MB, which is +33 % on `light`, +14 % on `heavy` and +11 % on `4k`, i.e.
+  caught on every scene. A 4K canvas (33.18 MB) or a 4K source is caught everywhere.
+- **+2 MB absolute floor**, so a scene with a 0 baseline (`static`/`filters`, which report 0 while
+  no canvas exists) does not fail on a few kilobytes of churn but does fail on a canvas.
+
+A **decrease passes** (the gate is a ceiling) and the row prints
+`note: VRAM is X MB below the baseline (Y MB): the gate is a ceiling, so a decrease passes;
+re-baseline when convenient.` so a real saving is visible rather than silently carried.
+
+**A baseline from an older gauge basis is reported `n/a`, not failed.** Each scene row carries
+`vramBasis` (what `vram_estimate` counted when the row was measured); today that is `sources`. The
+committed rows say `pre-sources` - they were measured before AUDIT-VRAM 6.1 added the live source
+textures, which are up to 253 MB, so they are an **under-report**, and comparing against them would
+fail every scene. The row prints
+
+```
+  VRAM (MB)                    base       0.0  now      16.0  limit +10% (or +2.0 MB) n/a
+  note: baseline VRAM was measured with an older gauge (basis 'pre-sources', now 'sources'): the
+  VRAM check is n/a for this scene. Re-baseline with -Update on a release build (docs/PIPELINE-BUDGET.md).
+```
+
+and `-Update` stamps the current basis on every row it writes. **Re-baseline once, on a release
+build**, and say in the commit message why the rows moved (the gauge learned to count the sources).
+
+### Release-only baselines
+
+Baselines are measured with a **release** build (`cargo run --release`, or `-Exe` pointing at a
+`target\release\` binary). A debug `-Exe` prints
+
+```
+  note:     debug build (-Exe is not under a release directory): the VRAM row is arithmetic and
+            comparable, the timing rows are not (see above), and -Update is refused.
+```
+
+and **`-Update` from a non-release binary is refused** (exit 1): a debug workout would be stamped
+with debug timing, and the next release run would be compared against it. The VRAM row itself is
+arithmetic and would agree in debug, which is why a debug run is still useful for a quick VRAM
+check - it just cannot write a baseline.
+
 ---
 
 ## Updating the baseline
@@ -218,7 +281,12 @@ Only update the baseline when the measurement environment or the scene changes:
 - a different GPU/adapter;
 - a GPU driver update;
 - an OS or power-profile change that changes clocks/behaviour;
-- a change to the `render_bench` scene definitions, or to the chosen duration/scene list.
+- a change to the `render_bench` scene definitions, or to the chosen duration/scene list;
+- **the VRAM gauge changes what it counts.** AUDIT-VRAM 6.1 added the live source textures (up to
+  253 MB) to `vram_estimate`; the committed `vramMB` rows were measured before that, so they are
+  the *under-report*, not the truth. A re-baseline there is not "lowering the baseline to pass": the
+  gate reports those rows `n/a` (basis `pre-sources`) until `-Update` stamps the current
+  basis, and the commit message must say the gauge moved and why.
 
 Do **not** update it because a code change failed the gate. If a change intentionally removes
 work, show the before/after on the four GPU-budget states, update the baseline in the same change,

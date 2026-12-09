@@ -35,9 +35,9 @@ that costs the 13 ms/frame: the pane was materialised, leased frames, and the le
 (`frames=6` frozen in the original). That is a race, not a flag.
 
 **Current status: observed once, mechanism identified, controlled bench pending.** The bench is
-`FERROUS_KEEP_RING=1` (keep the request while the pane is hidden) with
-`FERROUS_RING_UNHELD_HZ=0` (old every-frame writes) vs the default 1 (guarded writes), same binary,
-same 30 s. See §6.
+`FERROUS_KEEP_RING=1` (keep the request while the pane is hidden), same binary, same 30 s. The
+unheld-write half of the original bench (`FERROUS_RING_UNHELD_HZ`, below) never had a reader in
+the code and has been removed from this doc; see §5. See §6.
 
 ---
 
@@ -100,15 +100,18 @@ plus `Get-Counter '\GPU Engine(*)\Utilization Percentage'` summed card-wide for 
 
 ## 5. Open
 
-- **Engine defence for an orphaned consumer** — now implemented as a gate on the ring *write*, not on the
-  compose decision: `ring_write_due(held, unheld_frames, keepalive)` in `crates/ferrous-engine/src/lib.rs`.
-  A held ring always writes; a lease gap of up to `RING_LEASE_GRACE_FRAMES` (2) keeps a flickering
-  per-Qt-frame lease smooth; an unheld ring writes once a second
-  (`FERROUS_RING_UNHELD_HZ`, default 1) so a returning consumer can always acquire, which is what makes
-  the rule latch-free. `FERROUS_RING_UNHELD_HZ=0` restores the old every-frame behaviour for A/B.
-- **Controlled bench** — `FERROUS_KEEP_RING=1` keeps the request while the pane is hidden. Run A
-  (`RING_UNHELD_HZ=0`) should show the ~80 % state; run B (default 1) should show ~1 %. If A does not
-  reproduce, the 79.6 % needs another explanation before anything is claimed about it.
+- **Engine defence for an orphaned consumer** — ~~a gate on the ring *write*: `ring_write_due(held,
+  unheld_frames, keepalive)`, `RING_LEASE_GRACE_FRAMES` (2), an unheld ring writing once a second
+  (`FERROUS_RING_UNHELD_HZ`, default 1), and `FERROUS_RING_UNHELD_HZ=0` for an A/B.~~ **Removed
+  2026-12-08 (dead-code hunt):** none of `ring_write_due`, `RING_LEASE_GRACE_FRAMES` or a
+  `FERROUS_RING_UNHELD_HZ` reader exists anywhere in the tree (whole-tree grep, plus a passing
+  `cargo check --workspace`). The gate was superseded by the one-frame-per-unheld-generation rule
+  (`preview_target_due`, `crates/ferrous-engine/src/lib.rs:6093`); the switch was never implemented,
+  so the paragraph was deleted rather than "fixed". If the write-gate A/B is still wanted it needs a
+  new switch and a measured design, not this one.
+- **Controlled bench** — `FERROUS_KEEP_RING=1` (which does exist, in the Qt preview controllers)
+  keeps the request while the pane is hidden. The `~80 %` state is reproduced by hiding the pane and
+  abandoning the lease, not by an env switch; there is no unheld-Hz knob to compare against.
 - **U1 / conditional idle tick**: the visible idle is ~5 %; capping the window's present rate to the
   engine's 60 fps is worth ~0.4–0.6 pp and its failure mode is the very freeze this investigation was
   about (`docs/wip/present/AUDIT.md`). Not worth the risk before a beta test; it belongs in the

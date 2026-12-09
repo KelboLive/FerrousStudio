@@ -81,7 +81,7 @@ shell's default arrangement.
 
 | Field | serde | `impl Default` | Correct path, and why |
 |---|---|---|---|
-| `schema_version` | `0` (absent key) | `SCHEMA_VERSION` (1) | **Divergence, deliberate.** An absent marker must read as "never migrated"; a profile this build writes is current. See §6. |
+| `schema_version` | `0` (absent key) | `SCHEMA_VERSION` (3) | **Divergence, deliberate.** An absent marker must read as "never migrated"; a profile this build writes is current. See §6. |
 
 ### `VideoSettings`
 

@@ -44,11 +44,11 @@ class QWindow;
 //     drops a repeated `WM_HOTKEY` (synthetic sends, drivers that ignore
 //     `MOD_NOREPEAT`) so a held key is never a stream of toggles.
 //
-// Soundboard pads have no audio backend yet: `play_sound` and `stop_all_sounds`
-// are forwarded to QML (`soundboardPadRequested` / `stopAllSoundsRequested`),
-// which calls the Soundboard panel. `RegisterHotKey` has no release event, so a
-// momentary pad is triggered and released as a one-shot; true Hold-pad release
-// needs a low-level hook (the remaining-work note in README.md).
+// Soundboard pads are played by the panel (and the engine's own soundboard): `play_sound`
+// and `stop_all_sounds` are forwarded to QML (`soundboardPadRequested` /
+// `stopAllSoundsRequested`), which calls the Soundboard panel. `RegisterHotKey` has no
+// release event, so a momentary pad is triggered and released as a one-shot; true Hold-pad
+// release needs a low-level hook (the remaining-work note in README.md).
 //
 // The bridge is Windows-only (it already targets this shell); the event filter
 // is compiled against `windows.h` in the .cpp.

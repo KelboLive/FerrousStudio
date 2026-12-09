@@ -110,6 +110,13 @@ param(
     [ValidateRange(0.0, 100.0)]
     [double]$DamageTolerancePct = 5.0,
 
+    # Allow a scene's VRAM gauge to rise by this fraction of its baseline before the scene fails
+    # (AUDIT-VRAM 6.3: the gauge is arithmetic over the allocations a frame makes, so a same-build run
+    # is identical to the byte; +10 % still catches one 1080p canvas on every scene). An absolute
+    # floor of $VramGateFloorMB also applies, so a 0-baseline scene does not fail on a few KB.
+    [ValidateRange(0.0, 10.0)]
+    [double]$VramTolerance = 0.10,
+
     # Write the parsed per-scene rows to this CSV (raw counters, not the bench log).
     [string]$Csv = '',
 
@@ -573,7 +580,24 @@ $AcceptedMetrics = [ordered]@{
     damageTilesPercent        = 'damage tiles %'
     encoderSessions           = 'encoder sessions'
     encodeSubmitsPerFrame     = 'encode submits/frame'
+    # VRAM is gated per scene (AUDIT-VRAM 6.3), so a documented VRAM trade is recorded exactly like
+    # the L3 NV12 trade: `{scene, metric: "vramMB", max, reason, doc}` with the marker
+    # `pipeline-budget:accepts <scene>/vramMB` in the doc it cites. No separate field is needed.
+    vramMB                    = 'VRAM (MB)'
 }
+
+# The VRAM check's absolute floor on top of -VramTolerance: fail when a scene's gauge exceeds
+# max(baseline x (1 + tolerance), baseline + 2 MB). 2 MB is small enough that one 1080p canvas
+# (8.29 MB) fails on any scene, and large enough that a few KB of churn on a 0-baseline scene
+# (static/filters report 0 with no canvas) does not.
+$VramGateFloorMB = 2.0
+
+# What the VRAM gauge counts, recorded in the baseline as `vramBasis` and compared with this value.
+# A baseline whose basis differs is reported **n/a, not failed**: its rows were measured against a
+# gauge that missed a class of allocation (AUDIT-VRAM 6.1 added the live source textures, up to
+# 253 MB), so they are an under-report and comparing against them would fail every scene. `-Update`
+# stamps the current basis; until then the gate says why it cannot judge.
+$VramBasis = 'sources'
 
 # The one checkable claim a `doc` must make: the exact marker for this entry.
 function Get-AcceptedMarker([string]$Scene, [string]$Metric) {
@@ -676,6 +700,9 @@ function ConvertTo-BaselineScene($Row) {
     return [ordered]@{
         durationSeconds     = [int]$Row.DurationSeconds
         renderer            = $Row.Renderer
+        # Which allocations `pipe.vramMB` counted when this row was measured (AUDIT-VRAM 6.1). A
+        # compare run reads it per scene; a row without it (or with an older basis) is reported n/a.
+        vramBasis           = $VramBasis
         hostCpuLoadPercent  = if ($null -eq $Row.SystemCpuLoadPercent) { $null } else { (Round-Metric $Row.SystemCpuLoadPercent 1) }
         frameIntervalMs     = (Round-Metric $Row.FrameIntervalMs 3)
         laggedFrames    = [int]$Row.LaggedFrames
@@ -789,7 +816,13 @@ function New-BaselineDocument {
             copiesAbsolutePerFrame = $CopyTolerance
             passesAbsolutePerFrame = $PassTolerance
             damageAbsolutePercent = $DamageTolerancePct
+            vramRelative          = $VramTolerance
+            vramFloorMB           = $VramGateFloorMB
         }
+        # What the VRAM gauge counted when these rows were measured (AUDIT-VRAM 6.1); each scene row
+        # also carries its own copy. A compare run whose basis differs reports VRAM as n/a, not a
+        # failure: the rows are an under-report, not a regression to chase (docs/PIPELINE-BUDGET.md).
+        vramBasis       = $VramBasis
         accepted        = @($Accepted)
         scenes          = $sceneMap
     }
@@ -1054,7 +1087,19 @@ try {
 
     $sceneList = @($Scenes | Select-Object -Unique)
     if ($sceneList.Count -eq 0) { throw 'no scenes selected' }
-    # Projector rows are feature measurements, not baseline rows: they never
+    # Baselines are release numbers. The VRAM row is arithmetic and would agree in debug, but the
+    # timing rows are not comparable, and a baseline captured in debug would then gate release runs
+    # against the wrong process. A prebuilt -Exe is release only when its path says so; `-Update` from
+    # anything else is refused (a warn-only update is how a debug row gets committed).
+    $releaseBuild = $true
+    if ($benchExeFull) {
+        $releaseBuild = $benchExeFull -match '[\\/]release[\\/]'
+    }
+    if (-not $releaseBuild) {
+        if ($Update) {
+            throw ("-Update needs a release build: the baseline is release-only (timing rows are not comparable in debug, and the job would be stamped with debug numbers). '{0}' is not under a release directory; drop -Exe (the default runs cargo --release) or point it at target\\release\\examples\\render_bench.exe." -f $benchExeFull)
+        }
+    }    # Projector rows are feature measurements, not baseline rows: they never
     # participate in baseline coverage or the -Update document.
     $baselineSceneList = @($sceneList | Where-Object { $_ -notin $ProjectorKnownScenes })
 
@@ -1080,6 +1125,9 @@ try {
         Write-Host "  mode:     update baseline"
     } else {
         Write-Host "  mode:     compare"
+    }
+    if (-not $releaseBuild) {
+        Write-Host "  note:     debug build (-Exe is not under a release directory): the VRAM row is arithmetic and comparable, the timing rows are not (see above), and -Update is refused." -ForegroundColor Yellow
     }
     $acceptedEntries = @()
 
@@ -1464,6 +1512,20 @@ try {
                 ([double]$b.pipe.damageTilesPercent + $DamageTolerancePct) `
                 ('+' + (Format-Metric $DamageTolerancePct '0.0') + ' pp') '0.00' $true $damageApplicable -Metric 'damageTilesPercent'))
 
+            # VRAM (AUDIT-VRAM 6.3): the gauge is arithmetic over the allocations a frame makes (not a
+            # driver counter), so a same-build run is identical to the byte. +VramTolerance still
+            # catches one 1080p canvas on every scene (light 25 MB -> limit 27.5; 4k 77 -> 84.7) and
+            # the +2 MB floor keeps a 0-baseline scene honest. A baseline from an older gauge basis is
+            # n/a: its rows are an under-report, and failing every scene for that would be noise, not
+            # a gate. `-Update` on a release build stamps the current basis and its measured rows.
+            $vramBasisBaseline = if ($b.PSObject.Properties['vramBasis']) { [string]$b.vramBasis } elseif ($baseline.PSObject.Properties['vramBasis']) { [string]$baseline.vramBasis } else { '' }
+            $vramApplicable = ($vramBasisBaseline -eq $VramBasis)
+            $vramBaseline = [double]$b.pipe.vramMB
+            $vramLimit = [Math]::Max($vramBaseline * (1.0 + $VramTolerance), $vramBaseline + $VramGateFloorMB)
+            $vramLimitText = ('+{0:N0}% (or +{1:N1} MB)' -f ($VramTolerance * 100.0), $VramGateFloorMB)
+            $checks.Add((New-Check 'VRAM (MB)' $vramBaseline ([double]$row.VramMB) $vramLimit `
+                $vramLimitText '0.0' $true $vramApplicable -Metric 'vramMB'))
+
             foreach ($check in $checks) {
                 $status = if (-not $check.Gate) {
                     'info'
@@ -1534,6 +1596,13 @@ try {
             }
             if (-not $damageApplicable) {
                 Write-Host "  note: baseline had no damage-tile frames, so the B3 tile percentage is not gated for this scene."
+            }
+            if (-not $vramApplicable) {
+                Write-Host ("  note: baseline VRAM was measured with an older gauge (basis '{0}', now '{1}'): the VRAM check is n/a for this scene. Re-baseline with -Update on a release build (docs/PIPELINE-BUDGET.md)." -f `
+                    $vramBasisBaseline, $VramBasis) -ForegroundColor Yellow
+            } elseif ([double]$row.VramMB -lt ($vramBaseline - 0.5)) {
+                Write-Host ("  note: VRAM is {0} MB below the baseline ({1} MB): the gate is a ceiling, so a decrease passes; re-baseline when convenient." -f `
+                    (Format-Metric ([double]$vramBaseline - [double]$row.VramMB) '0.0'), (Format-Metric $vramBaseline '0.0'))
             }
             if ($null -eq $slotBaseline -and $null -ne $row.EncoderSlotCopiesPerFrame -and $row.EncoderSlotCopiesPerFrame -gt 0) {
                 Write-Host "  note: baseline has no slotCopies row (recorded before encoder copy accounting); encoder slot-copy check is n/a." -ForegroundColor Yellow

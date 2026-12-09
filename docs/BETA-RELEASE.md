@@ -617,7 +617,8 @@ find it. Replace `<version>`, `<date>` and the link.
 >   layout is listed but not applied, so the Qt workspace stays as it was.
 > - Add Source lists the engine's full catalog (18 kinds on Windows) with monitor/window/camera/
 >   process/plugin/URL/sender pickers; the Properties body still edits transform fields only.
-> - The preview is output only: move and scale a source from Properties, not by dragging.
+> - The preview is directly editable on both canvases (drag with snapping, eight resize handles,
+>   rotate and crop); Properties still edits the same transform numerically.
 > - The vertical canvas has a live shared-ring preview and vertical stream destinations; its size
 >   comes from Settings → Video, and there is no vertical-first workspace or TikTok RTMP go-live.
 > - VST3 plugins are hosted and editable, but no audio is routed through them.
