@@ -392,6 +392,15 @@ pub struct PipelineCounters {
     /// targets + the prefix/filter caches + the live source textures). This is the number
     /// `pipeline-budget` gates on.
     pub vram_bytes: u64,
+    /// The BGRA canvas read-back slots, allocated on demand (#25, gauge). These buffers are
+    /// `COPY_DST | MAP_READ` **host-visible** memory, not VRAM, so they are deliberately kept out of
+    /// [`Self::vram_bytes`] (its six terms are GPU allocations only). Reported here so a reader can
+    /// still see what a session with a BGRA consumer really holds: 0 with no consumer, and
+    /// 2 x padded canvas (`HUNT-RSS` §5: "2 BGRA host-visible") once one appears.
+    pub host_readback_bytes: u64,
+    /// Allocated BGRA read-back slots (0 or 2 today), the companion count for
+    /// [`Self::host_readback_bytes`] (gauge).
+    pub host_readback_slots: u64,
     /// Encoder stat sweeps (`poll_encoder_stats` calls): work, not a gauge. One per frame **while a
     /// group is attached** and 0 when none is (R9: an idle compositor used to sweep the empty list
     /// every frame); it used to run twice per encoding frame (the encode tick and the counter take).
@@ -487,6 +496,8 @@ impl PipelineCounters {
         self.vram_cache_bytes = other.vram_cache_bytes;
         self.vram_sources_bytes = other.vram_sources_bytes;
         self.vram_bytes = other.vram_bytes;
+        self.host_readback_bytes = other.host_readback_bytes;
+        self.host_readback_slots = other.host_readback_slots;
         self.compose_width = other.compose_width;
         self.compose_height = other.compose_height;
         self.nv12_filter = other.nv12_filter;
@@ -599,7 +610,7 @@ impl PipelineCounters {
              readbacks {:.2} (bgra {:.2}), ts resolves {:.2}, ts reads {:.2}, vp blits {:.2}, encode submits {:.2}, repeats {:.2}, idle {:.2}, skipped {:.2}, \
              prefix hits {:.2} ({} layers), misses {:.2}, builds {:.2} ({} reallocations), publication copies {}, reused {}, program ring {} published, {} gated, {} composes skipped, preview pipelines {}, preview targets {}, preview clears {:.2}, encoder polls {:.2}, vram walks {:.2}, scratch growths {}, \
              damage {:.2} tiles/frame over {} frames ({:.2}% of {} tiles), fallbacks {:.2}, \
-             sessions {}, vram {:.0} MB (encoder {:.0} / nv12 {:.0} / spare {:.0}) + canvas {:.0} MB, cache {:.0} MB, sources {:.0} MB, layer bind groups created {}",
+             sessions {}, vram {:.0} MB (encoder {:.0} / nv12 {:.0} / spare {:.0}) + canvas {:.0} MB, cache {:.0} MB, sources {:.0} MB, host readback {:.1} MB ({} slots), layer bind groups created {}",
             self.compose_width,
             self.compose_height,
             per(self.compose_passes),
@@ -669,6 +680,8 @@ impl PipelineCounters {
             mb(self.vram_canvas_bytes),
             mb(self.vram_cache_bytes),
             mb(self.vram_sources_bytes),
+            mb(self.host_readback_bytes),
+            self.host_readback_slots,
             self.layer_bind_groups_created,
         )
     }
@@ -4591,7 +4604,10 @@ impl GpuCompositor {
             * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let slots = (0..2)
             .map(|_| Slot {
-                bgra: map_buffer(&device, "readback", (padded_row * height) as u64),
+                // #25: allocated by the first composition that copies the canvas back as BGRA, not
+                // by the constructor, so a session with no BGRA consumer holds none of this
+                // host-visible memory.
+                bgra: None,
                 ts: timing
                     .is_some()
                     .then(|| map_buffer(&device, "ts read", PREVIEW_TS_SLOT + 16)),
@@ -4882,6 +4898,11 @@ impl GpuCompositor {
         // The whole compositor footprint: the three pools, its own canvas targets, and the
         // prefix/filter caches (R9).
         out.vram_bytes = encoder + nv12 + spare + canvas_vram + cache_vram + sources_vram;
+        // #25: the BGRA read-back slots are host-visible, so they are reported beside the VRAM
+        // estimate rather than inside it.
+        let (host_bytes, host_slots) = self.host_readback_gauge();
+        out.host_readback_bytes = host_bytes;
+        out.host_readback_slots = host_slots;
         self.pipe_total.accumulate(&out);
         self.pipe_last = out;
         out
@@ -4917,6 +4938,22 @@ impl GpuCompositor {
         #[cfg(not(windows))]
         let encoders = false;
         encoders || self.nv12.is_some() || !self.spare.is_empty() || !self.spare_yuv.is_empty()
+    }
+
+    /// The live BGRA read-back slots as `(bytes, slots)` (#25, gauge). These are `MAP_READ` host
+    /// buffers allocated by the first frame that copies the canvas back, so this is 0 for a session
+    /// with no BGRA consumer and 2 x padded canvas once one exists. Host memory, not VRAM: it is not
+    /// part of [`Self::vram_estimate`] or [`PipelineCounters::vram_bytes`].
+    fn host_readback_gauge(&self) -> (u64, u64) {
+        let mut bytes = 0u64;
+        let mut slots = 0u64;
+        for s in &self.slots {
+            if let Some(b) = &s.bgra {
+                bytes += b.size();
+                slots += 1;
+            }
+        }
+        (bytes, slots)
     }
 
     /// The pools' share of [`Self::vram_estimate`]: encoder slots and NV12 rings, the compositor's
@@ -5193,11 +5230,9 @@ impl GpuCompositor {
             * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let slots = (0..2)
             .map(|_| Slot {
-                bgra: map_buffer(
-                    &self.device,
-                    "readback",
-                    u64::from(padded_row) * u64::from(height),
-                ),
+                // #25: a rebuilt canvas starts with no read-back buffer; the first BGRA frame
+                // allocates one again (see `record`).
+                bgra: None,
                 ts: self
                     .timing
                     .is_some()
@@ -7581,8 +7616,18 @@ impl GpuCompositor {
         }
         self.segment_mark(&mut enc, SEG_TS_INDEX + 1);
         let bgra = self.want_bgra;
-        let s = &self.slots[slot];
+        // #25: the read-back buffer appears with the first frame that actually copies. It is
+        // `COPY_DST | MAP_READ` host memory (see `map_buffer`), deliberately not in the VRAM gauge;
+        // its live bytes are reported separately ([`PipelineCounters::host_readback_bytes`]).
+        // Allocating here, before the copy is recorded, is what keeps the first frame after a
+        // consumer appears complete: the copy has a buffer to land in and is read back normally.
+        if bgra && self.slots[slot].bgra.is_none() {
+            let bytes = u64::from(self.padded_row) * u64::from(h);
+            self.slots[slot].bgra = Some(map_buffer(&self.device, "readback", bytes));
+        }
         if bgra {
+            let s = &self.slots[slot];
+            let readback = s.bgra.as_ref().expect("allocated just above");
             enc.copy_texture_to_buffer(
                 wgpu::TexelCopyTextureInfo {
                     texture: self.canvas(),
@@ -7591,7 +7636,7 @@ impl GpuCompositor {
                     aspect: wgpu::TextureAspect::All,
                 },
                 wgpu::TexelCopyBufferInfo {
-                    buffer: &s.bgra,
+                    buffer: readback,
                     layout: wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(self.padded_row),
@@ -7607,7 +7652,7 @@ impl GpuCompositor {
         }
         self.segment_mark(&mut enc, SEG_TS_INDEX + 2);
         if nv12 {
-            if let (Some(n), Some((yb, uvb))) = (&self.nv12, &s.planes) {
+            if let (Some(n), Some((yb, uvb))) = (&self.nv12, &self.slots[slot].planes) {
                 let (nw, nh) = n.dst;
                 n.encode(&mut enc, yb, uvb, nw, nh);
                 // Luma and chroma are two full-screen passes.
@@ -7786,7 +7831,7 @@ impl GpuCompositor {
             expect += 1;
         };
         if bgra {
-            map(&s.bgra);
+            map(s.bgra.as_ref().expect("allocated in `record`"));
             self.pipe.readbacks += 1;
             self.pipe.bgra_readbacks += 1;
         }
@@ -8443,8 +8488,8 @@ impl GpuCompositor {
 
     fn unmap_slot(&self, slot: usize) {
         let s = &self.slots[slot];
-        if s.has_bgra {
-            s.bgra.unmap();
+        if let (true, Some(b)) = (s.has_bgra, &s.bgra) {
+            b.unmap();
         }
         if let (true, Some((b, ..))) = (s.has_preview, &s.preview) {
             b.unmap();
@@ -8510,7 +8555,15 @@ impl GpuCompositor {
             out.reserve(row * self.height as usize);
         }
         if s.has_bgra {
-            let Ok(data) = s.bgra.slice(..).get_mapped_range() else {
+            let Some(readback) = &s.bgra else {
+                self.unmap_slot(slot);
+                return VideoFrame::new(
+                    self.width,
+                    self.height,
+                    vec![0u8; row * self.height as usize],
+                );
+            };
+            let Ok(data) = readback.slice(..).get_mapped_range() else {
                 self.unmap_slot(slot);
                 return VideoFrame::new(
                     self.width,
@@ -8677,7 +8730,10 @@ impl GpuCompositor {
 /// A readback target: the canvas as BGRA, optionally as NV12 planes, and
 /// the pass's timestamps.
 struct Slot {
-    bgra: wgpu::Buffer,
+    /// The canvas copied back as BGRA. `None` until the first frame that actually copies one
+    /// ([`GpuCompositor::want_bgra`]), so a session with no BGRA consumer allocates no host-visible
+    /// read-back memory at all (#25). Dropped with the canvas in `release_canvas`/`reconfigure`.
+    bgra: Option<wgpu::Buffer>,
     ts: Option<wgpu::Buffer>,
     /// How many NV12 conversion passes were timed for the frame in this slot (their results follow
     /// the composite pass's in `ts`).
@@ -9866,6 +9922,93 @@ mod tests {
             first + 1,
             "a different size is a different texture and needs a new bind group"
         );
+    }
+
+    /// #25: the BGRA read-back slots are lazy. A compositor with no BGRA consumer holds none of
+    /// that host-visible memory, and the **first frame after a consumer appears carries its
+    /// picture** — the buffer is allocated inside `record` before the copy is queued, so laziness
+    /// costs no frame. Also pins the gauge: the slots are reported as host read-back bytes, never
+    /// inside the VRAM estimate.
+    #[test]
+    fn the_first_frame_after_a_bgra_consumer_appears_has_its_picture() {
+        let (w, h) = (64u32, 48u32);
+        let Some(mut g) = gpu(w, h) else { return };
+        assert_eq!(
+            g.host_readback_gauge(),
+            (0, 0),
+            "the constructor allocates no read-back slots"
+        );
+        g.set_want_bgra(false);
+        let red = VideoFrame::solid(w, h, [0, 0, 255, 255]);
+        let warm = g.compose_into(&[layer(&red)], Vec::new(), false);
+        assert!(warm.data.is_empty(), "no BGRA consumer: no CPU picture");
+        let after_warm = g.take_pipeline_counters();
+        assert_eq!(
+            (
+                after_warm.host_readback_bytes,
+                after_warm.host_readback_slots
+            ),
+            (0, 0)
+        );
+        let vram_before = after_warm.vram_bytes;
+        // A consumer appears mid-run.
+        g.set_want_bgra(true);
+        let first = g.compose_into(&[layer(&red)], Vec::new(), false);
+        assert_eq!(
+            first.data.len(),
+            (w * h * 4) as usize,
+            "the first frame after the flip carries its BGRA read-back"
+        );
+        assert_eq!(
+            &first.data[..4],
+            &[0, 0, 255, 255],
+            "and it is the composed picture, not an empty buffer"
+        );
+        let after = g.take_pipeline_counters();
+        assert_eq!(
+            after.bgra_readbacks, 1,
+            "the flipped frame's copy was read back"
+        );
+        let padded_row = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let want = u64::from(padded_row) * u64::from(h);
+        assert_eq!(
+            (after.host_readback_bytes, after.host_readback_slots),
+            (want, 1),
+            "the slot that copied is now counted as host-visible memory"
+        );
+        assert_eq!(
+            after.vram_bytes, vram_before,
+            "the read-back slot is host memory, not a VRAM term"
+        );
+        // Pipelining primes both slots, so both end up with a read-back buffer.
+        let _ = g.compose_pipelined(&[layer(&red)], Vec::new(), false);
+        g.discard_pending();
+        assert_eq!(g.host_readback_gauge(), (2 * want, 2));
+    }
+
+    /// #25: a released canvas drops its read-back slots with everything else sized for it, and the
+    /// next allocation starts lazy again (a vertical-only or idle session pays 0).
+    #[test]
+    fn releasing_the_canvas_frees_the_readback_slots() {
+        let (w, h) = (64u32, 48u32);
+        let Some(mut g) = gpu(w, h) else { return };
+        let red = VideoFrame::solid(w, h, [0, 0, 255, 255]);
+        let _ = g.compose_into(&[layer(&red)], Vec::new(), false);
+        assert!(g.host_readback_gauge().0 > 0, "the default wants BGRA");
+        assert!(g.set_canvas_usage(false, false), "released");
+        let after = g.take_pipeline_counters();
+        assert_eq!(
+            (after.host_readback_bytes, after.host_readback_slots),
+            (0, 0)
+        );
+        assert_eq!(after.vram_canvas_bytes, 0, "the canvas is gone");
+        // The source cache is keyed by source identity, not canvas size: it stays (AUDIT-VRAM V1).
+        // Back, with no BGRA consumer: the canvas allocates but the read-back slots stay lazy.
+        assert!(g.set_canvas_usage(true, false), "reallocated");
+        g.set_want_bgra(false);
+        let _ = g.compose_into(&[layer(&red)], Vec::new(), false);
+        assert_eq!(g.host_readback_gauge(), (0, 0));
     }
 
     /// The group cache follows the live textures: many sources stay inside live sources plus the
