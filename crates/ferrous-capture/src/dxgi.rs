@@ -94,6 +94,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
 use crate::cursor::{CursorOverlay, CursorSource};
+use crate::demand::{decide, Demand};
 use crate::gpu_ring::{HeldError, HeldRing, Rejected, Ring, SurfaceHold, DXGI_HOLD_LIMIT};
 use crate::hdr::ToneMapper;
 use crate::pool::{mb, CpuPool};
@@ -109,7 +110,6 @@ const STATS_INTERVAL: Duration = Duration::from_secs(5);
 const ACQUIRE_WAIT_MS: u32 = 3;
 /// A frame that lands a hair before its slot still counts (same slack as the WGC source).
 const SCHEDULE_SLACK: Duration = Duration::from_millis(1);
-const CPU_GRACE: Duration = Duration::from_secs(2);
 /// How recently a GPU consumer must have polled for the next frame to be published as a held
 /// surface. The lease is what makes the default self-limiting: a source nothing composes (an idle
 /// engine, a Link that stopped, a transition that ended) falls back to copying instead of pinning a
@@ -259,7 +259,8 @@ struct Shared {
     cursor: Arc<Mutex<Option<CursorOverlay>>>,
     alive: Arc<AtomicBool>,
     gpu: Arc<AtomicBool>,
-    cpu_wanted: Arc<AtomicU64>,
+    /// When a CPU frame was last asked for (sticky for [`crate::demand::DEMAND_GRACE`]).
+    cpu_wanted: Demand,
     /// Set when a consumer has taken the latest held frame. Its own clone keeps the surface alive;
     /// only then may the source drop its reference and release the duplication frame.
     gpu_polled: Arc<AtomicBool>,
@@ -299,7 +300,7 @@ impl Shared {
             cursor: Arc::new(Mutex::new(None)),
             alive: Arc::new(AtomicBool::new(true)),
             gpu: Arc::new(AtomicBool::new(true)),
-            cpu_wanted: Arc::new(AtomicU64::new(0)),
+            cpu_wanted: Demand::new(),
             gpu_polled: Arc::new(AtomicBool::new(false)),
             gpu_polled_at: Arc::new(AtomicU64::new(0)),
             serial: AtomicU64::new(0),
@@ -355,15 +356,23 @@ impl Shared {
         warm(last, self.epoch.elapsed().as_millis() as u64, lease)
     }
 
-    /// CPU pixels were wanted in the last couple of seconds. Sticky, so a source that is polled once
-    /// per second still keeps the path warm.
+    /// CPU pixels were wanted in the last couple of seconds, or the GPU path is off. See
+    /// [`cpu_needed`].
     fn cpu_needed(&self) -> bool {
-        if !self.gpu_on() {
-            return true;
-        }
-        let last = self.cpu_wanted.load(Ordering::Relaxed);
-        last != 0 && self.epoch.elapsed().as_millis() as u64 - last < CPU_GRACE.as_millis() as u64
+        cpu_needed(self.gpu_on(), self.cpu_wanted.recent())
     }
+}
+
+/// The DXGI CPU policy, in one place so its decision table can pin it.
+///
+/// CPU pixels are always made when the GPU path is off — the shared/held path is the opt-in one,
+/// and a source nothing composes from the GPU still hands the compositor CPU pictures. With the GPU
+/// path on, only a consumer that asked within [`crate::demand::DEMAND_GRACE`] wants them (a filter,
+/// a plugin, the CPU compositor); a purely GPU consumer never pays the readback. DXGI has no GPU
+/// demand stamp of its own here — `gpu_wanted` is `true` and the GPU decision is made by the held
+/// path — so only the CPU half of [`decide`] is read.
+fn cpu_needed(gpu_on: bool, cpu_wanted: bool) -> bool {
+    decide(gpu_on, true, cpu_wanted, true).cpu
 }
 
 // ---------------------------------------------------------------------------
@@ -1836,10 +1845,7 @@ impl DxgiDisplaySource {
 
 impl crate::Source for DxgiDisplaySource {
     fn latest_frame(&mut self) -> Option<VideoFrame> {
-        self.shared.cpu_wanted.store(
-            self.shared.epoch.elapsed().as_millis() as u64,
-            Ordering::Relaxed,
-        );
+        self.shared.cpu_wanted.note();
         self.shared.latest.lock().clone()
     }
 
@@ -1915,6 +1921,18 @@ mod tests {
         );
         assert!(GPU_LEASE > Duration::from_millis(33));
         assert!(GPU_LEASE < Duration::from_secs(2));
+    }
+
+    /// The DXGI CPU policy as a decision table: `(gpu_on, cpu_wanted) -> cpu`.
+    #[test]
+    fn cpu_pixels_are_always_made_when_the_gpu_path_is_off() {
+        // GPU path off: the CPU path is the picture, polled or not.
+        assert!(cpu_needed(false, false));
+        assert!(cpu_needed(false, true));
+        // GPU path on: only a CPU consumer (a filter, the CPU compositor) wants a readback. A
+        // purely GPU consumer never pays it.
+        assert!(!cpu_needed(true, false));
+        assert!(cpu_needed(true, true));
     }
 
     /// Every term of the case gate keeps its case on the copy path: this is what makes the default

@@ -10,6 +10,7 @@ mod basic;
 pub mod browser;
 #[cfg(windows)]
 mod cursor;
+mod demand;
 mod dxgi;
 pub mod ffsource;
 #[cfg(windows)]

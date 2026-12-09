@@ -15,7 +15,7 @@
 //! Used for every device with no audio of its own unless `FERROUS_FFMPEG_CAMERA` is set; if it can't start
 //! (device not found, no usable format), the FFmpeg route takes over.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -31,13 +31,9 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC}
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 
+use crate::demand::{decide, Demand};
 use crate::gpu_convert::{publish_gpu_sample, sdr_709_ok, GpuOut, GpuPublish, HeldQueue};
 use crate::{CameraInfo, Source};
-
-/// How long a CPU picture stays wanted after [`Source::latest_frame`] is called. A consumer polled once a
-/// second still keeps the CPU copy warm; a purely GPU consumer never asks, so only the priming picture is
-/// made.
-const CPU_GRACE_MS: u64 = 2000;
 
 /// Everything the capture thread and the source share: the newest CPU NV12 picture, the newest shared
 /// GPU one, whether the GPU path is healthy, and when CPU pixels were last wanted.
@@ -49,10 +45,9 @@ struct Shared {
     latest_gpu: Arc<Mutex<Option<VideoFrame>>>,
     /// The GPU path is enabled and has not failed.
     gpu: Arc<AtomicBool>,
-    /// When a CPU frame was last asked for, in ms since `epoch`. With the GPU path on, the CPU copy
-    /// only runs while somebody needs it (a filter or consumer the GPU path can't serve).
-    cpu_wanted: Arc<AtomicU64>,
-    epoch: Instant,
+    /// When a CPU frame was last asked for. With the GPU path on, the CPU copy only runs while
+    /// somebody needs it (a filter or consumer the GPU path can't serve).
+    cpu_wanted: Demand,
 }
 
 impl Shared {
@@ -62,8 +57,7 @@ impl Shared {
             size: Arc::default(),
             latest_gpu: Arc::default(),
             gpu: Arc::new(AtomicBool::new(false)),
-            cpu_wanted: Arc::default(),
-            epoch: Instant::now(),
+            cpu_wanted: Demand::new(),
         }
     }
 
@@ -73,18 +67,36 @@ impl Shared {
         crate::gpu_capture() && self.gpu.load(Ordering::Relaxed)
     }
 
-    /// A consumer asked for pixels on the CPU just now.
-    fn note_cpu_wanted(&self) {
-        self.cpu_wanted.store(
-            (self.epoch.elapsed().as_millis() as u64).max(1),
-            Ordering::Relaxed,
-        );
+    /// Whether this sample needs a CPU picture: a consumer asked recently, or one of this frame's
+    /// fallbacks applies (see [`camera_wants_cpu`]).
+    fn cpu_needed(&self, gpu_now: bool, published: bool, ring_busy: bool, primed: bool) -> bool {
+        camera_wants_cpu(
+            gpu_now,
+            published,
+            ring_busy,
+            primed,
+            self.cpu_wanted.recent(),
+        )
     }
+}
 
-    fn cpu_wanted_recently(&self) -> bool {
-        let last = self.cpu_wanted.load(Ordering::Relaxed);
-        last != 0 && (self.epoch.elapsed().as_millis() as u64).saturating_sub(last) < CPU_GRACE_MS
-    }
+/// The camera's CPU decision, in one place so its decision table can pin it.
+///
+/// One picture is always primed (a fallback for a consumer the GPU path can't serve), and more are
+/// made only while somebody asks. A busy ring means every shared slot is held by the consumer, so
+/// the CPU copy keeps the picture current instead of turning the GPU path off. The camera has no GPU
+/// demand stamp — it converts whenever it is capable — so [`decide`] gets `gpu_wanted = true` and
+/// `gpu_ok` is this sample's GPU outcome; `!published` is the fallback for a sample that has no GPU
+/// picture at all.
+fn camera_wants_cpu(
+    gpu_now: bool,
+    published: bool,
+    ring_busy: bool,
+    primed: bool,
+    cpu_wanted: bool,
+) -> bool {
+    let asked = cpu_wanted || ring_busy || !primed;
+    decide(gpu_now, true, asked, !published).cpu
 }
 
 pub struct MfCamSource {
@@ -188,7 +200,7 @@ impl Source for MfCamSource {
         // compositor itself when GPU capture is off. The capture thread keeps the CPU copy recent
         // while this lasts (and always makes one when the GPU path is off).
         let f = self.frame()?;
-        self.shared.note_cpu_wanted();
+        self.shared.cpu_wanted.note();
         let nv12 = f.src_nv12.clone()?;
         if let Some((k, b)) = &self.bgra {
             if Arc::ptr_eq(k, &nv12) {
@@ -766,8 +778,7 @@ fn run(
         }
         // One CPU picture is always made (a fallback for a consumer the GPU path can't serve), and
         // more only while somebody asks for them.
-        let cpu_needed =
-            (!published && !gpu_now) || ring_busy || !cpu_primed || shared.cpu_wanted_recently();
+        let cpu_needed = shared.cpu_needed(gpu_now, published, ring_busy, cpu_primed);
         if !cpu_needed {
             held.reap(cam.ctx.as_ref());
             continue;
@@ -1259,5 +1270,28 @@ mod tests {
             compared += 1;
         }
         assert!(compared > 0, "no camera frame was read");
+    }
+
+    /// The camera's policy, pinned as a decision table: `(gpu_now, published, ring_busy, primed,
+    /// cpu_wanted) -> cpu`. A purely GPU consumer keeps the priming picture only; the CPU copy runs
+    /// only for a reason.
+    #[test]
+    fn the_camera_makes_cpu_pictures_only_for_a_reason() {
+        let want = camera_wants_cpu;
+        // The very first sample has no GPU picture and no primed CPU picture: CPU.
+        assert!(want(true, true, false, false, false));
+        assert!(want(false, false, false, false, false));
+        // Steady GPU publishing, primed, nothing busy and nobody asking: no CPU copy at all.
+        assert!(!want(true, true, false, true, false));
+        // A CPU consumer keeps the copy warm.
+        assert!(want(true, true, false, true, true));
+        // Every shared slot held by the consumer: keep the CPU picture current.
+        assert!(want(true, false, true, true, false));
+        // The GPU path is off (or a sample had no GPU picture): the CPU path is the only picture,
+        // even after priming and with no CPU consumer.
+        assert!(want(false, false, false, true, false));
+        assert!(want(false, false, true, true, false));
+        // Not yet primed always makes one picture, whatever else is true.
+        assert!(want(true, true, false, false, false));
     }
 }

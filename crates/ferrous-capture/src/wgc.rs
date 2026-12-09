@@ -40,6 +40,7 @@ use windows_capture::monitor::Monitor;
 use windows_capture::settings::{GraphicsCaptureItemType, MinimumUpdateIntervalSettings};
 use windows_capture::window::Window;
 
+use crate::demand::{decide, Demand};
 use crate::gpu_ring::{HeldError, HeldRing, Ring, SurfaceHold, MAX_HELD};
 use crate::pool::{mb, CpuPool};
 use crate::resolve::{pick_window, Pick, WindowKey};
@@ -299,11 +300,10 @@ struct Shared {
     alive: Arc<AtomicBool>,
     /// GPU-resident mode was asked for and has not failed.
     gpu: Arc<AtomicBool>,
-    /// When the CPU frame was last asked for, in ms since `epoch`. In GPU mode the CPU copy only runs
+    /// When the CPU frame was last asked for. In GPU mode the CPU copy only runs
     /// while someone wants it (a filter or consumer the GPU path can't serve); window and game
     /// capture also use it to idle the CPU copy while nobody polls them.
-    cpu_wanted: Arc<AtomicU64>,
-    epoch: std::time::Instant,
+    cpu_wanted: Demand,
     /// Set when the display is in HDR: capture scRGB and tone-map it, with this SDR white (nits).
     hdr_white: Option<f32>,
     /// The shortest gap between processed frames (canvas/source cap). Enforced in `on_frame_arrived`
@@ -355,20 +355,9 @@ impl Shared {
         crate::gpu_capture() && self.gpu.load(Ordering::Relaxed)
     }
 
-    /// Whether anyone asked for a CPU frame recently: a filter or consumer the GPU path can't serve,
-    /// or (with GPU capture off) the compositor itself.
-    fn cpu_wanted_recently(&self) -> bool {
-        let last = self.cpu_wanted.load(Ordering::Relaxed);
-        last != 0 && (self.epoch.elapsed().as_millis() as u64).saturating_sub(last) < 2000
-    }
-
+    /// Whether this frame needs a CPU picture. See [`cpu_needed`] for the policy.
     fn cpu_needed(&self) -> bool {
-        if !self.gpu_on() {
-            // An unpolled window/game source kept alive by `keep_running` needn't copy pixels; the
-            // next poll stamps `cpu_wanted` again and frames resume within one capture interval.
-            return !self.idle_cpu || self.cpu_wanted_recently();
-        }
-        self.cpu_wanted_recently()
+        cpu_needed(self.gpu_on(), self.idle_cpu, self.cpu_wanted.recent())
     }
 
     /// A new picture reached a shared slot. Called on every publish path, never on a frame the
@@ -376,6 +365,17 @@ impl Shared {
     fn note_picture(&self) {
         self.serial.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// The WGC CPU policy, in one place so its decision table can pin it.
+///
+/// A CPU consumer (asked within [`crate::demand::DEMAND_GRACE`]) wants pixels. With the GPU path
+/// off, everyone but an unpolled idle candidate (`keep_running` window/game capture) does too: such
+/// a source must not copy pixels nobody will look at, and the next poll stamps the request so
+/// frames resume within one capture interval. WGC has no GPU demand stamp — its GPU path runs
+/// whenever it is on — so [`decide`] gets `gpu_wanted = true`.
+fn cpu_needed(gpu_on: bool, idle_cpu: bool, cpu_wanted: bool) -> bool {
+    decide(gpu_on, true, cpu_wanted, !idle_cpu).cpu
 }
 
 /// How a source publishes a frame. The held path is tried once; a permanent failure (an API surface
@@ -1446,8 +1446,7 @@ impl WgcSource {
             alive: Arc::new(AtomicBool::new(true)),
             // "Not failed": whether GPU capture is wanted at all is `crate::gpu_capture()`, read live.
             gpu: Arc::new(AtomicBool::new(true)),
-            cpu_wanted: Arc::new(AtomicU64::new(0)),
-            epoch: std::time::Instant::now(),
+            cpu_wanted: Demand::new(),
             // An explicit SDR request (testing, or a driver that over-reports HDR) keeps the capture
             // in B8G8R8A8. Normal behaviour is unchanged: an HDR display is tone-mapped.
             hdr_white: if std::env::var("FERROUS_CAPTURE_SDR").is_ok_and(|v| v == "1") {
@@ -1614,10 +1613,7 @@ impl Source for WgcSource {
         // Someone wants the picture on the CPU: in GPU mode a consumer the GPU path can't serve, and
         // with GPU capture off the compositor itself. Either way it keeps (or wakes) the CPU copies,
         // and an unpolled window/game source can idle them.
-        self.shared.cpu_wanted.store(
-            (self.shared.epoch.elapsed().as_millis() as u64).max(1),
-            Ordering::Relaxed,
-        );
+        self.shared.cpu_wanted.note();
         self.shared.latest.lock().clone()
     }
 
@@ -2254,8 +2250,7 @@ mod tests {
             serial: Arc::new(AtomicU64::new(0)),
             alive: Arc::new(AtomicBool::new(true)),
             gpu: Arc::new(AtomicBool::new(true)),
-            cpu_wanted: Arc::new(AtomicU64::new(0)),
-            epoch: std::time::Instant::now(),
+            cpu_wanted: Demand::new(),
             hdr_white: None,
             frame_gap: std::time::Duration::ZERO,
             idle_cpu: false,
@@ -2282,6 +2277,22 @@ mod tests {
         assert_eq!(serial(), 1);
         shared.note_picture();
         assert_eq!(serial(), 2);
+    }
+
+    /// The WGC CPU policy as a decision table: `(gpu_on, idle_cpu, cpu_wanted) -> cpu`.
+    #[test]
+    fn the_cpu_copy_needs_a_reason() {
+        // GPU on: only a CPU consumer (or a fallback the caller adds) wants pixels.
+        assert!(!cpu_needed(true, false, false));
+        assert!(cpu_needed(true, false, true));
+        assert!(!cpu_needed(true, true, false));
+        assert!(cpu_needed(true, true, true));
+        // GPU off: an ordinary source always makes CPU pixels.
+        assert!(cpu_needed(false, false, false));
+        // GPU off, but an unpolled `keep_running` window/game source: copy nothing.
+        assert!(!cpu_needed(false, true, false));
+        // ... until it is polled again.
+        assert!(cpu_needed(false, true, true));
     }
 
     #[test]
