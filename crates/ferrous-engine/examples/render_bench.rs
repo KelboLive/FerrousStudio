@@ -330,6 +330,69 @@ fn filtered_chain(lut: &std::path::Path, brightness: f32) -> Vec<Filter<VideoFil
     filters
 }
 
+/// `n` steps, all pointwise, so the compositor fuses them into **one** pass however many there are
+/// (`MAX_FUSED` = 8, `gpufx.rs:17`; `groups` splits only on a scroll, a conflicting LUT/mask, or 8).
+/// `n <= 3` is `filtered_chain` shortened, so the default rows are unchanged. `identity` swaps the
+/// whole chain for untouched defaults, which `GpuFilter::is_identity` drops before any pass is
+/// recorded (`filters.rs:351`, `:724`) — the "drop identity filters" A/B.
+fn filtered_chain_n(
+    lut: &std::path::Path,
+    brightness: f32,
+    n: usize,
+    identity: bool,
+) -> Vec<Filter<VideoFilter>> {
+    if identity {
+        // Every one of these is the untouched default: a colour step at zero, a scroll of 0 px, a
+        // LUT at amount 0. None can change a pixel.
+        return vec![
+            Filter {
+                enabled: true,
+                filter: VideoFilter::ColorCorrection {
+                    gamma: 0.0,
+                    contrast: 0.0,
+                    brightness: 0.0,
+                    saturation: 0.0,
+                    hue_shift: 0.0,
+                    opacity: 1.0,
+                },
+            },
+            Filter {
+                enabled: true,
+                filter: VideoFilter::Scroll {
+                    speed_x: 0.0,
+                    speed_y: 0.0,
+                },
+            },
+            Filter {
+                enabled: true,
+                filter: VideoFilter::Lut {
+                    path: lut.to_path_buf(),
+                    amount: 0.0,
+                },
+            },
+        ];
+    }
+    let mut filters = filtered_chain(lut, brightness);
+    // Past three, more pointwise colour steps: same picture cost per step, still one pass.
+    let mut extra = 1.0f32;
+    while filters.len() < n {
+        filters.push(Filter {
+            enabled: true,
+            filter: VideoFilter::ColorCorrection {
+                gamma: 0.01 * extra,
+                contrast: 0.01,
+                brightness,
+                saturation: 0.05,
+                hue_shift: 1.0,
+                opacity: 1.0,
+            },
+        });
+        extra += 1.0;
+    }
+    filters.truncate(n.max(1));
+    filters
+}
+
 /// A projector row: how many projectors it describes, whether the set is configured but unheld,
 /// and whether it is the multiview grid target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -727,6 +790,8 @@ fn main() {
     scenes.current_scene_mut().items.clear();
     // The one item the static/filters/encode scenes animate (`u64::MAX` = none).
     let mut movers: Vec<u64> = Vec::new();
+    // `filters` off-canvas A/B: the animation loop below would otherwise move the box back on.
+    let mut filter_offscreen = false;
     // The `prefix` row hides and shows this item every frame (the prefix plan's bottom layer).
     let mut prefix_bottom: Option<u64> = None;
     if static_mix {
@@ -783,14 +848,93 @@ fn main() {
             if let Err(e) = write_identity_lut(&lut) {
                 eprintln!("filters bench: could not write the LUT ({e}); using two filters");
             }
+            // The filter-cost row's shape. Defaults reproduce the row the GPU-pass audit measured
+            // (one chain of three pointwise steps on the moving box); the knobs exist so the
+            // pass *count* can be measured instead of argued:
+            //   FERROUS_BENCH_FILTER_CHAIN    steps in one chain (1, 3, 6) - fusion keeps 1 pass
+            //   FERROUS_BENCH_FILTER_LAYERS   filtered layers (1, 3, 6) - one pass each
+            //   FERROUS_BENCH_FILTER_IDENTITY untouched defaults - must cost 0 passes
+            //   FERROUS_BENCH_FILTER_OFFSCREEN filtered layers fully off the canvas - 0 passes
+            let chain_n: usize = std::env::var("FERROUS_BENCH_FILTER_CHAIN")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|v: &usize| (1..=8).contains(v))
+                .unwrap_or(3);
+            let layers_n: usize = std::env::var("FERROUS_BENCH_FILTER_LAYERS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|v: &usize| (1..=6).contains(v))
+                .unwrap_or(1);
+            let identity =
+                std::env::var_os("FERROUS_BENCH_FILTER_IDENTITY").is_some_and(|v| v != "0");
+            let offscreen =
+                std::env::var_os("FERROUS_BENCH_FILTER_OFFSCREEN").is_some_and(|v| v != "0");
+            filter_offscreen = offscreen;
+            let chain = filtered_chain_n(&lut, 0.05, chain_n, identity);
             if let Some(i) = scenes
                 .current_scene_mut()
                 .items
                 .iter_mut()
                 .find(|i| i.id == mov)
             {
-                i.video_filters = filtered_chain(&lut, 0.05);
+                i.video_filters = chain.clone();
             }
+            // More filtered layers: full-canvas sources, so each pass is at the canvas size the
+            // gaming case actually filters (a 1080p game layer), not the box's 320x180. They sit
+            // above the moving box, i.e. outside the B4 prefix, so every one is filtered per frame.
+            // `FERROUS_BENCH_FILTER_UNDER=1` instead puts still (Color) copies *below* the moving
+            // box, where the static prefix can bake them: the same chains, the same layer count,
+            // filtered once per prefix build instead of once per frame.
+            let under = std::env::var_os("FERROUS_BENCH_FILTER_UNDER").is_some_and(|v| v != "0");
+            for k in 1..layers_n {
+                let id = if under {
+                    let id = scenes.add_item(
+                        format!("Filtered still {}", k + 1),
+                        SourceConfig::Color {
+                            bgra: [24, 28, 40, 255],
+                            width: base_w,
+                            height: base_h,
+                        },
+                    );
+                    // Bottom of the draw order: below the moving box, where the prefix can hold it.
+                    let scene = scenes.current_scene_mut();
+                    if let Some(pos) = scene.items.iter().position(|i| i.id == id) {
+                        let item = scene.items.remove(pos);
+                        scene.items.insert(0, item);
+                    }
+                    id
+                } else {
+                    scenes.add_item(
+                        format!("Filtered {}", k + 1),
+                        SourceConfig::TestPattern {
+                            width: base_w,
+                            height: base_h,
+                        },
+                    )
+                };
+                if offscreen {
+                    place(&mut scenes, id, -4096.0, -4096.0);
+                }
+                if let Some(i) = scenes
+                    .current_scene_mut()
+                    .items
+                    .iter_mut()
+                    .find(|i| i.id == id)
+                {
+                    i.video_filters = chain.clone();
+                }
+            }
+            if offscreen {
+                place(&mut scenes, mov, -4096.0, -4096.0);
+            }
+            println!(
+                "    filters: {} filtered layer(s), {} step(s) per chain{}, offscreen={} \
+                 (compose width is FERROUS_BENCH_PREVIEW_WIDTH)",
+                layers_n,
+                chain.len(),
+                if identity { " (all identity)" } else { "" },
+                offscreen
+            );
         }
     } else {
         scenes.add_item(
@@ -1034,12 +1178,24 @@ fn main() {
     // configured (`heavy`) but gives it no dock/output/ring consumer.
     let vertical_preview =
         std::env::var_os("FERROUS_BENCH_VERTICAL_PREVIEW").is_none_or(|v| v.is_empty() || v != "0");
+    // R5's transition A/B: `luma` flips the programme every 200 ms so a wipe is always playing;
+    // `FERROUS_BENCH_TRANSITION_HOLD=1` configures the same 400 ms wipe and never changes scene, so
+    // the row measures "a transition is set in Settings and nobody pressed anything".
+    let transition_hold =
+        std::env::var_os("FERROUS_BENCH_TRANSITION_HOLD").is_some_and(|v| v != "0");
+    // The compose size with no output is the largest consumer's (`compose_size`), so the preview
+    // width is the knob that puts the whole row at 1280x720 (default) or 1920x1080.
+    let preview_width: u32 = std::env::var("FERROUS_BENCH_PREVIEW_WIDTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v: &u32| (16..=4096).contains(v))
+        .unwrap_or(1280);
     engine.set_preview_config(PreviewConfig {
         enabled: !idle_row,
         main: true,
         vertical: vertical_preview,
         max_fps: 0,
-        width: 1280,
+        width: preview_width,
         vertical_width: 540,
     });
     // The program ring's row (R1/R2): the CPU preview is off (the ring is the pane's source, which
@@ -1381,7 +1537,7 @@ fn main() {
     if warmup_secs > 0 {
         // `--warmup` (default 3 s, the value this bench used to hard-code) lets the caller decide
         // what is discarded before the counters are read.
-        if luma_row {
+        if luma_row && !transition_hold {
             wait_flipping(&engine, &mut scenes, warmup_secs);
         } else {
             std::thread::sleep(Duration::from_secs(warmup_secs));
@@ -1414,7 +1570,11 @@ fn main() {
         while start.elapsed() < Duration::from_secs(secs) {
             let (x, y) = box_position(start.elapsed().as_secs_f32(), (base_w, base_h));
             for id in &movers {
-                place(&mut scenes, *id, x, y);
+                if filter_offscreen {
+                    place(&mut scenes, *id, -4096.0, -4096.0);
+                } else {
+                    place(&mut scenes, *id, x, y);
+                }
             }
             engine.set_scenes(&scenes);
             std::thread::sleep(Duration::from_millis(16));
@@ -1429,7 +1589,13 @@ fn main() {
         // The grid's own compose: sampled per published sheet, with the cells each pass drew.
         mv_gpu_samples = sample_multiview_gpu(&engine, secs);
     } else if luma_row {
-        wait_flipping(&engine, &mut scenes, secs);
+        if transition_hold {
+            // A transition is *configured* (`scenes.transition`, a 400 ms luma wipe) but the
+            // programme never changes, so it never starts: the "configured, not playing" row.
+            std::thread::sleep(Duration::from_secs(secs));
+        } else {
+            wait_flipping(&engine, &mut scenes, secs);
+        }
     } else {
         std::thread::sleep(Duration::from_secs(secs));
     }
@@ -1452,10 +1618,12 @@ fn main() {
     let work_max = wk.last().copied().unwrap_or(0.0);
     let lagged = st.lagged_frames - lag0;
     println!(
-        "{} {:<8} | {} | frame interval {imean:.2} ms (sd {isd:.2}, p99 {frame_p99:.1}, max {frame_max:.1}), >25ms: {late} | work mean {wmean:.2} p95 {work_p95:.2} p99 {work_p99:.2} max {work_max:.2} ms | lagged {lagged}",
+        "{} {:<8} | {} | frame interval {imean:.2} ms (sd {isd:.2}, p99 {frame_p99:.1}, max {frame_max:.1}), >25ms: {late} | work mean {wmean:.2} p95 {work_p95:.2} p99 {work_p99:.2} max {work_max:.2} ms | lagged {lagged} | gpu resets {} cpu fallback {}",
         if gpu { "GPU" } else { "CPU" },
         scene,
         st.renderer,
+        st.gpu_resets,
+        st.gpu_cpu_fallback,
     );
     let mut stages_json: Map<String, Value> = Map::new();
     for (i, name) in FRAME_STAGES.iter().enumerate() {
@@ -1775,7 +1943,11 @@ fn main() {
             row.idle,
             projector_lease.is_some(),
             projector_prewarm,
-            if row.multiview { "grid target" } else { "preview target" },
+            if row.multiview {
+                "grid target"
+            } else {
+                "preview target"
+            },
         );
         projector_json = json!({
             "requested": row.requested,
@@ -2020,6 +2192,10 @@ fn main() {
             "scene": scene,
             "renderer": st.renderer,
             "gpu": gpu,
+            // A row that fell back to the CPU compositor (or was rebuilt) is not a GPU row: the
+            // pass counters still exist but they are the CPU path's. Read this before quoting.
+            "gpuResets": st.gpu_resets,
+            "gpuCpuFallback": st.gpu_cpu_fallback,
             "warmupSec": warmup_secs,
             "measureSec": secs,
             "frames": n,
