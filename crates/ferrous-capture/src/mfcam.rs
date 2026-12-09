@@ -28,6 +28,8 @@ pub struct MfCamSource {
     alive: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    /// What the engine needs (AUDIT-CAPTURE finding 5): hidden drops samples before the NV12 copy.
+    activity: Arc<crate::ActivityGate>,
     /// The last NV12 picture handed out as BGRA (for a consumer that can't take NV12), to convert once.
     bgra: Option<(Arc<Vec<u8>>, VideoFrame)>,
 }
@@ -49,10 +51,16 @@ impl MfCamSource {
         let size = Arc::new(Mutex::new((0u32, 0u32)));
         let alive = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
+        let activity = Arc::new(crate::ActivityGate::new());
         let (ready_tx, ready_rx) = crossbeam_channel::bounded::<anyhow::Result<()>>(1);
         let thread = {
-            let (latest, size, alive, stop) =
-                (latest.clone(), size.clone(), alive.clone(), stop.clone());
+            let (latest, size, alive, stop, activity) = (
+                latest.clone(),
+                size.clone(),
+                alive.clone(),
+                stop.clone(),
+                activity.clone(),
+            );
             let device = device.to_string();
             let device_path = device_path.map(str::to_string);
             thread::Builder::new()
@@ -75,18 +83,19 @@ impl MfCamSource {
                         }
                     };
                     let _ = ready_tx.send(Ok(()));
-                    run(reader, &latest, &size, &stop, canvas_fps);
+                    run(reader, &latest, &size, &stop, canvas_fps, &activity);
                     alive.store(false, Ordering::Relaxed);
                 })?
         };
         match ready_rx.recv_timeout(Duration::from_secs(15)) {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                let _ = thread.join();
+                crate::stuck::reap_or_keep("camera start", thread, crate::stuck::CANCEL_GRACE);
                 return Err(e);
             }
             Err(_) => {
                 stop.store(true, Ordering::Relaxed);
+                crate::stuck::reap_or_keep("camera start", thread, crate::stuck::CANCEL_GRACE);
                 return Err(anyhow!("the camera didn't open in time"));
             }
         }
@@ -96,6 +105,7 @@ impl MfCamSource {
             alive,
             stop,
             thread: Some(thread),
+            activity,
             bgra: None,
         })
     }
@@ -126,6 +136,18 @@ impl Source for MfCamSource {
         self.frame()
     }
 
+    fn set_activity(&mut self, activity: crate::SourceActivity) {
+        if self.activity.matches(activity) {
+            return;
+        }
+        self.activity.set(activity);
+        if !activity.video {
+            // No pre-hide picture may be served when video resumes; the next sample republishes.
+            *self.latest.lock() = None;
+            self.bgra = None;
+        }
+    }
+
     fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
     }
@@ -135,7 +157,7 @@ impl Drop for MfCamSource {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            crate::stuck::reap_or_keep("camera", t, crate::stuck::JOIN_BOUND);
         }
     }
 }
@@ -406,6 +428,7 @@ fn run(
     size: &Mutex<(u32, u32)>,
     stop: &AtomicBool,
     canvas_fps: u32,
+    activity: &crate::ActivityGate,
 ) {
     let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     let mut failures = 0;
@@ -431,6 +454,12 @@ fn run(
             continue;
         };
         failures = 0;
+        // Hidden source (AUDIT-CAPTURE finding 5): the device keeps its own rate, but no NV12 copy
+        // and no publish. The reset makes the first sample after the re-show publish at once.
+        if !activity.video() {
+            pacer.reset();
+            continue;
+        }
         // The size only changes with a type change, which the reader flags; ask for it just then.
         if dims == (0, 0) || flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
             dims = unsafe {
@@ -486,6 +515,12 @@ impl FramePacer {
                 Duration::from_secs_f64(1.0 / f64::from(fps)).max(Duration::from_nanos(1))
             }),
         }
+    }
+
+    /// Makes the next arriving frame publish at once (a resumed source must not wait for the old
+    /// phase, which may be most of a second away after a long hide).
+    pub(crate) fn reset(&mut self) {
+        self.next = None;
     }
 
     /// Whether a frame that arrived at `now` should be published, moving the schedule on when it is.

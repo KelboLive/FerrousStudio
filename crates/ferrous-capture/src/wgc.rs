@@ -33,7 +33,7 @@ use windows::Win32::System::WinRT::{
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetClassNameW, GetMessageW, IsIconic, IsWindow, PeekMessageW,
-    PostThreadMessageW, TranslateMessage, MSG, PM_NOREMOVE, WM_QUIT,
+    PostThreadMessageW, TranslateMessage, MSG, PM_NOREMOVE, PM_REMOVE, WM_QUIT,
 };
 use windows_capture::graphics_capture_api::GraphicsCaptureApi;
 use windows_capture::monitor::Monitor;
@@ -269,6 +269,9 @@ struct Shared {
     latest: Arc<Mutex<Option<VideoFrame>>>,
     /// The newest frame as a shared GPU texture (GPU-resident mode only).
     latest_gpu: Arc<Mutex<Option<VideoFrame>>>,
+    /// Advances only when a frame is actually published (not when the pool raises a frame that the
+    /// pacer drops). A still window, which delivers no frames, therefore lets the scene static-skip.
+    serial: Arc<AtomicU64>,
     alive: Arc<AtomicBool>,
     /// GPU-resident mode was asked for and has not failed.
     gpu: Arc<AtomicBool>,
@@ -289,6 +292,9 @@ struct Shared {
     /// Whether `FERROUS_CAPTURE_STATS=1` was set when the capture started (read once). When off the
     /// frame path does no extra work.
     stats_on: bool,
+    /// What the engine needs (AUDIT-CAPTURE finding 5). Hidden: keep the newest held GPU picture
+    /// fresh at 0 copies, but skip the CPU readback and the copy fallback.
+    activity: Arc<crate::ActivityGate>,
     /// Always-on proof of the publish path, used by the hardware test (and cheap enough to read).
     #[cfg(test)]
     counters: Arc<TestCounters>,
@@ -328,6 +334,12 @@ impl Shared {
             return !self.idle_cpu || self.cpu_wanted_recently();
         }
         self.cpu_wanted_recently()
+    }
+
+    /// A new picture reached a shared slot. Called on every publish path, never on a frame the
+    /// pacer drops: a dropped frame never became the picture the engine can see.
+    fn note_picture(&self) {
+        self.serial.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -514,6 +526,7 @@ impl HandlerState {
             #[cfg(test)]
             self.shared.counters.copies.fetch_add(1, Ordering::Relaxed);
             *self.shared.latest_gpu.lock() = Some(f);
+            self.shared.note_picture();
         }
         Ok(())
     }
@@ -577,6 +590,7 @@ impl HandlerState {
             self.stats.gpu_path.fetch_add(1, Ordering::Relaxed);
         }
         *self.shared.latest_gpu.lock() = Some(frame);
+        self.shared.note_picture();
         Ok(Some(out))
     }
 
@@ -590,6 +604,7 @@ impl HandlerState {
         let frame = VideoFrame::new(size.0, size.1, pixels);
         self.pool.track(&frame);
         *self.shared.latest.lock() = Some(frame);
+        self.shared.note_picture();
         if self.shared.stats_on {
             self.stats.cpu_path.fetch_add(1, Ordering::Relaxed);
         }
@@ -651,6 +666,7 @@ impl HandlerState {
                         .fetch_max(ring.outstanding() as u64, Ordering::Relaxed);
                 }
                 *self.shared.latest_gpu.lock() = Some(frame);
+                self.shared.note_picture();
                 Ok(None)
             }
             Ok(None) => unreachable!("publish never returns Ok(None)"),
@@ -742,6 +758,29 @@ impl HandlerState {
             // SAFETY: the frame's surface exposes the D3D11 texture behind it.
             unsafe { access.GetInterface()? }
         };
+
+        // Hidden source (AUDIT-CAPTURE finding 5): keep the newest held GPU picture current so a
+        // re-show never shows a pre-hide frame, but do no CPU readback and no copy. The held path is
+        // 0 copies; on the fallback (a surface that cannot be shared) the frame is simply dropped.
+        if !self.shared.activity.video() {
+            if self.shared.gpu_on() {
+                if self.shared.hdr_white.is_some() {
+                    self.publish_tonemapped(&texture, size, false)?;
+                    let _ = frame.Close();
+                } else {
+                    let hold = SurfaceHold::new(texture.clone(), move || {
+                        let _ = frame.Close();
+                    });
+                    if let Some(hold) = self.publish_held(&texture, size, hold)? {
+                        drop(hold);
+                    }
+                }
+            } else {
+                let _ = frame.Close();
+            }
+            return Ok(());
+        }
+
         let want_cpu = self.shared.cpu_needed();
 
         if self.shared.hdr_white.is_some() {
@@ -779,6 +818,7 @@ impl HandlerState {
             .readback
             .frame(&self.device, &self.context, texture, size.0, size.1)?;
         *self.shared.latest.lock() = Some(frame);
+        self.shared.note_picture();
         if self.shared.stats_on {
             self.stats.cpu_path.fetch_add(1, Ordering::Relaxed);
         }
@@ -836,7 +876,8 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         // SAFETY: the id belongs to the capture thread; WM_QUIT is the documented way to leave the
-        // message loop. Joining is bounded by the driver, as the previous capture control was.
+        // message loop. Bounded join; a worker that does not end is kept (never detached) so the
+        // thread and its WGC/D3D objects stay reportable (AUDIT-HANDLES.md R2).
         unsafe {
             let _ = PostThreadMessageW(
                 self.thread_id,
@@ -846,10 +887,15 @@ impl Drop for Session {
             );
         }
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            crate::stuck::reap_or_keep("wgc", thread, crate::stuck::JOIN_BOUND);
         }
     }
 }
+
+/// How long the capture thread pumps its dispatcher queue for the shutdown to complete. The queue
+/// lives on that thread, so its `ShutdownQueueAsync` only finishes while the thread is still pumping
+/// messages; a bound keeps a stuck queue from holding the stop.
+const SHUTDOWN_PUMP_BOUND: std::time::Duration = std::time::Duration::from_millis(500);
 
 fn dispatcher_options() -> DispatcherQueueOptions {
     DispatcherQueueOptions {
@@ -871,13 +917,48 @@ struct ThreadSession {
 }
 
 impl ThreadSession {
+    /// Closes the pool/session/item and drives the dispatcher queue's shutdown to completion.
     fn close(&mut self) {
         let _ = self.pool.RemoveFrameArrived(self.frame_token);
         let _ = self.pool.Close();
         let _ = self.session.Close();
         let _ = self.item.RemoveClosed(self.closed_token);
-        // The async action is not waited on: the thread is about to exit and the queue dies with it.
-        let _ = self.controller.ShutdownQueueAsync();
+        // The dispatcher queue is `DQTYPE_THREAD_CURRENT`: its shutdown is an async action that only
+        // completes while this thread pumps. Dropping the controller and leaving the apartment with
+        // the action still pending leaks the queue's kernel objects — measured ~10 handles per WGC
+        // source open/close cycle (AUDIT-HANDLES.md R1). Pump until it completes, bounded.
+        if let Ok(action) = self.controller.ShutdownQueueAsync() {
+            let deadline = std::time::Instant::now() + SHUTDOWN_PUMP_BOUND;
+            while std::time::Instant::now() < deadline {
+                // SAFETY: standard message pump for this thread's own queue.
+                unsafe {
+                    let mut message = MSG::default();
+                    while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                }
+                // AsyncStatus is a transparent i32: Completed == 1.
+                if action.Status().is_ok_and(|s| s.0 == 1) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            // The queue's teardown is posted as messages: one more pass after completion lets the
+            // last of them run before the controller and the apartment go away.
+            let extra = std::time::Instant::now() + std::time::Duration::from_millis(20);
+            while std::time::Instant::now() < extra {
+                // SAFETY: as above.
+                unsafe {
+                    let mut message = MSG::default();
+                    while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
     }
 }
 
@@ -1218,6 +1299,7 @@ impl WgcSource {
         let shared = Shared {
             latest: Arc::new(Mutex::new(None)),
             latest_gpu: Arc::new(Mutex::new(None)),
+            serial: Arc::new(AtomicU64::new(0)),
             alive: Arc::new(AtomicBool::new(true)),
             // "Not failed": whether GPU capture is wanted at all is `crate::gpu_capture()`, read live.
             gpu: Arc::new(AtomicBool::new(true)),
@@ -1233,6 +1315,7 @@ impl WgcSource {
             frame_gap: frame_gap(canvas_fps, max_fps),
             idle_cpu,
             stats_on: std::env::var("FERROUS_CAPTURE_STATS").is_ok_and(|v| v == "1"),
+            activity: Arc::new(crate::ActivityGate::new()),
             #[cfg(test)]
             counters: Arc::new(TestCounters::default()),
         };
@@ -1265,13 +1348,15 @@ impl WgcSource {
             }),
             Ok(Err(e)) => {
                 stop.store(true, Ordering::Relaxed);
-                let _ = thread.join();
+                crate::stuck::reap_or_keep("wgc start", thread, crate::stuck::CANCEL_GRACE);
                 Err(anyhow::anyhow!("capture failed to start: {e}"))
             }
             Err(_) => {
-                // The driver can hang in session creation. Leave the thread to notice `stop` when it
-                // returns rather than blocking the caller (or a render thread) on it.
+                // The driver can hang in session creation. Cancel it, give it the cancel grace to
+                // notice, and keep the handle (counted) if it does not; dropping it here detached a
+                // thread holding a D3D device and the WGC session (AUDIT-HANDLES.md R2).
                 stop.store(true, Ordering::Relaxed);
+                crate::stuck::reap_or_keep("wgc start", thread, crate::stuck::CANCEL_GRACE);
                 Err(anyhow::anyhow!("capture did not start within 5 s"))
             }
         }
@@ -1370,6 +1455,24 @@ impl Source for WgcSource {
             return None;
         }
         self.shared.latest_gpu.lock().clone()
+    }
+
+    /// A published WGC picture advances this. A still window sends no `FrameArrived` (measured: a
+    /// static desktop delivered 4 frames in 60 s), so its serial is stable and the scene can skip.
+    /// A frame the pacer drops is not published and does not advance it; the last published surface
+    /// stays valid and the compositor reuses it unchanged.
+    fn frame_serial(&self) -> Option<u64> {
+        Some(self.shared.serial.load(Ordering::Relaxed))
+    }
+
+    fn set_activity(&mut self, activity: crate::SourceActivity) {
+        let was_video = self.shared.activity.video();
+        self.shared.activity.set(activity);
+        if was_video && !activity.video {
+            // The hidden path keeps `latest_gpu` current (0 copies); the CPU picture would be stale
+            // and must not be served when the video resumes.
+            *self.shared.latest.lock() = None;
+        }
     }
 
     fn is_alive(&self) -> bool {
@@ -1972,6 +2075,38 @@ pub fn list_capture_windows(limit: usize) -> (Vec<WindowInfo>, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_shared() -> Shared {
+        Shared {
+            latest: Arc::new(Mutex::new(None)),
+            latest_gpu: Arc::new(Mutex::new(None)),
+            serial: Arc::new(AtomicU64::new(0)),
+            alive: Arc::new(AtomicBool::new(true)),
+            gpu: Arc::new(AtomicBool::new(true)),
+            cpu_wanted: Arc::new(AtomicU64::new(0)),
+            epoch: std::time::Instant::now(),
+            hdr_white: None,
+            frame_gap: std::time::Duration::ZERO,
+            idle_cpu: false,
+            stats_on: false,
+            activity: Arc::new(crate::ActivityGate::new()),
+            counters: Arc::default(),
+        }
+    }
+
+    /// The serial is the publish count: unchanged while nothing publishes, one increment per
+    /// published picture. The hardware path uses the same counter; a still WGC window publishes no
+    /// frame, so the engine sees the same value and skips the compose.
+    #[test]
+    fn the_wgc_serial_advances_only_on_a_published_picture() {
+        let shared = test_shared();
+        let serial = || shared.serial.load(Ordering::Relaxed);
+        assert_eq!(serial(), 0);
+        shared.note_picture();
+        assert_eq!(serial(), 1);
+        shared.note_picture();
+        assert_eq!(serial(), 2);
+    }
 
     #[test]
     fn the_os_throttle_matches_the_documented_shape() {

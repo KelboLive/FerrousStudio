@@ -243,6 +243,8 @@ struct Shared {
     /// Advances only when a frame carrying a new desktop image is published. Pointer-only frames
     /// do not touch it, so the engine can skip a static desktop's compose.
     serial: AtomicU64,
+    /// What the engine needs from this source; a hidden source stops acquiring and copying.
+    activity: crate::ActivityGate,
     epoch: Instant,
     stats_on: bool,
 }
@@ -259,6 +261,7 @@ impl Shared {
             cpu_wanted: Arc::new(AtomicU64::new(0)),
             gpu_polled: Arc::new(AtomicBool::new(false)),
             serial: AtomicU64::new(0),
+            activity: crate::ActivityGate::new(),
             epoch: Instant::now(),
             stats_on,
         }
@@ -755,6 +758,14 @@ impl Session {
         }
     }
 
+    /// Forgets that a picture has been seen, so the next acquire takes the first frame even when the
+    /// desktop has not presented since (the rule that gives a new session its initial picture). A
+    /// hidden source calls this when it stops acquiring; the first frame after a re-show is then a
+    /// fresh desktop image rather than a pointer-only tick or nothing.
+    fn reset_picture(&mut self) {
+        self.have_picture = false;
+    }
+
     /// Hands the acquired surface to the held-frame path: the returned `SurfaceHold` owns
     /// `ReleaseFrame`, so it runs only when the consumer drops the frame (or the watchdog fires).
     fn take_held(&mut self) -> Option<(ID3D11Texture2D, SurfaceHold)> {
@@ -1075,6 +1086,25 @@ fn run(
     }
 
     while !stop.load(Ordering::Relaxed) {
+        // Video work follows visibility (AUDIT-CAPTURE finding 5). A hidden source does not acquire,
+        // does not copy and holds no picture: the duplication stays open so a re-show needs no
+        // device rebuild, but the next acquire after the resume takes a fresh desktop image
+        // (`reset_picture`). `wait_for_video` is woken by `set_activity`, so the resume costs one
+        // acquire interval, not a poll tick.
+        if !shared.activity.video() {
+            if session.holding {
+                let _ = session.release();
+            }
+            session.reset_picture();
+            *shared.latest_gpu.lock() = None;
+            *shared.latest.lock() = None;
+            if let Some(h) = held.as_mut() {
+                let _ = h.release_unheld();
+            }
+            shared.activity.wait_for_video(Duration::from_millis(100));
+            next = Instant::now();
+            continue;
+        }
         let now = Instant::now();
         if next > now + SCHEDULE_SLACK {
             match &wait_timer {
@@ -1523,12 +1553,17 @@ impl DxgiDisplaySource {
             }
             Ok(Err(e)) => {
                 stop.store(true, Ordering::Relaxed);
+                // The worker reported a start error and is returning; give it the cancel grace and
+                // keep its handle if it somehow lingers (never detach it).
+                crate::stuck::reap_or_keep("dxgi start", thread, crate::stuck::CANCEL_GRACE);
                 Err(anyhow!("DXGI capture failed to start: {e}"))
             }
             Err(_) => {
-                // The start call can block in a hung driver. Drop the handle rather than joining an
-                // uncancellable thread; it checks `stop` and exits once the call returns.
+                // The start call can block in a hung driver. Cancel it, give it the cancel grace to
+                // notice, and keep the handle (counted) if it does not: dropping the handle here is
+                // exactly the unbounded thread/device leak AUDIT-HANDLES.md R2 describes.
                 stop.store(true, Ordering::Relaxed);
+                crate::stuck::reap_or_keep("dxgi start", thread, crate::stuck::CANCEL_GRACE);
                 Err(anyhow!("DXGI capture did not start within 5 s"))
             }
         }
@@ -1561,6 +1596,17 @@ impl crate::Source for DxgiDisplaySource {
             && self.thread.as_ref().is_none_or(|t| !t.is_finished())
     }
 
+    fn set_activity(&mut self, activity: crate::SourceActivity) {
+        let was_video = self.shared.activity.video();
+        self.shared.activity.set(activity);
+        if was_video && !activity.video {
+            // No stale picture may survive the hide; the capture thread and this clear are both
+            // idempotent, and the next acquire after the resume publishes a fresh desktop image.
+            *self.shared.latest_gpu.lock() = None;
+            *self.shared.latest.lock() = None;
+        }
+    }
+
     fn cursor_overlay(&self) -> Option<CursorOverlay> {
         self.latest_cursor()
     }
@@ -1569,18 +1615,12 @@ impl crate::Source for DxgiDisplaySource {
 impl Drop for DxgiDisplaySource {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        // Give the thread a moment to release the duplication, but never join a driver call that
-        // can block: the engine retires sources on its own thread.
+        // Bounded join, then keep the handle rather than detaching it: a driver call that hangs
+        // would otherwise take the capture thread and its D3D device/duplication with it, invisible
+        // (AUDIT-HANDLES.md R3). The old code spawned a helper thread to join, then dropped that
+        // helper's handle after 2 s, which detached both threads.
         if let Some(thread) = self.thread.take() {
-            let finished = Arc::new(AtomicBool::new(false));
-            let flag = finished.clone();
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            std::thread::spawn(move || {
-                let _ = thread.join();
-                flag.store(true, Ordering::Relaxed);
-                let _ = tx.send(());
-            });
-            let _ = rx.recv_timeout(Duration::from_secs(2));
+            crate::stuck::reap_or_keep("dxgi", thread, crate::stuck::JOIN_BOUND);
         }
     }
 }

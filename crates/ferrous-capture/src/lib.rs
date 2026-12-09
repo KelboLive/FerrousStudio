@@ -3,6 +3,7 @@
 //! Every source exposes its most recent frame; the engine samples sources on
 //! its own clock, so capture rate and output rate are independent (as in OBS).
 
+pub mod activity;
 #[cfg(windows)]
 mod appaudio;
 mod basic;
@@ -19,15 +20,18 @@ pub mod obs;
 pub mod resolve;
 #[cfg(windows)]
 mod screen;
+pub mod stuck;
 pub mod text;
 #[cfg(windows)]
 mod wgc;
 
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use ferrous_core::{DisplayId, SourceConfig, VideoFrame, WindowId};
 
+pub use activity::{ActivityGate, SourceActivity};
 pub use basic::{ColorSource, ImageSource, TestPatternSource};
 #[cfg(windows)]
 pub use cursor::{CursorImage, CursorOverlay};
@@ -67,6 +71,13 @@ impl Source for LinkSource {
     /// [`ferrous_core::VideoFrame::src_nv12`]); `None` for the other link codecs.
     fn latest_gpu_frame(&mut self) -> Option<VideoFrame> {
         self.0.latest_nv12_frame()
+    }
+
+    /// The receiver's decoded-picture count. It advances only when the Link actually decoded a new
+    /// picture, so an unchanged/stalled Link lets the scene static-skip; C5's idle gate stops
+    /// decoding entirely when nobody polls. Duplicates are not counted by the receiver.
+    fn frame_serial(&self) -> Option<u64> {
+        Some(self.0.stats.frames.load(Ordering::Relaxed))
     }
 
     /// Lets the engine publish this receiver's stats so the shell can read the quality window while
@@ -186,12 +197,23 @@ pub trait Source: Send {
     fn update(&mut self, _config: &SourceConfig) -> bool {
         false
     }
+    /// Tells the source what the engine currently needs (see [`SourceActivity`]).
+    ///
+    /// Called on the render thread when visibility or audio monitoring changes, not per frame.
+    /// Implementations only set flags and wake their own threads; they must not join a thread,
+    /// close a device or otherwise block. The default keeps the previous behaviour for sources
+    /// whose video and audio cannot be separated (plugins, Link, OBS's host transport).
+    fn set_activity(&mut self, _activity: SourceActivity) {}
 }
 
 pub fn create_source(
     config: &SourceConfig,
     ctx: &SourceContext,
 ) -> anyhow::Result<Box<dyn Source>> {
+    // A capture thread that outlived its bound (a hung driver) is kept in `stuck`; every new source
+    // is a chance to reap the ones that have ended since. This is the only process-wide trigger that
+    // exists without an engine timer (see `stuck::reap_stuck_captures`).
+    let _ = stuck::reap_stuck_captures();
     Ok(match config {
         SourceConfig::Text {
             text,

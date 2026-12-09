@@ -16,7 +16,7 @@ use std::io::{BufRead, BufReader, Cursor};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -700,6 +700,10 @@ impl Drop for SharedBrowser {
 
 pub struct BrowserSource {
     latest: Arc<Mutex<Option<VideoFrame>>>,
+    /// Advances only when a decoded screencast/snapshot picture is published. Chromium sends a
+    /// frame only when the page repaints, and identical payloads are dropped before decode, so a
+    /// still page leaves this unchanged and can static-skip.
+    serial: Arc<AtomicU64>,
     /// When the engine last asked for a frame. A source nobody samples stops decoding (see `run`).
     last_poll: Arc<Mutex<Instant>>,
     alive: Arc<AtomicBool>,
@@ -715,20 +719,22 @@ impl BrowserSource {
         let browser = SharedBrowser::acquire()?;
         let ws_url = browser.ws_url.clone();
         let latest: Arc<Mutex<Option<VideoFrame>>> = Arc::default();
+        let serial = Arc::new(AtomicU64::new(0));
         let last_poll = Arc::new(Mutex::new(Instant::now()));
         let alive = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
-        let (l2, p2, a2, s2) = (
+        let (l2, p2, a2, s2, n2) = (
             latest.clone(),
             last_poll.clone(),
             alive.clone(),
             stop.clone(),
+            serial.clone(),
         );
         let (url, css) = (url.to_string(), css.to_string());
         let thread = std::thread::Builder::new()
             .name("browser-source".into())
             .spawn(move || {
-                if let Err(e) = run(&ws_url, &url, width, height, fps, &css, &l2, &p2, &s2) {
+                if let Err(e) = run(&ws_url, &url, width, height, fps, &css, &l2, &p2, &s2, &n2) {
                     log::warn!("browser source: {e}");
                     #[cfg(test)]
                     eprintln!("browser source error: {e}");
@@ -737,6 +743,7 @@ impl BrowserSource {
             })?;
         Ok(Self {
             latest,
+            serial,
             last_poll,
             alive,
             stop,
@@ -913,6 +920,7 @@ fn run(
     latest: &Mutex<Option<VideoFrame>>,
     last_poll: &Mutex<Instant>,
     stop: &AtomicBool,
+    serial: &AtomicU64,
 ) -> anyhow::Result<()> {
     let (ws, _) = tungstenite::connect(ws_url)?;
     if let MaybeTlsStream::Plain(s) = ws.get_ref() {
@@ -1110,6 +1118,7 @@ fn run(
                         let transparent = classify && !decoded.opaque;
                         stats.add(&decoded);
                         *latest.lock() = Some(decoded.frame);
+                        serial.fetch_add(1, Ordering::Relaxed);
                         if transparent && format == JPEG && !forced_jpeg {
                             format = lossless_format;
                             opaque_frames = 0;
@@ -1207,6 +1216,7 @@ fn run(
                         opaque_frames = 0;
                     }
                     *latest.lock() = Some(decoded.frame);
+                    serial.fetch_add(1, Ordering::Relaxed);
                 }
                 None => {
                     bad_frames += 1;
@@ -1260,6 +1270,12 @@ impl Source for BrowserSource {
     fn latest_gpu_frame(&mut self) -> Option<VideoFrame> {
         *self.last_poll.lock() = Instant::now();
         None
+    }
+
+    /// Decoded pictures only: Chromium sends a frame when the page repaints, and identical encoded
+    /// payloads are dropped before decode, so a still page leaves this unchanged.
+    fn frame_serial(&self) -> Option<u64> {
+        Some(self.serial.load(Ordering::Relaxed))
     }
 
     fn is_alive(&self) -> bool {

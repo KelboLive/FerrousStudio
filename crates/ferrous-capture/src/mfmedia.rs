@@ -27,7 +27,7 @@
 //! share (see `ffsource.rs`).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -89,6 +89,17 @@ struct Publish {
     /// A shared GPU frame has been published at least once. Before that, a `latest_frame` poll is
     /// just the engine asking before the first picture is ready, not a request for CPU pixels.
     gpu_live: Arc<AtomicBool>,
+    /// Advances only when a sample with a new presentation time is published, so a paused/ended
+    /// video does not force the scene's static skip off. Duplicate delivery of the same sample does
+    /// not advance it.
+    serial: Arc<AtomicU64>,
+    last_sample_time: Arc<AtomicI64>,
+    /// What the engine needs (AUDIT-CAPTURE finding 5). Hidden + audio-monitored deselects the video
+    /// stream; hidden + unmonitored pauses the reader.
+    activity: Arc<crate::ActivityGate>,
+    /// Set when a non-looping file has reached its end: the last picture is the correct picture and
+    /// must survive a hide (a live source's pre-hide picture is cleared on resume instead).
+    finished: Arc<AtomicBool>,
     epoch: Instant,
 }
 
@@ -99,8 +110,37 @@ impl Publish {
             latest_gpu: Arc::default(),
             cpu_wanted: Arc::new(AtomicU64::new(0)),
             gpu_live: Arc::new(AtomicBool::new(false)),
+            serial: Arc::new(AtomicU64::new(0)),
+            last_sample_time: Arc::new(AtomicI64::new(i64::MIN)),
+            activity: Arc::new(crate::ActivityGate::new()),
+            finished: Arc::new(AtomicBool::new(false)),
             epoch: Instant::now(),
         }
+    }
+
+    /// Drops the published pictures. Called when video stops so a re-show cannot draw the last frame
+    /// from before the hide; the first resumed sample republishes.
+    fn clear_frames(&self) {
+        *self.latest.lock() = None;
+        *self.latest_gpu.lock() = None;
+    }
+
+    /// A picture reached the shared slot. The presentation time is the identity MF gives a decoded
+    /// sample: the same time again is a duplicate publish of the same picture, not a new one.
+    fn note_picture(&self, sample: &IMFSample) {
+        self.finished.store(false, Ordering::Relaxed);
+        let time = unsafe { sample.GetSampleTime() }.ok();
+        let new = match time {
+            Some(time) => self.last_sample_time.swap(time, Ordering::Relaxed) != time,
+            None => true,
+        };
+        if new {
+            self.serial.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn serial(&self) -> u64 {
+        self.serial.load(Ordering::Relaxed)
     }
 
     fn want_cpu(&self) {
@@ -186,11 +226,14 @@ impl MfMediaSource {
         match ready_rx.recv_timeout(Duration::from_secs(20)) {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                let _ = thread.join();
+                crate::stuck::reap_or_keep("media start", thread, crate::stuck::CANCEL_GRACE);
                 return Err(e);
             }
             Err(_) => {
+                // Cancel and give the worker the cancel grace; if it is still inside MF/driver
+                // setup, keep its handle (counted) rather than detaching it (AUDIT-HANDLES.md R2).
                 stop.store(true, Ordering::Relaxed);
+                crate::stuck::reap_or_keep("media start", thread, crate::stuck::CANCEL_GRACE);
                 return Err(anyhow!("the file didn't open in time"));
             }
         }
@@ -248,6 +291,28 @@ impl Source for MfMediaSource {
             .filter(|f| f.src_nv12.is_some())
     }
 
+    fn frame_serial(&self) -> Option<u64> {
+        Some(self.publish.serial())
+    }
+
+    fn set_activity(&mut self, activity: crate::SourceActivity) {
+        if self.publish.activity.matches(activity) {
+            return;
+        }
+        // Under the wake lock so a playback thread that is pausing/looping sees the change and is
+        // notified (the same rule as `Drop`).
+        let _held = self.wake.0.lock();
+        if activity.video && !self.publish.finished.load(Ordering::Relaxed) {
+            // A live source must not show the frame from before the hide; the first resumed sample
+            // replaces this (one blank compose at most). An ended file keeps its final picture.
+            // Clear before opening the gate so a sample published after the resume is not discarded.
+            self.publish.clear_frames();
+            self.bgra = None;
+        }
+        self.publish.activity.set(activity);
+        self.wake.1.notify_all();
+    }
+
     fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
     }
@@ -261,8 +326,10 @@ impl Drop for MfMediaSource {
             self.stop.store(true, Ordering::Relaxed);
             self.wake.1.notify_all();
         }
+        // Bounded join; a player stuck in an MF/driver call is kept for later reaping instead of
+        // being detached with its reader and decoder (AUDIT-HANDLES.md R2).
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            crate::stuck::reap_or_keep("media", t, crate::stuck::JOIN_BOUND);
         }
     }
 }
@@ -523,6 +590,9 @@ struct Player {
     fps: u32,
     video_index: u32,
     audio_index: Option<u32>,
+    /// Whether the video stream is selected in the reader. A hidden + audio-monitored source
+    /// deselects it so Media Foundation stops decoding video while audio keeps flowing.
+    video_selected: bool,
     size: (u32, u32),
     staging: Option<(ID3D11Texture2D, u32, u32)>,
     /// The shared BGRA ring and the video processor, built on the first GPU frame.
@@ -662,6 +732,7 @@ impl Player {
                 fps,
                 video_index: video_real,
                 audio_index,
+                video_selected: true,
                 size: (w & !1, h & !1),
                 staging: None,
                 gpu: None,
@@ -700,6 +771,40 @@ impl Player {
             VIDEO
         };
         while !stop.load(Ordering::Relaxed) {
+            // Video work follows visibility (AUDIT-CAPTURE finding 5). With neither video nor audio
+            // wanted, stop reading: no decode, no copy, and the file clock pauses. An audio-monitored
+            // hidden source keeps the audio stream selected and deselects video, so Media Foundation
+            // stops decoding video rather than merely dropping its output.
+            let want_video = publish.activity.video();
+            let want_audio = publish.activity.audio() && self.audio_index.is_some();
+            if !want_video && !want_audio {
+                pacer.reset();
+                if !stop.load(Ordering::Relaxed) {
+                    let mut guard = wake.0.lock();
+                    while !publish.activity.video()
+                        && !(publish.activity.audio() && self.audio_index.is_some())
+                        && !stop.load(Ordering::Relaxed)
+                    {
+                        if wake
+                            .1
+                            .wait_for(&mut guard, Duration::from_millis(50))
+                            .timed_out()
+                        {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            if want_video != self.video_selected {
+                // A failed selection falls through to the video branch's gate below: audio keeps
+                // flowing and video samples are dropped instead of published.
+                if unsafe { self.reader.SetStreamSelection(VIDEO, want_video) }.is_ok() {
+                    self.video_selected = want_video;
+                }
+                pacer.reset();
+                video_done = false;
+            }
             let mut stream = 0u32;
             let mut flags = 0u32;
             let mut time = 0i64;
@@ -734,10 +839,11 @@ impl Player {
                 } else {
                     video_done = true;
                 }
-                if video_done && audio_done {
+                if audio_done && (video_done || !self.video_selected) {
                     if !looping {
-                        // Finished: keep the last picture on screen, and sleep until the source is dropped
-                        // (woken at once, not every 50 ms for the rest of the program's run).
+                        // Finished: keep the last picture on screen (the hidden gate must not clear
+                        // it), and sleep until the source is dropped.
+                        publish.finished.store(true, Ordering::Relaxed);
                         wait_for_stop(stop, wake);
                         return Ok(());
                     }
@@ -746,6 +852,7 @@ impl Player {
                             windows::Win32::System::Com::StructuredStorage::PROPVARIANT::from(0i64);
                         self.reader.SetCurrentPosition(&GUID::zeroed(), &pos)?;
                     }
+                    publish.finished.store(false, Ordering::Relaxed);
                     base += pass_end.max(1);
                     pass_end = 0;
                     video_done = false;
@@ -780,6 +887,11 @@ impl Player {
                     }
                 }
             } else {
+                if !publish.activity.video() {
+                    // The stream selection failed or the hide raced the read. The decoder already
+                    // produced the sample; do no conversion, readback or publication.
+                    continue;
+                }
                 if !pacer.due(Instant::now()) {
                     continue;
                 }
@@ -830,6 +942,7 @@ impl Player {
             Ok(Some(buf)) => {
                 let (w, h) = self.size;
                 *publish.latest.lock() = Some(VideoFrame::from_nv12(w, h, Arc::new(buf)));
+                publish.note_picture(sample);
                 Ok(())
             }
             Ok(None) => Ok(()),
@@ -897,6 +1010,7 @@ impl Player {
         self.held.push_back(held);
         *publish.latest_gpu.lock() = Some(frame);
         publish.gpu_live.store(true, Ordering::Relaxed);
+        publish.note_picture(sample);
         if self.stats_on {
             self.stats.gpu_frames += 1;
         }
