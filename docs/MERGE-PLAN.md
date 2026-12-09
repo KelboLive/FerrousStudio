@@ -33,6 +33,7 @@ step or shrinks the gate that later steps run against.
 | 14 | `perf/ui-3d-cost` (`d04a615`) | Docs only. |
 | 15 | `docs/perf-3d-reconcile` (`bab385e`) | **Last**, and it replaces the `docs/PERF-3D-ENGINE.md` from #12–#14 (see §2). |
 | 16 | `opt/compose-size` (`f8b72f1`, `ec3aa61`) | `engine/lib.rs` (`compose_size`). Conflicts with #1, #8 and #11 in that file; the policy change is independent of all three. Land after #11. |
+| 17 | `opt/occlusion-cull` (`da997b7`, `920709c`) | **Contains #4 by cherry-pick.** `da997b7` is `a46fa7e`'s content on a new SHA, so landing #4 first then #17 should make the cherry-pick a no-op — verify with `git log --oneline` that only one cull commit survives, or land #17 and drop #4. One cull pass, one `FERROUS_NO_LAYER_CULL`, never two. |
 
 ---
 
