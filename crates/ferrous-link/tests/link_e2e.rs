@@ -26,11 +26,23 @@ fn cfg(name: &str, codec: LinkCodec, pin: &str) -> SenderConfig {
 }
 
 fn frame(t: u8) -> VideoFrame {
-    let mut d = vec![0u8; 320 * 180 * 4];
+    frame_at(320, 180, t)
+}
+
+/// A BGRA test picture at `w`×`h`: red = `t`, green = x, blue = 200, and a dark left edge so a
+/// shifted or stale picture is visible in a pixel check.
+fn frame_at(w: u32, h: u32, t: u8) -> VideoFrame {
+    let mut d = vec![0u8; (w * h * 4) as usize];
+    let stride = w as usize;
     for (i, px) in d.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        px.copy_from_slice(&[t, (i % 320) as u8, 200, if i % 320 < 20 { 64 } else { 255 }]);
+        px.copy_from_slice(&[
+            t,
+            (i % stride) as u8,
+            200,
+            if i % stride < 20 { 64 } else { 255 },
+        ]);
     }
-    VideoFrame::new(320, 180, d)
+    VideoFrame::new(w, h, d)
 }
 
 /// Pumps frames until the receiver has one (or times out).
@@ -815,6 +827,348 @@ fn a_poll_on_a_cpu_picture_leaves_the_gpu_preference_alone() {
          pictures on the GPU"
     );
     ferrous_link::set_gpu_frames(None);
+    drop(r);
+    drop(s);
+}
+
+/// C5(b): a JPEG Link that nobody draws gives its decode workers' pooled pictures back, and the
+/// resume still shows a correct picture without waiting.
+///
+/// The idle gate is stepped by arriving records, not by a timer, so the sender must keep producing
+/// while the consumer stops polling. `frame(t)` varies so the sender takes the VIDEO path (a static
+/// sender would send REPEAT, which never reaches a decoder).
+#[test]
+fn an_idle_jpeg_link_releases_decoder_pools_and_resumes() {
+    const PICTURE_BYTES: u64 = 320 * 180 * 4;
+    let s = LinkSender::start(cfg(
+        "Idle Pools",
+        LinkCodec::Jpeg {
+            quality: 90,
+            full_chroma: false,
+        },
+        "",
+    ))
+    .unwrap();
+    let r = LinkReceiver::start(
+        &format!("127.0.0.1:{}", s.port),
+        "",
+        PathBuf::from("ffmpeg"),
+        None,
+    );
+
+    // Warm every worker: the source is drawn, so each of the JPEG workers decodes a few pictures and
+    // its pool reaches its high-water mark.
+    let warm = Instant::now();
+    let mut t = 10u8;
+    while warm.elapsed() < Duration::from_secs(3) {
+        s.push_frame(&frame(t));
+        t = 10 + (t % 8);
+        let _ = r.latest_frame();
+        std::thread::sleep(Duration::from_millis(33));
+    }
+    let pooled_before = r.stats.decoder_pooled_bytes.load(Ordering::Relaxed);
+    assert!(
+        pooled_before > 0,
+        "warm decode workers should hold pooled pictures, got {pooled_before} B"
+    );
+    let released_before = r.stats.decoder_frames_released.load(Ordering::Relaxed);
+
+    // Stop drawing the source while the sender keeps producing. After IDLE_AFTER_US (1 s) the
+    // receive loop's idle edge must tell every worker to give its pooled pictures back.
+    let idle_start = Instant::now();
+    let mut t = 20u8;
+    while idle_start.elapsed() < Duration::from_millis(1800) {
+        s.push_frame(&frame(t));
+        t = 20 + (t % 8);
+        std::thread::sleep(Duration::from_millis(33));
+    }
+
+    assert_eq!(
+        r.stats.decoder_pooled_frames.load(Ordering::Relaxed),
+        0,
+        "every worker released its pooled pictures while the source was un-drawn"
+    );
+    let released = r.stats.decoder_frames_released.load(Ordering::Relaxed) - released_before;
+    assert!(released > 0, "no pictures were released");
+    assert!(
+        r.stats.decoder_pools_released.load(Ordering::Relaxed) > 0,
+        "at least one worker released"
+    );
+    assert_eq!(
+        r.stats.decoder_bytes_released.load(Ordering::Relaxed),
+        r.stats.decoder_frames_released.load(Ordering::Relaxed) * PICTURE_BYTES,
+        "each released picture is exactly one 320x180 BGRA frame"
+    );
+
+    // Resume. The picture kept by the timeline trim must be there on the first poll.
+    let resume = Instant::now();
+    let first = loop {
+        if let Some(f) = r.latest_frame() {
+            break f;
+        }
+        assert!(
+            resume.elapsed() < Duration::from_secs(1),
+            "no picture on the first poll after the idle pause"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let first_ms = resume.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!((first.width, first.height), (320, 180));
+    assert_eq!(first.data.len(), PICTURE_BYTES as usize);
+
+    // The next *new* picture pays the fresh allocation. Distinguish it by content: the idle frames
+    // were 20..=27 (red byte), the resume picture is 240; JPEG is lossy, so use a wide band.
+    let new_start = Instant::now();
+    let mut new_frame = None;
+    while new_start.elapsed() < Duration::from_secs(2) {
+        s.push_frame(&frame(240));
+        std::thread::sleep(Duration::from_millis(16));
+        if let Some(f) = r.latest_frame() {
+            if f.data[2] > 150 {
+                new_frame = Some(f);
+                break;
+            }
+        }
+    }
+    let new_ms = new_start.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        new_frame.is_some(),
+        "a new picture after the resume within 2 s"
+    );
+    let reacquired = r.stats.decoder_frames_reacquired.load(Ordering::Relaxed);
+    assert!(
+        reacquired > 0,
+        "the resume allocated at least one fresh pooled picture"
+    );
+    eprintln!(
+        "C5b idle pools: {:.1} MB pooled -> 0, {released} pictures released by {} worker(s), \
+         {:.1} MB freed; first poll {first_ms:.2} ms, first new picture {new_ms:.2} ms, \
+         {reacquired} picture(s) re-acquired",
+        pooled_before as f64 / 1_000_000.0,
+        r.stats.decoder_pools_released.load(Ordering::Relaxed),
+        r.stats.decoder_bytes_released.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+    );
+    drop(r);
+    drop(s);
+}
+
+/// C5(b) at the size in the inventory: 1080p, eight JPEG decode workers. Measures the pooled-picture
+/// bytes and the record bodies released while un-drawn, then the resume; a second phase enables NV12
+/// decode so the per-worker `planar` scratch is warmed and released too.
+#[test]
+fn an_idle_1080p_jpeg_link_releases_pools_bodies_and_decode_scratch() {
+    const W: u32 = 1920;
+    const H: u32 = 1080;
+    const BGRA: u64 = (W as u64) * (H as u64) * 4;
+    const NV12: u64 = (W as u64) * (H as u64) * 3 / 2;
+
+    let mut c = cfg(
+        "1080p Idle",
+        LinkCodec::Jpeg {
+            quality: 90,
+            full_chroma: false,
+        },
+        "",
+    );
+    c.width = W;
+    c.height = H;
+    let s = LinkSender::start(c).unwrap();
+    let r = LinkReceiver::start(
+        &format!("127.0.0.1:{}", s.port),
+        "",
+        PathBuf::from("ffmpeg"),
+        None,
+    );
+
+    // Warm every JPEG worker: drawn source, each worker decodes and pools its pictures.
+    let warm = Instant::now();
+    let mut t = 10u8;
+    while warm.elapsed() < Duration::from_secs(3) {
+        s.push_frame(&frame_at(W, H, t));
+        t = 10 + (t % 8);
+        let _ = r.latest_frame();
+        std::thread::sleep(Duration::from_millis(33));
+    }
+    let pooled_before = r.stats.decoder_pooled_bytes.load(Ordering::Relaxed);
+    assert!(pooled_before > 0, "warm pools: {pooled_before} B");
+    let released_before = r.stats.decoder_frames_released.load(Ordering::Relaxed);
+    let bytes_before = r.stats.decoder_bytes_released.load(Ordering::Relaxed);
+    let bodies_before = r.stats.decode_bodies_released.load(Ordering::Relaxed);
+    let bodies_bytes_before = r.stats.decode_bodies_bytes_released.load(Ordering::Relaxed);
+
+    // Un-drawn for longer than IDLE_AFTER_US, with the sender still producing.
+    let idle = Instant::now();
+    let mut t = 20u8;
+    while idle.elapsed() < Duration::from_millis(1800) {
+        s.push_frame(&frame_at(W, H, t));
+        t = 20 + (t % 8);
+        std::thread::sleep(Duration::from_millis(33));
+    }
+    assert_eq!(
+        r.stats.decoder_pooled_frames.load(Ordering::Relaxed),
+        0,
+        "every worker released its pooled pictures"
+    );
+    let pictures = r.stats.decoder_frames_released.load(Ordering::Relaxed) - released_before;
+    let bytes = r.stats.decoder_bytes_released.load(Ordering::Relaxed) - bytes_before;
+    assert!(pictures > 0, "no pooled pictures released");
+    assert_eq!(
+        bytes,
+        pictures * BGRA,
+        "each released picture is one 1080p BGRA frame"
+    );
+    let bodies = r.stats.decode_bodies_released.load(Ordering::Relaxed) - bodies_before;
+    let body_bytes =
+        r.stats.decode_bodies_bytes_released.load(Ordering::Relaxed) - bodies_bytes_before;
+    assert!(bodies > 0, "record bodies were not drained");
+    assert!(body_bytes > 0);
+
+    // Resume: the kept timeline picture on the first poll, then a new one (which re-allocates).
+    let resume = Instant::now();
+    let first = loop {
+        if let Some(f) = r.latest_frame() {
+            break f;
+        }
+        assert!(resume.elapsed() < Duration::from_secs(1), "no first poll");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let first_ms = resume.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(first.data.len() as u64, BGRA);
+
+    let new_start = Instant::now();
+    let mut new_frame = None;
+    while new_start.elapsed() < Duration::from_secs(3) {
+        s.push_frame(&frame_at(W, H, 240));
+        std::thread::sleep(Duration::from_millis(16));
+        if let Some(f) = r.latest_frame() {
+            if f.data[2] > 150 {
+                new_frame = Some(f);
+                break;
+            }
+        }
+    }
+    let new_ms = new_start.elapsed().as_secs_f64() * 1000.0;
+    assert!(new_frame.is_some(), "a new picture after resume");
+    let reacquired = r.stats.decoder_frames_reacquired.load(Ordering::Relaxed);
+    assert!(reacquired > 0);
+
+    // Phase 2: NV12 decode warms each worker's planar scratch (the `JpegDecoder::planar` row).
+    r.set_nv12_decode(true);
+    let warm = Instant::now();
+    let mut t = 10u8;
+    while warm.elapsed() < Duration::from_secs(2) {
+        s.push_frame(&frame_at(W, H, t));
+        t = 10 + (t % 8);
+        let _ = r.latest_nv12_frame();
+        std::thread::sleep(Duration::from_millis(33));
+    }
+    let scratch_before = r
+        .stats
+        .decoder_scratch_bytes_released
+        .load(Ordering::Relaxed);
+    let idle = Instant::now();
+    while idle.elapsed() < Duration::from_millis(1800) {
+        s.push_frame(&frame_at(W, H, t));
+        t = 20 + (t % 8);
+        std::thread::sleep(Duration::from_millis(33));
+    }
+    let scratch = r
+        .stats
+        .decoder_scratch_bytes_released
+        .load(Ordering::Relaxed)
+        - scratch_before;
+    assert!(scratch > 0, "the NV12 planar scratch was not released");
+    assert_eq!(
+        r.stats.decoder_pooled_frames.load(Ordering::Relaxed),
+        0,
+        "the NV12 pool released too"
+    );
+    let kept = r
+        .latest_nv12_frame()
+        .expect("the kept NV12 picture on resume");
+    assert_eq!(
+        kept.src_nv12.as_ref().map(|n| n.len() as u64),
+        Some(NV12),
+        "a full 1080p NV12 picture is still correct after the release"
+    );
+
+    eprintln!(
+        "C5b 1080p: BGRA pool {:.1} MB -> 0 ({pictures} pics, {:.1} MB), bodies {bodies} ({:.2} MB); \
+         first poll {first_ms:.2} ms, first new {new_ms:.2} ms, reacquired {reacquired}; \
+         NV12 planar scratch {:.1} MB released",
+        pooled_before as f64 / 1e6,
+        bytes as f64 / 1e6,
+        body_bytes as f64 / 1e6,
+        scratch as f64 / 1e6,
+    );
+    drop(r);
+    drop(s);
+}
+
+/// C5(b): the lossless decoder's reference and target are a working pair; releasing them on the idle
+/// edge is safe because the existing gate asks for a keyframe on resume, and the next keyframe
+/// rebuilds them. The picture after the resume must still be exact.
+#[test]
+fn an_idle_lossless_link_releases_the_decoder_pair_and_resumes_exact() {
+    let s = LinkSender::start(cfg("Lossless Idle", LinkCodec::Lossless, "")).unwrap();
+    let r = LinkReceiver::start(
+        &format!("127.0.0.1:{}", s.port),
+        "",
+        PathBuf::from("ffmpeg"),
+        None,
+    );
+
+    let warm = Instant::now();
+    let mut t = 10u8;
+    while warm.elapsed() < Duration::from_secs(2) {
+        s.push_frame(&frame_at(320, 180, t));
+        t = 10 + (t % 8);
+        let _ = r.latest_frame();
+        std::thread::sleep(Duration::from_millis(33));
+    }
+    assert!(
+        r.stats.frames_decoded.load(Ordering::Relaxed) > 0,
+        "a lossless picture was decoded"
+    );
+    let before = r.stats.lossless_bytes_released.load(Ordering::Relaxed);
+
+    let idle = Instant::now();
+    let mut t = 20u8;
+    while idle.elapsed() < Duration::from_millis(1800) {
+        s.push_frame(&frame_at(320, 180, t));
+        t = 20 + (t % 8);
+        std::thread::sleep(Duration::from_millis(33));
+    }
+    let released = r.stats.lossless_bytes_released.load(Ordering::Relaxed) - before;
+    assert!(
+        released >= 2 * 320 * 180 * 4,
+        "the reference and target were released: {released} B"
+    );
+    assert!(r.stats.lossless_frames_released.load(Ordering::Relaxed) >= 2);
+
+    // Resume: the sender answers the gate's WANT_KEY with a keyframe; the picture must be exact.
+    let resume = Instant::now();
+    let mut exact = None;
+    while resume.elapsed() < Duration::from_secs(5) {
+        s.push_frame(&frame_at(320, 180, 200));
+        std::thread::sleep(Duration::from_millis(33));
+        if let Some(f) = r.latest_frame() {
+            if f.data[2] == 200 && f.data.as_slice() == frame_at(320, 180, 200).data.as_slice() {
+                exact = Some(f);
+                break;
+            }
+        }
+    }
+    assert!(
+        exact.is_some(),
+        "an exact picture after the lossless resume"
+    );
+    eprintln!(
+        "C5b lossless: {:.2} MB released ({} buffers); resume exact after {:.1} ms",
+        released as f64 / 1e6,
+        r.stats.lossless_frames_released.load(Ordering::Relaxed),
+        resume.elapsed().as_secs_f64() * 1000.0,
+    );
     drop(r);
     drop(s);
 }

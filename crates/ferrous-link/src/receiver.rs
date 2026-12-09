@@ -239,6 +239,34 @@ pub struct ReceiverStats {
     pub timeline_cap: AtomicU32,
     pub timeline_cap_p95_us: AtomicU64,
 
+    /// C5(b)'s layer beneath the timeline trim: the JPEG decode workers give their pooled pictures
+    /// back when nothing draws the source, and re-allocate on the resume.
+    ///
+    /// `decoder_pools_released` counts workers that released, `decoder_frames_released` and
+    /// `decoder_bytes_released` what they gave back (8.29 MB per 1080p BGRA picture), and
+    /// `decoder_frames_reacquired` the fresh pictures allocated on the resume. The two `pooled_*`
+    /// are the **current** gauge (all workers summed), so an idle run can show the pool empty
+    /// rather than trusting the cumulative counters alone.
+    pub decoder_pools_released: AtomicU64,
+    pub decoder_frames_released: AtomicU64,
+    pub decoder_bytes_released: AtomicU64,
+    pub decoder_frames_reacquired: AtomicU64,
+    pub decoder_pooled_frames: AtomicU32,
+    pub decoder_pooled_bytes: AtomicU64,
+    /// The rest of the receive-side idle release (C5b, the layer beneath the timeline trim):
+    /// `JpegDecoder::planar` (per worker decode target), the record `BodyPool`, the lossless
+    /// decoder's two working frames, the BGRA conversion cache and the native stream decoder's
+    /// NV12 `FramePool`. Each is counted separately so the saving is attributable; the
+    /// `timeline_*` gauge above covers the timeline itself.
+    pub decoder_scratch_bytes_released: AtomicU64,
+    pub decode_bodies_released: AtomicU64,
+    pub decode_bodies_bytes_released: AtomicU64,
+    pub lossless_frames_released: AtomicU64,
+    pub lossless_bytes_released: AtomicU64,
+    pub bgra_cache_bytes_released: AtomicU64,
+    pub native_pool_frames_released: AtomicU64,
+    pub native_pool_bytes_released: AtomicU64,
+
     /// The receiving socket's kernel buffer sizes at connect, bytes (AUDIT-LINK-FULL L1), as
     /// `getsockopt` reports them after `protocol::tune_socket`. The sender can only see its own send
     /// buffer, so the receiver publishes the other half of the honest worst-case backlog:
@@ -352,6 +380,20 @@ impl Default for ReceiverStats {
             timeline_bytes: AtomicU64::new(0),
             timeline_cap: AtomicU32::new(0),
             timeline_cap_p95_us: AtomicU64::new(0),
+            decoder_pools_released: AtomicU64::new(0),
+            decoder_frames_released: AtomicU64::new(0),
+            decoder_bytes_released: AtomicU64::new(0),
+            decoder_frames_reacquired: AtomicU64::new(0),
+            decoder_pooled_frames: AtomicU32::new(0),
+            decoder_pooled_bytes: AtomicU64::new(0),
+            decoder_scratch_bytes_released: AtomicU64::new(0),
+            decode_bodies_released: AtomicU64::new(0),
+            decode_bodies_bytes_released: AtomicU64::new(0),
+            lossless_frames_released: AtomicU64::new(0),
+            lossless_bytes_released: AtomicU64::new(0),
+            bgra_cache_bytes_released: AtomicU64::new(0),
+            native_pool_frames_released: AtomicU64::new(0),
+            native_pool_bytes_released: AtomicU64::new(0),
             socket_send_bytes: AtomicU64::new(0),
             socket_recv_bytes: AtomicU64::new(0),
             state: AtomicU8::new(LinkSession::Connecting.as_u8()),
@@ -562,6 +604,106 @@ impl ReceiverStats {
         self.stale_frame_polls.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// C5(b): a decode worker gave its idle pooled pictures back. `pictures`/`bytes` are what only
+    /// its pool was keeping alive (see `FramePool::clear`). Rare (one per idle edge), so this is not
+    /// on the per-picture path and is counted even when timing is off: the release still happened.
+    pub(crate) fn record_decoder_release(&self, pictures: usize, bytes: usize) {
+        if pictures == 0 {
+            return;
+        }
+        self.decoder_pools_released.fetch_add(1, Ordering::Relaxed);
+        self.decoder_frames_released
+            .fetch_add(pictures as u64, Ordering::Relaxed);
+        self.decoder_bytes_released
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// C5(b): a worker allocated fresh pictures after an idle release (the next decode). Counted as
+    /// pictures, because the cost is per picture first-touched, not per worker.
+    pub(crate) fn record_decoder_reacquired(&self, pictures: u64) {
+        if pictures == 0 {
+            return;
+        }
+        self.decoder_frames_reacquired
+            .fetch_add(pictures, Ordering::Relaxed);
+    }
+
+    /// Keeps the summed current-pool gauge in step with **this worker's** contribution. Each worker
+    /// owns one `reported` pair and only ever sends its own delta, so the atomics stay exact without
+    /// a lock on the decode path.
+    pub(crate) fn note_decoder_pool(&self, reported: &mut (u32, u64), now: (u32, u64)) {
+        if now.0 >= reported.0 {
+            self.decoder_pooled_frames
+                .fetch_add(now.0 - reported.0, Ordering::Relaxed);
+        } else {
+            self.decoder_pooled_frames
+                .fetch_sub(reported.0 - now.0, Ordering::Relaxed);
+        }
+        if now.1 >= reported.1 {
+            self.decoder_pooled_bytes
+                .fetch_add(now.1 - reported.1, Ordering::Relaxed);
+        } else {
+            self.decoder_pooled_bytes
+                .fetch_sub(reported.1 - now.1, Ordering::Relaxed);
+        }
+        *reported = now;
+    }
+
+    /// A new session starts: the previous workers are gone, so their gauge entries would never be
+    /// subtracted. The cumulative counters stay (they are lifetime totals).
+    pub(crate) fn reset_decoder_pools(&self) {
+        self.decoder_pooled_frames.store(0, Ordering::Relaxed);
+        self.decoder_pooled_bytes.store(0, Ordering::Relaxed);
+    }
+
+    /// C5(b): the per-worker decode target (`JpegDecoder::planar`) was dropped. Working memory, so
+    /// it is measured separately from the pooled pictures.
+    pub(crate) fn record_decoder_scratch(&self, bytes: usize) {
+        if bytes > 0 {
+            self.decoder_scratch_bytes_released
+                .fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// C5(b): record bodies drained from the `BodyPool` while idle. Counted in bodies, not pictures:
+    /// one picture is one record body on the wire, but the body is also reused for audio/control.
+    pub(crate) fn record_idle_bodies(&self, bodies: usize, bytes: usize) {
+        if bodies > 0 {
+            self.decode_bodies_released
+                .fetch_add(bodies as u64, Ordering::Relaxed);
+            self.decode_bodies_bytes_released
+                .fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// C5(b): the lossless decoder's reference and decompress target were dropped.
+    pub(crate) fn record_lossless_scratch(&self, frames: usize, bytes: usize) {
+        if frames > 0 {
+            self.lossless_frames_released
+                .fetch_add(frames as u64, Ordering::Relaxed);
+            self.lossless_bytes_released
+                .fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// C5(b): the `LinkReceiver::bgra` conversion cache was cleared.
+    pub(crate) fn record_bgra_cache(&self, bytes: usize) {
+        if bytes > 0 {
+            self.bgra_cache_bytes_released
+                .fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// C5(b): the native hardware-stream decoder's NV12 `FramePool` was cleared between access units.
+    pub(crate) fn record_native_pool(&self, frames: usize, bytes: usize) {
+        if frames > 0 {
+            self.native_pool_frames_released
+                .fetch_add(frames as u64, Ordering::Relaxed);
+            self.native_pool_bytes_released
+                .fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+    }
+
     /// The decode orderer gave up waiting for a missing sequence number (L16). One event however
     /// many pictures were waiting behind it; `orderer_stall_ms` keeps the longest wait, so a UI can
     /// say "froze for 1.2 s" instead of showing nothing.
@@ -734,7 +876,7 @@ impl ReceiverStats {
         let (p50, p95) = self.recv_to_display_percentiles().unwrap_or((0, 0));
         let handoff = self.handoff_latency().unwrap_or_default();
         format!(
-            "state {} | frames recv {} dec {} disp {} drop {} late {} idle {} stale {} | recv->decode p50 {:.2} ms / p95 {:.2} ms | recv->display p50 {:.2} ms / p95 {:.2} ms | handoff p50 {:.2} ms / p95 {:.2} ms / max {:.2} ms ({} samples) | ring cap {} (p95 {} ms) | audio recv {} played {} late {} dropped {} cut {} underruns {} silence {} ms | audio buffer {} ms (hold {} ms of jitter {} ms) | decode backlog {} | orderer stalls {} ({} ms) | {}",
+            "state {} | frames recv {} dec {} disp {} drop {} late {} idle {} stale {} | recv->decode p50 {:.2} ms / p95 {:.2} ms | recv->display p50 {:.2} ms / p95 {:.2} ms | handoff p50 {:.2} ms / p95 {:.2} ms / max {:.2} ms ({} samples) | ring cap {} (p95 {} ms) | audio recv {} played {} late {} dropped {} cut {} underruns {} silence {} ms | audio buffer {} ms (hold {} ms of jitter {} ms) | decode backlog {} | decode pools {} pics / {:.1} MB now, released {} ({} pics / {:.1} MB), reacquired {}, scratch {:.1} MB, bodies {} ({:.1} MB), lossless {} ({:.1} MB), bgra {:.1} MB, native {} ({:.1} MB) | orderer stalls {} ({} ms) | {}",
             self.session_state(),
             self.frames_received.load(Ordering::Relaxed),
             self.frames_decoded.load(Ordering::Relaxed),
@@ -764,6 +906,20 @@ impl ReceiverStats {
             self.audio_hold_ms.load(Ordering::Relaxed),
             self.audio_jitter_ms.load(Ordering::Relaxed),
             self.decode_backlog_drops.load(Ordering::Relaxed),
+            self.decoder_pooled_frames.load(Ordering::Relaxed),
+            self.decoder_pooled_bytes.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+            self.decoder_pools_released.load(Ordering::Relaxed),
+            self.decoder_frames_released.load(Ordering::Relaxed),
+            self.decoder_bytes_released.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+            self.decoder_frames_reacquired.load(Ordering::Relaxed),
+            self.decoder_scratch_bytes_released.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+            self.decode_bodies_released.load(Ordering::Relaxed),
+            self.decode_bodies_bytes_released.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+            self.lossless_frames_released.load(Ordering::Relaxed),
+            self.lossless_bytes_released.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+            self.bgra_cache_bytes_released.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+            self.native_pool_frames_released.load(Ordering::Relaxed),
+            self.native_pool_bytes_released.load(Ordering::Relaxed) as f64 / 1_000_000.0,
             self.orderer_stalls.load(Ordering::Relaxed),
             self.orderer_stall_ms.load(Ordering::Relaxed),
             self.quality.snapshot().summary(),
@@ -823,6 +979,10 @@ pub(crate) struct Timeline {
     /// Starts at the ceiling and adapts from the measured hand-off p95 between [`TIMELINE_FLOOR`]
     /// and [`TIMELINE_CEILING`]; published as `timeline_cap` with the p95 that produced it.
     cap: usize,
+    /// The GPU ring depth of this session's hardware link, when it has one (§14.20): every picture the
+    /// timeline holds pins one of those textures, so the cap is further limited to leave the decoder a
+    /// slot to publish into. `None` for a session that cannot keep pictures on the GPU.
+    ring_slots: Option<usize>,
     /// When the cap was last re-derived, so the p95 window is sampled once a second, not per frame.
     last_adapt: Instant,
 }
@@ -878,6 +1038,33 @@ fn timeline_cap_step(current: usize, target: usize) -> usize {
     } else {
         current
     }
+}
+
+/// Measurement switch for the ring clamp (AUDIT-LINK-FULL §14.20, `link_gpu_bench ab ... clamp`):
+/// `Some(false)` restores the shape before it - the cap never limited by the GPU ring. **Not a
+/// setting**: the app never calls it, and the shipping rule is the clamp.
+static CAP_CLAMP_OFF: AtomicBool = AtomicBool::new(false);
+
+/// Turns the ring clamp off (`Some(false)`) or back to the shipping rule (`None`/`Some(true)`), for
+/// an A/B of the "one drop instead of one fallback" trade. Read by [`Timeline::cap_limit`].
+pub fn set_cap_clamp_for_measurement(on: Option<bool>) {
+    CAP_CLAMP_OFF.store(matches!(on, Some(false)), Ordering::Relaxed);
+}
+
+fn cap_clamp_enabled() -> bool {
+    !CAP_CLAMP_OFF.load(Ordering::Relaxed)
+}
+
+/// The GPU ring depth a hardware link's decoder will use (`gpu_ring::slots()`, which a measurement may
+/// override), or `None` where there is no GPU ring (AUDIT-LINK-FULL §14.20).
+#[cfg(windows)]
+fn gpu_ring_depth() -> Option<usize> {
+    Some(crate::gpu_ring::slots())
+}
+
+#[cfg(not(windows))]
+fn gpu_ring_depth() -> Option<usize> {
+    None
 }
 
 /// A consumer that has not asked for a picture for this long has stopped drawing the source. At that
@@ -999,6 +1186,7 @@ impl Timeline {
             session: 0,
             last_take_us: None,
             cap: TIMELINE_CEILING,
+            ring_slots: None,
             last_adapt: Instant::now(),
         }
     }
@@ -1008,13 +1196,47 @@ impl Timeline {
         self.clock.now_us()
     }
 
+    /// Tells the timeline how many GPU ring slots this session has (AUDIT-LINK-FULL §14.20), or
+    /// `None` for a session that cannot keep pictures on the GPU (every non-hardware link).
+    ///
+    /// A picture the timeline holds pins its shared texture until the consumer lets go, so the
+    /// timeline alone can fill the ring and leave the decoder no slot to publish the next picture
+    /// into - measured: 208 `slot_busy` events per 1000 when the queue sat at the floor, against 17
+    /// when it sat lower, because the ring (4) and [`TIMELINE_FLOOR`] (4) were the same number. The
+    /// cap is therefore limited to what leaves the decoder a slot (see [`Self::cap_limit`]), which
+    /// costs one picture in the deepest burst instead of a bigger ring in VRAM.
+    pub(crate) fn set_ring_depth(&mut self, slots: Option<usize>) {
+        self.ring_slots = slots;
+        let limit = self.cap_limit();
+        if self.cap > limit {
+            self.cap = limit;
+            if let Some(stats) = &self.stats {
+                stats.timeline_cap.store(self.cap as u32, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The most pictures the cap may hold right now. The timeline holds `queue + 1` pictures (the
+    /// one showing), and publishing the next needs one more slot, so `cap + 2 ≤ ring slots` is the
+    /// most a hardware link may hold: `cap ≤ slots - 2`. `None` (or GPU pictures switched off
+    /// mid-session, when the ring is not used) leaves the adaptive [`TIMELINE_CEILING`].
+    fn cap_limit(&self) -> usize {
+        match self.ring_slots {
+            Some(slots) if cap_clamp_enabled() && crate::gpu_frames().is_some() => {
+                slots.saturating_sub(2).max(1)
+            }
+            _ => TIMELINE_CEILING,
+        }
+    }
+
     /// Re-derives the picture cap from the measured hand-off p95, at most once per
     /// [`TIMELINE_ADAPT`] (AUDIT-LINK-FULL §14.12).
     ///
     /// The p95 is the age of a picture when the consumer took it, and it contains the pacer's jitter
     /// delay — the very thing that makes decoded pictures wait — so the cap grows with the delay the
     /// link is actually using. Until a sample exists the cap stays at the ceiling; the step is
-    /// `raise at once, lower one frame per tick` (see [`timeline_cap_step`]).
+    /// `raise at once, lower one frame per tick` (see [`timeline_cap_step`]), and the result is
+    /// finally limited to what the GPU ring can serve (§14.20).
     fn adapt_cap(&mut self, now: Instant) {
         if now.saturating_duration_since(self.last_adapt) < TIMELINE_ADAPT {
             return;
@@ -1028,7 +1250,7 @@ impl Timeline {
             return;
         }
         let target = timeline_cap_for(handoff.p95_us, stats.frame_period_us());
-        self.cap = timeline_cap_step(self.cap, target);
+        self.cap = timeline_cap_step(self.cap, target).min(self.cap_limit());
         stats.timeline_cap.store(self.cap as u32, Ordering::Relaxed);
         stats
             .timeline_cap_p95_us
@@ -1123,7 +1345,8 @@ impl Timeline {
         }
         // Too much waiting means nobody is taking frames: keep the newest old picture as the
         // fallback "current" (as before) and count the ones it superseded as dropped. The cap is
-        // the adaptive one (§14.12) — never above `TIMELINE_CEILING`, never below the floor.
+        // the adaptive one (§14.12), never above `TIMELINE_CEILING`, and for a GPU link also never
+        // above what its ring can serve (§14.20).
         let cap = self.cap;
         let mut fallback: Option<(VideoFrame, FrameStamp)> = None;
         while self.queue.len() > cap {
@@ -1136,8 +1359,17 @@ impl Timeline {
                 }
             }
         }
-        if fallback.is_some() {
-            self.current = fallback;
+        if let Some((frame, stamp)) = fallback {
+            // The picture showing is replaced by the newest of the overflow. If the consumer never
+            // took it, it is a lost picture - the same rule `trim_idle` applies - so the clamp's cost
+            // (§14.20) is counted rather than disappearing.
+            if let Some((_, old)) = self.current.replace((frame, stamp)) {
+                if self.handed_seq != Some(old.seq) {
+                    if let Some(stats) = &self.stats {
+                        stats.record_dropped();
+                    }
+                }
+            }
         }
         self.publish_retained();
     }
@@ -1211,7 +1443,7 @@ pub struct LinkReceiver {
     timeline: Arc<Mutex<Timeline>>,
     /// The BGRA version of the newest NV12-only frame (see [`LinkReceiver::latest_frame`]), by the
     /// frame's buffer, so a CPU consumer polling every tick converts each picture once.
-    bgra: Mutex<Option<(usize, VideoFrame)>>,
+    bgra: Arc<Mutex<Option<(usize, VideoFrame)>>>,
     stop: Arc<AtomicBool>,
     stream: Arc<Mutex<Option<TcpStream>>>,
     /// JPEG decode output: `false` = BGRA (the default), `true` = NV12 planes for a consumer that
@@ -1576,6 +1808,10 @@ impl LinkReceiver {
         // JPEG decode output: BGRA (the default) or NV12 planes for a consumer that takes them. See
         // `LinkReceiver::set_nv12_decode`.
         let nv12_decode = Arc::new(AtomicBool::new(false));
+        // The BGRA conversion cache: shared with the session so the idle edge can clear it. Dropping
+        // the cache's `Arc` never touches a clone the consumer already holds.
+        let bgra: Arc<Mutex<Option<(usize, VideoFrame)>>> = Arc::new(Mutex::new(None));
+        let b2 = bgra.clone();
         let (t, p) = (target.to_string(), pin.to_string());
         let (s2, l2, st2, sm2) = (
             stats.clone(),
@@ -1609,6 +1845,7 @@ impl LinkReceiver {
                                 &st2,
                                 &sm2,
                                 &n2,
+                                b2.clone(),
                                 attempt_start,
                                 reconnect_from,
                             ) {
@@ -1665,7 +1902,7 @@ impl LinkReceiver {
         Self {
             stats,
             timeline,
-            bgra: Mutex::new(None),
+            bgra,
             stop,
             stream,
             nv12_decode,
@@ -2592,8 +2829,9 @@ impl StreamSink {
         fps: u32,
         timeline: Arc<Mutex<Timeline>>,
         stats: Arc<ReceiverStats>,
+        idle: Arc<AtomicBool>,
     ) -> anyhow::Result<Self> {
-        let decoder = native::NativeDecoder::start(w, h, fps, timeline, stats)?;
+        let decoder = native::NativeDecoder::start(w, h, fps, timeline, stats, idle)?;
         let (failed, why) = (decoder.failed.clone(), decoder.why.clone());
         let (tx, rx) = crossbeam_channel::bounded::<(Vec<u8>, u64)>(STREAM_QUEUE);
         let stop = Arc::new(AtomicBool::new(false));
@@ -3128,6 +3366,27 @@ impl FrameReader {
         }
     }
 
+    /// Drains the record bodies that are waiting to be reused, while nothing is being decoded.
+    ///
+    /// Safe by ownership: a body in the free channel belongs to no read and no decode. A body a
+    /// worker is decoding is not in the channel; it returns there after the decode and is drained on
+    /// the next idle record. The reader's own `body` is empty between records (it is `mem::take`n
+    /// when handed out), so this never touches a buffer in use.
+    fn release_idle_bodies(&mut self) -> (usize, usize) {
+        let Some(pool) = &self.pool else {
+            return (0, 0);
+        };
+        let mut bodies = 0;
+        let mut bytes = 0;
+        while let Ok(body) = pool.returned.try_recv() {
+            if !body.is_empty() {
+                bodies += 1;
+                bytes += body.capacity();
+            }
+        }
+        (bodies, bytes)
+    }
+
     /// Bodies this reader had to create rather than reuse (the C11 reuse test).
     #[cfg(test)]
     fn bodies_created(&self) -> u64 {
@@ -3279,6 +3538,15 @@ fn ask_for_key(tx: &Mutex<Cipher>, w: &mut TcpStream) -> bool {
     protocol::write_raw(w, &sealed).is_ok()
 }
 
+/// Clears the BGRA conversion cache on the idle edge. This is a **copy** cache: a consumer that
+/// already holds a clone keeps its own pixels, so dropping the cache's `Arc` never invalidates a
+/// picture; the next `latest_frame` reconverts. Returns the bytes released through `stats`.
+fn release_bgra_cache(bgra: &Mutex<Option<(usize, VideoFrame)>>, stats: &ReceiverStats) {
+    if let Some((_, f)) = bgra.lock().take() {
+        stats.record_bgra_cache(f.data.len());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn session(
     addr: &str,
@@ -3290,6 +3558,7 @@ fn session(
     stop: &AtomicBool,
     stream_slot: &Mutex<Option<TcpStream>>,
     nv12_decode: &Arc<AtomicBool>,
+    bgra: Arc<Mutex<Option<(usize, VideoFrame)>>>,
     attempt_start: Instant,
     reconnect_from: Option<Instant>,
 ) -> anyhow::Result<()> {
@@ -3376,6 +3645,9 @@ fn session(
     *stats.error.lock() = None;
     // A (re)connect is a new stream: the quality window's timestamps and gaps do not carry over.
     stats.begin_quality(hello.fps);
+    // The previous session's decode workers are gone; their per-worker gauge entries would never be
+    // subtracted. The cumulative release/reacquire counters are lifetime totals and stay.
+    stats.reset_decoder_pools();
     // The sender→local clock mapping the presenter fills in every frame; the audio delay line reads
     // it so a chunk is played against the picture, not on arrival (A/V sync).
     let pace = Arc::new(PaceClock::default());
@@ -3431,6 +3703,21 @@ fn session(
             .clamp(2, 8),
         _ => 1,
     };
+    // One release channel per worker: a token must reach *that* worker's pool, so a shared queue
+    // (where one worker could take two) is not enough. It is still the idle edge that sends them,
+    // not a timer; a worker that is mid-decode takes its token when it comes back to the loop.
+    // Shared with the workers and the native stream decoder: true while the source is un-drawn. A
+    // release token that arrives after the resume (a worker was mid-decode) sees false and skips, so
+    // it can never pull a working buffer from under a picture that is being decoded again. Declared
+    // before the workers because each one captures a clone.
+    let idle_now = Arc::new(AtomicBool::new(false));
+    let mut release_txs = Vec::with_capacity(workers);
+    let mut release_rxs = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let (tx, rx) = crossbeam_channel::bounded::<()>(1);
+        release_txs.push(tx);
+        release_rxs.push(rx);
+    }
     let (job_tx, job_rx) = crossbeam_channel::bounded::<DecodeJob>(workers * 2);
     let (done_tx, done_rx) = crossbeam_channel::unbounded::<Decoded>();
     // Record bodies come back here after a decode (and after a record the session consumed), so the
@@ -3438,6 +3725,16 @@ fn session(
     let body_pool = BodyPool::new();
     // All receive-path stamps use the timeline's monotonic clock (never the sender's wall clock).
     let clock = timeline.lock().clock;
+    // §14.20: a hardware link's pictures can live in a small ring of shared textures, and every one
+    // the timeline holds pins a slot. Tell it how deep the ring is so its cap always leaves the
+    // decoder room to publish; a JPEG/lossless link has no ring and keeps the plain adaptive cap.
+    timeline
+        .lock()
+        .set_ring_depth(if hello.codec == CodecKind::Stream {
+            gpu_ring_depth()
+        } else {
+            None
+        });
     // Audio runs on the same clock as the picture: PCM chunks wait here until the pacer's due time
     // for the timestamp they carry. `None` when this receiver was started without an audio sink.
     // Dropped with the session, so queued audio from a dead link never plays into the next.
@@ -3454,12 +3751,14 @@ fn session(
     let mut decoders = Vec::new();
     if hello.codec != CodecKind::Stream {
         for i in 0..workers {
-            let (job_rx, done_tx, codec_kind, stats, clock) = (
+            let release_rx = release_rxs.remove(0);
+            let (job_rx, done_tx, codec_kind, stats, clock, idle_now) = (
                 job_rx.clone(),
                 done_tx.clone(),
                 hello.codec,
                 stats.clone(),
                 clock,
+                idle_now.clone(),
             );
             let recycle = body_pool.worker();
             let nv12_wanted = nv12_decode.clone();
@@ -3472,12 +3771,82 @@ fn session(
                         apply_decode_priority();
                         let mut jpeg = codec::JpegDecoder::new().ok();
                         let mut lossless = LosslessDecoder::default();
-                        for (seq, arrived, body) in job_rx {
+                        // This worker's contribution to the summed pool gauge. Only this thread
+                        // updates it, so a delta against the atomics is exact without a lock.
+                        let mut reported_pool = (0u32, 0u64);
+                        // Fresh allocations to charge to the resume, set when this worker releases.
+                        let mut reacquire_from: Option<u64> = None;
+                        loop {
+                            let mut job: Option<DecodeJob> = None;
+                            let mut got_release = false;
+                            let mut disconnected = false;
+                            crossbeam_channel::select! {
+                                recv(job_rx) -> msg => match msg {
+                                    Ok(j) => job = Some(j),
+                                    Err(_) => disconnected = true,
+                                },
+                                recv(release_rx) -> rel => {
+                                    if rel.is_err() {
+                                        // The session is over; do not wait on a closed channel.
+                                        disconnected = true;
+                                    } else {
+                                        got_release = true;
+                                    }
+                                }
+                            }
+                            if disconnected {
+                                break;
+                            }
+                            if got_release {
+                                // C5b: nobody is drawing the source, so give the pooled pictures
+                                // and the decode scratch back. The timeline trim above kept one
+                                // picture; these are the decoder's cold copies of six (per worker)
+                                // and its NV12 planar target. A consumer still holding a picture
+                                // keeps it alive; the pool simply forgets it. The planar buffer is
+                                // a working buffer, which is why this runs only here, between jobs.
+                                let (pictures, bytes, scratch) = jpeg
+                                    .as_mut()
+                                    .map(|d| d.release_pooled_frames())
+                                    .unwrap_or((0, 0, 0));
+                                stats.record_decoder_release(pictures, bytes);
+                                stats.record_decoder_scratch(scratch);
+                                stats.note_decoder_pool(&mut reported_pool, (0, 0));
+                                if pictures > 0 {
+                                    reacquire_from =
+                                        jpeg.as_ref().map(codec::JpegDecoder::fresh_frames);
+                                }
+                                // The lossless pair is working memory, not a pool of Arcs: only
+                                // drop it while the session is still idle. A token that arrives
+                                // after the resume (this worker was mid-decode) must not pull the
+                                // reference from under the keyframe that just rebuilt it.
+                                if idle_now.load(Ordering::Relaxed) {
+                                    let (frames, bytes) = lossless.release_scratch();
+                                    stats.record_lossless_scratch(frames, bytes);
+                                }
+                                continue;
+                            }
+                            let Some((seq, arrived, body)) = job else {
+                                break;
+                            };
                             // Read per picture, not once per session: whoever chooses NV12 can
                             // change its mind (a compositor losing its device) without a reconnect.
                             let nv12 = nv12_wanted.load(Ordering::Relaxed);
                             let (ts, frame) =
                                 decode_record(&body, codec_kind, &mut jpeg, &mut lossless, nv12);
+                            // Publish the pool gauge (and, after a release, how many pictures the
+                            // resume had to allocate fresh).
+                            if let Some(d) = jpeg.as_ref() {
+                                let (frames, bytes) = d.pooled_frames();
+                                stats.note_decoder_pool(
+                                    &mut reported_pool,
+                                    (frames as u32, bytes as u64),
+                                );
+                                if let Some(from) = reacquire_from.take() {
+                                    stats.record_decoder_reacquired(
+                                        d.fresh_frames().saturating_sub(from),
+                                    );
+                                }
+                            }
                             // The picture's pixels live in the decoder's own frame (or a pooled
                             // `VideoFrame`), so the record body can go straight back for reuse.
                             recycle.send(body).ok();
@@ -3644,6 +4013,9 @@ fn session(
     };
     // C5(b): the decode-idle gate. Stepped only when a picture record arrives — nothing polls.
     let mut gate = IdleGate::default();
+    // C5(b), the layer beneath the timeline trim: the idle edge tells the decode workers to give
+    // their pooled pictures back. `was_idle` makes it one release per idle episode, not per record.
+    let mut was_idle = false;
     let result = loop {
         if stop.load(Ordering::Relaxed) {
             break Ok(());
@@ -3736,6 +4108,20 @@ fn session(
                 // new session brings (a static sender then only repeats), and the UI would sit in
                 // `Recovering` with nothing to show. One decode per session is bounded and cheap.
                 let idle = !stats.awaiting_picture() && timeline.lock().trim_idle();
+                if idle != was_idle {
+                    was_idle = idle;
+                    idle_now.store(idle, Ordering::Relaxed);
+                    if idle {
+                        // One release per worker; the queue is empty while idle (the arms below skip
+                        // every picture), so this cannot push out a job. A worker still finishing the
+                        // last picture takes its token when it comes back to the queue.
+                        for tx in &release_txs {
+                            let _ = tx.try_send(());
+                        }
+                        // The BGRA conversion cache is a copy; a consumer's clone stays alive.
+                        release_bgra_cache(&bgra, stats);
+                    }
+                }
                 let chained = hello.codec == CodecKind::Lossless;
                 let key =
                     chained && parsed.is_some_and(|(_, _, _, data)| codec::lossless_is_key(data));
@@ -3759,6 +4145,13 @@ fn session(
                         break Err(e);
                     }
                     framed.recycle(body);
+                    if idle {
+                        // The just-recycled body plus anything a finished decode returned since the
+                        // previous record: the free channel is owned by this reader, and every body
+                        // in it belongs to no read or decode.
+                        let (bodies, bytes) = framed.release_idle_bodies();
+                        stats.record_idle_bodies(bodies, bytes);
+                    }
                     continue;
                 }
                 // The record body moves to the decoder — `[kind][payload]`, which the decoder skips —
@@ -3797,7 +4190,18 @@ fn session(
                 stats.record_arrival(ts, arrived);
                 // C5: a static scene sends only repeats, so release the ring here too when nobody
                 // is drawing the source (the animated path does it on each `VIDEO`).
-                let _ = timeline.lock().trim_idle();
+                let trimmed = timeline.lock().trim_idle();
+                let idle = !stats.awaiting_picture() && trimmed;
+                if idle != was_idle {
+                    was_idle = idle;
+                    idle_now.store(idle, Ordering::Relaxed);
+                    if idle {
+                        for tx in &release_txs {
+                            let _ = tx.try_send(());
+                        }
+                        release_bgra_cache(&bgra, stats);
+                    }
+                }
                 if done_tx
                     .send(Decoded {
                         seq,
@@ -3813,6 +4217,10 @@ fn session(
                 }
                 seq += 1;
                 framed.recycle(body);
+                if idle {
+                    let (bodies, bytes) = framed.release_idle_bodies();
+                    stats.record_idle_bodies(bodies, bytes);
+                }
             }
             kind::STREAM => {
                 if p.len() <= 8 {
@@ -3823,7 +4231,15 @@ fn session(
                 // No keyframe request is needed: the hardware encoder starts a new GOP every second
                 // and the sink resynchronises on it. The sink's own "no picture for 3 s" watchdog is
                 // reset here, or the pause would read as a dead decoder and switch it to FFmpeg.
-                if !stats.awaiting_picture() && timeline.lock().trim_idle() {
+                let idle = !stats.awaiting_picture() && timeline.lock().trim_idle();
+                if idle != was_idle {
+                    was_idle = idle;
+                    idle_now.store(idle, Ordering::Relaxed);
+                    if idle {
+                        release_bgra_cache(&bgra, stats);
+                    }
+                }
+                if idle {
                     stream_watch = (Instant::now(), stats.frames.load(Ordering::Relaxed));
                     stats.record_idle_skip();
                     framed.recycle(body);
@@ -3837,6 +4253,7 @@ fn session(
                             hello.fps,
                             timeline.clone(),
                             stats.clone(),
+                            idle_now.clone(),
                         ) {
                             Ok(sink) => {
                                 log::info!(
@@ -4637,6 +5054,173 @@ mod reconnect_tests {
         assert_eq!(timeline.cap(), 6, "p95 29 ms -> target 5, settled at 6");
         assert_eq!(stats.timeline_cap.load(Ordering::Relaxed), 6);
         assert_eq!(stats.timeline_cap_p95_us.load(Ordering::Relaxed), 29_000);
+    }
+
+    /// The ring clamp reads one process-wide flag (`gpu_frames`), so the tests that set it take turns
+    /// - and clear it again on the way out, panic or not.
+    static RING_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct GpuPicturesOn(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    impl GpuPicturesOn {
+        fn new() -> Self {
+            let guard = RING_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            crate::set_gpu_frames(Some(7));
+            Self(guard)
+        }
+    }
+
+    impl Drop for GpuPicturesOn {
+        fn drop(&mut self) {
+            crate::set_gpu_frames(None);
+        }
+    }
+
+    /// §14.20: whatever the ring depth, the cap never leaves the decoder without a slot to publish
+    /// into - `cap + 2 ≤ slots`, i.e. `cap ≤ slots - 2` - and the enforced cap follows it.
+    #[test]
+    fn the_cap_never_exceeds_what_the_ring_can_serve() {
+        let _gpu = GpuPicturesOn::new();
+        for slots in 2..=16usize {
+            let stats = Arc::new(ReceiverStats::default());
+            stats.begin_quality(60);
+            let mut timeline = Timeline::with_stats(Some(stats.clone()));
+            timeline.set_ring_depth(Some(slots));
+            let limit = slots.saturating_sub(2).max(1);
+            assert_eq!(timeline.cap_limit(), limit, "ring {slots}");
+            assert!(
+                timeline.cap() <= limit,
+                "ring {slots}: enforced cap {} > limit {limit}",
+                timeline.cap()
+            );
+            assert_eq!(
+                stats.timeline_cap.load(Ordering::Relaxed) as usize,
+                timeline.cap(),
+                "the published cap follows the clamp"
+            );
+            // A large measured p95 cannot lift it above the ring either: adapt ticks only lower it.
+            for i in 0..40u64 {
+                let stamp = FrameStamp {
+                    received_us: 0,
+                    decoded_us: 2_000,
+                    due_us: 200_000,
+                    sched_lat_us: 200_000,
+                    late: false,
+                    seq: i,
+                };
+                stats.record_displayed(&stamp, 200_000);
+            }
+            let mut now = Instant::now();
+            for _ in 0..40 {
+                now += TIMELINE_ADAPT + Duration::from_millis(1);
+                timeline.adapt_cap(now);
+            }
+            assert!(
+                timeline.cap() <= limit,
+                "ring {slots}: a 200 ms p95 lifted the cap to {} (limit {limit})",
+                timeline.cap()
+            );
+        }
+    }
+
+    /// The clamp only binds when the ring is too small for the link's shape: a ring that can serve the
+    /// adaptive cap leaves it exactly where §14.12 puts it (p95 29 ms -> 6).
+    #[test]
+    fn a_healthy_link_still_reaches_its_normal_depth() {
+        let _gpu = GpuPicturesOn::new();
+        let sized = |slots: Option<usize>| -> usize {
+            let stats = Arc::new(ReceiverStats::default());
+            stats.begin_quality(60);
+            let mut timeline = Timeline::with_stats(Some(stats.clone()));
+            timeline.set_ring_depth(slots);
+            for i in 0..60u64 {
+                let stamp = FrameStamp {
+                    received_us: i * 16_667,
+                    decoded_us: i * 16_667 + 2_000,
+                    due_us: i * 16_667 + 25_000,
+                    sched_lat_us: 25_000,
+                    late: false,
+                    seq: i,
+                };
+                stats.record_displayed(&stamp, i * 16_667 + 29_000);
+            }
+            let mut now = Instant::now();
+            for _ in 0..40 {
+                now += TIMELINE_ADAPT + Duration::from_millis(1);
+                timeline.adapt_cap(now);
+            }
+            timeline.cap()
+        };
+        assert_eq!(sized(None), 6, "no ring: the plain adaptive cap");
+        assert_eq!(
+            sized(Some(8)),
+            6,
+            "8 slots serve 6: the clamp does not bind"
+        );
+        assert_eq!(sized(Some(6)), 4, "6 slots serve 4");
+        assert_eq!(sized(Some(4)), 2, "4 slots serve 2");
+    }
+
+    /// The clamp only applies while the ring is actually pinned: a hardware link whose pictures are
+    /// read back into memory holds no shared textures, so it keeps the plain adaptive cap.
+    #[test]
+    fn the_clamp_waits_until_pictures_are_kept_on_the_gpu() {
+        let _serial = RING_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::set_gpu_frames(None);
+        let mut timeline = Timeline::with_stats(None);
+        timeline.set_ring_depth(Some(4));
+        assert_eq!(
+            timeline.cap_limit(),
+            TIMELINE_CEILING,
+            "a hardware link whose pictures are read back pins no slot: no clamp"
+        );
+    }
+
+    /// The cost of the clamp, made explicit: a burst that would have pinned every slot now loses one
+    /// picture (counted) and keeps the timeline inside what the ring can serve.
+    #[test]
+    fn a_burst_that_would_have_filled_the_ring_drops_one_and_counts_it() {
+        let _gpu = GpuPicturesOn::new();
+        let burst = |slots: Option<usize>| -> (usize, u64) {
+            let stats = Arc::new(ReceiverStats::default());
+            stats.begin_quality(60);
+            let mut timeline = Timeline::with_stats(Some(stats.clone()));
+            timeline.set_ring_depth(slots);
+            // A consumer that is drawing the source, so the idle trim does not interfere.
+            timeline.last_take_us = Some(timeline.now_us());
+            let due = timeline.now_us() + 1_000_000;
+            for seq in 0..4u64 {
+                timeline.push(
+                    due,
+                    Some(VideoFrame::new(2, 2, vec![seq as u8; 16])),
+                    FrameStamp {
+                        received_us: 0,
+                        decoded_us: 0,
+                        due_us: due,
+                        sched_lat_us: 0,
+                        late: false,
+                        seq,
+                    },
+                );
+            }
+            (
+                timeline.queue.len() + usize::from(timeline.current.is_some()),
+                stats.frames_dropped.load(Ordering::Relaxed),
+            )
+        };
+        // No ring (or a ring that can serve the burst): nothing is lost, four pictures are held.
+        assert_eq!(burst(None), (4, 0), "without a ring the burst is all kept");
+        assert_eq!(burst(Some(8)), (4, 0), "8 slots serve a 4-picture burst");
+        // A 4-slot ring can serve 3 (the one showing plus the one being published): one is lost.
+        assert_eq!(
+            burst(Some(4)),
+            (3, 1),
+            "4 slots hold 3 pictures and drop one - the clamp's cost, counted"
+        );
     }
 
     /// L16: one picture's sequence number never arrives (a worker died). The orderer must not wait
@@ -6180,9 +6764,20 @@ mod idle_link_tests {
             None,
         );
 
-        // Drawn: push and poll until a picture arrives.
+        // The three counters the gate's evidence rests on.
+        let counters = || {
+            (
+                r.stats.frames_decoded.load(Ordering::Relaxed),
+                r.stats.frames_received.load(Ordering::Relaxed),
+                r.stats.frames_idle_skipped.load(Ordering::Relaxed),
+            )
+        };
+
+        // Drawn: push and poll until a picture arrives. Every budget in this test is a bound on a
+        // starved box's *failure* path, never a measured quantity: the assertions are on counters,
+        // not on a wall-clock window.
         let mut first = None;
-        let end = Instant::now() + Duration::from_secs(5);
+        let end = Instant::now() + Duration::from_secs(10);
         let mut i = 0u32;
         while Instant::now() < end && first.is_none() {
             s.push_frame(&picture(40 + (i % 8) as u8));
@@ -6198,53 +6793,89 @@ mod idle_link_tests {
             tick(33);
             let _ = r.latest_frame();
         }
-        assert!(
-            r.stats.frames_decoded.load(Ordering::Relaxed) > 0,
-            "the drawn phase decodes"
-        );
+        let drawn = counters().0;
+        assert!(drawn > 0, "the drawn phase decodes");
 
-        // Undrawn: keep the pictures coming, stop polling. Past `IDLE_AFTER_US` the receiver must
-        // stop decoding; let the decoder queue drain before the counter window starts.
+        // Undrawn, step 1 - the gate must **engage**, and its own counter says when: ten skipped
+        // pictures prove the idle path is running. Nothing is measured yet, so a slow box only
+        // makes this take longer. (A fixed sleep is what got this wrong: under load the reader and
+        // the presenter were still catching up, so the "idle" second was not idle at all.)
         let mut marker = 60u8;
-        let undrawn = Instant::now();
-        while undrawn.elapsed() < Duration::from_millis(1300) {
+        let k_start = counters().2;
+        let engage = Instant::now() + Duration::from_secs(20);
+        while counters().2 < k_start + 10 {
+            assert!(
+                Instant::now() < engage,
+                "the idle gate never skipped a picture: an undrawn lossless link kept decoding \
+                 ({} decoded, {} received)",
+                counters().0,
+                counters().1
+            );
             s.push_frame(&picture(marker));
             marker = marker.wrapping_add(1);
             tick(33);
         }
-        let (d0, r0, k0) = (
-            r.stats.frames_decoded.load(Ordering::Relaxed),
-            r.stats.frames_received.load(Ordering::Relaxed),
-            r.stats.frames_idle_skipped.load(Ordering::Relaxed),
-        );
-        // The audit's window: one second of records that arrive and are not decoded.
+
+        // Step 2 - drain. No poll has happened since the gate engaged, so nothing new is being
+        // decoded; what is left is what was already in flight (the decoder's 2-deep queue plus the
+        // picture it is on, and the presenter's copies of those). Wait until every received picture
+        // is accounted for as decoded or skipped: from that instant the counts cannot move except
+        // by a gate failure, which is what lets step 3 assert an exact zero without depending on
+        // how long a starved presenter needed.
+        let drain = Instant::now() + Duration::from_secs(20);
+        loop {
+            let (d, rcv, k) = counters();
+            if rcv <= d + k {
+                break;
+            }
+            assert!(
+                Instant::now() < drain,
+                "the decode pipeline never drained: {rcv} received, {d} decoded, {k} skipped"
+            );
+            s.push_frame(&picture(marker));
+            marker = marker.wrapping_add(1);
+            tick(20);
+        }
+
+        // Step 3 - the measurement, over a window of *received pictures* (not a fixed second, so a
+        // slow delivery rate stretches the sample instead of shrinking it).
+        let (d0, r0, k0) = counters();
         let window = Instant::now();
-        while window.elapsed() < Duration::from_secs(1) {
+        while counters().1 - r0 < 20 && window.elapsed() < Duration::from_secs(5) {
             s.push_frame(&picture(marker));
             marker = marker.wrapping_add(1);
             tick(33);
         }
-        let (d1, r1, k1) = (
-            r.stats.frames_decoded.load(Ordering::Relaxed),
-            r.stats.frames_received.load(Ordering::Relaxed),
-            r.stats.frames_idle_skipped.load(Ordering::Relaxed),
+        let (d1, r1, k1) = counters();
+        let (decoded, received, skipped) = (d1 - d0, r1 - r0, k1 - k0);
+        assert!(
+            received >= 20,
+            "the link delivered only {received} pictures in {:.1} s of pushing: the link, not the \
+             idle gate, is what broke",
+            window.elapsed().as_secs_f64()
         );
+        // The property: with nothing drawing the source, nothing is decoded. The pipeline was
+        // drained above and no poll has happened since, so one decode in this window is the gate
+        // failing — there is nothing left in flight that could explain it.
         assert_eq!(
-            d1 - d0,
-            0,
-            "no picture is decoded while nothing draws the source (received {})",
-            r1 - r0
+            decoded, 0,
+            "{decoded} of {received} received pictures were decoded while nothing drew the source"
         );
-        assert!(r1 - r0 >= 15, "records kept arriving: {}", r1 - r0);
-        assert!(k1 - k0 >= 15, "and were skipped as idle: {}", k1 - k0);
+        assert!(
+            skipped + 1 >= received,
+            "{skipped} of {received} received pictures were skipped as idle: the skip is not doing \
+             the work"
+        );
 
         // Resumed: poll again while pushing pictures the pre-pause ones cannot be confused with
         // (marker 200+). The first decoded picture must be one of *these*, byte-exact — a delta
-        // against the stale pre-pause reference would fail the comparison.
+        // against the stale pre-pause reference would fail the comparison. How long that takes is
+        // not asserted: on a loaded box it says more about the scheduler than about the keyframe
+        // request, which `idle_gate_tests` pins deterministically.
         let start = Instant::now();
         let mut got = None;
         let mut n = 0u32;
-        while start.elapsed() < Duration::from_secs(5) {
+        while start.elapsed() < Duration::from_secs(10) {
             let m = 200 + (n % 51) as u8;
             s.push_frame(&picture(m));
             tick(33);
@@ -6256,7 +6887,6 @@ mod idle_link_tests {
                 }
             }
         }
-        let took = start.elapsed();
         let got = got.expect("the idle link never resumed");
         assert_eq!(
             got.data,
@@ -6264,15 +6894,8 @@ mod idle_link_tests {
             "the resumed chain is byte-exact against the source"
         );
         eprintln!(
-            "C5(b): {} received / {} idle-skipped in 1 s undrawn, resumed after {} ms",
-            r1 - r0,
-            k1 - k0,
-            took.as_millis()
-        );
-        // The requested keyframe, not the encoder's own 120-picture one (4 s at 30 fps).
-        assert!(
-            took < Duration::from_secs(3),
-            "resume took {took:?}: the keyframe request was not honoured"
+            "C5(b): {received} received / {skipped} idle-skipped / {decoded} decoded in the idle \
+             window, resumed after {n} pushed pictures"
         );
         let after = r.stats.frames_decoded.load(Ordering::Relaxed);
         assert!(after > d1, "decoding resumed");
@@ -6511,5 +7134,44 @@ mod scaled_link_tests {
             "no BGRA picture after turning the option off"
         );
         assert!(r.stats.connected.load(Ordering::Relaxed), "still connected");
+    }
+}
+
+#[cfg(test)]
+mod idle_release_tests {
+    use super::*;
+
+    /// C5(b): the BGRA cache is a copy, so clearing it never invalidates a consumer's picture; the
+    /// counter is the bytes the cache was holding.
+    #[test]
+    fn clearing_the_bgra_cache_keeps_a_consumers_copy_and_counts_the_bytes() {
+        let stats = ReceiverStats::default();
+        let f = VideoFrame::new(4, 4, vec![9u8; 4 * 4 * 4]);
+        let held = f.clone();
+        let cache = Mutex::new(Some((1usize, f)));
+        release_bgra_cache(&cache, &stats);
+        assert!(cache.lock().is_none(), "the cache is empty");
+        assert_eq!(
+            stats.bgra_cache_bytes_released.load(Ordering::Relaxed),
+            4 * 4 * 4
+        );
+        assert_eq!(
+            held.data.len(),
+            4 * 4 * 4,
+            "the consumer's picture survives"
+        );
+    }
+
+    /// C5(b): the record bodies in the free channel belong to no read or decode, so the idle drain
+    /// can drop them; a second drain is empty.
+    #[test]
+    fn idle_drains_the_free_record_bodies() {
+        let mut reader = FrameReader::with_pool(BodyPool::new());
+        reader.recycle(vec![0u8; 100]);
+        reader.recycle(vec![0u8; 200]);
+        let (bodies, bytes) = reader.release_idle_bodies();
+        assert_eq!(bodies, 2);
+        assert_eq!(bytes, 300);
+        assert_eq!(reader.release_idle_bodies(), (0, 0));
     }
 }

@@ -565,6 +565,12 @@ pub struct SenderStats {
     /// handshake, so it is the join-attempt number: `clients` is how many of them completed. C14 uses
     /// it to time the accept wake-up without a receiver handshake in the measurement.
     pub connections: AtomicU64,
+    /// Times the accept loop's `accept()` returned `WouldBlock`: the **polling** path. A blocking
+    /// listener sleeps in the kernel and never returns it, so this stays 0 for the life of the
+    /// sender. A non-zero count means the accept path went back to polling (the pre-C14 30 ms loop
+    /// incremented it while idle). Diagnostic: C14's mechanism is asserted on this, not on a
+    /// stopwatch. Not shown by the dock or the FFI.
+    pub accept_polls: AtomicU64,
     pub frames_sent: AtomicU64,
     /// Frames a receiver couldn't take in time (per receiver, summed).
     pub frames_dropped: AtomicU64,
@@ -1447,7 +1453,12 @@ impl LinkSender {
                                 pending.fetch_sub(1, Ordering::Relaxed);
                             }
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(30)),
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            // C14's mechanism counter: a blocking listener never gets here. This arm
+                            // only runs if the accept path is polling again (see `accept_polls`).
+                            stats.accept_polls.fetch_add(1, Ordering::Relaxed);
+                            thread::sleep(Duration::from_millis(30))
+                        }
                         Err(_) => thread::sleep(Duration::from_millis(200)),
                     }
                 }
@@ -3416,18 +3427,35 @@ mod tests {
         v[i]
     }
 
-    /// C14: a join is taken when its SYN arrives, not up to one poll interval later. The accept thread
-    /// is blocked in `accept()`, so the measurement is the kernel wake plus scheduling; the old loop
-    /// polled every 30 ms (uniform 0-30 ms, p50 15 ms).
+    /// C14's **mechanism**, not a stopwatch: a blocking `accept()` sleeps in the kernel and is
+    /// released by the joining connection, so the accept loop never takes the `WouldBlock`/sleep path.
+    /// The pre-C14 loop polled a non-blocking listener every 30 ms and incremented `accept_polls`
+    /// while idle, so a 30 ms poll still fails this test. Wall-clock latency is printed for diagnosis
+    /// only: a percentile of scheduler latency cannot be a gate on a loaded machine.
     #[test]
     fn an_accepted_connection_is_taken_without_a_poll_delay() {
         let s = LinkSender::start(link_cfg("Accept wake", 85)).expect("sender");
+        // Give the accept thread time to reach its wait. With the old poll it would have taken the
+        // WouldBlock arm (and counted it) in the first iteration; a blocking accept is asleep and
+        // cannot. Waiting is the observation window for the *regression* direction; it can never
+        // make the blocking design fail, however the test thread is scheduled.
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while s.stats.accept_polls.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            s.stats.accept_polls.load(Ordering::Relaxed),
+            0,
+            "the accept path polled; a blocking accept must be woken by the connection, not \
+             discovered by a 30 ms poll"
+        );
+
         let addr = SocketAddr::from(([127, 0, 0, 1], s.port));
         let mut samples = Vec::new();
         for i in 0..10 {
             let before = s.stats.connections.load(Ordering::Relaxed);
             let t = Instant::now();
-            // A raw connection, no handshake: only the accept wake is timed.
+            // A raw connection, no handshake: only the accept wake is exercised.
             let stream = TcpStream::connect(addr).expect("connect");
             let deadline = Instant::now() + Duration::from_secs(1);
             while s.stats.connections.load(Ordering::Relaxed) == before {
@@ -3441,16 +3469,17 @@ mod tests {
             drop(stream);
             thread::sleep(Duration::from_millis(10));
         }
+        // The mechanism again, now under join traffic: ten accepts, not one poll.
+        assert_eq!(
+            s.stats.accept_polls.load(Ordering::Relaxed),
+            0,
+            "an accept took the poll path during the joins"
+        );
         let p50 = percentile(samples.clone(), 0.5);
         let max = *samples.iter().max().unwrap();
-        eprintln!("accept wake p50 {p50:?}, max {max:?} over 10 joins");
-        assert!(
-            p50 < Duration::from_millis(10),
-            "p50 {p50:?}: the accept is still polling (0-30 ms, p50 15 ms, was the old loop)"
-        );
-        assert!(
-            max < Duration::from_millis(40),
-            "max {max:?}: a join waited longer than the old poll's worst case"
+        eprintln!(
+            "accept wake p50 {p50:?}, max {max:?} over 10 joins (diagnostic only; the gate is \
+             accept_polls == 0)"
         );
     }
 

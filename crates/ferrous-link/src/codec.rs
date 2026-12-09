@@ -261,6 +261,9 @@ pub struct JpegDecoder {
     /// here and the chroma is interleaved into the frame's NV12 buffer. Allocated on the first
     /// [`JpegDecoder::decode_nv12`] call and reused after that, so a BGRA-only link never pays for it.
     planar: Vec<u8>,
+    /// Pictures [`Self::pool`] had to allocate (rather than recycle). The receive path reads the
+    /// delta across an idle release to report how many were re-acquired.
+    fresh_frames: u64,
 }
 
 impl JpegDecoder {
@@ -269,6 +272,7 @@ impl JpegDecoder {
             d: turbojpeg::Decompressor::new()?,
             pool: ferrous_core::FramePool::default(),
             planar: Vec::new(),
+            fresh_frames: 0,
         })
     }
 
@@ -278,7 +282,10 @@ impl JpegDecoder {
         if (head.width, head.height) != (w as usize, h as usize) {
             return None;
         }
-        let (mut buf, _) = self.pool.take(size);
+        let (mut buf, fresh) = self.pool.take(size);
+        if fresh {
+            self.fresh_frames += 1;
+        }
         let image = turbojpeg::Image {
             pixels: buf.as_mut_slice(),
             width: w as usize,
@@ -328,7 +335,10 @@ impl JpegDecoder {
             subsamp: turbojpeg::Subsamp::Sub2x2,
         };
         self.d.decompress_to_yuv(jpeg, image).ok()?;
-        let (mut buf, _) = self.pool.take(size);
+        let (mut buf, fresh) = self.pool.take(size);
+        if fresh {
+            self.fresh_frames += 1;
+        }
         let n = (w as usize) * (h as usize);
         buf[..n].copy_from_slice(&self.planar[..n]);
         let (cb, cr) = self.planar[n..size].split_at(n / 4);
@@ -340,6 +350,28 @@ impl JpegDecoder {
         f.nv12_jfif = true;
         self.pool.track_buffer(f.identity());
         Some(f)
+    }
+
+    /// Pictures this worker's pool currently holds, and their bytes (frame lengths).
+    pub fn pooled_frames(&self) -> (usize, usize) {
+        (self.pool.retained_buffers(), self.pool.retained_bytes())
+    }
+
+    /// Pictures the pool has had to allocate since this decoder was created. The receive path
+    /// snapshots this across an idle release to report how many were re-acquired.
+    pub fn fresh_frames(&self) -> u64 {
+        self.fresh_frames
+    }
+
+    /// Releases the idle decode target. Returns `(pictures, bytes, scratch_bytes)`:
+    /// `pictures`/`bytes` are the pooled frames only this pool kept alive; `scratch_bytes` is the
+    /// NV12 planar working buffer, which is never shared with a consumer. Between two decodes
+    /// (which is where the worker calls this) both are safe to drop; the next decode re-allocates.
+    pub fn release_pooled_frames(&mut self) -> (usize, usize, usize) {
+        let scratch = self.planar.capacity();
+        self.planar = Vec::new();
+        let (pictures, bytes) = self.pool.clear();
+        (pictures, bytes, scratch)
     }
 }
 
@@ -486,6 +518,27 @@ impl LosslessDecoder {
         self.buf
             .capacity()
             .max(self.prev.as_ref().map_or(0, |(_, _, px)| px.capacity()))
+    }
+
+    /// Releases both working buffers while nothing is being decoded. Returns `(buffers, bytes)`.
+    ///
+    /// This is a **working pair**, not a pool: it must only be called between decodes (the worker's
+    /// release token is handled there), never while `decode` holds it. Dropping `prev` is safe
+    /// because the next picture after an idle pause is a keyframe (`IdleGate` asks the sender for
+    /// one); until it arrives the gate skips deltas, exactly as it already did without this.
+    pub fn release_scratch(&mut self) -> (usize, usize) {
+        let mut buffers = 0;
+        let mut bytes = 0;
+        if let Some((_, _, px)) = self.prev.take() {
+            buffers += 1;
+            bytes += px.capacity();
+        }
+        if self.buf.capacity() > 0 {
+            buffers += 1;
+            bytes += self.buf.capacity();
+            self.buf = Vec::new();
+        }
+        (buffers, bytes)
     }
 
     pub fn decode(&mut self, data: &[u8], w: u32, h: u32) -> Option<VideoFrame> {
@@ -1156,5 +1209,37 @@ mod tests {
         eprintln!("GPU 4:4:4 vs BGRA 4:4:4: PSNR {psnr:.2} dB, worst channel {worst}");
         assert!(psnr >= 40.0, "PSNR {psnr:.2} dB");
         assert!(worst <= 8, "worst channel difference {worst}");
+    }
+
+    /// C5(b): the per-worker decode target is a working buffer, and releasing it drops the
+    /// allocation (not just its length) while leaving the picture pool untouched.
+    #[test]
+    fn releasing_the_idle_decode_target_drops_the_planar_scratch() {
+        let mut d = JpegDecoder::new().expect("decompressor");
+        d.planar = vec![0u8; 4096];
+        let (pictures, bytes, scratch) = d.release_pooled_frames();
+        assert_eq!((pictures, bytes), (0, 0), "no pooled pictures in this test");
+        assert!(scratch >= 4096, "scratch bytes {scratch}");
+        assert_eq!(
+            d.planar.capacity(),
+            0,
+            "the allocation is gone, not cleared"
+        );
+    }
+
+    /// C5(b): the lossless reference and decompress target are a working pair; releasing them
+    /// reports both and leaves a fresh decoder that can rebuild from the next keyframe.
+    #[test]
+    fn releasing_the_lossless_scratch_drops_the_reference_and_target() {
+        let mut d = LosslessDecoder {
+            prev: Some((2, 2, vec![0u8; 16])),
+            buf: vec![0u8; 16],
+        };
+        let (buffers, bytes) = d.release_scratch();
+        assert_eq!(buffers, 2);
+        assert!(bytes >= 32, "bytes {bytes}");
+        assert_eq!(d.scratch_capacity(), 0);
+        assert!(d.prev.is_none());
+        assert!(d.buf.is_empty());
     }
 }

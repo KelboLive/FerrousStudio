@@ -56,6 +56,7 @@ impl NativeDecoder {
         fps: u32,
         timeline: Arc<Mutex<Timeline>>,
         stats: Arc<ReceiverStats>,
+        idle: Arc<AtomicBool>,
     ) -> anyhow::Result<Self> {
         let (w, h) = ((w & !1).max(2), (h & !1).max(2));
         anyhow::ensure!(
@@ -76,7 +77,7 @@ impl NativeDecoder {
                 // L17: the in-process hardware decoder is decode-side work (default below-normal;
                 // `FERROUS_LINK_DECODE_PRIORITY=normal` turns it off).
                 crate::receiver::apply_decode_priority();
-                let result = run(rx, w, h, fps, &timeline, &stats, &mut |codec| {
+                let result = run(rx, w, h, fps, &timeline, &stats, &idle, &mut |codec| {
                     make_decoder(codec, w, h)
                 });
                 if let Err(e) = result {
@@ -130,6 +131,7 @@ fn make_decoder(
 
 /// The decoding thread's loop: bytes in, pictures into the timeline. `make` builds the decoder for
 /// the codec the stream turns out to carry (known once its tables arrive).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     rx: crossbeam_channel::Receiver<(Vec<u8>, u64)>,
     w: u32,
@@ -137,6 +139,7 @@ pub(crate) fn run(
     fps: u32,
     timeline: &Mutex<Timeline>,
     stats: &ReceiverStats,
+    idle: &AtomicBool,
     make: &mut dyn FnMut(crate::tsdemux::VideoCodec) -> anyhow::Result<Box<dyn PictureDecoder>>,
 ) -> anyhow::Result<()> {
     let len = w as usize * h as usize * 3 / 2;
@@ -149,6 +152,13 @@ pub(crate) fn run(
         let mut units = Vec::new();
         demux.push(&bytes, &mut |u| units.push(u));
         for au in units {
+            // C5b: nothing is drawing the stream, so give the decoder's NV12 frame pool back. This
+            // is between access units, so no decode is holding a buffer; the pictures already
+            // published are Arc'd in the timeline and keep their own memory alive.
+            if idle.load(Ordering::Relaxed) {
+                let (frames, bytes) = pool.clear();
+                stats.record_native_pool(frames, bytes);
+            }
             if decoder.as_ref().is_none_or(|(c, _)| *c != au.codec) {
                 decoder = Some((au.codec, make(au.codec)?));
             }
@@ -251,9 +261,10 @@ mod tests {
         drop(tx);
         let timeline = Arc::new(Mutex::new(Timeline::new()));
         let stats = Arc::new(ReceiverStats::default());
+        let idle = AtomicBool::new(false);
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s2 = seen.clone();
-        run(rx, 16, 16, 30, &timeline, &stats, &mut |c| {
+        run(rx, 16, 16, 30, &timeline, &stats, &idle, &mut |c| {
             assert_eq!(c, VideoCodec::H264);
             Ok(Box::new(Fake {
                 n: 0,
@@ -317,11 +328,40 @@ mod tests {
         drop(tx);
         let timeline = Arc::new(Mutex::new(Timeline::new()));
         let stats = Arc::new(ReceiverStats::default());
-        let err = run(rx, 16, 16, 30, &timeline, &stats, &mut |_| {
+        let idle = AtomicBool::new(false);
+        let err = run(rx, 16, 16, 30, &timeline, &stats, &idle, &mut |_| {
             Ok(Box::new(Broken))
         })
         .unwrap_err();
         assert!(format!("{err:#}").contains("driver said no"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// C5(b): the native decoder's pool is a pool of Arcs, so the clear only frees buffers no
+    /// consumer holds; a picture still held by the timeline is left alive and simply forgotten.
+    #[test]
+    fn clearing_the_native_pool_counts_only_the_pictures_nobody_holds() {
+        let stats = ReceiverStats::default();
+        let mut pool = ferrous_core::FramePool::default();
+        let frame = VideoFrame::from_nv12(16, 16, Arc::new(vec![0u8; 16 * 16 * 3 / 2]));
+        pool.track_buffer(frame.identity());
+        let held = frame.clone();
+        drop(frame);
+        // `held` still references the picture: the pool must not claim it was released.
+        let (frames, bytes) = pool.clear();
+        stats.record_native_pool(frames, bytes);
+        assert_eq!(frames, 0, "a picture the consumer holds is not a release");
+        assert_eq!(stats.native_pool_frames_released.load(Ordering::Relaxed), 0);
+        drop(held);
+
+        // Now only the pool references it (a fresh picture, tracked again).
+        let frame = VideoFrame::from_nv12(16, 16, Arc::new(vec![0u8; 16 * 16 * 3 / 2]));
+        pool.track_buffer(frame.identity());
+        drop(frame);
+        let (frames, bytes) = pool.clear();
+        stats.record_native_pool(frames, bytes);
+        assert_eq!(frames, 1);
+        assert!(bytes >= 16 * 16 * 3 / 2);
+        assert_eq!(stats.native_pool_frames_released.load(Ordering::Relaxed), 1);
     }
 }

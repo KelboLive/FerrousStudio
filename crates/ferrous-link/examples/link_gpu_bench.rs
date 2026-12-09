@@ -545,8 +545,10 @@ fn nv12_frames(w: u32, h: u32, count: usize) -> Vec<VideoFrame> {
 struct Arm {
     /// `set_gpu_frames` on (the compositor's adapter stands in for itself here: the default one).
     gpu: bool,
-    /// Force the pre-L10 copy path (`gpu_path::force_copy_path`).
+    /// The pre-L10 copy path (`gpu_path::force_copy_path`).
     copy: bool,
+    /// The §14.20 ring clamp: `true` = the shipping rule (cap ≤ slots - 2), `false` = the old shape.
+    clamp: bool,
     /// Ring depth for this arm (`gpu_ring::set_slots_for_measurement`); `None` = the built default.
     slots: Option<usize>,
 }
@@ -562,9 +564,14 @@ impl Arm {
 
     /// `cpu`, `gpu@6`, `gpu-copy@8`: the label plus the ring depth it ran with.
     fn name(self) -> String {
-        match self.slots {
+        let base = match self.slots {
             None => self.label().to_string(),
             Some(n) => format!("{}@{n}", self.label()),
+        };
+        if self.gpu && !self.clamp {
+            format!("{base}-noclamp")
+        } else {
+            base
         }
     }
 }
@@ -575,6 +582,7 @@ struct Run {
     displayed: u64,
     decoded: u64,
     dropped: u64,
+    late: u64,
     pushed: u64,
     sent: u64,
     kbps: u32,
@@ -587,7 +595,7 @@ struct Run {
     /// Pictures the receiver's timeline held (queue + the one showing), sampled every tick.
     timeline_mean: f64,
     timeline_max: u32,
-    /// The adaptive cap the receiver computed, and the p95 that produced it.
+    /// Pictures the adaptive cap at the end of the run, and the p95 that produced it.
     timeline_cap: u32,
     timeline_p95_ms: f32,
     /// Max depth in the second half of the window (steady state, after warm-up) and the number of
@@ -624,6 +632,11 @@ impl Run {
         })
     }
 
+    /// Pictures lost (superseded, or dropped by the ring clamp), per 1000 displayed pictures.
+    fn dropped_per_1000(&self) -> f64 {
+        self.dropped as f64 * 1000.0 / self.displayed.max(1) as f64
+    }
+
     /// Pictures that found every slot held, per 1000 published pictures.
     fn busy_per_1000(&self) -> f64 {
         self.gpu.as_ref().map_or(0.0, |g| {
@@ -639,6 +652,7 @@ fn run_arm(arm: Arm, secs: u64, size: (u32, u32), frames: &[VideoFrame]) -> Opti
     use std::sync::atomic::Ordering;
     ferrous_link::gpu_path::force_copy_path(arm.copy);
     ferrous_link::gpu_ring::set_slots_for_measurement(arm.slots);
+    ferrous_link::receiver::set_cap_clamp_for_measurement(Some(arm.clamp));
     ferrous_link::set_gpu_frames(if arm.gpu {
         ferrous_link::default_adapter_luid()
     } else {
@@ -786,6 +800,7 @@ fn run_arm(arm: Arm, secs: u64, size: (u32, u32), frames: &[VideoFrame]) -> Opti
         displayed: rx.stats.frames_displayed.load(Ordering::Relaxed) - base.0,
         decoded: rx.stats.frames_decoded.load(Ordering::Relaxed) - base.1,
         dropped: rx.stats.frames_dropped.load(Ordering::Relaxed) - base.2,
+        late: rx.stats.frames_late.load(Ordering::Relaxed),
         pushed,
         sent: sender.stats.frames_sent.load(Ordering::Relaxed) - base.3,
         kbps: sender.stats.kbps.load(Ordering::Relaxed),
@@ -808,6 +823,7 @@ fn run_arm(arm: Arm, secs: u64, size: (u32, u32), frames: &[VideoFrame]) -> Opti
     drop(sender);
     ferrous_link::gpu_path::force_copy_path(false);
     ferrous_link::gpu_ring::set_slots_for_measurement(None);
+    ferrous_link::receiver::set_cap_clamp_for_measurement(None);
     ferrous_link::set_gpu_frames(None);
     Some(run)
 }
@@ -836,9 +852,9 @@ fn print_run(arm: Arm, run: usize, of: u32, r: &Run) {
         None => ("none", 0, 0, 0, 0, 0, 0, 0),
     };
     println!(
-        "{:<12} {run}/{of} {:>4.1}s | displayed {:>4} ({:>5.1}/s) decoded {:>4} dropped {:>3} | \
+        "{:<12} {run}/{of} {:>4.1}s | displayed {:>4} ({:>5.1}/s) decoded {:>4} dropped {:>3} late {:>3} | \
          cpu {:>5.2}s ({:>5.1}% of a core){contended} | ws peak {:>6.0} MB vram {:>6.1} MB | \
-         sent {}/{} {} kbps | tl {:>4.1}/{:>2} cap {:>2} | \
+         sent {}/{} {} kbps | tl {:>4.1}/{:>2} cap {:>2} (p95 {:>5.1}) | \
          gpu {state} on_gpu {on_gpu} mem {mem} direct {direct} copies {copies} busy {busy} \
          fails {fails} rebuilds {rebuilds}",
         arm.name(),
@@ -847,6 +863,7 @@ fn print_run(arm: Arm, run: usize, of: u32, r: &Run) {
         r.fps(),
         r.decoded,
         r.dropped,
+        r.late,
         r.cpu_s,
         r.cpu_pct(),
         r.working_set_mb,
@@ -857,6 +874,7 @@ fn print_run(arm: Arm, run: usize, of: u32, r: &Run) {
         r.timeline_mean,
         r.timeline_max,
         r.timeline_cap,
+        r.timeline_p95_ms,
     );
 }
 
@@ -864,7 +882,7 @@ fn print_run(arm: Arm, run: usize, of: u32, r: &Run) {
 /// by run. With no depth list it is the 14.19 A/B at the built ring; with `4,6,8` it is 14.20's ring
 /// experiment.
 #[cfg(windows)]
-fn ab(secs: u64, runs: u32, size: (u32, u32), depths: &[Option<usize>]) -> i32 {
+fn ab(secs: u64, runs: u32, size: (u32, u32), depths: &[Option<usize>], clamps: &[bool]) -> i32 {
     if !size.0.is_multiple_of(2) || !size.1.is_multiple_of(2) || size.0 < 64 || size.1 < 64 {
         eprintln!(
             "{}x{}: NV12 needs an even size and at least 64x64",
@@ -883,28 +901,35 @@ fn ab(secs: u64, runs: u32, size: (u32, u32), depths: &[Option<usize>]) -> i32 {
     );
     println!(
         "arms: cpu = GPU pictures off (staging copy + Map), gpu = on and blitted into the ring slot, \
-         gpu-copy = on with the pre-L10 copy forced; @N = a ring of N slots"
+         gpu-copy = on with the pre-L10 copy forced; @N = a ring of N slots; -noclamp = the timeline \
+         cap is not limited by the ring (the shape before 14.20)"
     );
     println!(
         "one process holds the sender, the receiver and this loop; the encoder runs in FFmpeg's own \
          process and is not counted\n"
     );
-    // The cpu arm needs no ring, so it runs once; every GPU shape runs at every requested depth.
+    // The cpu arm needs no ring, so it runs once; the gpu arm runs at every (depth, clamp) pair, and
+    // the copy arm once per depth at the shipping clamp.
     let mut arms = vec![Arm {
         gpu: false,
         copy: false,
         slots: None,
+        clamp: true,
     }];
     for depth in depths {
-        arms.push(Arm {
-            gpu: true,
-            copy: false,
-            slots: *depth,
-        });
+        for clamp in clamps {
+            arms.push(Arm {
+                gpu: true,
+                copy: false,
+                slots: *depth,
+                clamp: *clamp,
+            });
+        }
         arms.push(Arm {
             gpu: true,
             copy: true,
             slots: *depth,
+            clamp: true,
         });
     }
     // Interleaved, not grouped by arm: other lanes compile on this box, and grouping would reward
@@ -936,7 +961,7 @@ fn ab(secs: u64, runs: u32, size: (u32, u32), depths: &[Option<usize>]) -> i32 {
         ))
     };
     println!(
-        "\narm          cpu s (min..max)      % of a core          cpu ms/picture     direct %   \
+        "\narm          cpu s (min..max)      % of a core          cpu ms/picture     direct %  drop/1000  \
          busy/1000  timeline mean/max (cap)   vram MiB  slots"
     );
     for (arm, rs) in &results {
@@ -951,7 +976,7 @@ fn ab(secs: u64, runs: u32, size: (u32, u32), depths: &[Option<usize>]) -> i32 {
         match (cpu, pct, per, direct, busy, tl_mean, vram, cap) {
             (Some(c), Some(p), Some(m), Some(d), Some(b), Some(t), Some(v), Some(cp)) => println!(
                 "{:<12} {:>5.2} ({:.2}..{:.2})  {:>5.1} ({:.1}..{:.1})  {:>5.2} ({:.2}..{:.2})  \
-                 {:>6}  {:>8.1}  {:>5.1}/{:<2} ({:.0})  {:>6.1}  {}",
+                 {:>6}  {:>8.1}  {:>9.1}  {:>5.1}/{:<2} ({:.0})  {:>6.1}  {}",
                 arm.name(),
                 c.0,
                 c.1,
@@ -967,6 +992,7 @@ fn ab(secs: u64, runs: u32, size: (u32, u32), depths: &[Option<usize>]) -> i32 {
                 } else {
                     format!("{:.1}", d.0 * 100.0)
                 },
+                mean(rs, |r| r.dropped_per_1000()).map_or(0.0, |m| m.0),
                 b.0,
                 t.0,
                 rs.iter().map(|r| r.timeline_max).max().unwrap_or(0),
@@ -986,50 +1012,54 @@ fn ab(secs: u64, runs: u32, size: (u32, u32), depths: &[Option<usize>]) -> i32 {
     };
     let cpu_mean = mean(&of(arms[0]), |r| r.cpu_s);
     let cpu_pics = mean(&of(arms[0]), |r| r.displayed as f64).map_or(1.0, |m| m.0.max(1.0));
-    for depth in depths {
-        let gpu = Arm {
-            gpu: true,
-            copy: false,
-            slots: *depth,
-        };
-        let Some(g) = mean(&of(gpu), |r| r.cpu_s) else {
-            continue;
-        };
-        let Some(c) = cpu_mean else { continue };
-        let delta = c.0 - g.0;
-        println!(
+    for clamp in clamps {
+        for depth in depths {
+            let gpu = Arm {
+                gpu: true,
+                copy: false,
+                slots: *depth,
+                clamp: *clamp,
+            };
+            let Some(g) = mean(&of(gpu), |r| r.cpu_s) else {
+                continue;
+            };
+            let Some(c) = cpu_mean else { continue };
+            let delta = c.0 - g.0;
+            let printed = of(gpu);
+            println!(
             "\n{} vs cpu: {:+.2} s of process CPU per {} s run ({:+.2}% of a core), i.e. {:+.2} ms per \
              displayed picture; direct {:.1} % of pictures, {:.0} slot-busy per 1000 ({} of them after \
-             the cap reached the floor, over {:.1} s), timeline held {:.1} on average, at most {} ({} in \
-             the second half), deep ticks {}; its adaptive cap {:.0} from a hand-off p95 of {:.1} ms",
+             the cap reached the floor, over {:.1} s), {:.1} dropped per 1000, timeline held {:.1} on \
+             average, at most {} ({} in the second half), deep ticks {}; its adaptive cap {:.0}",
             gpu.name(),
             -delta,
             secs,
             -delta / secs as f64 * 100.0,
             -delta * 1000.0 / cpu_pics,
-            of(gpu)
+            printed
                 .iter()
                 .filter_map(|r| r.direct_ratio())
                 .sum::<f64>()
-                / of(gpu).len().max(1) as f64
+                / printed.len().max(1) as f64
                 * 100.0,
-            mean(&of(gpu), |r| r.busy_per_1000()).map_or(0.0, |m| m.0),
-            of(gpu).iter().map(|r| r.busy_after_cap).max().unwrap_or(0),
-            of(gpu)
+            mean(&printed, |r| r.busy_per_1000()).map_or(0.0, |m| m.0),
+            printed.iter().map(|r| r.busy_after_cap).max().unwrap_or(0),
+            printed
                 .iter()
                 .map(|r| r.secs_after_cap)
                 .fold(0.0, f64::max),
-            mean(&of(gpu), |r| r.timeline_mean).map_or(0.0, |m| m.0),
-            of(gpu).iter().map(|r| r.timeline_max).max().unwrap_or(0),
-            of(gpu)
+            mean(&printed, |r| r.dropped_per_1000()).map_or(0.0, |m| m.0),
+            mean(&printed, |r| r.timeline_mean).map_or(0.0, |m| m.0),
+            printed.iter().map(|r| r.timeline_max).max().unwrap_or(0),
+            printed
                 .iter()
                 .map(|r| r.timeline_max_late)
                 .max()
                 .unwrap_or(0),
-            of(gpu).iter().map(|r| r.timeline_deep).max().unwrap_or(0),
-            mean(&of(gpu), |r| f64::from(r.timeline_cap)).map_or(0.0, |m| m.0),
-            mean(&of(gpu), |r| f64::from(r.timeline_p95_ms)).map_or(0.0, |m| m.0),
+            printed.iter().map(|r| r.timeline_deep).max().unwrap_or(0),
+            mean(&printed, |r| f64::from(r.timeline_cap)).map_or(0.0, |m| m.0),
         );
+        }
     }
     // The copy's measurable cost, at each depth: VRAM only (the copy is GPU work, not CPU).
     for depth in depths {
@@ -1037,11 +1067,13 @@ fn ab(secs: u64, runs: u32, size: (u32, u32), depths: &[Option<usize>]) -> i32 {
             gpu: true,
             copy: false,
             slots: *depth,
+            clamp: true,
         };
         let copy = Arm {
             gpu: true,
             copy: true,
             slots: *depth,
+            clamp: true,
         };
         let (Some(d), Some(c)) = (
             mean(&of(direct), |r| r.vram_mb),
@@ -1074,6 +1106,7 @@ fn ab(secs: u64, runs: u32, size: (u32, u32), depths: &[Option<usize>]) -> i32 {
                 gpu: true,
                 copy: false,
                 slots: *d,
+                clamp: true,
             })
             .iter()
             .any(|r| r.gpu.is_some())
@@ -1086,6 +1119,7 @@ fn ab(secs: u64, runs: u32, size: (u32, u32), depths: &[Option<usize>]) -> i32 {
                 gpu: true,
                 copy: false,
                 slots: base,
+                clamp: true,
             }),
             |r| r.vram_mb,
         )
@@ -1097,6 +1131,7 @@ fn ab(secs: u64, runs: u32, size: (u32, u32), depths: &[Option<usize>]) -> i32 {
                     gpu: true,
                     copy: false,
                     slots: *d,
+                    clamp: true,
                 }),
                 |r| r.vram_mb,
             )
@@ -1157,7 +1192,7 @@ fn ab(secs: u64, runs: u32, size: (u32, u32), depths: &[Option<usize>]) -> i32 {
 }
 
 #[cfg(not(windows))]
-fn ab(_: u64, _: u32, _: (u32, u32), _: &[Option<usize>]) -> i32 {
+fn ab(_: u64, _: u32, _: (u32, u32), _: &[Option<usize>], _: &[bool]) -> i32 {
     eprintln!("the GPU picture A/B is Windows only");
     2
 }
@@ -1177,7 +1212,8 @@ fn main() {
     let code = match mode {
         "ab" => {
             // `link_gpu_bench ab [secs] [runs] [WxH] [slots]`: the receiver-side A/B (C8/L9 + L10) and
-            // the ring-depth experiment (14.20). `slots` is `4,6,8`; omitted = the built ring.
+            // the ring-depth experiment (14.20). `slots` is `4,6,8` (omitted = the built ring), `clamp` is
+            // `on,off` (omitted = on, the shipping rule).
             let secs = args
                 .get(1)
                 .and_then(|s| s.parse::<u64>().ok())
@@ -1197,7 +1233,26 @@ fn main() {
                 eprintln!("no usable ring depth in that list (2..=16, e.g. 4,6,8)");
                 return;
             }
-            ab(secs, runs, size, &depths)
+            // `clamp` (5th argument): `on` = the shipping §14.20 rule, `off` = the shape before it.
+            let clamps: Vec<bool> = match args.get(5).map(String::as_str) {
+                None => vec![true],
+                Some(list) => {
+                    let v: Vec<bool> = list
+                        .split(',')
+                        .filter_map(|s| match s.trim() {
+                            "on" => Some(true),
+                            "off" => Some(false),
+                            _ => None,
+                        })
+                        .collect();
+                    if v.is_empty() {
+                        eprintln!("no usable clamp in that list (on,off)");
+                        return;
+                    }
+                    v
+                }
+            };
+            ab(secs, runs, size, &depths, &clamps)
         }
         "pixels" => {
             let filter = match args.get(2).map(String::as_str).unwrap_or("auto") {
