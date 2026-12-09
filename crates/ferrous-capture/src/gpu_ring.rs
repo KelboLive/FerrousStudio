@@ -16,7 +16,7 @@
 //! already on screen.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -183,6 +183,16 @@ struct HeldGuard {
     handle: HANDLE,
     hold: SurfaceHold,
     published_at: Instant,
+    /// True once the watchdog ran the release action. The consumer's clone may outlive it (a
+    /// stalled consumer), and the watchdog must not count or force the same lane twice.
+    released: AtomicBool,
+}
+
+impl HeldGuard {
+    /// Whether the surface is still held by the consumer, i.e. not yet released by the watchdog.
+    fn live(&self) -> bool {
+        !self.released.load(Ordering::Relaxed)
+    }
 }
 
 impl Drop for HeldGuard {
@@ -213,6 +223,10 @@ pub(crate) struct HeldRing {
     ids: HashMap<usize, (u64, u64)>,
     high_water: usize,
     dropped: u64,
+    /// The longest a surface has stayed out of the producer since the last
+    /// [`take_max_hold`](Self::take_max_hold). For DXGI this is the exposure the desktop's own
+    /// present path sees, so it is reported next to the copy count.
+    max_hold: Duration,
 }
 
 impl HeldRing {
@@ -241,11 +255,17 @@ impl HeldRing {
             ids: HashMap::new(),
             high_water: 0,
             dropped: 0,
+            max_hold: Duration::ZERO,
         })
     }
 
     pub(crate) fn size(&self) -> (u32, u32) {
         self.size
+    }
+
+    /// The longest a surface stayed held since the last call.
+    pub(crate) fn take_max_hold(&mut self) -> Duration {
+        std::mem::take(&mut self.max_hold)
     }
 
     /// The most lanes seen held at once since the last [`take_high_water`](Self::take_high_water).
@@ -275,19 +295,23 @@ impl HeldRing {
         let mut released = 0;
         for lane in &mut self.lanes {
             if lane.as_ref().is_some_and(|g| Arc::strong_count(g) == 1) {
-                *lane = None;
+                if let Some(g) = lane.take() {
+                    if g.live() {
+                        self.max_hold = self.max_hold.max(g.published_at.elapsed());
+                    }
+                }
                 released += 1;
             }
         }
         released
     }
 
-    /// The age of the oldest outstanding held frame.
+    /// The age of the oldest outstanding held frame nobody has forced yet.
     pub(crate) fn oldest_age(&self) -> Option<Duration> {
         self.lanes
             .iter()
             .flatten()
-            .filter(|g| Arc::strong_count(g) > 1)
+            .filter(|g| g.live() && Arc::strong_count(g) > 1)
             .map(|g| g.published_at.elapsed())
             .max()
     }
@@ -296,9 +320,15 @@ impl HeldRing {
     /// forced. The lanes become reusable; the consumer's next sample is stale but capture continues.
     pub(crate) fn force_release_older_than(&mut self, limit: Duration) -> usize {
         let mut forced = 0;
-        for lane in self.lanes.iter_mut().flatten() {
-            if Arc::strong_count(lane) > 1 && lane.published_at.elapsed() > limit {
+        for lane in self.lanes.iter().flatten() {
+            if Arc::strong_count(lane) <= 1 || !lane.live() {
+                continue;
+            }
+            let age = lane.published_at.elapsed();
+            if age > limit {
                 lane.hold.force();
+                lane.released.store(true, Ordering::Relaxed);
+                self.max_hold = self.max_hold.max(age);
                 forced += 1;
             }
         }
@@ -387,6 +417,7 @@ impl HeldRing {
             handle,
             hold,
             published_at: Instant::now(),
+            released: AtomicBool::new(false),
         });
         self.lanes[lane] = Some(guard.clone());
         let shared = SharedFrame {
