@@ -1,13 +1,50 @@
 # Rebuild progress: Qt shell and pipeline
 
 **Branch:** `ui/modern-shell` · **Since:** `061f0ac` (1.1.6, 2026-12-02) · **Commits:** 459
-**Written:** 2026-12-03; **updated 2026-12-07 at HEAD `80d439b`** (rows below carry their own
+**Written:** 2026-12-03; **updated 2026-12-09 at HEAD `6b11177`** (rows below carry their own
 commit). Handoff page, not a release note. Sources: commits below, the pipeline/startup status
 logs and the measurement reports they cite.
 
 ## Status
 
-### 2026-12-09 — `perf/obs-render` classification: two ports, the rest superseded
+### 2026-12-09 - the merge batch: 26 branches, gate halved, audit re-counted
+
+`ui/modern-shell` is at **`6b11177`**, pushed. Everything measured today is on this one tree, and
+CI now triggers on this branch (`.github/workflows/windows.yml`), not only on `main`.
+
+**Gate.** `cargo test --workspace` 90 suites / 1,929 tests / 0 failures / **445 s** (was 931 s; the
+halving is `have_ffmpeg()` cached behind a `OnceLock` in 9 files, which had been spawning 74
+processes). `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -D warnings` clean.
+`tools/pipeline-budget.ps1` PASS, 6 scenes, one documented trade; the VRAM gate had been reading
+`n/a` and is re-baselined at `7ba60cc`, all rows `ok`.
+
+**Security.** `Dependency audit` had been red since the 1.1.6 push: `serde_json` 1.0.154 carries
+`RUSTSEC-2026-0659/0649/0650` (the last is a stack overflow parsing `Value` from untrusted input).
+Bumped to **1.0.157** (`bbd6d02`), one copy in the lock.
+
+**Audit.** `AUDIT-SUMMARY.md` stands at **32 verified / 2 unverified (#11, #50 - both need a person at
+the machine) / 1 partial (#46) / 9 declined / 5 needs-owner / 17 planned**. Three rows were closed as
+already fixed after checking the code: #39 (the only `bars.clone()` left is the test's `reference()`
+helper), #47 (the only `19355` left is the comment explaining the fix), #48 (the suite is `#[ignore]`d
+with the finding linked, which the row itself recommended).
+
+**Where the next work is.** `docs/ROADMAP-NEXT.md` triages the 17 planned rows by cost and owner and
+orders the structural work; `docs/SPLIT-PLAN-RENDER-TIMING.md` is the plan of record for the first
+extraction (`gpu/timing.rs`, `engine/perf.rs` - the six conflicts in the merge were concentrated in
+those two blocks, not spread across the files).
+
+**In flight, not on this branch.** `refactor/path-demand` (worktree `D:\fs-path-demand`) has an
+unfinished, **untested** extraction of the four CPU/GPU path-demand copies into
+`ferrous-capture/src/demand.rs`; it is committed locally as `524b09a` and deliberately not pushed.
+It must not merge without the table-driven tests and `cargo test -p ferrous-capture`.
+
+**Playable artefact.** A dev package built from this tree is in `dist-play/` (ignored): 202.7 MB,
+SHA-256 `d1b9ca07cec93f87f15e11fac5f7a3af5947d0df42cb37823b5f0a36ff653cd3`, extracted and launched before being written. `dist/` still holds the published
+1.1.6 and was not touched. `tools/package-app.ps1` was fixed (`21a3fdc`) to resolve a symlinked
+`ffmpeg.exe`, which WinGet installs use and which used to be rejected as "empty" *after* the release
+build had completed.
+
+### 2026-12-09 - `perf/obs-render` classification: two ports, the rest superseded
 
 The last unmerged branch (`perf/obs-render` @ `15d7601`, 60 commits off `405ebbdb`) is an older
 lineage of the same work, not a divergent design: its render, NV12, encoder-sharing, converter,
