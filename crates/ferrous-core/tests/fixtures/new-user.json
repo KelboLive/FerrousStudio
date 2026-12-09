@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "video": {
     "base_width": 1920,
     "base_height": 1080,
@@ -8,7 +8,7 @@
     "fps": 60,
     "renderer": "Auto",
     "vertical": null,
-    "gpu_priority": true,
+    "gpu_priority": false,
     "zero_copy_encoding": true,
     "gpu_preview": true,
     "gpu_link_frames": false

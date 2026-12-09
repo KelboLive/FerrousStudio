@@ -195,6 +195,11 @@ fn migration_entry(key: &str, value: &str) -> (String, String) {
             "the version-1 default: the preview is capped at 30 fps (the old build wrote 0, \
              uncapped)",
         ),
+        "gpu_priority" => (
+            "video.gpu_priority",
+            "the version-3 default: GPU scheduling priority is off (the old build wrote it on; \
+             turn it back on in Settings if you want Ferrous to take the GPU first)",
+        ),
         "output" => (
             "output",
             match value {

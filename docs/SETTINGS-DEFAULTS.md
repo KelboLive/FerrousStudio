@@ -93,7 +93,7 @@ shell's default arrangement.
 | `renderer` | `Auto` | `Auto` | GPU compositor when an adapter exists, CPU fallback otherwise (`PIPELINE-REBUILD-BRIEF` §7.8). Never a hard GPU-only choice. |
 | `vertical` | `null` | `null` | The vertical canvas is opt-in; a new user has not asked for a second render pass. |
 | `conversion` | `#[serde(skip)]` | `Auto` | Not a setting any more: the engine plans NV12 itself (`plan_nv12`, brief §7.4). |
-| `gpu_priority` | `true` | `true` | As OBS: scheduling priority for the GPU work cuts render lag when a game saturates the GPU (`GUIDE.md`, `HARDWARE.md`). |
+| `gpu_priority` | `false` | `false` | **Off by default (2026-12-08):** on the machine that also plays the game it captures, Ferrous asking the driver to schedule its GPU work ahead of everything else makes the game worse. The setting stays for a user who sees dropped frames while gaming; turning it on applies immediately and cannot be lowered until restart (`GPU-BUDGET.md` lever D). |
 | `zero_copy_encoding` | `true` | `true` | In-process NVENC fed from the canvas; falls back by itself when unavailable (`HARDWARE.md`: tested H.264/HEVC/AV1). |
 | `gpu_preview` | `true` | `true` | **The bug this audit fixed:** serde said `true`, the literal said `false`, so every *new* profile was created on the read-back path (19.29 % idle vs 5.49 % shared device; `GPU-BUDGET.md` S1, `POLISH-LEDGER.md` §1). |
 | `gpu_link_frames` | `false` | `false` | Deliberate: the GPU-decode path is proven only on this box and its fallback is per-process, not per-receiver yet (`AUDIT-LINK-FULL.md` L10). Flips when that lands. |
@@ -170,7 +170,7 @@ shell's default arrangement.
 | Field | serde | impl | Correct path, and why |
 |---|---|---|---|
 | `preview_enabled` | `true` | `true` | The preview is the primary view (`GUIDE.md`). |
-| `preview_max_fps` | 30 | 30 | Measured: 30 fps preview cut focused 3D from 13.43 % to 9.58 % (`a98b95d`, `POLISH-LEDGER.md` §1). |
+| `preview_max_fps` | 30 | 30 | The preview composes/publishes at 30 fps; the canvas and the output keep `video.fps` (60 by default). Measured: 30 fps preview cut focused 3D from 13.43 % to 9.58 % (`a98b95d`, `POLISH-LEDGER.md` §1). `0` still means uncapped. |
 | `preview_slow_when_inactive` | `true` | `true` | Nobody watches a covered window at full rate; the GPU time is the game's. |
 | `vertical_preview_detail` | 0 | 0 | 0 = as sharp as the dock shows it; the cheaper modes are opt-in. |
 | `max_fps` | 60 | 60 | The window's redraw ceiling matches the canvas rate; the preview's own cap is 30. |
@@ -357,20 +357,29 @@ mapping (including "Yes" on a machine where the driver was not found), a fresh p
 recommended values, the sheet being due only for a new profile and only once, and the summary
 strings matching the settings actually written.
 
-## 6. History: the version-1 migration
+## 6. History: the default migrations (v1-v3)
 
-Before the marker existed, every profile carried `gpu_preview: false` and `preview_max_fps: 0` (the
-old defaults, written on every save), so existing installs kept the read-back path and an uncapped
-preview. `Settings::schema_version` (absent = 0) makes the migration run **once**, and v0 → v1 moves
-those two old defaults, logs one line
-(`settings: migrated v0 -> v1: gpu_preview=true preview_max_fps=30`) and reports it once through
-`Settings::migration_note()` so it can be undone in Settings. A profile at v1 (or newer) is never
-rewritten. The Qt shell's profile import carries the marker through and runs the same
-`Settings::migrate` step (`crates/ferrous-migrate-ffi`), so a round-trip no longer loses it.
+Before the marker existed, every profile carried `gpu_preview: false`, `preview_max_fps: 0` and
+`gpu_priority: true` (the old defaults, written on every save), so existing installs kept the
+read-back path, an uncapped preview and the GPU priority grab. `Settings::schema_version` (absent =
+0) makes each step run **once**:
 
-There is **no v2**: the audit above found no machine-independent default left to move, and the
-hardware-gated pair cannot be decided by a load-time migration (it needs the machine). That is what
-`recommended`/`restore_recommended` and the first-run sheet are for.
+- **v1** moves the two preview defaults, logs one line
+  (`settings: migrated v0 -> v1: gpu_preview=true preview_max_fps=30`) and reports it through
+  `Settings::migration_note()` so it can be undone in Settings.
+- **v2** derives the single `output` mode from the legacy vertical switches (the old profile's
+  *behaviour* is the rule). It is always reported, so the user sees what the profile now records.
+- **v3** moves `gpu_priority: true` to `false`: the old build wrote `true` on every save, exactly as
+  with `gpu_preview`, so a present `true` is the old default. It is reported; a profile already at
+  the current version keeps an explicit `true`, and the user can turn it back on in Settings (it
+  applies immediately, as the hover says).
+
+A profile at the current version is never rewritten. The Qt shell's profile import carries the
+marker through and runs the same `Settings::migrate` step (`crates/ferrous-migrate-ffi`), so a
+round-trip no longer loses it.
+
+There is no machine-independent default left after v3: `recommended`/`restore_recommended` and the
+first-run sheet are for the hardware-gated pair, which a load-time migration cannot decide.
 
 Auditing a machine's profiles:
 

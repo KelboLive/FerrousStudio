@@ -1464,6 +1464,14 @@ mod egui_surface_tests {
         assert!(GPU_PRIORITY_TIP.contains("turning it off takes effect on restart"));
         assert!(!GPU_PRIORITY_TIP.contains("Takes effect on restart."));
         assert!(!GPU_PRIORITY_TIP.contains("Takes effect on restart"));
+        assert!(
+            !GPU_PRIORITY_TIP.contains("by default"),
+            "the hover must not claim a default either way; the checkbox shows it"
+        );
+        assert!(
+            !Settings::default().video.gpu_priority,
+            "the checkbox starts off, and the tip describes turning it on"
+        );
 
         let ctx = egui::Context::default();
         let mut w = window_with(fixture(), Tab::Video);

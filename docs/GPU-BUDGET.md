@@ -87,7 +87,19 @@ These either remove GPU work or touch only CPU/disk/lifetime:
 | B11 latency budget | Instrumentation/queue policy; no new pass. |
 | Encoder effort / first-run NVENC | Turns look-ahead, multipass and B-frames off for NVENC (or the user's explicit choice); measured 12.2 → 10.0 % 3D for a 1080p60 record at the same bitrate. Applied only on a fresh profile when Pre-flight proves NVENC, and never over a saved or seeded choice. |
 
-### Needs proof — allowed only if every engine and VRAM stay flat or fall
+### Default levers B and D (2026-12-08)
+
+Two defaults changed rather than a pass added. Neither adds GPU work.
+
+| lever | new default | what it saves | what the user gives up |
+|---|---|---|---|
+| **B - preview rate** (`ui.preview_max_fps`) | **30** (already the measured default since `a98b95d`; asserted now so it cannot drift) | When the preview is the only consumer, the engine composes and publishes it at 30 fps instead of the canvas rate: measured **13.43 % → 9.58 %** focused 3D (`SETTINGS-DEFAULTS.md` §5, `POLISH-LEDGER.md` §1). The canvas/output keeps `video.fps` (60 by default); only the preview's own compose/publish cap moves. `0` still means uncapped (the window's redraw ceiling then applies). | A 30 fps preview of a 60 fps source: motion in the preview is sampled every other frame. At monitor size it is not distinguishable; the program and the recording are untouched. |
+| **D - GPU scheduling priority** (`video.gpu_priority`) | **off** (was on) | The app shares the GPU with the game it captures instead of asking the driver to schedule its work ahead of other programs. The priority class only acts under contention, so idle and steady-state GPU numbers do not move; the saving is the game's frame time on the machine that games and encodes at once. **Not measurable on one box** - it needs the 3900X/2070S pair with a GPU-saturating game. | Under a saturated GPU, Ferrous can render late (preview frames dropped, render lag reported) where the high class used to win. The setting remains for a user who would rather have Ferrous frames than the game's; turning it on applies immediately and cannot be lowered until restart, as the hover says. |
+
+The v3 migration moves the old default (`gpu_priority: true`) to off once per profile and reports it;
+a profile already at v3 keeps an explicit on. See `SETTINGS-DEFAULTS.md` §6.
+
+### Needs proof - allowed only if every engine and VRAM stay flat or fall
 
 | Task | Risk |
 |---|---|

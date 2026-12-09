@@ -402,8 +402,10 @@ pub struct VideoSettings {
     pub conversion: ConversionMode,
     /// Ask Windows to schedule Ferrous's GPU work ahead of other programs'
     /// (a game's), which cuts rendering lag when the game maxes the GPU.
-    /// Works best when Ferrous runs as administrator. On by default, as in OBS.
-    #[serde(default = "yes")]
+    /// Works best when Ferrous runs as administrator. Off by default: on the
+    /// machine that also plays the game it captures, grabbing the GPU's
+    /// scheduling priority makes the game the streamer is playing worse.
+    #[serde(default)]
     pub gpu_priority: bool,
     /// NVIDIA encoders run inside Ferrous, fed straight from the canvas on the GPU (as in OBS);
     /// FFmpeg only writes the file or sends the stream. Falls back by itself when unavailable.
@@ -452,7 +454,7 @@ impl Default for VideoSettings {
             renderer: RendererMode::Auto,
             vertical: None,
             conversion: ConversionMode::Auto,
-            gpu_priority: true,
+            gpu_priority: false,
             zero_copy_encoding: true,
             // The serde default (`default = "yes"`) has been `true` since the read-back path was
             // measured at 19.3 % idle; this literal is what a *new* profile is created with, so it
@@ -831,7 +833,7 @@ impl RecordingPreset {
 /// `0` is every profile saved by a build that predates the marker: it has never been migrated.
 /// A document **newer** than this constant is never reinterpreted (a newer build may know defaults
 /// this one does not).
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// What this machine can do, for the few defaults whose right answer is not the same on every PC.
 ///
@@ -954,6 +956,7 @@ impl SettingsMigration {
                 "preview_max_fps" => {
                     "the preview is now capped at 30 fps (the old default was uncapped)"
                 }
+                "gpu_priority" => "GPU scheduling priority is now off (the old default had it on)",
                 "stream.encoder.preset" => "the stream preset now matches its encoder",
                 "record.encoder.preset" => "the recording preset now matches its encoder",
                 "output" => match *value {
@@ -1780,12 +1783,12 @@ pub const STREAM_SERVICES: &[(&str, &str)] = &[
 /// **The presence rule.** The marker is only half of it: whether a *value* was ever chosen needs the
 /// raw JSON, because `serde`'s `default` cannot tell an absent key from a present one. `load` keeps
 /// the parsed document (`serde_json::Value`) beside the `Settings` and asks it
-/// (`/video/gpu_preview`, `/ui/preview_max_fps`) for **presence**:
+/// (`/video/gpu_preview`, `/ui/preview_max_fps`, `/video/gpu_priority`) for **presence**:
 ///
 /// | in a `v0` profile | reads as | migrated to | recorded |
 /// |---|---|---|---|
 /// | key absent | never expressed a preference (serde's own default is already the new value) | the new default | no |
-/// | key present, old default (`false` / `0`) | what the old build wrote on **every** save | the new default | yes |
+/// | key present, old default (`false` / `0` / `true`) | what the old build wrote on **every** save | the new default | yes |
 /// | key present, anything else | the user's own value | untouched | no |
 ///
 /// A pre-marker profile cannot be read any other way: the old build serialised the whole struct, so
@@ -1793,8 +1796,11 @@ pub const STREAM_SERVICES: &[(&str, &str)] = &[
 /// two files are byte-identical. The migration therefore moves the *old default* (the measured
 /// read-back path, `GPU-BUDGET.md`, `POLISH-LEDGER.md` §1) and says so: one `log::info!` line and
 /// [`Settings::migration_note`], which the shell can show once with the Settings page behind it.
-/// Once the marker is written the value is the user's for good: a `v1` profile keeps
-/// `gpu_preview: false` and `preview_max_fps: 0` exactly as written.
+/// Once the marker is written the value is the user's for good: a profile at the current version
+/// keeps `gpu_preview: false`, `preview_max_fps: 0` or `gpu_priority: true` exactly as written.
+/// `v3` applies the same presence rule to `/video/gpu_priority`: the old build wrote `true` on every
+/// save, so a present `true` moves to `false` and is reported; a present `false` is the new default
+/// and is left alone.
 mod migration {
     use super::{preset_correction, OutputMode, Settings, SettingsMigration, SCHEMA_VERSION};
     use serde_json::Value;
@@ -1816,7 +1822,7 @@ mod migration {
         Ok((settings, Some((text, change))))
     }
 
-    /// v0 -> v1, v1 -> v2 and any later step, plus the encoder/preset repair (which is not
+    /// v0 -> v1, v1 -> v2, v2 -> v3 and any later step, plus the encoder/preset repair (which is not
     /// version-gated). `None` when the document is already current (or newer) and nothing needed
     /// repairing.
     pub(super) fn apply(
@@ -1885,6 +1891,17 @@ mod migration {
                     OutputMode::Both => "both",
                 },
             ));
+        }
+        if from < 3 {
+            // v3: GPU scheduling priority is off by default. The old build wrote `true` on every
+            // save, exactly as with `gpu_preview`, so a present `true` is the old default and moves;
+            // a present `false` is already this version's value and is not reported. The move is
+            // reported so a user who meant to keep it can turn it back on (it applies immediately).
+            if let Some(Value::Bool(true)) = document.pointer("/video/gpu_priority") {
+                settings.video.gpu_priority = false;
+                put(document, &["video", "gpu_priority"], Value::Bool(false));
+                changed.push(("gpu_priority", "false"));
+            }
         }
         // Not version-gated: a preset its encoder does not accept is wrong at every version (the
         // engine's start funnel now patches it, but the profile must not hold the pairing either).
@@ -2086,6 +2103,41 @@ mod migration_tests {
             text,
             "a current profile is not rewritten"
         );
+    }
+
+    /// v3: the old build wrote `gpu_priority: true` on every save, so a present `true` is the old
+    /// default. It moves to off and the move is reported; a present `false` is already the new value.
+    #[test]
+    fn the_old_gpu_priority_default_moves_off_and_is_reported() {
+        let path = profile(
+            "gpu-priority-old",
+            r#"{"video":{"gpu_priority":true,"fps":60}}"#,
+        );
+        let s = Settings::load_or_default(&path);
+        assert!(!s.video.gpu_priority, "the old default moves to off");
+        let migration = s.migration.as_ref().expect("migrated");
+        assert!(
+            migration.changed.contains(&("gpu_priority", "false")),
+            "{:?}",
+            migration.changed
+        );
+        let note = s.migration_note().expect("the shell is told");
+        assert!(note.contains("scheduling priority"), "{note}");
+        let disk = on_disk(&path);
+        assert_eq!(disk["video"]["gpu_priority"], false);
+        assert_eq!(disk["video"]["fps"], 60, "nothing else moves");
+    }
+
+    /// A profile at the current version keeps an explicit on: the migration never touches it again.
+    #[test]
+    fn a_current_profile_keeps_an_explicit_gpu_priority() {
+        let text =
+            format!(r#"{{"schema_version":{SCHEMA_VERSION},"video":{{"gpu_priority":true}}}}"#);
+        let path = profile("gpu-priority-current", &text);
+        let s = Settings::load_or_default(&path);
+        assert!(s.video.gpu_priority, "a deliberate on stays on");
+        assert!(s.migration.is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
     }
 
     /// A profile from a newer build is not reinterpreted by this one.
@@ -2828,6 +2880,21 @@ mod sanitize_tests {
         let before = serde_json::to_string(&s).unwrap();
         s.sanitize();
         assert_eq!(before, serde_json::to_string(&s).unwrap());
+    }
+
+    /// The two GPU defaults (levers B and D in `GPU-BUDGET.md`): asserted so a later default
+    /// cannot quietly drift back.
+    #[test]
+    fn the_preview_runs_at_thirty_and_gpu_priority_is_off_by_default() {
+        let s = Settings::default();
+        assert_eq!(
+            s.ui.preview_max_fps, 30,
+            "the preview composes at 30 fps by default; the canvas/output keeps its own rate"
+        );
+        assert!(
+            !s.video.gpu_priority,
+            "GPU scheduling priority is off by default: the app shares the GPU with the game it captures"
+        );
     }
 
     #[test]

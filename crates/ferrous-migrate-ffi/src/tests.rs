@@ -282,7 +282,7 @@ fn a_newer_version_is_refused_not_guessed() {
 /// The settings schema marker survives the round-trip: a document at this build's version comes out
 /// at the same version, with no session note (`Settings::migration`) anywhere in the output.
 ///
-/// This used to write `"schema_version": 1` and assert 1 everywhere. The marker is now 2 (the output
+/// This used to write `"schema_version": 1` and assert 1 everywhere. The marker is now 3 (the output
 /// mode arrived with v2), so a v1 document is no longer "already current": that case moved to
 /// `a_v1_profile_gets_the_output_mode_the_rule_derives`, and this test uses this build's version.
 #[test]
@@ -317,7 +317,15 @@ fn a_v0_profile_is_migrated_the_same_way_the_core_does() {
     let c = settings_of(SETTINGS_REALISTIC);
     assert_eq!(c.schema_version, 0, "the fixture predates the marker");
     let paths: Vec<&str> = c.migrated.iter().map(|(p, _)| p.as_str()).collect();
-    assert_eq!(paths, ["video.gpu_preview", "ui.preview_max_fps", "output"]);
+    assert_eq!(
+        paths,
+        [
+            "video.gpu_preview",
+            "ui.preview_max_fps",
+            "output",
+            "video.gpu_priority"
+        ]
+    );
 
     // The egui shell's own load of the same bytes.
     let dir = tmp("parity");
@@ -393,15 +401,17 @@ fn a_v1_profile_gets_the_output_mode_the_rule_derives() {
         ferrous_core::settings::SCHEMA_VERSION
     );
 
-    // A v2 document is untouched: its mode is kept and nothing is reported.
+    // A v2 document moves to the current marker: its mode is kept and no value is reported.
+    let current = ferrous_core::settings::SCHEMA_VERSION;
     let c =
         settings_of(r#"{"schema_version":2,"output":"vertical","video":{"vertical":[1080,1920]}}"#);
-    assert_eq!(c.schema_version, 2);
+    assert_eq!(c.schema_version, 2, "the version the file was written at");
+    assert_eq!(c.settings.schema_version, current);
     assert_eq!(c.settings.output, ferrous_core::OutputMode::Vertical);
     assert!(c.migrated.is_empty(), "{:?}", c.migrated);
     assert_eq!(
         serde_json::to_value(&c.settings).unwrap()["schema_version"],
-        2
+        current
     );
     assert_eq!(
         serde_json::to_value(&c.settings).unwrap()["output"],
