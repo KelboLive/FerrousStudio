@@ -36,3 +36,28 @@ install or build it. The documents here go deeper.
 | [PLUGIN-ISOLATION.md](PLUGIN-ISOLATION.md) | Plugin-host crash recovery and D3D device-loss recovery: milestones, watchdogs, tests and blockers. |
 | [VALIDATION.md](VALIDATION.md) | Repeatable release validation: the 30-minute A/V soak and the WGC-vs-DXGI four-state capture matrix, with thresholds. |
 | [PIPELINE-BUDGET.md](PIPELINE-BUDGET.md) | The pipeline regression gate: `render_bench` scenes, counters, tolerances and baseline updates. |
+
+## GPU control and rendering internals
+
+The measurement authority for GPU work in this tree is the 2026-12-08/09 audit set:
+[AUDIT-SUMMARY.md](AUDIT-SUMMARY.md) ranks every finding (fixed, planned or declined, with the
+numbers), [AUDIT-GPU-PASSES.md](AUDIT-GPU-PASSES.md) is the pass inventory,
+[AUDIT-VRAM.md](AUDIT-VRAM.md) the allocation ledger, [AUDIT-CPU.md](AUDIT-CPU.md) the per-frame CPU
+split and [HUNT-PRESENT.md](HUNT-PRESENT.md) the reason Task Manager's "GPU %" is not utilisation.
+[GPU-BUDGET.md](GPU-BUDGET.md) above is the binding non-regression rule.
+
+The documents below are the OBS-side research and the designs that came out of it. Each was written
+against an earlier tree (1.1.2 to 1.1.4) and opens with a dated note saying what is true now; the
+analysis is kept as written.
+
+| Document | What it covers |
+|---|---|
+| [OBS-RENDERING.md](OBS-RENDERING.md) | How OBS renders a frame and why its GPU cost is low, the Ferrous comparison, and the ranked candidate list. |
+| [OBS-GPU-CATALOG.md](OBS-GPU-CATALOG.md) | Every OBS GPU/CPU saving mechanism, itemised: what it saves, whether Ferrous has it, what adopting it would buy and risk. |
+| [WINDOWS-GPU-SCHEDULING.md](WINDOWS-GPU-SCHEDULING.md) | Windows/NVIDIA scheduling, capture APIs, browser costs, what the app controls versus what it must document, and how to measure without trusting one "GPU %". |
+| [RENDERER-MICRO-AUDIT.md](RENDERER-MICRO-AUDIT.md) | The renderer at pass, draw, allocation and shader level: the small exact wins left, and what is already optimal. |
+| [TEXTURE-FIRST-FRAME.md](TEXTURE-FIRST-FRAME.md) | The design that makes the program picture a GPU texture with optional CPU/NV12 views, consumer by consumer, in six stages. |
+| [TEXTURE-FIRST-STAGE1.md](TEXTURE-FIRST-STAGE1.md) | The Stage 1 plan: `FrameId`, the canvas ring, per-canvas bind groups, the memo pin, tests and the kill switch. |
+| [LOW-GPU-MODE.md](LOW-GPU-MODE.md) | The Low GPU/Streaming preset: preview caps, the budget model, the adaptive policy, the UI copy and the two-PR plan. |
+| [GPU-CONTROL-PLAN.md](GPU-CONTROL-PLAN.md) | The reconciled GPU budget, the ranked P0-P3 actions and the ship order, with what had landed on its branch. |
+| [ENCODER-SHARING.md](ENCODER-SHARING.md) | Sharing one NVENC session across stream/record/replay/Link: the sharing key, the packet hub, per-sink state, lifecycle and the staged plan. |
