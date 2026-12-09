@@ -628,3 +628,57 @@ output buffer is wrong (6 B/px is turbojpeg's guarantee). A separate, larger win
 buffer to the observed compressed maximum and grow only when `compress_to_slice` reports it too
 small: at 1080p that is 12.44 MB → a few hundred KB a worker, whether idle or live. It changes the
 encode path's failure mode, so it is not folded in here and is not claimed.
+
+---
+
+## 2026-12-09 - occlusion: a covered layer's filter pass and draw are gone
+
+**Why.** `PERF-3D-ENGINE.md` (M1) found the last zero-pixel work in the compositor: there was no
+coverage test, so a filtered layer under an opaque full-canvas layer still uploaded, ran its chain and
+drew. `l-offscreen6` proved the cull machinery yields exactly 0 passes; the occlusion predicate did
+not exist. Measured here, `render_bench` dev, 1920x1080 canvas, RTX 4070 Ti SUPER, every quoted row
+`sd <= 0.21 ms`, no CPU fallback, sequential under `D:\fs-bench.lock`.
+
+**What changed.** One cull pass in `crates/ferrous-render/src/lib.rs`, alongside `port/layer-cull`'s
+"cannot paint" predicate (that half is unchanged): a layer is dropped when a layer above it provably
+paints every pixel it can paint, and paints them opaque - `Normal` blend, opacity >= 1, unrotated,
+**no filters on the cover** (a chroma key or matte sets its own alpha), and the cover's source picture
+alpha-255 everywhere (`OpaqueMemo`: scanned once per buffer, keyed on `Arc::ptr_eq`). NV12 pictures are
+opaque by construction (no alpha channel); a shared GPU texture is never proved (a read-back would
+cost more than the cull saves). A cover must reach past the covered layer's edge **rounded outward**, so
+a pixel it only clips still keeps the layer. Sprites and rotated layers are excluded exactly as the
+cannot-paint half excludes them, and `FERROUS_NO_LAYER_CULL=1` turns both halves off together.
+
+| N covered filtered layers | filter passes/frame | layer draws | 3D GPU removed |
+|---:|---|---|---|
+| 1 | 2.00 -> **1.00** | 3.00 -> **2.00** | 0.10 ms/frame (6.2 ms/s) |
+| 3 | 4.00 -> **1.00** | 5.00 -> **2.00** | 0.17 ms/frame (10.0 ms/s) |
+| 6 | 7.00 -> **1.00** | 8.00 -> **2.00** | 0.26 ms/frame (15.3 ms/s) |
+| 6, no cover (control) | 7.00 -> 7.00 | 7.00 -> 7.00 | nothing culled |
+
+One pass and two draws remain (the cover and a visible filtered overlay). The filter-pass term is the
+ignored `occlusion_cull_pass_cost` (1080p, 0 pass 0.008 ms; 1 0.081; 3 0.114; 6 0.173 - so 0.073 /
+0.106 / 0.165 removed) and the composite term is the row's `compose GPU` (0.04/0.07/0.10 -> 0.01).
+The same rows stop the upload: at N=6 sources **56 -> 8 MB**, texture cache **48 -> 4 MB**, VRAM
+**110 -> 19 MB**, `layer bind groups created` **2121 -> 302**, frame CPU `work mean` (bench sources
+included) **12.12 -> 9.22 ms**. The proof's price, measured: a still cover 0.005 ms/frame (memo);
+a **live** cover 0.16-0.20 ms/frame (the 8 MB alpha read), which the N=6 row more than repays
+(work 12.27 -> 10.47 ms) and the N=1 row cannot resolve either way. Exclusions re-checked live with
+the cull on: half-size cover, alpha-254 cover, `Multiply` cover (still and live) all keep 4.00
+passes / 5.00 draws, i.e. identical to the cull-off row.
+
+**Parity.** Two tests in `ferrous-render`: `occlusion_keeps_exactly_what_a_provable_cover_hides` (every
+accepted and refused shape, including the sub-pixel edge: a cover flush at the layer's fractional
+edge is *not* a cover, one canvas pixel further out is) and
+`the_occlusion_cull_is_invisible_for_every_case` - the same scene composed with the culled list and
+with the full list, byte for byte, on the CPU and on the device, across fully covered, partly
+covered, alpha cover, filtered cover, a covered layer with a sprite, and a covered layer at a
+fractional edge; plus `a_covered_live_source_no_longer_defeats_the_memo`. `port/layer-cull`'s own
+tests and `the_cull_is_invisible_for_every_layer_shape` still pass unchanged.
+
+**Gates.** ferrous-render **194 passed**; ferrous-engine **169 passed**; ferrous **439 passed**;
+clippy `-D warnings` clean for `ferrous-render --all-targets`, `ferrous-engine --lib` and
+`ferrous --all-targets`; `cargo fmt --all --check` clean. Evidence and reproduce commands:
+`docs/wip/occl/summary.md` (+ `runs.txt` and one JSON per row). Not culled: the GPU compositor's own
+side renders (preview target, multiview sheet) and the transition scratch pictures, which compose
+below the `Renderer` - a playing transition still runs both scenes' chains in full.
