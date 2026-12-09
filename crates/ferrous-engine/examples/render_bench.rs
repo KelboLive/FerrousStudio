@@ -1822,7 +1822,8 @@ fn main() {
         println!(
             "    preview: pane {preview_width}x{preview_h}, cap {} fps, ring={} | compose {}x{}, \
              compose passes {:.2}/frame ({:.2} draws, {:.2} layer draws), canvas copies {:.2}/frame, \
-             read-backs {:.2}/frame (bgra {:.2}), preview targets created {}, work mean {wmean:.2} ms \
+             read-backs {:.2}/frame (bgra {:.2}), preview targets created {}, canvas {:.2} MB (preview \
+             target {:.2} MB), work mean {wmean:.2} ms \
              | `compose GPU` {:.3} ms is the main pass only; the preview pass has its own `preview \
              pass` line in the engine log's GPU per pass",
             if preview_cap_fps == 0 {
@@ -1840,6 +1841,8 @@ fn main() {
             per(pipe.readbacks),
             per(pipe.bgra_readbacks),
             pipe.preview_targets_created,
+            pipe.vram_canvas_bytes as f64 / (1024.0 * 1024.0),
+            f64::from(preview_width) * f64::from(preview_h) * 4.0 / (1024.0 * 1024.0),
             st.gpu_ms.unwrap_or(0.0),
         );
         preview_json = json!({
@@ -1855,6 +1858,12 @@ fn main() {
             "readbacksPerFrame": per(pipe.readbacks),
             "bgraReadbacksPerFrame": per(pipe.bgra_readbacks),
             "previewTargetsCreated": pipe.preview_targets_created,
+            "canvasMB": ((pipe.vram_canvas_bytes as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0,
+            "previewTargetMB": ((f64::from(preview_width) * f64::from(preview_h) * 4.0
+                / (1024.0 * 1024.0))
+                * 100.0)
+                .round()
+                / 100.0,
             "mainPassGpuMs": st.gpu_ms.map(round3),
             "workMeanMs": round3(wmean),
         });
