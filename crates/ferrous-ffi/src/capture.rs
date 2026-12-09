@@ -900,7 +900,7 @@ source_catalog! {
                  help: "An OBS source type through the bundled libobs host." },
         "runs on the bundled libobs helper; fails to start when the host is missing"
     ),
-    Browser { url: String::from("https://"), width: 1920u32, height: 1080u32, fps: 30u32, css: String::new() } => (
+    Browser { url: String::from("https://"), width: 1920u32, height: 1080u32, fps: 30u32, css: String::new(), auto_size: true } => (
         vec![
             text("url", "URL").address().note("the page to render"),
             int("width", "Width", 1.0, 16384.0, 1920).unit("px"),

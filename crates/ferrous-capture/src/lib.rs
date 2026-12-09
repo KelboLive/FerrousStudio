@@ -244,6 +244,9 @@ pub fn create_source(
             height,
             fps,
             css,
+            // `auto_size` only changes how many pixels are captured; a plain source (no engine
+            // capture handle) always captures its full viewport.
+            ..
         } => Box::new(browser::BrowserSource::start(
             url,
             *width,

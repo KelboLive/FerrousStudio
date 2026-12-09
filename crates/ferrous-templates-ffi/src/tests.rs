@@ -1592,6 +1592,7 @@ fn the_known_kinds_are_exactly_the_core_source_kinds() {
             height: 1,
             fps: 0,
             css: "".into(),
+            auto_size: true,
         },
         SourceConfig::LinkReceiver {
             sender: "s".into(),

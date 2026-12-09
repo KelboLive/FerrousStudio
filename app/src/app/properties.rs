@@ -295,7 +295,7 @@ impl FerrousApp {
                             }
                         });
                     }
-                    SourceConfig::Browser { url, width, height, fps, css } => {
+                    SourceConfig::Browser { url, width, height, fps, css, .. } => {
                         ui.add(egui::TextEdit::singleline(url).hint_text("https://…").desired_width(f32::INFINITY));
                         ui.horizontal(|ui| {
                             ui.add(egui::DragValue::new(width).range(16..=3840));
