@@ -825,9 +825,13 @@ foreach ($relative in $stagedPayload) {
 Assert-PayloadAudit $Staging
 
 # The staged FFmpeg must run before the package is built around it.
-$ffmpegCheck = & (Join-Path $Staging 'ffmpeg.exe') -hide_banner -version 2>&1 | Select-Object -First 1
-if ($LASTEXITCODE -ne 0 -or -not $ffmpegCheck) {
-    throw "The staged ffmpeg.exe did not run (exit $LASTEXITCODE): $ffmpegCheck"
+# Read the whole output first: piping into `Select-Object -First 1` stops the pipeline early, which
+# aborts the native command and leaves $LASTEXITCODE unset - so the check failed on a working binary.
+$ffmpegOutput = & (Join-Path $Staging 'ffmpeg.exe') -hide_banner -version 2>&1
+$ffmpegExit = $LASTEXITCODE
+$ffmpegCheck = @($ffmpegOutput) | Select-Object -First 1
+if ($ffmpegExit -ne 0 -or -not $ffmpegCheck) {
+    throw "The staged ffmpeg.exe did not run (exit $ffmpegExit): $ffmpegCheck"
 }
 
 # ---------------------------------------------------------------------------

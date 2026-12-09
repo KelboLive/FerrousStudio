@@ -38,7 +38,36 @@ your hardware can produce.** In practice that means:
 > a streaming PC with an RTX 2070 SUPER): GPU compositing, game capture, zero-copy NVENC recording, the replay
 > buffer, the vertical canvas and Ferrous Link are tested there. Not yet run on real hardware: VST3 editors,
 > the D3D12/Vulkan Video encoders and AMD/Intel zero-copy encoding. Details and test evidence: [`docs/PROGRESS.md`](docs/PROGRESS.md).
-> The 1.1.6 setup and portable artifacts must be rebuilt before handoff: these changes postdate the current files.
+## What's new in 1.1.6
+
+1.1.6 is the result of a whole-app audit - eighteen scopes, every finding measured before it was
+changed. The numbers below are the before/after from that work, not estimates.
+
+- **Idle costs nothing.** A still scene with the preview open measured **0 % GPU over a 6-hour run**
+  (8-10 % before). Composition follows what actually changed: an unchanged capture, an unconsumed
+  vertical canvas and a still preview no longer compose. Moving the pointer over the window no longer
+  pins the redraw rate at 60 fps either.
+- **Switching output mode no longer rebuilds the GPU device.** Landscape / Both / Vertical used to
+  create a whole D3D12 device per switch - 103 ms of driver work and a ~60 % GPU spike for seconds.
+  Both canvases now share one device: **3.4 ms per switch, zero devices created**.
+- **A 4K canvas feeding a 1080p stream composes at 1080p.** The in-process encoder copies the canvas,
+  it never needed the canvas at 4K: **174 -> 80 MB of VRAM and 31.6 -> 7.9 MB copied per frame**.
+- **An idle Link gives its memory back.** An undrawn Link releases **218 MB at 1080p** (190 MB of
+  pictures, 25 MB of decode scratch, record bodies) and resumes in one frame; a paused lossless link
+  resumes exact.
+- **Undo stops copying the world.** 100 steps at 500 items went from **50.8 MB to 0.48 MB**, with the
+  same behaviour and a byte cap as a backstop.
+- **The audio callback is lock-free and allocation-free.** It used to take a mutex the UI also held
+  and could allocate 384 kB inside a real-time deadline; the mix thread now allocates nothing per
+  tick, and a leaked thread handle per audio start is gone.
+- **Faster start.** The GPU instance asks for DX12 only (Vulkan was being enumerated first) and the
+  FFmpeg probes run after the first frame instead of on the way to it.
+- **Honest numbers.** The VRAM gauge now counts the source textures it used to ignore - up to 253 MB
+  with large sources - and the pipeline budget gates VRAM instead of only printing it. Two-pool caps
+  and an adaptive ring keep the worst case bounded.
+
+The engineering record - every finding, its measurement, and what was deliberately not changed - is in
+[`docs/AUDIT-SUMMARY.md`](docs/AUDIT-SUMMARY.md).
 
 ## Highlights
 
