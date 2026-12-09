@@ -667,6 +667,31 @@ pub struct SenderStats {
     /// freezing for every receiver while the sender still answered PINGs.
     pub orderer_stalls: AtomicU64,
 
+    /// The encode scratch of a **static** Link (HUNT-RSS §13), which used to stay allocated for the
+    /// life of the session: `JpegEncoder`'s JPEG-ready YCbCr plus compressed-output buffers - the
+    /// planar half is 1.5 bytes a pixel, but turbojpeg's own worst-case output buffer
+    /// (`tj3JPEGBufSize`) is **6 bytes a pixel** at 4:2:0, so a worker holds **15.56 MB at 1080p**
+    /// (218 MB on the 14-worker default, 387 at 1440p, 871 at 4K; the audit's 87/155/348 MB estimate
+    /// counted only 1.5 B/px for the output) - and, on a lossless link, the chunk XOR/LZ4 buffers.
+    ///
+    /// `encoder_scratch_bytes` is the **current** gauge, every encoder summed (a link is one codec,
+    /// so in practice it is the JPEG workers or the single lossless thread); the release is
+    /// observable rather than assumed: `encoder_idle_releases` counts idle edges that released
+    /// (JPEG: one token per worker; lossless: one inline drop), `encoder_scratch_released` the
+    /// workers that dropped something, `encoder_scratch_bytes_released` what they dropped
+    /// (cumulative) and `encoder_scratch_reacquired` the workers that had to allocate again on the
+    /// resume.
+    pub encoder_scratch_bytes: AtomicU64,
+    pub encoder_idle_releases: AtomicU64,
+    pub encoder_scratch_released: AtomicU64,
+    pub encoder_scratch_bytes_released: AtomicU64,
+    pub encoder_scratch_reacquired: AtomicU64,
+    /// Lossless only: buffers (the reference picture and the chunk scratch) and bytes dropped by the
+    /// idle release. Bytes exclude a reference picture still shared with the engine, which frees
+    /// nothing when the encoder lets it go.
+    pub encoder_lossless_buffers_released: AtomicU64,
+    pub encoder_lossless_bytes_released: AtomicU64,
+
     /// The ordered-queue cap this Link runs with, in bytes: `queue_budget(&SenderConfig)` at start
     /// (2 s of video + 1 s of audio on a hardware Link, 2 s of PCM on JPEG/lossless, minimum 64 KB).
     /// A client whose `queue_bytes` passes this is cut (`queue_cuts`). Published so a UI or soak can
@@ -742,11 +767,45 @@ impl SenderStats {
         })
     }
 
+    /// Keeps the summed current-scratch gauge in step with **this worker's** contribution. Each
+    /// worker owns one `reported` value and only ever sends its own delta, so the atomic stays exact
+    /// without a lock on the encode path (the receiver's `note_decoder_pool` shape).
+    pub(crate) fn note_encoder_scratch(&self, reported: &mut u64, now: u64) {
+        if now >= *reported {
+            self.encoder_scratch_bytes
+                .fetch_add(now - *reported, Ordering::Relaxed);
+        } else {
+            self.encoder_scratch_bytes
+                .fetch_sub(*reported - now, Ordering::Relaxed);
+        }
+        *reported = now;
+    }
+
+    /// One worker dropped its scratch between jobs (HUNT-RSS §13).
+    pub(crate) fn record_encoder_scratch_release(&self, bytes: usize) {
+        if bytes > 0 {
+            self.encoder_scratch_released
+                .fetch_add(1, Ordering::Relaxed);
+            self.encoder_scratch_bytes_released
+                .fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// The lossless encoder dropped its chunk scratch and reference picture.
+    pub(crate) fn record_lossless_scratch_release(&self, buffers: usize, bytes: usize) {
+        if buffers > 0 {
+            self.encoder_lossless_buffers_released
+                .fetch_add(buffers as u64, Ordering::Relaxed);
+            self.encoder_lossless_bytes_released
+                .fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+    }
+
     /// One line with the sender counters, matching the receiver's [`crate::ReceiverStats::stats_line`]
     /// for the `FERROUS_PERF_LOG` timer. Formats (allocates) only when called.
     pub fn stats_line(&self) -> String {
         format!(
-            "clients {} | joins {} | sent {} dropped {} skipped {} (in-flight {} shed {}) static {} | {} kbps | quality {} of {} (floor {}, steps {}/{}) | wire {} kbps (est {} kbps/client, stall {} ms) | queue {} KB (max/client {} KB) / {} video (max {}) | staged {} KB (max/client {} KB) | kernel buffers {} / {} KB | gpu-yuv {} bgra {} | orderer stalls {}",
+            "clients {} | joins {} | sent {} dropped {} skipped {} (in-flight {} shed {}) static {} | {} kbps | quality {} of {} (floor {}, steps {}/{}) | wire {} kbps (est {} kbps/client, stall {} ms) | queue {} KB (max/client {} KB) / {} video (max {}) | staged {} KB (max/client {} KB) | kernel buffers {} / {} KB | gpu-yuv {} bgra {} | orderer stalls {} | scratch {:.1} MB now, released {} worker(s) ({:.1} MB) in {} episode(s), reacquired {} | lossless scratch released {} buffer(s) ({:.1} MB)",
             self.clients.load(Ordering::Relaxed),
             self.connections.load(Ordering::Relaxed),
             self.frames_sent.load(Ordering::Relaxed),
@@ -775,6 +834,13 @@ impl SenderStats {
             self.frames_from_gpu_yuv.load(Ordering::Relaxed),
             self.frames_from_bgra.load(Ordering::Relaxed),
             self.orderer_stalls.load(Ordering::Relaxed),
+            self.encoder_scratch_bytes.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+            self.encoder_scratch_released.load(Ordering::Relaxed),
+            self.encoder_scratch_bytes_released.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+            self.encoder_idle_releases.load(Ordering::Relaxed),
+            self.encoder_scratch_reacquired.load(Ordering::Relaxed),
+            self.encoder_lossless_buffers_released.load(Ordering::Relaxed),
+            self.encoder_lossless_bytes_released.load(Ordering::Relaxed) as f64 / 1_000_000.0,
         )
     }
 }
@@ -868,6 +934,95 @@ fn publish_facts(stats: &SenderStats, cfg: &SenderConfig, queue_budget: u64) {
 /// stream from going silent and matches the JPEG/Lossless REPEAT refresh and the in-process
 /// encoder's 1 s keyframe, so a decoder that joined at a keyframe keeps getting pictures.
 const STATIC_REFRESH: Duration = Duration::from_secs(1);
+
+/// A static Link still keeps its encode scratch: `JpegEncoder`'s JPEG-ready YCbCr plus turbojpeg's
+/// worst-case output buffer - **15.56 MB a worker at 1080p** (3.11 planar + 12.44 output), so
+/// **218 MB** on the 14-worker default, 387 MB at 1440p and about 871 MB at 4K (four times the
+/// pixels, arithmetic) - plus the lossless encoder's chunk buffers (HUNT-RSS §13; its 87/155/348 MB
+/// estimate undercounted the output buffer at 1.5 bytes a pixel where turbojpeg's guarantee is 6). It
+/// is released once **no JPEG job has been dispatched for this long** - a repeat is not a job, so a
+/// static scene reaches it and a changing one does not. Above the 1 s `STATIC_REFRESH`/REPEAT
+/// cadence, so a scene that changes once a second (a clock) never fires it.
+const SCRATCH_IDLE_AFTER: Duration = Duration::from_secs(2);
+/// The release is bounded: whatever the edge does, at most one per this interval.
+const SCRATCH_MIN_INTERVAL: Duration = Duration::from_secs(10);
+/// A job that arrives this soon after a release means the scene was slow, not idle. The next
+/// threshold doubles (2 -> 4 -> 8 -> 16 -> 30 s), so a scene that changes every few seconds pays
+/// for **at most one** release and then never fires again while it keeps changing.
+const SCRATCH_CHURN_WINDOW: Duration = Duration::from_secs(10);
+/// The backoff's ceiling: a scene idle for this long is released whatever it did before. The
+/// threshold never resets by itself - only proven churn raises it - so the bound holds for the
+/// whole session.
+const SCRATCH_IDLE_AFTER_MAX: Duration = Duration::from_secs(30);
+
+/// When to give a static Link's encode scratch back, and how not to thrash doing it.
+///
+/// The signal is the dispatcher's own `last_job`: the instant a **real picture** (not a `REPEAT`,
+/// not the 1 s static refresh) was last handed to an encode worker. The dispatcher wakes on every
+/// pushed frame, so a static scene evaluates [`ScratchIdle::poll`] at the source's own rate and the
+/// edge fires within one frame of the threshold. Kept as a plain struct with the time passed in,
+/// so the policy is unit-tested without sleeping and without a fake clock.
+#[derive(Debug)]
+struct ScratchIdle {
+    last_job: Instant,
+    idle_after: Duration,
+    was_idle: bool,
+    last_release: Option<Instant>,
+    /// A release fired and no picture has been dispatched since. The next job decides whether that
+    /// release was churn (it came too soon to have paid for itself).
+    released: bool,
+}
+
+impl ScratchIdle {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_job: now,
+            idle_after: SCRATCH_IDLE_AFTER,
+            was_idle: false,
+            last_release: None,
+            released: false,
+        }
+    }
+
+    /// A real picture went to a worker: the quiet clock restarts. If it was the first picture after
+    /// a release and it came within [`SCRATCH_CHURN_WINDOW`], the scene was not idle, just slow, so
+    /// the next threshold doubles (capped). A job with no release before it changes nothing, and a
+    /// job long after a release leaves the threshold alone (that release saved real memory).
+    fn job(&mut self, now: Instant) {
+        if self.released {
+            if self
+                .last_release
+                .is_some_and(|t| now.saturating_duration_since(t) < SCRATCH_CHURN_WINDOW)
+            {
+                self.idle_after = (self.idle_after * 2).min(SCRATCH_IDLE_AFTER_MAX);
+            }
+            self.released = false;
+        }
+        self.last_job = now;
+        self.was_idle = false;
+    }
+
+    /// Called on a wake that dispatched **no** job (a repeat): true exactly on the idle edge, and
+    /// only when the bounded policy allows the release.
+    fn poll(&mut self, now: Instant) -> bool {
+        let idle = now.saturating_duration_since(self.last_job) >= self.idle_after;
+        if !idle || self.was_idle {
+            return false;
+        }
+        if self
+            .last_release
+            .is_some_and(|t| now.saturating_duration_since(t) < SCRATCH_MIN_INTERVAL)
+        {
+            // Cooling down from the previous episode: ask again on the next wake, do not latch
+            // `was_idle`, or a long idle that starts inside the cooldown would never release.
+            return false;
+        }
+        self.was_idle = true;
+        self.released = true;
+        self.last_release = Some(now);
+        true
+    }
+}
 
 /// Video frames that may wait for one receiver (about 50 ms at 60 fps).
 /// A momentary network hiccup is absorbed without losing a frame; a
@@ -1527,8 +1682,19 @@ impl LinkSender {
                 // them without limit; a worker that finds the queue empty just loops.
                 let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(workers * 2);
                 let (done_tx, done_rx) = crossbeam_channel::unbounded::<(u64, Vec<u8>, Video)>();
+                // HUNT-RSS §13: one release channel per worker, so a token reaches *that* worker's
+                // scratch (a shared queue could let one worker take two). Sent by the dispatcher on
+                // the idle edge, never by a timer; a busy worker takes its token between jobs.
+                let mut release_txs = Vec::with_capacity(workers);
+                let mut release_rxs = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    let (tx, rx) = crossbeam_channel::bounded::<()>(1);
+                    release_txs.push(tx);
+                    release_rxs.push(rx);
+                }
                 let (w, h) = (cfg.width, cfg.height);
                 for i in 0..workers {
+                    let release_rx = release_rxs.remove(0);
                     let (jobs, wake_rx, done_tx, wstats) = (
                         jobs.clone(),
                         wake_rx.clone(),
@@ -1544,8 +1710,52 @@ impl LinkSender {
                             Ok(e) => e,
                             Err(e) => return log::error!("Ferrous Link: JPEG encoder: {e}"),
                         };
-                        // Pop the oldest waiting picture (the queue itself drops stale ones).
-                        while wake_rx.recv().is_ok() {
+                        // This worker's contribution to the summed scratch gauge. Only this thread
+                        // updates it, so a delta against the atomic is exact without a lock.
+                        let mut reported_scratch = 0u64;
+                        // Set when this worker released: the next encode's fresh allocations are the
+                        // cost of the resume, reported as `encoder_scratch_reacquired`.
+                        let mut reacquire_from: Option<u64> = None;
+                        loop {
+                            let mut got_job = false;
+                            let mut got_release = false;
+                            let mut disconnected = false;
+                            crossbeam_channel::select! {
+                                recv(wake_rx) -> msg => match msg {
+                                    Ok(()) => got_job = true,
+                                    Err(_) => disconnected = true,
+                                },
+                                recv(release_rx) -> rel => {
+                                    if rel.is_err() {
+                                        // The session is over; do not wait on a closed channel.
+                                        disconnected = true;
+                                    } else {
+                                        got_release = true;
+                                    }
+                                }
+                            }
+                            if disconnected {
+                                break;
+                            }
+                            if got_release {
+                                // HUNT-RSS §13: the dispatcher has had no picture for the idle
+                                // threshold, so give the encode scratch back. This runs only
+                                // between jobs, where the buffers belong to no encode. A picture
+                                // already waiting means the scene was slow, not idle: keep the
+                                // allocation instead of dropping it and re-acquiring at once.
+                                if jobs.lock().is_empty() {
+                                    let freed = enc.release_scratch();
+                                    if freed > 0 {
+                                        wstats.record_encoder_scratch_release(freed);
+                                        wstats.note_encoder_scratch(&mut reported_scratch, 0);
+                                        reacquire_from = Some(enc.fresh_scratch());
+                                    }
+                                }
+                                continue;
+                            }
+                            if !got_job {
+                                continue;
+                            }
                             let Some(job) = jobs.lock().pop_front() else {
                                 continue;
                             };
@@ -1582,6 +1792,14 @@ impl LinkSender {
                                 Err(e) => {
                                     log::warn!("Ferrous Link: JPEG encode failed: {e}");
                                     let _ = done_tx.send((seq, Vec::new(), Video::Independent));
+                                }
+                            }
+                            // Publish the scratch gauge (and, after a release, whether the resume had
+                            // to allocate again).
+                            wstats.note_encoder_scratch(&mut reported_scratch, enc.scratch_bytes() as u64);
+                            if let Some(from) = reacquire_from.take() {
+                                if enc.fresh_scratch() > from {
+                                    wstats.encoder_scratch_reacquired.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
                         }
@@ -1640,6 +1858,10 @@ impl LinkSender {
                 threads.push(thread::Builder::new().name("link-dispatch".into()).spawn(
                     move || {
                         let mut last: Option<Arc<Vec<u8>>> = None;
+                        // The idle-release policy rides on this dispatcher's own wake-ups, and
+                        // `release_txs` moves in here so the workers see the channel close when
+                        // this thread ends (teardown).
+                        let mut idle = ScratchIdle::new(Instant::now());
                         for (seq, (f, ts)) in frames_rx.into_iter().enumerate() {
                             let seq = seq as u64;
                             // L11/L14: read the live quality *per picture*, so a settings apply and
@@ -1667,8 +1889,19 @@ impl LinkSender {
                                     protocol::frame(kind::REPEAT, &ts.to_be_bytes()),
                                     Video::Repeat,
                                 ));
+                                // HUNT-RSS §13: a repeat neither needs nor touches the encoder
+                                // scratch, so this is the wake that measures "no picture has been
+                                // encoded". On the idle edge, one token per worker (a bounded
+                                // policy: cooldown plus a doubling threshold, see `ScratchIdle`).
+                                if idle.poll(Instant::now()) {
+                                    for tx in &release_txs {
+                                        let _ = tx.try_send(());
+                                    }
+                                    stats.encoder_idle_releases.fetch_add(1, Ordering::Relaxed);
+                                }
                             } else {
                                 last = Some(pixels);
+                                idle.job(Instant::now());
                                 // Never blocks (the old `job_tx.send` parked the dispatcher while
                                 // every worker was busy, which is what let the backlog age): the
                                 // queue is bounded and the oldest picture is dropped instead.
@@ -1709,6 +1942,12 @@ impl LinkSender {
                         ferrous_core::cpu::background_thread_priority();
                         let mut enc = LosslessEncoder::default();
                         let mut last: Option<Arc<Vec<u8>>> = None;
+                        // This thread is the only owner of the chunk scratch, so the release runs
+                        // inline here (no per-worker channel): still on the idle edge, still
+                        // between frames.
+                        let mut idle = ScratchIdle::new(Instant::now());
+                        let mut reported_scratch = 0u64;
+                        let mut reacquire_from: Option<u64> = None;
                         // `ts` is the ingest stamp from push_frame (not this encode moment), so the
                         // receiver's `latency_ms` includes the wait for this encoder.
                         for (f, ts) in frames_rx {
@@ -1723,9 +1962,25 @@ impl LinkSender {
                                     Video::Repeat,
                                 );
                                 stats.frames_sent.fetch_add(1, Ordering::Relaxed);
+                                // HUNT-RSS §13: no picture has been encoded for the idle threshold.
+                                // Dropping `prev` makes the next encode a key by construction, which
+                                // is what the receiver's gate asks for after a pause anyway.
+                                if idle.poll(Instant::now()) {
+                                    let (buffers, bytes) = enc.release_scratch();
+                                    stats.record_lossless_scratch_release(buffers, bytes);
+                                    stats.note_encoder_scratch(
+                                        &mut reported_scratch,
+                                        enc.scratch_bytes() as u64,
+                                    );
+                                    if buffers > 0 {
+                                        reacquire_from = Some(enc.fresh_scratch());
+                                    }
+                                    stats.encoder_idle_releases.fetch_add(1, Ordering::Relaxed);
+                                }
                                 continue;
                             }
                             last = Some(f.data.clone());
+                            idle.job(Instant::now());
                             let f = codec::scale(&f, w, h);
                             let want = force_key.swap(false, Ordering::Relaxed);
                             let (payload, key) = enc.encode(&f, ts, want);
@@ -1739,6 +1994,17 @@ impl LinkSender {
                                 force_key.store(true, Ordering::Relaxed);
                             }
                             stats.frames_sent.fetch_add(1, Ordering::Relaxed);
+                            stats.note_encoder_scratch(
+                                &mut reported_scratch,
+                                enc.scratch_bytes() as u64,
+                            );
+                            if let Some(from) = reacquire_from.take() {
+                                if enc.fresh_scratch() > from {
+                                    stats
+                                        .encoder_scratch_reacquired
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
                         }
                     },
                 )?);
@@ -3623,5 +3889,126 @@ mod tests {
             "the soak's staged token is missing: {line}"
         );
         assert!(line.contains("queue 0 KB (max/client 0 KB)"), "{line}");
+    }
+
+    /// HUNT-RSS §13's release must be confirmable from the one line a soak or a report parses, not
+    /// only from the e2e assertions.
+    #[test]
+    fn the_stats_line_names_the_scratch_release() {
+        let stats = SenderStats::default();
+        stats
+            .encoder_scratch_bytes
+            .store(217_800_000, Ordering::Relaxed);
+        stats.encoder_scratch_released.store(14, Ordering::Relaxed);
+        stats
+            .encoder_scratch_bytes_released
+            .store(217_800_000, Ordering::Relaxed);
+        stats.encoder_idle_releases.store(1, Ordering::Relaxed);
+        stats.encoder_scratch_reacquired.store(3, Ordering::Relaxed);
+        let line = stats.stats_line();
+        assert!(
+            line.contains(
+                "scratch 217.8 MB now, released 14 worker(s) (217.8 MB) in 1 episode(s), reacquired 3"
+            ),
+            "the scratch token is missing: {line}"
+        );
+        assert!(
+            line.contains("lossless scratch released 0 buffer(s) (0.0 MB)"),
+            "{line}"
+        );
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // HUNT-RSS §13: the static Link's encode scratch release and its bound
+    // -----------------------------------------------------------------------------------------
+
+    /// The release edge and its **bound**, on an injected clock (no sleeping, no real timer):
+    ///
+    /// * no release before the threshold, one release on the edge, nothing more in that episode;
+    /// * a release followed by a picture within the churn window doubles the threshold, so a scene
+    ///   that changes every 3 s releases **once** and then never again;
+    /// * the cooldown and the cap hold, and a genuinely idle link still releases.
+    #[test]
+    fn idle_scratch_policy_releases_on_the_edge_and_never_thrashes() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+
+        // Nothing to release while pictures keep arriving: a job every second is not idle.
+        let mut p = ScratchIdle::new(t0);
+        for i in 1..=10 {
+            p.job(at(i * 900));
+            assert!(!p.poll(at(i * 900 + 100)), "a changed picture is not idle");
+        }
+
+        // 2 s of repeats after the last job: the edge fires exactly once, then stays quiet.
+        assert!(!p.poll(at(10_900)), "1.9 s is below the 2 s threshold");
+        assert!(p.poll(at(11_000)), "the idle edge fires at 2 s");
+        assert!(!p.poll(at(12_000)), "one release per episode");
+        assert!(!p.poll(at(60_000)), "an idle link does not re-release");
+        assert_eq!(p.idle_after, Duration::from_secs(2));
+
+        // Churn: a picture 1 s after the release (a scene changing every 3 s). The threshold
+        // doubles, so the same pattern never fires again - at most one wasted allocation.
+        p.job(at(12_000));
+        assert_eq!(
+            p.idle_after,
+            Duration::from_secs(4),
+            "a release followed by a picture inside the churn window doubles the threshold"
+        );
+        let mut releases = 0;
+        for cycle in 0..40u64 {
+            let base = 12_000 + cycle * 3_000;
+            p.job(at(base));
+            for i in 1..30 {
+                if p.poll(at(base + i * 100)) {
+                    releases += 1;
+                }
+            }
+        }
+        assert_eq!(
+            releases, 0,
+            "a scene that changes every 3 s released again after the first churn"
+        );
+        assert_eq!(
+            p.idle_after,
+            Duration::from_secs(4),
+            "no further release means no further backoff"
+        );
+
+        // A link that goes genuinely idle still releases: the threshold is the backoff's cap, not
+        // "never". Each churn event releases, is followed by a picture 0.5 s later, and the next
+        // release is stepped past the cooldown as well as the new threshold.
+        let mut q = ScratchIdle::new(t0);
+        let mut now = t0 + Duration::from_secs(2);
+        assert!(q.poll(now), "2 s of quiet releases at the base threshold");
+        for want in [4u64, 8, 16] {
+            now += Duration::from_millis(500);
+            q.job(now);
+            assert_eq!(q.idle_after, Duration::from_secs(want));
+            // Past the new threshold *and* the cooldown (the 16 s case is longer than the 10 s
+            // cooldown, so advance from the threshold).
+            now += q.idle_after.max(SCRATCH_MIN_INTERVAL) + Duration::from_secs(1);
+            assert!(q.poll(now), "release at {want} s");
+        }
+        // One more churn event hits the ceiling instead of doubling past it.
+        now += Duration::from_millis(500);
+        q.job(now);
+        assert_eq!(q.idle_after, SCRATCH_IDLE_AFTER_MAX);
+        now += Duration::from_secs(31);
+        assert!(q.poll(now), "a long idle still releases at the cap");
+
+        // The cooldown: a release and then another idle inside SCRATCH_MIN_INTERVAL waits, and
+        // releases as soon as the cooldown ends instead of dropping the episode.
+        let mut c = ScratchIdle::new(t0);
+        assert!(c.poll(at(2_000)));
+        c.job(at(2_100)); // threshold -> 4 s, cooldown until 12 s
+        assert!(
+            !c.poll(at(6_100)),
+            "4 s of quiet, but inside the 10 s cooldown"
+        );
+        assert!(
+            c.poll(at(12_200)),
+            "the same idle episode releases once the cooldown ends"
+        );
     }
 }

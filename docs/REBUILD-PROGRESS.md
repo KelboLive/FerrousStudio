@@ -503,3 +503,64 @@ ratio.
 **Still not measurable from inside:** DWM's composition of the window and the display's scanout.
 `outside` bounds them together with eframe's render and the present; separating those needs a DXGI
 present-duration query or a GPUView trace.
+
+## 2026-12-09 evening — the Link sender's idle scratch is released (audit #14, HUNT-RSS §13)
+
+**What was held, and why.** A JPEG Link encodes one whole frame per worker, and each worker keeps its
+JPEG-ready YCbCr scratch and turbojpeg's worst-case compressed-output buffer for the life of the
+session. The audit sized this at **87 / 155 / 348 MB** (1080p/1440p/4K) from 1.5 bytes a pixel for
+both halves. Measured, the output half is turbojpeg's `tj3JPEGBufSize` at **6 bytes a pixel** (4:2:0),
+so a worker holds **15.56 MB at 1080p** (3.11 planar + 12.44 output): **217.8 MB** on the 14-worker
+default and **387.1 MB** at 1440p. Nothing ever asked for it back — a static scene sends `REPEAT`
+records, which never reach an encoder, so the workers sat idle with the blocks allocated.
+
+**The edge and its bound.** The signal is the dispatcher's own "no JPEG job dispatched for 2 s"
+(`ScratchIdle` in `crates/ferrous-link/src/sender.rs`): a `REPEAT` is not a job and the 1 s static
+refresh never encodes, so a static scene reaches it; a changed picture, a join refresh or a forced
+keyframe resets it in the same tick. On the edge the dispatcher sends one token to each worker's own
+bounded release channel, which the worker takes in its select loop **between jobs**, never inside an
+encode. The bound: at most one release per **10 s**, and a picture within **10 s** of a release
+doubles the next threshold (**2 → 4 → 8 → 16 → 30 s**), so a scene that changes every few seconds
+pays for exactly **one** release and then never fires again while it keeps changing; the threshold
+never resets by itself. A link that goes genuinely idle still releases at the cap. The lossless
+encoder drops its chunk scratch and reference inline on the same edge; dropping `prev` makes the
+next picture a key, which the receiver's C5 gate already asks for after a pause.
+
+**Numbers** (one real sender + receiver over loopback, 60 s static, bench lock held; serialised
+against the other lanes, whose builds were still on the box — the resume timings are therefore
+contended, the allocation sizes and the gauge are not):
+
+| | 1080p | 1440p |
+|---|---:|---:|
+| sender scratch gauge, warm → idle | **217.8 → 0.0 MB** | **387.1 → 0.0 MB** |
+| per worker | 15.55 MB | 27.65 MB |
+| process private, warm → idle | **301.2 → 83.0 MB (−218.2)** | **530.4 → 142.5 MB (−387.9)** |
+| working set, warm → idle | 309.6 → 91.9 MB | 538.2 → 151.0 MB |
+| idle edge fired after the last changed picture | **2.06 s** | **2.09 s** |
+| released | 14/14 workers, 1 episode | 14/14 workers, 1 episode |
+| first new picture after the resume | 29.4 ms (one 30 fps period) | 16.9 ms |
+| re-allocation, isolated (codec test) | 0.9–2.6 ms | 3.9 ms |
+| **before** (base `641f0a0`, same harness), private over the same 60 s | 301.3 → 301.2 MB (flat) | 530.4 → 530.4 MB (flat) |
+
+The "before" rows are the base commit run with a throwaway harness that reads only process private
+bytes (the gauge did not exist there); its warm private value matches the fixed build's (301.3 vs
+301.2 MB), which is the proof that the fix removes the same allocation rather than changing it. The
+release costs the re-allocation and nothing else; it does not stick. The picture after the release is
+byte-identical: the e2e sends the same pixels as a new buffer and compares the decoded frame exactly,
+and the codec test compares the encoded payload bytes after a release to the warm ones.
+
+**Counters** (additive; a report can be confirmed, not believed). `SenderStats` gains
+`encoder_scratch_bytes` (current gauge, all workers summed), `encoder_idle_releases`,
+`encoder_scratch_released`, `encoder_scratch_bytes_released`, `encoder_scratch_reacquired`, plus the
+lossless buffers/bytes. `stats_line` appends: `scratch 15.6 MB now, released 14 worker(s) (217.8 MB)
+in 1 episode(s), reacquired 1 | lossless scratch released 0 buffer(s) (0.0 MB)`.
+
+**Gates.** `cargo test -p ferrous-link` **166 unit + 20 e2e**, `-p ferrous-engine --lib` **169**,
+`-p ferrous` **439**; clippy `-D warnings`, fmt clean. Reproduce with
+`cargo run --release -p ferrous-link --example link_scratch_idle -- 1080p 60`.
+
+**Still open, named so it is not mistaken for this change.** The audit's 1.5 B/px estimate for the
+output buffer is wrong (6 B/px is turbojpeg's guarantee). A separate, larger win is to size that
+buffer to the observed compressed maximum and grow only when `compress_to_slice` reports it too
+small: at 1080p that is 12.44 MB → a few hundred KB a worker, whether idle or live. It changes the
+encode path's failure mode, so it is not folded in here and is not claimed.
