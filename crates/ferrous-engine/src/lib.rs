@@ -2413,11 +2413,14 @@ struct Shared {
     vertical_preview: Mutex<Option<Arc<PreviewFrame>>>,
     /// Multiview: while on, every scene is rendered small, one every 100 ms.
     multiview: AtomicBool,
-    /// Collect GPU pass timestamps only while a stats consumer wants them (P1-4). Off unless
-    /// `FERROUS_GPU_STATS`/`FERROUS_PERF_LOG` was set at startup; the Stats/Performance dock calls
-    /// [`Engine::set_gpu_timestamps`]. The render loop mirrors this into its compositors, so no
-    /// environment lookup happens per frame.
+    /// Collect GPU pass timestamps only while a stats consumer wants them (P1-4). Off unless a
+    /// Stats/Performance dock asked ([`Engine::set_gpu_timestamps`]) or the environment did
+    /// (`FERROUS_GPU_STATS`/`FERROUS_PERF_LOG`, held by `gpu_timestamps_forced`). The render loop
+    /// mirrors the effective value into its compositors, so no environment lookup happens per frame.
     gpu_timestamps: AtomicBool,
+    /// `FERROUS_GPU_STATS`/`FERROUS_PERF_LOG`: the numbers were asked for before any dock could ask,
+    /// so a dock closing can never turn them off (the evidence tools rely on that).
+    gpu_timestamps_forced: bool,
     /// The app shell's own UI-pass GPU time (microseconds) and the number of pass timestamps that
     /// produced it, summed since the perf log last read them (D8 / GPU-STRESS). Only the eframe
     /// shell reports it (see [`Engine::report_ui_gpu`]); the Qt shell leaves both at zero.
@@ -3343,7 +3346,8 @@ impl Engine {
             frame_notify: Mutex::new(None),
             vertical_preview: Mutex::new(None),
             multiview: AtomicBool::new(false),
-            gpu_timestamps: AtomicBool::new(gpu_timestamps_from_env()),
+            gpu_timestamps: AtomicBool::new(false),
+            gpu_timestamps_forced: gpu_timestamps_from_env(),
             ui_gpu_us: AtomicU64::new(0),
             ui_gpu_samples: AtomicU64::new(0),
             multiview_thumbs: Mutex::new(Vec::new()),
@@ -3370,6 +3374,12 @@ impl Engine {
         shared.sysmon.set_disk_path(&settings.record.folder);
         // Before any worker threads are spawned: the process-wide CPU mask (Ryzen X3D).
         ferrous_core::cpu::configure(settings.cpu_mode);
+        // The gate's starting state, so a log says whether a run measured GPU timings at all.
+        log::info!(
+            "gpu pass timings: {} until a Stats/Performance dock asks (FERROUS_GPU_STATS/FERROUS_PERF_LOG {})",
+            if shared.gpu_timestamps_forced { "on" } else { "off" },
+            shared.gpu_timestamps_forced
+        );
         let render = Some(spawn_render(shared.clone(), audio.clone(), &settings));
         // After the render thread is up: a Hardware Link asks it for a GPU encoder (before, it waited
         // 3 s for an answer that couldn't come and fell back to FFmpeg).
@@ -4208,10 +4218,9 @@ impl Engine {
         self.shared.sysmon.snapshot()
     }
 
-    /// Turns the 1 Hz system/GPU/process sampling on or off. It starts paused, so the app should
-    /// call this with `true` while a dock showing stats (Stats/Performance) is open and `false`
-    /// when it closes; until then nothing is sampled. Cheap and safe to call every UI frame.
-    /// (Wiring this to dock visibility is a follow-up.)
+    /// Turns the 1 Hz system/GPU/process sampling on or off. It starts active for engine consumers;
+    /// the app calls this with the current Stats/Performance dock state on startup and whenever that
+    /// changes, so nothing is sampled while no dock needs it. Cheap and safe to call every UI frame.
     pub fn set_system_monitor_active(&self, active: bool) {
         self.shared.sysmon.set_active(active);
     }
@@ -4226,11 +4235,21 @@ impl Engine {
     /// this with `true` while a dock showing GPU time (Stats/Performance) is open and `false` when
     /// it closes. Cheap and safe to call every UI frame.
     ///
-    /// `FERROUS_GPU_STATS=1` (or `FERROUS_PERF_LOG=1`) starts it on for the whole process; this
-    /// call then follows the consumer. While it is off [`EngineStatus::gpu_ms`] is `None` and no
-    /// number is fabricated.
+    /// `FERROUS_GPU_STATS=1` (or `FERROUS_PERF_LOG=1`) forces them on for the whole process: this
+    /// call then cannot turn them off (see [`timings_wanted`]), so the evidence tooling keeps its
+    /// numbers however the shell's docks happen to be arranged. While they are off
+    /// [`EngineStatus::gpu_ms`] is `None` and no number is fabricated.
     pub fn set_gpu_timestamps(&self, active: bool) {
-        self.shared.gpu_timestamps.store(active, Ordering::Relaxed);
+        let before = self.shared.gpu_timestamps.swap(active, Ordering::Relaxed);
+        if before != active {
+            // One line per change, so an evidence run says which mode it ran in (the numbers below
+            // are only comparable between runs that agree here).
+            log::info!(
+                "gpu pass timings: {} (a stats dock asked {active}; FERROUS_GPU_STATS/FERROUS_PERF_LOG {})",
+                if self.is_gpu_timestamps() { "on" } else { "off" },
+                self.shared.gpu_timestamps_forced
+            );
+        }
     }
 
     /// Adds one UI-pass GPU sample (milliseconds) to the perf log's `gpu busy` line.
@@ -4250,7 +4269,10 @@ impl Engine {
 
     /// Whether GPU pass timestamps are being collected.
     pub fn is_gpu_timestamps(&self) -> bool {
-        self.shared.gpu_timestamps.load(Ordering::Relaxed)
+        timings_wanted(
+            self.shared.gpu_timestamps.load(Ordering::Relaxed),
+            self.shared.gpu_timestamps_forced,
+        )
     }
 
     /// Helper process ids of running outputs: (label, pid).
@@ -6465,6 +6487,15 @@ fn gpu_timestamps_from_env() -> bool {
     on("FERROUS_GPU_STATS") || on("FERROUS_PERF_LOG")
 }
 
+/// Whether GPU pass timings should run: while a Stats/Performance dock is open (`dock`), or always
+/// when the environment asked for the numbers (`forced`, see [`gpu_timestamps_from_env`]) regardless
+/// of the docks. Timestamps cost a resolve, a copy and a map per composition, so a streamer with no
+/// stats dock open pays none of it; the bench and the perf log, which exist to print the numbers,
+/// keep them on.
+fn timings_wanted(dock: bool, forced: bool) -> bool {
+    dock || forced
+}
+
 /// What a video-settings change needs (R7 of `docs/wip/perf/AUDIT-RENDER-PIPELINE.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VideoChange {
@@ -7213,10 +7244,14 @@ fn render_loop(
                 }
             }
         }
-        // GPU pass timestamps are collected only while a stats consumer wants them (P1-4). The
-        // engine flag is one atomic load per frame; the compositor is toggled only when it changes
-        // and does no query resolve/copy/map at all while off.
-        let want_gpu_timestamps = shared.gpu_timestamps.load(Ordering::Relaxed);
+        // GPU pass timestamps are collected only while a stats consumer wants them (P1-4): a
+        // Stats/Performance dock, or `FERROUS_GPU_STATS`/`FERROUS_PERF_LOG` at startup. The engine
+        // flag is one atomic load per frame; the compositor is toggled only when it changes and
+        // does no query resolve/copy/map at all while off.
+        let want_gpu_timestamps = timings_wanted(
+            shared.gpu_timestamps.load(Ordering::Relaxed),
+            shared.gpu_timestamps_forced,
+        );
         compositor.set_timestamp_collection(want_gpu_timestamps);
         if let Some((_, vr)) = vertical.as_mut() {
             vr.set_timestamp_collection(want_gpu_timestamps);
@@ -15988,6 +16023,40 @@ mod browser_capture_size_tests {
             transform_for_frame(&item, &frame, Some(&c), item.transform),
             item.transform
         );
+    }
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+
+    #[test]
+    fn timings_run_for_the_docks_or_when_the_environment_asked() {
+        assert!(
+            !timings_wanted(false, false),
+            "a running app with no dock must not collect timings"
+        );
+        assert!(
+            timings_wanted(true, false),
+            "the Stats/Performance docks read gpu_ms"
+        );
+        assert!(
+            timings_wanted(false, true),
+            "FERROUS_GPU_STATS/FERROUS_PERF_LOG force them on"
+        );
+        assert!(timings_wanted(true, true));
+    }
+
+    /// The environment's request is authoritative: the shell reports a dock closing as
+    /// `set_gpu_timestamps(false)`, which must not take the numbers away from a run that asked for
+    /// them at startup (the bench, `FERROUS_PERF_LOG`, `FERROUS_GPU_STATS`).
+    #[test]
+    fn a_dock_closing_cannot_turn_off_timings_the_environment_asked_for() {
+        // `is_gpu_timestamps` and the render loop both resolve through this: dock asked (or not)
+        // and the startup flag, in either order.
+        assert!(timings_wanted(false, true), "forced survives a closed dock");
+        assert!(!timings_wanted(false, false));
+        assert!(timings_wanted(true, false));
     }
 }
 
