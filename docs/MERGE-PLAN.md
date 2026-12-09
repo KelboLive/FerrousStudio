@@ -34,6 +34,7 @@ step or shrinks the gate that later steps run against.
 | 15 | `docs/perf-3d-reconcile` (`bab385e`) | **Last**, and it replaces the `docs/PERF-3D-ENGINE.md` from #12–#14 (see §2). |
 | 16 | `opt/compose-size` (`f8b72f1`, `ec3aa61`) | `engine/lib.rs` (`compose_size`). Conflicts with #1, #8 and #11 in that file; the policy change is independent of all three. Land after #11. |
 | 17 | `opt/occlusion-cull` (`da997b7`, `920709c`) | **Contains #4 by cherry-pick.** `da997b7` is `a46fa7e`'s content on a new SHA, so landing #4 first then #17 should make the cherry-pick a no-op — verify with `git log --oneline` that only one cull commit survives, or land #17 and drop #4. One cull pass, one `FERROUS_NO_LAYER_CULL`, never two. |
+| 18 | `opt/ab-ring` (`665a85c`) | **Docs only** — no source, no tests. It moves `AUDIT-SUMMARY` #10 to fixed+verified with the evidence, and records that the win is **pixels and bytes, not time** (`compose` ms/s 1.19 vs 1.14). Land with the other docs, after #15, so its `AUDIT-SUMMARY` edit is the last one to touch that file. |
 
 ---
 
