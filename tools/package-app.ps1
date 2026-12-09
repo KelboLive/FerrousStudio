@@ -298,10 +298,19 @@ function Copy-StagedFile {
         [Parameter(Mandatory)][string]$Description
     )
     Assert-PathExists $Source $Description
-    if ((Get-Item -LiteralPath $Source).PSIsContainer) {
+    # A WinGet (or Store) install puts ffmpeg.exe behind a reparse point: `Get-Item` reports the
+    # *link's* length (0), and `Copy-Item` is version-dependent about whether it copies the link or
+    # the file it points at. Resolve it first, so a normal `winget install ffmpeg` packages.
+    $item = Get-Item -LiteralPath $Source -Force
+    if ($item.LinkTarget) {
+        $resolved = (Get-Item -LiteralPath $item.LinkTarget -Force).FullName
+        $item = Get-Item -LiteralPath $resolved -Force
+        $Source = $resolved
+    }
+    if ($item.PSIsContainer) {
         throw "$Description is a directory, not a file: $Source"
     }
-    if ((Get-Item -LiteralPath $Source).Length -eq 0) {
+    if ($item.Length -eq 0) {
         throw "$Description is empty: $Source"
     }
     $destination = Join-Path $StagingRoot ($RelativePath -replace '/', '\')
