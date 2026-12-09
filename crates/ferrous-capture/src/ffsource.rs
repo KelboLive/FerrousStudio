@@ -48,10 +48,86 @@ pub enum Input<'a> {
     },
 }
 
+/// Bound on a network probe's I/O, in microseconds, so a dead URL cannot park the start thread.
+/// Five seconds is well above the time a healthy endpoint needs to list its streams and well below
+/// anything a user would sit through.
+const PROBE_TIMEOUT_US: &str = "5000000";
+
+/// The URL scheme of `input` (lowercase), when it has one.
+///
+/// A Windows path's drive letter is not a scheme: `C:/clips/http://a.mp4` has none, because the
+/// scheme's own separator is `://` and a segment before it must be alphanumeric (plus `+`, `-`,
+/// `.` — the RFC 3986 grammar).
+fn url_scheme(input: &str) -> Option<String> {
+    let (scheme, _) = input.split_once("://")?;
+    if scheme.is_empty()
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    Some(scheme.to_ascii_lowercase())
+}
+
+/// Whether `scheme` reads over a network, i.e. whether a probe of it can hang on someone else's
+/// server. `file` and the console protocols are deliberately absent.
+fn is_network_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme,
+        "http"
+            | "https"
+            | "hls"
+            | "rtmp"
+            | "rtmps"
+            | "rtmpt"
+            | "rtmpe"
+            | "rtmpte"
+            | "rtsp"
+            | "rtsps"
+            | "srt"
+            | "udp"
+            | "tcp"
+            | "ftp"
+            | "ftps"
+            | "sftp"
+    )
+}
+
+/// Input options that bound a network probe. Local files get none, so their probe is unchanged.
+fn probe_timeout_args(input: &str) -> Vec<String> {
+    let Some(scheme) = url_scheme(input) else {
+        return Vec::new();
+    };
+    if !is_network_scheme(&scheme) {
+        return Vec::new();
+    }
+    let mut a: Vec<String> = ["-rw_timeout", PROBE_TIMEOUT_US]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    match scheme.as_str() {
+        // These protocols take a socket timeout of their own, in microseconds.
+        "http" | "https" | "hls" | "tcp" | "udp" | "srt" => {
+            a.extend(["-timeout".into(), PROBE_TIMEOUT_US.into()]);
+        }
+        "rtsp" | "rtsps" => a.extend(["-stimeout".into(), PROBE_TIMEOUT_US.into()]),
+        // RTMP's own timeout unit differs; `-rw_timeout` still bounds the generic I/O.
+        _ => {}
+    }
+    a
+}
+
 /// Whether a media input has an audio stream and its video frame rate, from one `ffmpeg -i` listing.
 fn probe_media(ffmpeg_path: &Path, input: &str) -> (bool, Option<u32>) {
+    let mut args: Vec<String> = ["-hide_banner", "-nostdin"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    args.extend(probe_timeout_args(input));
+    args.extend(["-i".to_string(), input.to_string()]);
     let out = ffmpeg::command(ffmpeg_path)
-        .args(["-hide_banner", "-nostdin", "-i", input])
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -707,6 +783,32 @@ mod tests {
             parse_stream_info("  Stream #0:1: Audio: aac, 48000 Hz, stereo"),
             (true, None)
         );
+    }
+
+    #[test]
+    fn a_network_probe_is_bounded_and_a_local_one_is_unchanged() {
+        // A network input gets the generic I/O bound, plus the protocol's own socket timeout.
+        let http = probe_timeout_args("https://example.invalid/live.m3u8");
+        assert!(
+            http.windows(2)
+                .any(|w| w == ["-rw_timeout", PROBE_TIMEOUT_US]),
+            "{http:?}"
+        );
+        assert!(
+            http.windows(2).any(|w| w == ["-timeout", PROBE_TIMEOUT_US]),
+            "{http:?}"
+        );
+        // RTSP names its socket timeout `-stimeout`; RTMP has none of its own.
+        let rtsp = probe_timeout_args("rtsp://cam.local/stream1");
+        assert!(rtsp
+            .windows(2)
+            .any(|w| w == ["-stimeout", PROBE_TIMEOUT_US]));
+        let rtmp = probe_timeout_args("rtmp://ingest/live/key");
+        assert_eq!(rtmp, ["-rw_timeout", PROBE_TIMEOUT_US]);
+        // Local files, and a path that merely contains a URL, get nothing: their probe is unchanged.
+        assert!(probe_timeout_args("C:/clips/take-3.mkv").is_empty());
+        assert!(probe_timeout_args(r"\\nas\clips\take-3.mkv").is_empty());
+        assert!(probe_timeout_args("C:/clips/http://a.mp4").is_empty());
     }
 
     #[test]
