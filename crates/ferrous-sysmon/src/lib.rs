@@ -302,10 +302,19 @@ impl Drop for SystemMonitor {
 /// Parses a "GPU Engine" counter instance name, e.g.
 /// `pid_1234_luid_0x00000000_0x0000C5A7_phys_0_eng_0_engtype_3D`.
 pub fn parse_gpu_instance(name: &str) -> Option<(u32, String)> {
+    parse_gpu_instance_parts(name).map(|(pid, t)| (pid, t.to_string()))
+}
+
+/// [`parse_gpu_instance`] borrowed from `name`.
+///
+/// The sampler runs this over every counter instance (hundreds, on a machine with several adapters
+/// and processes) once a second, and the owned engine type was one allocation per instance per
+/// call. Nothing here needs to own the text.
+fn parse_gpu_instance_parts(name: &str) -> Option<(u32, &str)> {
     let pid = name.strip_prefix("pid_")?.split('_').next()?.parse().ok()?;
     let engtype = name
         .rsplit_once("engtype_")
-        .map(|(_, e)| e.to_string())
+        .map(|(_, e)| e)
         .unwrap_or_default();
     Some((pid, engtype))
 }
@@ -320,14 +329,17 @@ pub fn aggregate_gpu(samples: &[(String, f64)]) -> (HashMap<u32, f32>, f32) {
 
 /// The adapter an instance name belongs to, e.g. `luid_0x00000000_0x0000F1B5`.
 pub fn luid_of(name: &str) -> Option<String> {
+    luid_of_str(name).map(str::to_string)
+}
+
+/// [`luid_of`] borrowed from `name`: the sampler filters every instance by adapter, and the owned
+/// string was a `format!` per instance per sample.
+fn luid_of_str(name: &str) -> Option<&str> {
     let rest = &name[name.find("luid_")?..];
     let mut parts = rest.split('_');
-    Some(format!(
-        "{}_{}_{}",
-        parts.next()?,
-        parts.next()?,
-        parts.next()?
-    ))
+    let (a, b, c) = (parts.next()?, parts.next()?, parts.next()?);
+    // Exactly `format!("{a}_{b}_{c}")`, as a slice: the three pieces are contiguous in `rest`.
+    Some(&rest[..a.len() + b.len() + c.len() + 2])
 }
 
 /// [`aggregate_gpu`] counting only `adapter`'s engines (all adapters when `None`): a machine also lists
@@ -336,22 +348,21 @@ pub fn aggregate_gpu_on(
     samples: &[(String, f64)],
     adapter: Option<&str>,
 ) -> (HashMap<u32, f32>, f32) {
-    let mut per_pid: HashMap<u32, HashMap<String, f64>> = HashMap::new();
-    let mut per_engine: HashMap<String, f64> = HashMap::new();
+    // The per-instance maps key on slices of the instance names. Owned keys (one `String` per
+    // instance, plus a clone into the per-pid map) were most of what the sampler allocated each
+    // time it ran: ~2.7k allocations per sample on a machine with a few hundred GPU queues.
+    let mut per_pid: HashMap<u32, HashMap<&str, f64>> = HashMap::new();
+    let mut per_engine: HashMap<&str, f64> = HashMap::new();
     for (name, v) in samples {
-        let Some((pid, _)) = parse_gpu_instance(name) else {
+        let Some((pid, _)) = parse_gpu_instance_parts(name) else {
             continue;
         };
-        if adapter.is_some_and(|a| luid_of(name).as_deref() != Some(a)) {
+        if adapter.is_some_and(|a| luid_of_str(name) != Some(a)) {
             continue;
         }
         // Everything after "pid_<n>_" names the engine.
-        let engine = name.splitn(3, '_').nth(2).unwrap_or("").to_string();
-        *per_pid
-            .entry(pid)
-            .or_default()
-            .entry(engine.clone())
-            .or_default() += v;
+        let engine = name.splitn(3, '_').nth(2).unwrap_or("");
+        *per_pid.entry(pid).or_default().entry(engine).or_default() += v;
         *per_engine.entry(engine).or_default() += v;
     }
     let per_pid = per_pid
@@ -376,22 +387,22 @@ pub fn gpu_engines_for_pid(
     pid: u32,
     adapter: Option<&str>,
 ) -> HashMap<String, f32> {
-    let mut queues: HashMap<(String, String), f64> = HashMap::new();
+    let mut queues: HashMap<(&str, &str), f64> = HashMap::new();
     for (name, v) in samples {
-        let Some((p, engtype)) = parse_gpu_instance(name) else {
+        let Some((p, engtype)) = parse_gpu_instance_parts(name) else {
             continue;
         };
         if p != pid || engtype.is_empty() {
             continue;
         }
-        if adapter.is_some_and(|a| luid_of(name).as_deref() != Some(a)) {
+        if adapter.is_some_and(|a| luid_of_str(name) != Some(a)) {
             continue;
         }
         // Everything after "pid_<n>_" names the engine queue.
-        let queue = name.splitn(3, '_').nth(2).unwrap_or("").to_string();
+        let queue = name.splitn(3, '_').nth(2).unwrap_or("");
         *queues.entry((engtype, queue)).or_default() += v;
     }
-    let mut busiest: HashMap<String, f64> = HashMap::new();
+    let mut busiest: HashMap<&str, f64> = HashMap::new();
     for ((engtype, _), v) in queues {
         let e = busiest.entry(engtype).or_default();
         *e = e.max(v);
@@ -399,7 +410,7 @@ pub fn gpu_engines_for_pid(
     busiest
         .into_iter()
         .filter(|(_, v)| *v >= 0.25)
-        .map(|(k, v)| (k, v.min(100.0) as f32))
+        .map(|(k, v)| (k.to_string(), v.min(100.0) as f32))
         .collect()
 }
 
@@ -418,6 +429,128 @@ fn is_elevated() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The borrowed parsers the sampler now uses agree with the owned API they replace, on the
+    /// shapes the counters actually produce (and on the ones they don't).
+    #[test]
+    fn borrowed_parsers_agree_with_the_owned_ones() {
+        let names = [
+            "pid_1234_luid_0x00000000_0x0000C5A7_phys_0_eng_0_engtype_3D",
+            "pid_7_luid_0x0_0x1_phys_0_eng_3_engtype_VideoEncode",
+            "pid_9_luid_0x0_0x1_phys_0_eng_3",
+            "pid_9_luid_0x0_0x1",
+            "pid_9",
+            "luid_0x0_0x1_phys_0_eng_0",
+            "pid_abc_luid_0x0_0x1_engtype_3D",
+            "",
+        ];
+        for name in names {
+            let owned = parse_gpu_instance(name);
+            let borrowed = parse_gpu_instance_parts(name).map(|(p, t)| (p, t.to_string()));
+            assert_eq!(owned, borrowed, "parse {name:?}");
+            assert_eq!(
+                luid_of(name),
+                luid_of_str(name).map(str::to_string),
+                "luid {name:?}"
+            );
+        }
+        // The aggregate of a borrowed run is the aggregate of the owned names (one map, same keys).
+        let samples: Vec<(String, f64)> = (0..40)
+            .map(|i| {
+                (
+                    format!(
+                        "pid_{}_luid_0x0_0x{}_phys_0_eng_{}_engtype_{}",
+                        i % 5,
+                        if i % 3 == 0 { "AAAA" } else { "BBBB" },
+                        i % 4,
+                        if i % 7 == 0 { "VideoEncode" } else { "3D" }
+                    ),
+                    (i % 11) as f64,
+                )
+            })
+            .collect();
+        for adapter in [None, Some("luid_0x0_0xAAAA"), Some("luid_0x0_0xCCCC")] {
+            assert_eq!(
+                aggregate_gpu_on(&samples, adapter),
+                owned_aggregate(&samples, adapter),
+                "aggregate with adapter {adapter:?}"
+            );
+            for pid in [0u32, 1, 3, 4, 99] {
+                assert_eq!(
+                    gpu_engines_for_pid(&samples, pid, adapter),
+                    owned_engines_for_pid(&samples, pid, adapter),
+                    "engines for pid {pid}, adapter {adapter:?}"
+                );
+            }
+        }
+    }
+
+    /// The pre-change aggregation, kept verbatim as the reference the borrowed one is checked
+    /// against (owned `String` keys, the allocations this change removed).
+    fn owned_aggregate(
+        samples: &[(String, f64)],
+        adapter: Option<&str>,
+    ) -> (HashMap<u32, f32>, f32) {
+        let mut per_pid: HashMap<u32, HashMap<String, f64>> = HashMap::new();
+        let mut per_engine: HashMap<String, f64> = HashMap::new();
+        for (name, v) in samples {
+            let Some((pid, _)) = parse_gpu_instance(name) else {
+                continue;
+            };
+            if adapter.is_some_and(|a| luid_of(name).as_deref() != Some(a)) {
+                continue;
+            }
+            let engine = name.splitn(3, '_').nth(2).unwrap_or("").to_string();
+            *per_pid
+                .entry(pid)
+                .or_default()
+                .entry(engine.clone())
+                .or_default() += v;
+            *per_engine.entry(engine).or_default() += v;
+        }
+        let per_pid = per_pid
+            .into_iter()
+            .map(|(pid, e)| {
+                (
+                    pid,
+                    e.values().cloned().fold(0.0, f64::max).min(100.0) as f32,
+                )
+            })
+            .collect();
+        let total = per_engine.values().cloned().fold(0.0, f64::max).min(100.0) as f32;
+        (per_pid, total)
+    }
+
+    fn owned_engines_for_pid(
+        samples: &[(String, f64)],
+        pid: u32,
+        adapter: Option<&str>,
+    ) -> HashMap<String, f32> {
+        let mut queues: HashMap<(String, String), f64> = HashMap::new();
+        for (name, v) in samples {
+            let Some((p, engtype)) = parse_gpu_instance(name) else {
+                continue;
+            };
+            if p != pid || engtype.is_empty() {
+                continue;
+            }
+            if adapter.is_some_and(|a| luid_of(name).as_deref() != Some(a)) {
+                continue;
+            }
+            let queue = name.splitn(3, '_').nth(2).unwrap_or("").to_string();
+            *queues.entry((engtype, queue)).or_default() += v;
+        }
+        let mut busiest: HashMap<String, f64> = HashMap::new();
+        for ((engtype, _), v) in queues {
+            let e = busiest.entry(engtype).or_default();
+            *e = e.max(v);
+        }
+        busiest
+            .into_iter()
+            .filter(|(_, v)| *v >= 0.25)
+            .map(|(k, v)| (k, v.min(100.0) as f32))
+            .collect()
+    }
 
     #[test]
     fn gpu_instance_parsing_and_aggregation() {

@@ -525,31 +525,153 @@ fn sample_multiview_gpu(engine: &Engine, secs: u64) -> Vec<f32> {
     samples
 }
 
+/// Process CPU seconds (kernel + user, every thread) since the process started: the shape the
+/// converter port used for its before/after. Process-wide, so it counts the sampler threads and
+/// wgpu's own as well as the render thread; read it next to `work mean`, not instead of it.
+#[cfg(windows)]
+fn process_cpu_seconds() -> Option<f64> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: a query on the current process with four out-parameters.
+    unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+        .ok()?;
+    }
+    let ticks = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64;
+    Some((ticks(kernel) + ticks(user)) / 1e7)
+}
+
+#[cfg(not(windows))]
+fn process_cpu_seconds() -> Option<f64> {
+    None
+}
+
 /// A process-wide allocation counter for the audit's per-frame allocation question (R8:
 // "allocations per composition"). Counting is off unless `FERROUS_BENCH_ALLOC=1`; the counter is one
 // relaxed add per allocation, so even on it costs nothing measurable next to the allocator itself.
+//
+// Two further readings exist because a bare count cannot say *what* allocates:
+//
+// - `alloc_zeroed` is forwarded through here, so the bytes the caller asked to come back zeroed
+//   (`vec![0u8; n]`, `vec![0.0; n]`, `resize(n, 0)`) are counted apart from plain allocations. That
+//   is the memory the converter port removed (`ferrous-output` `0fc88d8`: 19-49 MB of first-touch
+//   zeroing per frame -> 0).
+// - `FERROUS_BENCH_ALLOC_TRACE=<n>` keeps the `std::backtrace::Backtrace` of every n-th allocation
+//   in the measured window (`1` means every 32nd), so the count can be attributed to call sites and
+//   threads instead of guessed at. Sampling is off by default, and the tracer's own memory is not
+//   counted, so the count the trace runs with is the same one the plain runs report.
 struct CountingAlloc;
 
 static ALLOCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Never reset: every allocation since the process started (startup + the measured window).
+static ALLOCS_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ALLOC_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ZERO_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static COUNTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TRACING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TRACE_EVERY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(32);
+static TRACE_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TRACE_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TRACE_SAMPLES: std::sync::Mutex<Vec<TraceSample>> = std::sync::Mutex::new(Vec::new());
+const TRACE_CAP: usize = 12_000;
 
 use std::alloc::{GlobalAlloc, System};
+use std::sync::atomic::Ordering;
 
-// SAFETY: every method forwards to `System` unchanged; the counter is a relaxed increment.
+struct TraceSample {
+    thread: Option<String>,
+    size: usize,
+    zeroed: bool,
+    bt: std::backtrace::Backtrace,
+}
+
+thread_local! {
+    /// Set while this thread is inside the tracer, so the tracer's own allocations are neither
+    /// counted nor sampled (and cannot recurse).
+    static IN_TRACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// One allocation, as the allocator sees it.
+#[inline]
+fn note_alloc(size: usize, zeroed: bool) {
+    if !COUNTING.load(Ordering::Relaxed) {
+        return;
+    }
+    if TRACING.load(Ordering::Relaxed) && IN_TRACE.try_with(|g| g.get()).unwrap_or(true) {
+        return;
+    }
+    ALLOCS.fetch_add(1, Ordering::Relaxed);
+    ALLOCS_TOTAL.fetch_add(1, Ordering::Relaxed);
+    ALLOC_BYTES.fetch_add(size as u64, Ordering::Relaxed);
+    if zeroed {
+        ZERO_BYTES.fetch_add(size as u64, Ordering::Relaxed);
+    }
+    if TRACING.load(Ordering::Relaxed) {
+        trace_sample(size, zeroed);
+    }
+}
+
+/// Keeps every `TRACE_EVERY`-th allocation's backtrace. Called from the allocator hook, so it must
+/// not allocate anything the hook would count (see [`IN_TRACE`]) and must not block on another
+/// thread's lock (`try_lock`: a lost sample is counted in `TRACE_DROPPED`).
+fn trace_sample(size: usize, zeroed: bool) {
+    let every = TRACE_EVERY.load(Ordering::Relaxed).max(1);
+    if !TRACE_N
+        .fetch_add(1, Ordering::Relaxed)
+        .is_multiple_of(every)
+    {
+        return;
+    }
+    if IN_TRACE.try_with(|g| g.get()).unwrap_or(true) {
+        return;
+    }
+    let _ = IN_TRACE.try_with(|g| g.set(true));
+    let thread = std::thread::current().name().map(str::to_string);
+    let bt = std::backtrace::Backtrace::force_capture();
+    let mut kept = false;
+    if let Ok(mut v) = TRACE_SAMPLES.try_lock() {
+        if v.len() < TRACE_CAP {
+            v.push(TraceSample {
+                thread,
+                size,
+                zeroed,
+                bt,
+            });
+            kept = true;
+        }
+    }
+    if !kept {
+        TRACE_DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
+    let _ = IN_TRACE.try_with(|g| g.set(false));
+}
+
+// SAFETY: every method forwards to `System` unchanged; the counters are relaxed adds, and the
+// backtrace path (when enabled) is re-entrancy guarded by `IN_TRACE`.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-        if COUNTING.load(std::sync::atomic::Ordering::Relaxed) {
-            ALLOCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+        note_alloc(layout.size(), false);
         System.alloc(layout)
+    }
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        note_alloc(layout.size(), true);
+        System.alloc_zeroed(layout)
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
         System.dealloc(ptr, layout)
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new: usize) -> *mut u8 {
-        if COUNTING.load(std::sync::atomic::Ordering::Relaxed) {
-            ALLOCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+        note_alloc(layout.size(), false);
         System.realloc(ptr, layout, new)
     }
 }
@@ -557,10 +679,192 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
+/// Starts a fresh measured window: the counters report this window only (the audit's numbers
+/// included process startup, which is amortised over the run length).
+fn reset_allocs() {
+    ALLOCS.store(0, Ordering::Relaxed);
+    ALLOC_BYTES.store(0, Ordering::Relaxed);
+    ZERO_BYTES.store(0, Ordering::Relaxed);
+}
+
 /// Allocations since the last call, and the per-frame rate over `frames`.
 fn take_allocs(frames: u64) -> (u64, f64) {
-    let n = ALLOCS.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let n = ALLOCS.swap(0, Ordering::Relaxed);
     (n, n as f64 / frames.max(1) as f64)
+}
+
+/// Frames of a sampled backtrace that are the allocator's own plumbing, not the allocation site.
+fn is_plumbing(name: &str) -> bool {
+    name.starts_with("alloc::")
+        || name.starts_with("<alloc::")
+        || name.starts_with("std::alloc")
+        || name.starts_with("core::alloc")
+        || name.starts_with("core::ptr")
+        || name.starts_with("std::sys::")
+        || name.contains("backtrace")
+        || name.contains("CountingAlloc")
+}
+
+/// The first three frames of a sample that are not plumbing, as `a <- b <- c` with the source
+/// location of each. [`std::backtrace::Backtrace::frames`] is unstable, so the rendered form is
+/// parsed instead (it carries the demangled name and, with debug info, `at <file>:<line>`; inline
+/// frames are listed as their own entries).
+fn sample_site(text: &str) -> String {
+    let mut frames: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(loc) = t.strip_prefix("at ") {
+            if let Some(last) = frames.last_mut() {
+                if last.1.is_empty() && loc != "<unknown>" {
+                    let short = loc.rsplit(['\\', '/']).next().unwrap_or(loc);
+                    last.1 = short.to_string();
+                }
+            }
+            continue;
+        }
+        if let Some((n, name)) = t.split_once(": ") {
+            if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) {
+                frames.push((name.to_string(), String::new()));
+            }
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    // A sample's stack starts inside the hook itself: `trace_sample <- note_alloc <- __rust_alloc
+    // <- <the allocation site>`. Everything up to and including the allocator shim is skipped, so
+    // the first frames shown are the caller's.
+    let mut past_shim = false;
+    for (name, loc) in frames {
+        if !past_shim {
+            if name.contains("__rust_alloc") || name.contains("CountingAlloc") {
+                past_shim = true;
+            }
+            continue;
+        }
+        if is_plumbing(&name) {
+            continue;
+        }
+        let mut s = if name.len() > 120 {
+            format!("{}+", &name[..120])
+        } else {
+            name
+        };
+        if !loc.is_empty() {
+            s.push_str(&format!(" ({loc})"));
+        }
+        parts.push(s);
+        if parts.len() == 3 {
+            break;
+        }
+    }
+    if parts.is_empty() {
+        "<no symbols>".into()
+    } else {
+        parts.join(" <- ")
+    }
+}
+
+/// Prints the sampled attribution: per call site, per thread, and how much of the sampled traffic
+/// was zeroed memory. Off unless `FERROUS_BENCH_ALLOC_TRACE` asked for it.
+fn dump_trace(frames: u64) -> Value {
+    let every = TRACE_EVERY.load(Ordering::Relaxed).max(1);
+    let dropped = TRACE_DROPPED.swap(0, Ordering::Relaxed);
+    let samples = match TRACE_SAMPLES.lock() {
+        Ok(mut v) => std::mem::take(&mut *v),
+        Err(_) => Vec::new(),
+    };
+    let total = samples.len() as u64;
+    /// Sampled count, requested bytes, zeroed samples and zeroed bytes for one call site.
+    #[derive(Default)]
+    struct Acc {
+        n: u64,
+        bytes: u64,
+        zeroed: u64,
+        zeroed_bytes: u64,
+    }
+    let mut sites: std::collections::HashMap<(String, String), Acc> =
+        std::collections::HashMap::new();
+    let mut threads: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    for s in &samples {
+        let text = format!("{}", s.bt);
+        let site = sample_site(&text);
+        let thread = s.thread.clone().unwrap_or_else(|| "<unnamed>".into());
+        let acc = sites.entry((thread.clone(), site)).or_default();
+        acc.n += 1;
+        acc.bytes += s.size as u64;
+        if s.zeroed {
+            acc.zeroed += 1;
+            acc.zeroed_bytes += s.size as u64;
+        }
+        *threads.entry(thread).or_default() += 1;
+    }
+    let per_frame = |n: u64| n as f64 * every as f64 / frames.max(1) as f64;
+    println!(
+        "    alloc trace: {total} samples at 1/{every} ({} estimated allocations, {dropped} dropped) \
+         over {frames} frames",
+        per_frame(total).round() as u64
+    );
+    let mut order: Vec<_> = threads.into_iter().collect();
+    order.sort_by_key(|a| std::cmp::Reverse(a.1));
+    for (name, n) in &order {
+        println!(
+            "      thread {:>10.1}/frame {:5.1}%  {name}",
+            per_frame(*n),
+            100.0 * *n as f64 / total.max(1) as f64
+        );
+    }
+    // Per-thread call sites: a compose-path allocation and a 1 Hz sampler's allocations are both
+    // "per frame" once divided by the frame count, and only the thread tells them apart.
+    let mut json_rows = Vec::new();
+    for (thread, thread_n) in order {
+        let mut rows: Vec<(String, Acc)> = sites
+            .iter()
+            .filter(|(key, _)| key.0 == thread)
+            .map(|(key, acc)| {
+                (
+                    key.1.clone(),
+                    Acc {
+                        n: acc.n,
+                        bytes: acc.bytes,
+                        zeroed: acc.zeroed,
+                        zeroed_bytes: acc.zeroed_bytes,
+                    },
+                )
+            })
+            .collect();
+        rows.sort_by_key(|a| std::cmp::Reverse(a.1.n));
+        println!("      {thread}: {:.1}/frame total", per_frame(thread_n));
+        for (site, acc) in rows.into_iter().take(14) {
+            let avg = acc.bytes as f64 / acc.n.max(1) as f64;
+            println!(
+                "        {:>7.1}/frame avg {avg:.0} B{}  {site}",
+                per_frame(acc.n),
+                if acc.zeroed > 0 {
+                    format!(
+                        " ({} zeroed, {:.1} MB/frame)",
+                        acc.zeroed,
+                        per_frame(acc.zeroed_bytes) / (1024.0 * 1024.0)
+                    )
+                } else {
+                    String::new()
+                }
+            );
+            json_rows.push(json!({
+                "thread": thread,
+                "site": site,
+                "perFrame": round2(per_frame(acc.n)),
+                "sampled": acc.n,
+                "avgBytes": round2(avg),
+                "zeroedSamples": acc.zeroed,
+            }));
+        }
+    }
+    json!({
+        "samples": total,
+        "every": every,
+        "dropped": dropped,
+        "frames": frames,
+        "sites": json_rows,
+    })
 }
 
 fn main() {
@@ -570,8 +874,16 @@ fn main() {
     // R8's instrument: count every allocation in the measured window (off unless asked).
     let counting = std::env::var_os("FERROUS_BENCH_ALLOC").is_some_and(|v| v != "0");
     if counting {
-        COUNTING.store(true, std::sync::atomic::Ordering::Relaxed);
+        COUNTING.store(true, Ordering::Relaxed);
     }
+    // Attribution: `FERROUS_BENCH_ALLOC_TRACE=1` samples every 32nd allocation of the measured
+    // window; `=<n>` samples every nth. Off by default (a backtrace per sample is ~20 us).
+    let trace_every = std::env::var("FERROUS_BENCH_ALLOC_TRACE")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|n| if n == 1 { 32 } else { n })
+        .filter(|n| *n > 0)
+        .unwrap_or(0);
     let warmup_secs = args.warmup_secs;
     let scene = args.scene.as_str();
     // This bench prints the compose pass GPU time, so it is a stats consumer: turn timestamp
@@ -1616,6 +1928,16 @@ fn main() {
         }
     }
     let (pipe_before, pipe_frames_before) = engine.pipeline_counters();
+    // The measured window starts here: the allocation counters report the steady state, not the
+    // process's startup (which is also kept, separately, as `ALLOCS_TOTAL`).
+    let cpu_before = process_cpu_seconds();
+    if counting {
+        reset_allocs();
+        if trace_every > 0 {
+            TRACE_EVERY.store(trace_every, Ordering::Relaxed);
+            TRACING.store(true, Ordering::Relaxed);
+        }
+    }
     let lag0 = engine.status().lagged_frames;
     if let Some(bottom) = prefix_bottom {
         // R5's row: hide/show the bottom layer every frame, so the prefix plan changes and the cache
@@ -2004,11 +2326,39 @@ fn main() {
     // the render thread is the only busy one). The number the audit's falsifier is checked against.
     let mut alloc_json = Value::Null;
     if counting {
+        TRACING.store(false, Ordering::Relaxed);
         let (total, per_frame) = take_allocs(pipe_frames);
+        let zeroed = ZERO_BYTES.swap(0, Ordering::Relaxed);
+        let requested = ALLOC_BYTES.swap(0, Ordering::Relaxed);
+        let lifetime = ALLOCS_TOTAL.load(Ordering::Relaxed);
+        let cpu_ms = match (cpu_before, process_cpu_seconds()) {
+            (Some(a), Some(b)) => Some((b - a) * 1000.0 / pipe_frames.max(1) as f64),
+            _ => None,
+        };
         println!(
-            "    alloc: {total} process allocations over {pipe_frames} frames ({per_frame:.2}/frame)"
+            "    alloc: {total} process allocations over {pipe_frames} frames ({per_frame:.2}/frame) \
+             | zeroed {:.2} MB/frame | requested {:.2} MB/frame | {lifetime} since process start{}",
+            fmt_per(zeroed, pipe_frames) / (1024.0 * 1024.0),
+            fmt_per(requested, pipe_frames) / (1024.0 * 1024.0),
+            match cpu_ms {
+                Some(ms) => format!(" | process cpu {ms:.3} ms/frame"),
+                None => String::new(),
+            }
         );
-        alloc_json = json!({ "total": total, "perFrame": round2(per_frame) });
+        let trace = if trace_every > 0 {
+            dump_trace(pipe_frames)
+        } else {
+            Value::Null
+        };
+        alloc_json = json!({
+            "total": total,
+            "perFrame": round2(per_frame),
+            "zeroedMBPerFrame": round3((fmt_per(zeroed, pipe_frames) / (1024.0 * 1024.0)) as f32),
+            "requestedMBPerFrame": round3((fmt_per(requested, pipe_frames) / (1024.0 * 1024.0)) as f32),
+            "cpuMsPerFrame": cpu_ms.map(|ms| round3(ms as f32)),
+            "sinceProcessStart": lifetime,
+            "trace": trace,
+        });
     }
     let mut projector_json = Value::Null;
     if let Some(row) = projector {

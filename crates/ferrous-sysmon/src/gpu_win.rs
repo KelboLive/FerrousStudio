@@ -25,6 +25,24 @@ pub struct GpuCounters {
     memory: PDH_HCOUNTER,
     adapters: Option<PDH_HCOUNTER>,
     last_report: std::time::Instant,
+    /// Buffers reused across samples (see [`read_array`]).
+    scratch: Scratch,
+}
+
+/// Reused per-sample buffers.
+///
+/// [`read_array`] used to build a fresh `Vec` of one `String` per counter instance for each of the
+/// three counters, and the aggregation tables keyed on owned strings: on a machine with a few
+/// hundred GPU queues that was **~2.7k allocations per sample**, once a second, for numbers that
+/// change once a second (`docs/AUDIT-CPU.md` §2 finding 2). The instance names are stable, so the
+/// strings keep their capacity and are rewritten in place.
+#[derive(Default)]
+struct Scratch {
+    /// The raw `PDH_FMT_COUNTERVALUE_ITEM_W` block (the API also writes the name strings into it).
+    items: Vec<PDH_FMT_COUNTERVALUE_ITEM_W>,
+    engines: Vec<(String, f64)>,
+    memory: Vec<(String, f64)>,
+    adapters: Vec<(String, f64)>,
 }
 
 // The PDH handles are only used from the sysmon thread.
@@ -38,39 +56,76 @@ fn check(status: u32, what: &str) -> Result<(), String> {
     }
 }
 
-/// Reads every instance of a wildcard counter as (instance name, value).
-unsafe fn read_array(counter: PDH_HCOUNTER, large: bool) -> Vec<(String, f64)> {
+/// Reads every instance of a wildcard counter as (instance name, value) into caller-owned buffers,
+/// and returns how many entries of `out` are valid.
+///
+/// `out` is rewritten in place with reused `String`s (a name keeps its allocation) and `items` keeps
+/// the API's working buffer; both only grow, and a `count` that shrinks just leaves a longer tail.
+unsafe fn read_array(
+    counter: PDH_HCOUNTER,
+    large: bool,
+    items: &mut Vec<PDH_FMT_COUNTERVALUE_ITEM_W>,
+    out: &mut Vec<(String, f64)>,
+) -> usize {
     let fmt = if large { PDH_FMT_LARGE } else { PDH_FMT_DOUBLE };
     let mut size = 0u32;
     let mut count = 0u32;
     let status = unsafe { PdhGetFormattedCounterArrayW(counter, fmt, &mut size, &mut count, None) };
     if status != PDH_MORE_DATA || size == 0 {
-        return Vec::new();
+        return 0;
     }
     // The API wants a byte buffer; items are followed by their name strings.
-    let items = (size as usize).div_ceil(std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>());
-    let mut buf: Vec<PDH_FMT_COUNTERVALUE_ITEM_W> = vec![Default::default(); items];
+    let n = (size as usize).div_ceil(std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>());
+    items.resize(n, Default::default());
     let status = unsafe {
-        PdhGetFormattedCounterArrayW(counter, fmt, &mut size, &mut count, Some(buf.as_mut_ptr()))
+        PdhGetFormattedCounterArrayW(
+            counter,
+            fmt,
+            &mut size,
+            &mut count,
+            Some(items.as_mut_ptr()),
+        )
     };
     if status != 0 {
-        return Vec::new();
+        return 0;
     }
-    buf.iter()
+    let mut k = 0usize;
+    for it in items
+        .iter()
         .take(count as usize)
         .filter(|it| it.FmtValue.CStatus == 0)
-        .map(|it| {
-            let name = unsafe { it.szName.to_string() }.unwrap_or_default();
-            let v = unsafe {
-                if large {
-                    it.FmtValue.Anonymous.largeValue as f64
-                } else {
-                    it.FmtValue.Anonymous.doubleValue
+    {
+        if k == out.len() {
+            out.push((String::new(), 0.0));
+        }
+        let (name, v) = &mut out[k];
+        name.clear();
+        // `PWSTR::to_string` is `String::from_utf16` + `unwrap_or_default`: an invalid name ends up
+        // empty. Decoding by hand keeps the string's allocation (a `from_utf16` would not).
+        let wide = unsafe { it.szName.as_wide() };
+        let mut ok = true;
+        for c in std::char::decode_utf16(wide.iter().copied()) {
+            match c {
+                Ok(ch) => name.push(ch),
+                Err(_) => {
+                    ok = false;
+                    break;
                 }
-            };
-            (name, v)
-        })
-        .collect()
+            }
+        }
+        if !ok {
+            name.clear();
+        }
+        *v = unsafe {
+            if large {
+                it.FmtValue.Anonymous.largeValue as f64
+            } else {
+                it.FmtValue.Anonymous.doubleValue
+            }
+        };
+        k += 1;
+    }
+    k
 }
 
 impl GpuCounters {
@@ -114,6 +169,7 @@ impl GpuCounters {
                 memory,
                 adapters,
                 last_report: std::time::Instant::now() - std::time::Duration::from_secs(60),
+                scratch: Scratch::default(),
             })
         }
     }
@@ -123,18 +179,30 @@ impl GpuCounters {
             if PdhCollectQueryData(self.query) != 0 {
                 return None;
             }
-            let engines = read_array(self.engine, false);
+            // The scratch lives in `self` and is moved out for the calls so the aggregation below
+            // can borrow the names without borrowing `self` (their strings and capacity survive).
+            let mut items = std::mem::take(&mut self.scratch.items);
+            let mut engines_v = std::mem::take(&mut self.scratch.engines);
+            let mut memory_v = std::mem::take(&mut self.scratch.memory);
+            let mut adapters_v = std::mem::take(&mut self.scratch.adapters);
+            let n_engines = read_array(self.engine, false, &mut items, &mut engines_v);
+            let n_adapters = match self.adapters {
+                Some(c) => read_array(c, true, &mut items, &mut adapters_v),
+                None => 0,
+            };
+            let n_memory = read_array(self.memory, true, &mut items, &mut memory_v);
+            let engines = &engines_v[..n_engines];
+            let adapters = &adapters_v[..n_adapters];
+            let memory = &memory_v[..n_memory];
             // The graphics card is the adapter with the most video memory in use.
-            let main = self.adapters.and_then(|c| {
-                read_array(c, true)
-                    .into_iter()
-                    .filter_map(|(n, v)| crate::luid_of(&n).map(|l| (l, v)))
-                    .max_by(|a, b| a.1.total_cmp(&b.1))
-                    .map(|(l, _)| l)
-            });
-            let (per_pid, total) = crate::aggregate_gpu_on(&engines, main.as_deref());
+            let main = adapters
+                .iter()
+                .filter_map(|(n, v)| crate::luid_of_str(n).map(|l| (l, *v)))
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(l, _)| l.to_string());
+            let (per_pid, total) = crate::aggregate_gpu_on(engines, main.as_deref());
             let own_engines =
-                crate::gpu_engines_for_pid(&engines, std::process::id(), main.as_deref());
+                crate::gpu_engines_for_pid(engines, std::process::id(), main.as_deref());
             if total >= 30.0 && self.last_report.elapsed() >= std::time::Duration::from_secs(30) {
                 self.last_report = std::time::Instant::now();
                 let mut top: Vec<_> = engines.iter().filter(|(_, v)| *v > 1.0).collect();
@@ -145,12 +213,17 @@ impl GpuCounters {
                 );
             }
             let mut vram_per_pid: HashMap<u32, u64> = HashMap::new();
-            for (name, v) in read_array(self.memory, true) {
-                if let Some((pid, _)) = crate::parse_gpu_instance(&name) {
-                    *vram_per_pid.entry(pid).or_default() += v as u64;
+            for (name, v) in memory {
+                if let Some((pid, _)) = crate::parse_gpu_instance(name) {
+                    *vram_per_pid.entry(pid).or_default() += *v as u64;
                 }
             }
             let vram_total = vram_per_pid.values().sum();
+            // Hand the buffers back for the next sample (moved, not copied).
+            self.scratch.items = items;
+            self.scratch.engines = engines_v;
+            self.scratch.memory = memory_v;
+            self.scratch.adapters = adapters_v;
             Some(GpuSample {
                 total,
                 per_pid,
