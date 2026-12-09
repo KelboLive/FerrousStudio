@@ -9,30 +9,34 @@ use ferrous_core::filters::{AudioFilter, Filter};
 
 fn bundle() -> PathBuf {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    assert!(Command::new(env!("CARGO"))
-        .current_dir(&root)
-        .args(["build", "-q", "-p", "vst3-test-gain"])
-        .status()
-        .unwrap()
-        .success());
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or(root.join("target"));
-    let b = std::env::temp_dir()
-        .join("ferrous-vst3-chain")
-        .join("FerrousTestGain.vst3");
     let (lib, arch, ext) = if cfg!(windows) {
         ("vst3_test_gain.dll", "x86_64-win", "vst3")
     } else {
         ("libvst3_test_gain.so", "x86_64-linux", "so")
     };
+    // The gate (`cargo test --workspace`) already builds every workspace member, the plugin
+    // included. Only a single-crate run needs the nested build; doing it unconditionally costs
+    // ~20-35 s per suite here because it queues on the build directory behind the other lanes'
+    // cargo invocations (measured 23.2 s for an *up-to-date* tree). Same rule as
+    // `ferrous_plugins`'s `example_dll`: build only when the artifact is missing.
+    let built = target.join("debug").join(lib);
+    if !built.is_file() {
+        assert!(Command::new(env!("CARGO"))
+            .current_dir(&root)
+            .args(["build", "-q", "-p", "vst3-test-gain"])
+            .status()
+            .unwrap()
+            .success());
+    }
+    let b = std::env::temp_dir()
+        .join("ferrous-vst3-chain")
+        .join("FerrousTestGain.vst3");
     let dir = b.join("Contents").join(arch);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::copy(
-        target.join("debug").join(lib),
-        dir.join(format!("FerrousTestGain.{ext}")),
-    )
-    .unwrap();
+    std::fs::copy(&built, dir.join(format!("FerrousTestGain.{ext}"))).unwrap();
     b
 }
 

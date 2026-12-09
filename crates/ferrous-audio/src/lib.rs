@@ -58,7 +58,7 @@ mod resample;
 pub mod soundboard;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -300,7 +300,7 @@ pub struct AudioChannel {
     /// Sync offset: how long this channel is held back, in milliseconds.
     delay_ms: AtomicU32,
     delay: Mutex<DelayLine>,
-    buffer: Buffer,
+    buffer: Arc<SampleRing>,
     permanent: bool,
     /// Extra gain multiplier the Soundboard applies to duck this channel while a pad plays
     /// (1.0 = no ducking). Separate from `volume` so ducking doesn't fight the user's fader.
@@ -324,7 +324,7 @@ impl AudioChannel {
             filters: Mutex::new(filters::FilterChain::default()),
             delay_ms: AtomicU32::new(0),
             delay: Mutex::new(DelayLine::default()),
-            buffer: Arc::default(),
+            buffer: Arc::new(SampleRing::new()),
             permanent,
             duck: AtomicF32::new(1.0),
         }
@@ -381,7 +381,13 @@ impl AudioChannel {
     }
     /// Audio queued for the mixer, in milliseconds (buffer health).
     pub fn buffered_ms(&self) -> f32 {
-        self.buffer.lock().len() as f32 / CHANNELS as f32 / SAMPLE_RATE as f32 * 1000.0
+        self.buffer.used_samples() as f32 / CHANNELS as f32 / SAMPLE_RATE as f32 * 1000.0
+    }
+    /// Samples this channel's capture handoff discarded: the ring was full (the mixer stopped
+    /// draining), or the reader trimmed the queue to the mixer's 60 ms hold. Cumulative. The old
+    /// code dropped both silently; a UI/soak can read this without touching the callback.
+    pub fn dropped_samples(&self) -> u64 {
+        self.buffer.dropped_samples()
     }
 
     pub fn delay_ms(&self) -> u32 {
@@ -413,7 +419,7 @@ impl AudioChannel {
     /// produce 48 kHz, e.g. FFmpeg-decoded media).
     pub fn push(&self, samples: &[f32]) {
         self.active.store(true, Ordering::Relaxed);
-        push_capped(&self.buffer, samples);
+        self.buffer.push(samples);
     }
 }
 
@@ -445,17 +451,6 @@ impl DelayLine {
             *o = s;
         }
         io[ready..].fill(0.0);
-    }
-}
-
-fn push_capped(buf: &Buffer, samples: &[f32]) {
-    let mut q = buf.lock();
-    q.extend(samples.iter().copied());
-    // Hard cap at 1 s in case the mixer stalls.
-    let cap = SAMPLE_RATE as usize * CHANNELS;
-    if q.len() > cap {
-        let excess = q.len() - cap;
-        q.drain(..excess - excess % CHANNELS);
     }
 }
 
@@ -851,6 +846,43 @@ fn push_notice(watch: &mut DeviceWatch, kind: DeviceKind, message: String, error
     }
 }
 
+/// A stream's health, shared between its real-time error callback and the device thread.
+///
+/// The callback only sets [`StreamHealth::failed`] and bumps [`StreamHealth::errors`]. It never
+/// formats or logs: a device that errors on every buffer (50-100 times a second) then costs two
+/// atomics per report instead of a `String` allocation and the logger's lock on a real-time thread
+/// (F4). The device thread's 50 ms tick turns that into one line per state change with the number
+/// of reports it suppressed (see [`take_stream_error`]).
+#[derive(Default)]
+struct StreamHealth {
+    /// Set by the stream's error callback; cleared by the device thread when it handles the error.
+    failed: AtomicBool,
+    /// Error reports since the device thread last logged this slot's failure.
+    errors: AtomicU64,
+}
+
+/// The device thread's per-tick read of a slot's health.
+///
+/// Returns `Some(n)` exactly once per failure episode, where `n` is the number of reports the
+/// callback accumulated since the stream was last healthy (at least 1). While the stream stays
+/// failed it returns `None`, so a callback that fires every buffer logs one line, not 50-100/s.
+/// When the device thread clears the flag (a reopen attempt, a switch or a give-up) the next call
+/// resets the episode and its counter.
+fn take_stream_error(health: &StreamHealth, reported: &mut bool) -> Option<u64> {
+    if !health.failed.load(Ordering::Relaxed) {
+        if *reported {
+            *reported = false;
+            health.errors.store(0, Ordering::Relaxed);
+        }
+        return None;
+    }
+    if *reported {
+        return None;
+    }
+    *reported = true;
+    Some(health.errors.swap(0, Ordering::Relaxed).max(1))
+}
+
 /// One switch request, handled on the thread that owns the cpal streams.
 struct DeviceCommand {
     kind: DeviceKind,
@@ -913,6 +945,16 @@ impl Mixer {
     /// Snapshot of channels in display order.
     pub fn channels(&self) -> Vec<Arc<AudioChannel>> {
         self.channels.lock().clone()
+    }
+
+    /// Refills `out` with the live channel list in display order, dropping source channels whose
+    /// source is gone. The buffer is reused (grow-only), so the 10 ms mix tick does not allocate;
+    /// this also merges the old `retain` + `channels()` into one lock acquisition.
+    fn channels_into(&self, out: &mut Vec<Arc<AudioChannel>>) {
+        let mut chans = self.channels.lock();
+        chans.retain(|c| c.permanent || Arc::strong_count(c) > 1);
+        out.clear();
+        out.extend(chans.iter().cloned());
     }
     pub fn channel(&self, id: &str) -> Option<Arc<AudioChannel>> {
         self.channels.lock().iter().find(|c| c.id == id).cloned()
@@ -1343,7 +1385,111 @@ impl Mixer {
     }
 }
 
-type Buffer = Arc<Mutex<VecDeque<f32>>>;
+/// Samples one capture channel may hold: 1 s of 48 kHz stereo (96,000 samples, 384 kB).
+///
+/// Stated because it is the maximum backlog the handoff will hold. The mix thread trims it to its
+/// 60 ms hold every tick, so this is only reached after a mixer stall.
+const CAPTURE_RING_SAMPLES: usize = SAMPLE_RATE as usize * CHANNELS;
+
+/// The lock-free, allocation-free handoff between one capture callback and the mix thread.
+///
+/// Single producer (the device callback's [`SampleRing::push`]) and single consumer (the mix
+/// thread's [`SampleRing::drain`]). Samples live in a fixed `Vec<AtomicU32>` allocated once; the
+/// head/tail indices carry the happens-before, so the per-sample accesses are relaxed and the ring
+/// needs no `unsafe`:
+///
+/// * producer: read `head` with Acquire (sees freed slots), write the slots Relaxed, publish `tail`
+///   with Release;
+/// * consumer: read `tail` with Acquire (sees the slot writes), read the slots Relaxed, publish
+///   `head` with Release.
+///
+/// **Overflow drops the newest samples**: the writer cannot move the reader-owned `head` without a
+/// second writer (a CAS between both sides). The reader trims to its 60 ms hold on every drain, so
+/// after a full ring it discards the stale head within one tick and live audio resumes within two
+/// (≤ 20 ms); the dropped samples are counted. A partial stereo frame is never enqueued.
+struct SampleRing {
+    slots: Box<[AtomicU32]>,
+    /// Read position in samples; written only by the consumer.
+    head: AtomicUsize,
+    /// Write position in samples; written only by the producer.
+    tail: AtomicUsize,
+    /// Samples discarded: the producer's overflow (ring full) and the consumer's trim to the
+    /// mixer's hold. Cumulative.
+    dropped: AtomicU64,
+}
+
+impl SampleRing {
+    fn new() -> Self {
+        let slots = (0..CAPTURE_RING_SAMPLES)
+            .map(|_| AtomicU32::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            slots,
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+            dropped: AtomicU64::new(0),
+        }
+    }
+
+    /// Producer side: the capture callback. Never allocates, never blocks.
+    fn push(&self, samples: &[f32]) {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        let used = tail.wrapping_sub(head).min(CAPTURE_RING_SAMPLES);
+        let free = CAPTURE_RING_SAMPLES - used;
+        // Whole frames only, so a stereo pair is never split across the overflow boundary.
+        let fit = free - free % CHANNELS;
+        let want = samples.len() - samples.len() % CHANNELS;
+        let n = want.min(fit);
+        let mut at = tail;
+        for &s in &samples[..n] {
+            self.slots[at % CAPTURE_RING_SAMPLES].store(s.to_bits(), Ordering::Relaxed);
+            at = at.wrapping_add(1);
+        }
+        self.tail.store(at, Ordering::Release);
+        if n < samples.len() {
+            // Drop the newest samples (see the struct comment); never grow, never block.
+            self.dropped
+                .fetch_add((samples.len() - n) as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Consumer side: the mix thread. Trims the queue to `max_queue` samples (the mixer's hold),
+    /// copies what fits into `out`, and leaves the rest for the next tick.
+    fn drain(&self, out: &mut [f32], max_queue: usize) {
+        let tail = self.tail.load(Ordering::Acquire);
+        let head = self.head.load(Ordering::Relaxed);
+        let used = tail.wrapping_sub(head).min(CAPTURE_RING_SAMPLES);
+        let keep = max_queue - max_queue % CHANNELS;
+        let drop = used.saturating_sub(keep);
+        let drop = drop - drop % CHANNELS;
+        let take = (used - drop).min(out.len());
+        let take = take - take % CHANNELS;
+        let start = head.wrapping_add(drop);
+        for (i, o) in out[..take].iter_mut().enumerate() {
+            *o = f32::from_bits(
+                self.slots[start.wrapping_add(i) % CAPTURE_RING_SAMPLES].load(Ordering::Relaxed),
+            );
+        }
+        out[take..].fill(0.0);
+        self.head.store(start.wrapping_add(take), Ordering::Release);
+        if drop > 0 {
+            self.dropped.fetch_add(drop as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Samples waiting (a gauge; the consumer may advance while it is read).
+    fn used_samples(&self) -> usize {
+        let tail = self.tail.load(Ordering::Acquire);
+        let head = self.head.load(Ordering::Relaxed);
+        tail.wrapping_sub(head).min(CAPTURE_RING_SAMPLES)
+    }
+
+    fn dropped_samples(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
 
 /// Receives mixed audio for one track.
 struct Subscriber {
@@ -1427,12 +1573,12 @@ impl AudioEngine {
                 .spawn(move || {
                     let host = cpal::default_host();
                     let mut streams = DeviceStreams::default();
-                    // One flag per slot, set by the stream's error callback. It is the fast path
-                    // for a device that was invalidated (unplugged, driver or format change): the
-                    // loop sees it on its next 50 ms tick instead of waiting for the one-second
-                    // enumeration.
-                    let failed: [Arc<AtomicBool>; 3] =
-                        std::array::from_fn(|_| Arc::new(AtomicBool::new(false)));
+                    // One health record per slot, set by the stream's error callback. It is the
+                    // fast path for a device that was invalidated (unplugged, driver or format
+                    // change): the loop sees it on its next 50 ms tick instead of waiting for the
+                    // one-second enumeration. The callback only touches atomics; the tick logs.
+                    let health: [Arc<StreamHealth>; 3] =
+                        std::array::from_fn(|_| Arc::new(StreamHealth::default()));
                     let opened = |kind: DeviceKind, target: Option<&str>| {
                         open_slot(
                             &host,
@@ -1441,7 +1587,7 @@ impl AudioEngine {
                             &desktop,
                             &mic,
                             &monitor,
-                            &failed[kind.index()],
+                            &health[kind.index()],
                         )
                     };
                     if settings.desktop_enabled {
@@ -1498,7 +1644,7 @@ impl AudioEngine {
                         .iter()
                         .filter(|(_, e)| e.enabled && !e.device.trim().is_empty())
                         .filter_map(|(ch, e)| {
-                            let ignore = Arc::new(AtomicBool::new(false));
+                            let ignore = Arc::new(StreamHealth::default());
                             let opened = if e.loopback {
                                 open_desktop(
                                     &host,
@@ -1557,6 +1703,9 @@ impl AudioEngine {
                     // prevents (AUDIT-LINK-FULL §14.15).
                     let mut reopen: [ReopenState; 3] =
                         std::array::from_fn(|_| ReopenState::default());
+                    // Whether each slot's current failure episode has already been logged. The
+                    // stream's error callback may fire on every buffer; the tick logs once.
+                    let mut error_reported = [false; 3];
                     let clock = Instant::now();
                     let now_ms = || clock.elapsed().as_millis() as u64;
                     // A capture channel the settings turned off is not watched: it has no stream to
@@ -1573,7 +1722,7 @@ impl AudioEngine {
                                     &mic,
                                     &monitor,
                                     &mut streams,
-                                    &failed,
+                                    &health,
                                 );
                                 // The caller may have stopped waiting (timeout); that is fine.
                                 let _ = command.reply.send(result);
@@ -1582,7 +1731,7 @@ impl AudioEngine {
                                 let k = command.kind.index();
                                 reopen[k] = ReopenState::default();
                                 retry[k] = None;
-                                failed[k].store(false, Ordering::Relaxed);
+                                health[k].failed.store(false, Ordering::Relaxed);
                             }
                             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
@@ -1590,12 +1739,21 @@ impl AudioEngine {
                         for kind in DeviceKind::ALL {
                             let k = kind.index();
                             if !watched[k] {
-                                failed[k].store(false, Ordering::Relaxed);
+                                health[k].failed.store(false, Ordering::Relaxed);
+                                error_reported[k] = false;
                                 continue;
+                            }
+                            // The callback only raised a flag and counted the reports; log one
+                            // line per failure episode with the number it suppressed.
+                            if let Some(n) = take_stream_error(&health[k], &mut error_reported[k]) {
+                                log::warn!(
+                                    "audio {}: stream error ({n} report(s) since the stream was last healthy)",
+                                    kind.label()
+                                );
                             }
                             // Leave the flag raised while a backoff is pending, so the error is not
                             // lost; consume it on the attempt (or on give-up).
-                            if !failed[k].load(Ordering::Relaxed) {
+                            if !health[k].failed.load(Ordering::Relaxed) {
                                 continue;
                             }
                             let state = mixer.device_state(kind);
@@ -1603,10 +1761,10 @@ impl AudioEngine {
                             match reopen[k].on_error(&key, now_ms()) {
                                 ReopenAction::Wait => {}
                                 ReopenAction::Ignored => {
-                                    failed[k].store(false, Ordering::Relaxed);
+                                    health[k].failed.store(false, Ordering::Relaxed);
                                 }
                                 ReopenAction::GiveUp => {
-                                    failed[k].store(false, Ordering::Relaxed);
+                                    health[k].failed.store(false, Ordering::Relaxed);
                                     let target =
                                         state.open.as_deref().or(state.selected.as_deref());
                                     let message = device_failure_message(kind, target);
@@ -1615,7 +1773,7 @@ impl AudioEngine {
                                     drop_stream(&mut streams, kind, &desktop, &mic, &monitor);
                                 }
                                 ReopenAction::Retry => {
-                                    failed[k].store(false, Ordering::Relaxed);
+                                    health[k].failed.store(false, Ordering::Relaxed);
                                     watch_device(
                                         &host,
                                         kind,
@@ -1625,7 +1783,7 @@ impl AudioEngine {
                                         &mic,
                                         &monitor,
                                         &mut streams,
-                                        &failed,
+                                        &health,
                                         &mut retry,
                                     );
                                     // Only a stream that actually exists starts the healthy clock;
@@ -1678,7 +1836,7 @@ impl AudioEngine {
                                     &mic,
                                     &monitor,
                                     &mut streams,
-                                    &failed,
+                                    &health,
                                     &mut retry,
                                 );
                                 // A different target (follow/fallback/return) is not the failing
@@ -1687,7 +1845,8 @@ impl AudioEngine {
                                 let k = kind.index();
                                 reopen[k] = ReopenState::default();
                                 retry[k] = None;
-                                failed[k].store(false, Ordering::Relaxed);
+                                health[k].failed.store(false, Ordering::Relaxed);
+                                error_reported[k] = false;
                             }
                         }
                     }
@@ -1774,6 +1933,49 @@ fn deliver(sub: &Subscriber, chunk: Chunk) -> bool {
     }
 }
 
+/// This thread's MMCSS ("Audio" class) registration, reverted on drop.
+///
+/// `AvSetMmThreadCharacteristicsW` returns a **process-wide kernel handle**; Windows requires
+/// `AvRevertMmThreadCharacteristics` to release it, and joining the thread does not close it
+/// (handles belong to the process, not to the thread that opened them). One was leaked per engine
+/// start before this guard existed (AUDIT-HANDLES.md §2.4). The guard's `Drop` runs on every exit
+/// path of [`mix_loop`], including a panic unwind, so the registration cannot leak.
+///
+/// `AvRevertMmThreadCharacteristics` also restores the thread's previous MMCSS characteristics;
+/// Microsoft documents that behaviour, so there is no separate state to save or restore.
+#[cfg(windows)]
+struct MmcssRegistration(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for MmcssRegistration {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` came from `AvSetMmThreadCharacteristicsW` on this thread and is
+        // reverted exactly once, here.
+        unsafe {
+            let _ = windows::Win32::System::Threading::AvRevertMmThreadCharacteristics(self.0);
+        }
+    }
+}
+
+/// Registers the calling thread with the Windows multimedia scheduler (class "Audio", as OBS does)
+/// so the 10 ms mix tick keeps its slot when a game saturates the CPU. `None` when the API refuses;
+/// the loop then runs without MMCSS, as it did before.
+#[cfg(windows)]
+fn register_mmcss() -> Option<MmcssRegistration> {
+    // SAFETY: plain Win32 call; the task name is a NUL-terminated UTF-16 literal and the index is
+    // an out value.
+    unsafe {
+        let mut index = 0u32;
+        let name: Vec<u16> = "Audio\0".encode_utf16().collect();
+        windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW(
+            windows::core::PCWSTR(name.as_ptr()),
+            &mut index,
+        )
+        .ok()
+        .map(MmcssRegistration)
+    }
+}
+
 fn mix_loop(
     stop: Arc<AtomicBool>,
     mixer: Arc<Mixer>,
@@ -1781,17 +1983,10 @@ fn mix_loop(
     monitor: Arc<Mutex<Option<Sender<Chunk>>>>,
 ) {
     // Register with the Windows multimedia scheduler (class "Audio", as OBS does) so the 10 ms mix
-    // tick keeps its slot when a game saturates the CPU. The registration ends with the thread.
+    // tick keeps its slot when a game saturates the CPU. The guard reverts the registration (and
+    // releases its process-wide handle) on every exit path.
     #[cfg(windows)]
-    // SAFETY: plain Win32 call; the task name is a NUL-terminated UTF-16 literal and the index is an out value.
-    unsafe {
-        let mut index = 0u32;
-        let name: Vec<u16> = "Audio\0".encode_utf16().collect();
-        let _ = windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW(
-            windows::core::PCWSTR(name.as_ptr()),
-            &mut index,
-        );
-    }
+    let _mmcss = register_mmcss();
     let period = Duration::from_millis(10);
     let mut next = Instant::now() + period;
     // A stall (a GPU-bound game can starve this thread) must not shorten the recording. The
@@ -1808,9 +2003,10 @@ fn mix_loop(
     let mut last_report = Instant::now();
     // This thread lives for the whole session, so the per-tick mix buffers are reused instead of
     // allocated fresh every 10 ms (that was up to 6 track buffers plus the monitor buffer, 7
-    // mallocs + memsets 100 times a second). `Arc::make_mut` hands back the same `Vec` when no
-    // subscriber still holds the chunk we shipped last tick, which is the normal case; if one is
-    // still held it copies rather than corrupting the audio they're playing.
+    // mallocs + memsets 100 times a second). A chunk still held by a subscriber is parked and the
+    // tick mixes into the track's spare buffer instead (see `acquire_chunk`), so a playing track
+    // is never copied; `channels` is refilled in place for the same reason.
+    let mut channels: Vec<Arc<AudioChannel>> = Vec::new();
     let mut pass = MixPass::new();
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
@@ -1843,42 +2039,9 @@ fn mix_loop(
             next = after + period;
         }
 
-        // Drop source channels whose source is gone.
-        mixer
-            .channels
-            .lock()
-            .retain(|c| c.permanent || Arc::strong_count(c) > 1);
-        let channels = mixer.channels();
-
-        // Only mix tracks someone consumes; track 1 always (master meters).
-        let wanted = subs.lock().iter().fold(1u32, |m, sub| m | 1 << sub.track);
-        // Nothing to monitor means the monitor output has nothing to play, so don't even fill a
-        // buffer for it (the stream itself stays open: see the note where it is opened).
-        let monitor_open = monitor.lock().is_some();
-        let any_monitor = pass.tick(&mixer, &channels, wanted, monitor_open);
-
-        let mut dropped_now: u64 = 0;
-        subs.lock().retain(|sub| {
-            let before = sub.dropped.load(Ordering::Relaxed);
-            let keep = deliver(sub, pass.chunks[sub.track].clone());
-            dropped_now += sub.dropped.load(Ordering::Relaxed) - before;
-            keep
-        });
+        // One tick: refresh the reusable channel snapshot, mix, and fan out the chunks.
+        let dropped_now = mix_once(&mixer, &subs, &monitor, &mut pass, &mut channels);
         dropped_tick += dropped_now;
-        let mut m = monitor.lock();
-        if let Some(tx) = m.as_ref() {
-            // Only ship audio while something is being monitored. Sending silence every tick
-            // makes the output callback resample and queue 100 chunks/s for nothing, and those
-            // zero chunks also delay the first real audio by up to the queue's ~100 ms cap when
-            // monitoring is switched back on.
-            if any_monitor {
-                if let Err(crossbeam_channel::TrySendError::Disconnected(_)) =
-                    tx.try_send(pass.monitor.clone())
-                {
-                    *m = None;
-                }
-            }
-        }
 
         // Surface audio-timeline damage in the engine log: padded silence keeps the clock, a
         // full subscriber queue loses audio. Rate-limited to one line per 10 s when it happens.
@@ -1903,16 +2066,41 @@ fn mix_loop(
     }
 }
 
+/// Returns a buffer for one track that no subscriber holds, so writing the next chunk never
+/// copies one that is still playing.
+///
+/// `slot` and `spare` are the two buffers for that track. If `slot` is ours it is reused; if it
+/// is still held, the two swap; if both are held (a consumer more than one tick behind), a fresh
+/// pre-sized buffer replaces the older one and the shared buffer is dropped from our side (the
+/// subscriber keeps it until it is done). In steady state this is a branch, no copy and no
+/// allocation.
+fn acquire_chunk<'a>(slot: &'a mut Chunk, spare: &mut Chunk, n: usize) -> &'a mut Vec<f32> {
+    if Arc::get_mut(slot).is_some() {
+        return Arc::get_mut(slot).expect("checked unique");
+    }
+    if Arc::get_mut(spare).is_some() {
+        std::mem::swap(slot, spare);
+        return Arc::get_mut(slot).expect("swapped to a unique buffer");
+    }
+    *spare = std::mem::replace(slot, Arc::new(vec![0.0; n]));
+    Arc::get_mut(slot).expect("the replacement is unique")
+}
+
 /// The per-tick mix buffers, allocated once per mixer thread.
 ///
 /// Keeping the pass in a struct (instead of inline in [`mix_loop`]) means the tests can drive
 /// exactly the code the engine runs, with no threads and no hardware.
 struct MixPass {
     scratch: Vec<f32>,
-    /// One chunk per track; tracks outside `wanted` stay empty.
+    /// One chunk per track; the buffer this tick's mix is written into.
     chunks: Vec<Chunk>,
+    /// The alternate buffer per track. A chunk that a subscriber still holds is parked here (and
+    /// reused when it is released) instead of being copied by `Arc::make_mut`.
+    spares: Vec<Chunk>,
     /// The monitor mix (only filled while something is monitored).
     monitor: Chunk,
+    /// The alternate monitor buffer, for the same reason as `spares`.
+    monitor_spare: Chunk,
     /// The master brickwall limiter's gain state, continuous across ticks.
     limiter: MasterLimiter,
     /// Samples per channel that may wait in a channel's queue before it is trimmed.
@@ -1924,8 +2112,10 @@ impl MixPass {
         let n = CHUNK_FRAMES * CHANNELS;
         Self {
             scratch: vec![0f32; n],
-            chunks: (0..MAX_TRACKS).map(|_| Arc::new(Vec::new())).collect(),
+            chunks: (0..MAX_TRACKS).map(|_| Arc::new(vec![0.0; n])).collect(),
+            spares: (0..MAX_TRACKS).map(|_| Arc::new(vec![0.0; n])).collect(),
             monitor: Arc::new(Vec::new()),
+            monitor_spare: Arc::new(vec![0.0; n]),
             limiter: MasterLimiter::new(),
             // Keep at most 60 ms queued per channel so clock drift can't build latency.
             max_queue: n * 6,
@@ -1950,20 +2140,22 @@ impl MixPass {
         // The master monitor mode decides whether a channel's own monitor send reaches the
         // monitor device at all (MonitorOnly replaces it with the master). Read once per tick.
         let master_monitor = mixer.master_monitor();
-        for (t, chunk) in self.chunks.iter_mut().enumerate() {
-            let mix = Arc::make_mut(chunk);
+        for t in 0..self.chunks.len() {
             if wanted & (1 << t) != 0 {
+                let mix = acquire_chunk(&mut self.chunks[t], &mut self.spares[t], n);
                 // `resize` then `fill` is one vectorised memset per tick; `clear`/`resize` alone
                 // zeroes element by element and measured 7x slower.
                 mix.resize(n, 0.0);
                 mix.fill(0.0);
-            } else {
+            } else if let Some(mix) = Arc::get_mut(&mut self.chunks[t]) {
+                // No subscriber consumes this track. Clear it when it is ours; never copy a chunk
+                // that a just-removed subscriber still holds.
                 mix.clear();
             }
         }
         let mut any_monitor = false;
         for ch in channels {
-            drain(&ch.buffer, &mut self.scratch, self.max_queue);
+            ch.buffer.drain(&mut self.scratch, self.max_queue);
             let delay = ch.delay_ms() as usize * SAMPLE_RATE as usize / 1000 * CHANNELS;
             // Delay always runs: it holds audio back by time, so it has to keep consuming
             // samples even while the channel is muted or unmuting would replay stale audio.
@@ -2007,7 +2199,7 @@ impl MixPass {
                 && monitor_open
                 && master_monitor != MonitorMode::MonitorOnly
             {
-                let out = Arc::make_mut(&mut self.monitor);
+                let out = acquire_chunk(&mut self.monitor, &mut self.monitor_spare, n);
                 if !any_monitor {
                     // First monitored channel this tick: start from silence.
                     out.resize(n, 0.0);
@@ -2090,7 +2282,7 @@ impl MixPass {
             None
         };
         if monitor_open && (any_monitor || master_bus.is_some()) {
-            let out = Arc::make_mut(&mut self.monitor);
+            let out = acquire_chunk(&mut self.monitor, &mut self.monitor_spare, n);
             if !any_monitor {
                 out.resize(n, 0.0);
                 out.fill(0.0);
@@ -2139,6 +2331,51 @@ impl MixPass {
     }
 }
 
+/// One 10 ms tick of the mixer, without the sleep/resync bookkeeping: refresh the channel
+/// snapshot into the reused buffer, decide what to mix, run the pass, and fan the chunks out.
+/// [`mix_loop`] and the allocation tests call this, so the measured path is the shipped one.
+fn mix_once(
+    mixer: &Mixer,
+    subs: &Mutex<Vec<Subscriber>>,
+    monitor: &Mutex<Option<Sender<Chunk>>>,
+    pass: &mut MixPass,
+    channels: &mut Vec<Arc<AudioChannel>>,
+) -> u64 {
+    // Drop source channels whose source is gone, and refill the snapshot, under one lock.
+    mixer.channels_into(channels);
+
+    // Only mix tracks someone consumes; track 1 always (master meters).
+    let wanted = subs.lock().iter().fold(1u32, |m, sub| m | 1 << sub.track);
+    // Nothing to monitor means the monitor output has nothing to play, so don't even fill a
+    // buffer for it (the stream itself stays open: see the note where it is opened).
+    let monitor_open = monitor.lock().is_some();
+    let any_monitor = pass.tick(mixer, channels, wanted, monitor_open);
+
+    let mut dropped = 0u64;
+    subs.lock().retain(|sub| {
+        let before = sub.dropped.load(Ordering::Relaxed);
+        let keep = deliver(sub, pass.chunks[sub.track].clone());
+        dropped += sub.dropped.load(Ordering::Relaxed) - before;
+        keep
+    });
+
+    let mut m = monitor.lock();
+    if let Some(tx) = m.as_ref() {
+        // Only ship audio while something is being monitored. Sending silence every tick makes
+        // the output callback resample and queue 100 chunks/s for nothing, and those zero chunks
+        // also delay the first real audio by up to the queue's ~100 ms cap when monitoring is
+        // switched back on.
+        if any_monitor {
+            if let Err(crossbeam_channel::TrySendError::Disconnected(_)) =
+                tx.try_send(pass.monitor.clone())
+            {
+                *m = None;
+            }
+        }
+    }
+    dropped
+}
+
 /// Per-side gains for a stereo balance, interleaved left/right, `0.0` = centre.
 ///
 /// The law is **linear, attenuate-the-opposite**: moving toward one side leaves that side at
@@ -2165,19 +2402,6 @@ fn decay(meter: &AtomicF32, new_peak: f32) {
     } else {
         old * 0.93 + new_peak * 0.07
     });
-}
-
-fn drain(buf: &Buffer, out: &mut [f32], max_queue: usize) {
-    let mut q = buf.lock();
-    if q.len() > max_queue {
-        let excess = q.len() - max_queue;
-        q.drain(..excess - excess % CHANNELS);
-    }
-    let take = q.len().min(out.len());
-    for (o, s) in out.iter_mut().zip(q.drain(..take)) {
-        *o = s;
-    }
-    out[take..].fill(0.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -2207,8 +2431,8 @@ pub fn list_input_devices() -> Vec<String> {
 fn open_desktop(
     host: &cpal::Host,
     name: Option<&str>,
-    buf: Buffer,
-    failed: &Arc<AtomicBool>,
+    buf: Arc<SampleRing>,
+    health: &Arc<StreamHealth>,
 ) -> anyhow::Result<(cpal::Stream, String)> {
     let device = match name {
         Some(n) => host.output_devices()?.find(|d| device_label(d) == n),
@@ -2219,15 +2443,15 @@ fn open_desktop(
     let config = device.default_output_config()?;
     let label = device_label(&device);
     log::info!("desktop audio: {label} ({config:?})");
-    let stream = build_stream(&device, config, buf, failed)?;
+    let stream = build_stream(&device, config, buf, health)?;
     Ok((stream, label))
 }
 
 fn open_mic(
     host: &cpal::Host,
     name: Option<&str>,
-    buf: Buffer,
-    failed: &Arc<AtomicBool>,
+    buf: Arc<SampleRing>,
+    health: &Arc<StreamHealth>,
 ) -> anyhow::Result<(cpal::Stream, String)> {
     let device = match name {
         Some(n) => host.input_devices()?.find(|d| device_label(d) == n),
@@ -2237,7 +2461,7 @@ fn open_mic(
     let config = device.default_input_config()?;
     let label = device_label(&device);
     log::info!("microphone: {label} ({config:?})");
-    let stream = build_stream(&device, config, buf, failed)?;
+    let stream = build_stream(&device, config, buf, health)?;
     Ok((stream, label))
 }
 
@@ -2265,7 +2489,7 @@ fn apply_device_command(
     mic: &AudioChannel,
     monitor: &Arc<Mutex<Option<Sender<Chunk>>>>,
     streams: &mut DeviceStreams,
-    failed: &[Arc<AtomicBool>; 3],
+    health: &[Arc<StreamHealth>; 3],
 ) -> Result<(), String> {
     let kind = command.kind;
     let name = command.device.as_deref();
@@ -2276,7 +2500,7 @@ fn apply_device_command(
         desktop,
         mic,
         monitor,
-        &failed[kind.index()],
+        &health[kind.index()],
     ) {
         Ok((stream, label)) => {
             // The new stream is playing before the old one is dropped, so the channel never
@@ -2308,14 +2532,14 @@ fn open_slot(
     desktop: &AudioChannel,
     mic: &AudioChannel,
     monitor: &Arc<Mutex<Option<Sender<Chunk>>>>,
-    failed: &Arc<AtomicBool>,
+    health: &Arc<StreamHealth>,
 ) -> anyhow::Result<(cpal::Stream, String)> {
     match kind {
-        DeviceKind::Output => open_desktop(host, target, desktop.buffer.clone(), failed),
-        DeviceKind::Input => open_mic(host, target, mic.buffer.clone(), failed),
+        DeviceKind::Output => open_desktop(host, target, desktop.buffer.clone(), health),
+        DeviceKind::Input => open_mic(host, target, mic.buffer.clone(), health),
         DeviceKind::Monitor => {
             let (tx, rx) = crossbeam_channel::bounded::<Chunk>(50);
-            let (stream, label) = open_monitor(host, target, rx, failed)?;
+            let (stream, label) = open_monitor(host, target, rx, health)?;
             // Published only after the new device is playing; until then the old one keeps the
             // (now silent) new stream from being heard.
             *monitor.lock() = Some(tx);
@@ -2384,7 +2608,7 @@ fn watch_device(
     mic: &AudioChannel,
     monitor: &Arc<Mutex<Option<Sender<Chunk>>>>,
     streams: &mut DeviceStreams,
-    failed: &[Arc<AtomicBool>; 3],
+    health: &[Arc<StreamHealth>; 3],
     retry: &mut [Option<(String, Instant)>; 3],
 ) {
     if matches!(step, DeviceStep::Nothing) {
@@ -2408,7 +2632,7 @@ fn watch_device(
         desktop,
         mic,
         monitor,
-        &failed[kind.index()],
+        &health[kind.index()],
     )
     .map(|(stream, label)| {
         store_stream(streams, kind, desktop, mic, stream);
@@ -2465,11 +2689,20 @@ fn enumerate_devices(host: &cpal::Host, kind: DeviceKind) -> DeviceEnumeration {
     }
 }
 
+/// Drops the oldest samples of a monitor queue until it is at most `cap` long. The monitor callback
+/// calls this after every chunk, so its pre-sized queue never grows; the old code trimmed only after
+/// draining the whole channel, and a 50-chunk burst could extend it past its capacity.
+fn trim_monitor_queue(queue: &mut VecDeque<f32>, cap: usize) {
+    while queue.len() > cap {
+        queue.pop_front();
+    }
+}
+
 fn open_monitor(
     host: &cpal::Host,
     name: Option<&str>,
     rx: Receiver<Chunk>,
-    failed: &Arc<AtomicBool>,
+    health: &Arc<StreamHealth>,
 ) -> anyhow::Result<(cpal::Stream, String)> {
     let device = match name {
         Some(n) => host.output_devices()?.find(|d| device_label(d) == n),
@@ -2490,7 +2723,10 @@ fn open_monitor(
     let mut queue: VecDeque<f32> =
         VecDeque::with_capacity((SAMPLE_RATE as usize / 10) * CHANNELS * 2);
     let mut tmp: Vec<f32> = Vec::with_capacity(16 * 1024);
-    let stream_failed = failed.clone();
+    // Keep latency bounded (~100 ms). The trim runs after every chunk (not once after draining the
+    // whole channel), so the queue stays within its pre-sized capacity even after a 50-chunk burst.
+    let cap = (SAMPLE_RATE as usize / 10) * CHANNELS;
+    let stream_health = health.clone();
     let stream = device.build_output_stream(
         config.config(),
         move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
@@ -2498,11 +2734,7 @@ fn open_monitor(
                 tmp.clear();
                 resampler.process(&chunk, &mut tmp);
                 queue.extend(tmp.iter().copied());
-            }
-            // Keep latency bounded (~100 ms).
-            let cap = (SAMPLE_RATE as usize / 10) * CHANNELS;
-            while queue.len() > cap {
-                queue.pop_front();
+                trim_monitor_queue(&mut queue, cap);
             }
             // Nothing monitored: no chunk is being sent, so the device just needs silence.
             if queue.is_empty() {
@@ -2517,9 +2749,11 @@ fn open_monitor(
                 }
             }
         },
-        move |e| {
-            log::warn!("monitor stream error: {e}");
-            stream_failed.store(true, Ordering::Relaxed);
+        move |_e| {
+            // No formatting and no logger lock on the real-time stream thread (F4). The device
+            // thread's 50 ms tick logs once per failure episode with this count.
+            stream_health.failed.store(true, Ordering::Relaxed);
+            stream_health.errors.fetch_add(1, Ordering::Relaxed);
         },
         None,
     )?;
@@ -2530,15 +2764,15 @@ fn open_monitor(
 fn build_stream(
     device: &cpal::Device,
     config: cpal::SupportedStreamConfig,
-    buf: Buffer,
-    failed: &Arc<AtomicBool>,
+    buf: Arc<SampleRing>,
+    health: &Arc<StreamHealth>,
 ) -> anyhow::Result<cpal::Stream> {
     let stream = match config.sample_format() {
-        SampleFormat::F32 => typed::<f32>(device, &config, buf, failed)?,
-        SampleFormat::I16 => typed::<i16>(device, &config, buf, failed)?,
-        SampleFormat::I32 => typed::<i32>(device, &config, buf, failed)?,
-        SampleFormat::U16 => typed::<u16>(device, &config, buf, failed)?,
-        SampleFormat::U8 => typed::<u8>(device, &config, buf, failed)?,
+        SampleFormat::F32 => typed::<f32>(device, &config, buf, health)?,
+        SampleFormat::I16 => typed::<i16>(device, &config, buf, health)?,
+        SampleFormat::I32 => typed::<i32>(device, &config, buf, health)?,
+        SampleFormat::U16 => typed::<u16>(device, &config, buf, health)?,
+        SampleFormat::U8 => typed::<u8>(device, &config, buf, health)?,
         other => anyhow::bail!("unsupported sample format {other}"),
     };
     stream.play()?;
@@ -2548,41 +2782,53 @@ fn build_stream(
 fn typed<T>(
     device: &cpal::Device,
     config: &cpal::SupportedStreamConfig,
-    buf: Buffer,
-    failed: &Arc<AtomicBool>,
+    buf: Arc<SampleRing>,
+    health: &Arc<StreamHealth>,
 ) -> anyhow::Result<cpal::Stream>
 where
     T: SizedSample + Send + 'static,
     f32: FromSample<T>,
 {
-    let channels = config.channels() as usize;
+    let channels = (config.channels() as usize).max(1);
     // Every buffer the mixer sees is 48 kHz (§14.15): a device that re-enumerated at another rate
     // gets a fresh resampler for *its* rate, never a pass-through of mismatched samples.
     let mut resampler = capture_resampler(config.sample_rate());
-    let mut stereo: Vec<f32> = Vec::with_capacity(16 * 1024);
-    let mut resampled: Vec<f32> = Vec::with_capacity(16 * 1024);
-    let stream_failed = failed.clone();
+    // Bounded scratch, so the callback cannot grow either Vec: a device block is processed in
+    // slices of at most `SCRATCH_FRAMES` frames (4,096 = 85 ms at 48 kHz; WASAPI shared-mode
+    // blocks are ~10 ms). `resampled` is reserved for the worst-case ratio (a 32 kHz device
+    // upscales 1.5x).
+    const SCRATCH_FRAMES: usize = 4_096;
+    let mut stereo: Vec<f32> = Vec::with_capacity(SCRATCH_FRAMES * CHANNELS);
+    let max_resampled = SCRATCH_FRAMES * CHANNELS * SAMPLE_RATE as usize
+        / (config.sample_rate().max(1) as usize)
+        + 8;
+    let mut resampled: Vec<f32> = Vec::with_capacity(max_resampled);
+    let stream_health = health.clone();
     let stream = device.build_input_stream(
         config.config(),
         move |data: &[T], _: &cpal::InputCallbackInfo| {
-            stereo.clear();
-            for frame in data.chunks_exact(channels.max(1)) {
-                let l = frame[0].to_sample::<f32>();
-                let r = if channels > 1 {
-                    frame[1].to_sample::<f32>()
-                } else {
-                    l
-                };
-                stereo.push(l);
-                stereo.push(r);
+            for block in data.chunks(SCRATCH_FRAMES * channels) {
+                stereo.clear();
+                for frame in block.chunks_exact(channels) {
+                    let l = frame[0].to_sample::<f32>();
+                    let r = if channels > 1 {
+                        frame[1].to_sample::<f32>()
+                    } else {
+                        l
+                    };
+                    stereo.push(l);
+                    stereo.push(r);
+                }
+                resampled.clear();
+                resampler.process(&stereo, &mut resampled);
+                buf.push(&resampled);
             }
-            resampled.clear();
-            resampler.process(&stereo, &mut resampled);
-            push_capped(&buf, &resampled);
         },
-        move |e| {
-            log::warn!("audio stream error: {e}");
-            stream_failed.store(true, Ordering::Relaxed);
+        move |_e| {
+            // No formatting and no logger lock on the real-time capture thread (F4). The device
+            // thread's 50 ms tick logs once per failure episode with this count.
+            stream_health.failed.store(true, Ordering::Relaxed);
+            stream_health.errors.fetch_add(1, Ordering::Relaxed);
         },
         None,
     )?;
@@ -3808,6 +4054,37 @@ mod device_watch_tests {
         pass.process(&block, &mut out);
         assert_eq!(out, block, "a matching rate is a pass-through");
     }
+
+    /// F4: a stream that errors on every buffer must produce one log line per failure episode,
+    /// with the number of reports the callback accumulated, not one line per buffer. The callback
+    /// itself only sets `failed` and bumps `errors` (see `typed`/`open_monitor`).
+    #[test]
+    fn a_stream_error_is_logged_once_per_state_change_with_a_suppression_count() {
+        let health = StreamHealth::default();
+        let mut reported = false;
+        // Healthy: nothing to log.
+        assert_eq!(take_stream_error(&health, &mut reported), None);
+        // The callback fires five times before the device thread's next 50 ms tick.
+        for _ in 0..5 {
+            health.failed.store(true, Ordering::Relaxed);
+            health.errors.fetch_add(1, Ordering::Relaxed);
+        }
+        assert_eq!(
+            take_stream_error(&health, &mut reported),
+            Some(5),
+            "the first tick logs once with the five suppressed reports"
+        );
+        // Still failed: the extra report is suppressed, not logged again.
+        health.errors.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(take_stream_error(&health, &mut reported), None);
+        // The device thread handles the error (a reopen attempt) and clears the flag.
+        health.failed.store(false, Ordering::Relaxed);
+        assert_eq!(take_stream_error(&health, &mut reported), None);
+        // A later failure is a new state change and is logged again.
+        health.failed.store(true, Ordering::Relaxed);
+        health.errors.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(take_stream_error(&health, &mut reported), Some(1));
+    }
 }
 
 #[cfg(test)]
@@ -4045,5 +4322,296 @@ mod reopen_tests {
         assert_eq!(notices[0].kind, DeviceKind::Output);
         assert!(notices[0].error);
         assert!(notices[0].message.contains(KEY));
+    }
+}
+
+/// A counting allocator for the audio audit (`docs/AUDIT-AUDIO.md`).
+///
+/// The counter is **thread-local** and off by default, so the rest of the unit-test binary (and the
+/// test harness, running tests in parallel) cannot inflate a measurement. The allocator itself only
+/// forwards to `System`; when counting is on it costs one relaxed load and one cell increment per
+/// allocation.
+///
+/// `#[global_allocator]` is `#[cfg(test)]`: a normal build of this crate (and every dependent's
+/// normal build) does not get it. Only this crate's unit-test binary does.
+#[cfg(test)]
+mod alloc_audit {
+    use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    /// Per-thread so parallel tests cannot turn each other's measurement on or off.
+    #[derive(Clone, Copy)]
+    struct Counter {
+        on: bool,
+        allocs: u64,
+    }
+
+    thread_local! {
+        static COUNTER: Cell<Counter> = const { Cell::new(Counter { on: false, allocs: 0 }) };
+    }
+
+    struct CountingAlloc;
+
+    // SAFETY: every method forwards to `System` unchanged. The only addition is one thread-local
+    // cell access when counting — it does not allocate.
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let _ = COUNTER.try_with(|c| {
+                let mut v = c.get();
+                if v.on {
+                    v.allocs += 1;
+                    c.set(v);
+                }
+            });
+            // SAFETY: forwarding with the caller's layout.
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: forwarding the pointer/layout we were given.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new: usize) -> *mut u8 {
+            let _ = COUNTER.try_with(|c| {
+                let mut v = c.get();
+                if v.on {
+                    v.allocs += 1;
+                    c.set(v);
+                }
+            });
+            // SAFETY: forwarding the pointer/layout we were given.
+            unsafe { System.realloc(ptr, layout, new) }
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL: CountingAlloc = CountingAlloc;
+
+    struct Counting;
+
+    impl Counting {
+        fn start() -> Self {
+            COUNTER.with(|c| {
+                c.set(Counter {
+                    on: true,
+                    allocs: 0,
+                })
+            });
+            Self
+        }
+        fn stop(self) -> u64 {
+            COUNTER.with(|c| {
+                let v = c.get();
+                c.set(Counter {
+                    on: false,
+                    allocs: 0,
+                });
+                v.allocs
+            })
+        }
+    }
+
+    /// Allocations made on **this thread** by `f`.
+    fn count_allocs(f: impl FnOnce()) -> u64 {
+        let counting = Counting::start();
+        f();
+        counting.stop()
+    }
+
+    /// The 10 ms mix tick must not allocate in steady state: the channel snapshot is reused, the
+    /// track buffers are ping-ponged instead of copied, and a subscriber that keeps up holds no
+    /// chunk. Busy mix: three tracks, the master limiter engaged (0.99 > the -0.8 dB ceiling), one
+    /// subscriber, the monitor off.
+    #[test]
+    fn a_mix_tick_allocates_nothing_in_steady_state() {
+        let mixer = Mixer::default();
+        let chans: Vec<Arc<AudioChannel>> = (0..3)
+            .map(|i| {
+                let ch = mixer.source_channel(&format!("ch{i}"), &format!("Channel {i}"));
+                ch.set_tracks(1 << i);
+                ch
+            })
+            .collect();
+        let (tx, rx) = crossbeam_channel::bounded(200);
+        let subs = Mutex::new(vec![Subscriber {
+            track: 0,
+            tx,
+            dropped: Arc::new(AtomicU64::new(0)),
+        }]);
+        let monitor: Mutex<Option<Sender<Chunk>>> = Mutex::new(None);
+        let mut pass = MixPass::new();
+        let mut channels: Vec<Arc<AudioChannel>> = Vec::new();
+        let feed = vec![0.99f32; CHUNK_FRAMES * CHANNELS];
+        // Warm up: the first snapshot, tick and delivery size every buffer.
+        for _ in 0..4 {
+            for ch in &chans {
+                ch.push(&feed);
+            }
+            mix_once(&mixer, &subs, &monitor, &mut pass, &mut channels);
+            let _ = rx.try_recv();
+        }
+        let n = count_allocs(|| {
+            for _ in 0..100 {
+                for ch in &chans {
+                    ch.push(&feed);
+                }
+                mix_once(&mixer, &subs, &monitor, &mut pass, &mut channels);
+                // The subscriber keeps up, so it holds no chunk across a tick.
+                let _ = rx.try_recv();
+            }
+        });
+        eprintln!("mix ticks: {n} allocation(s) over 100 ticks");
+        assert_eq!(
+            n, 0,
+            "a steady-state mix tick allocated {n} time(s) over 100 ticks"
+        );
+    }
+
+    /// A track that is merely playing must not copy its buffer: when a subscriber still holds the
+    /// previous chunk, the tick swaps to the track's spare buffer instead of `Arc::make_mut`'s
+    /// Arc-box + 3.84 kB copy.
+    #[test]
+    fn a_held_chunk_does_not_copy_the_mix_buffer() {
+        let mixer = Mixer::default();
+        let _desktop = mixer.add_permanent("desktop", "Desktop Audio", 1.0);
+        let channels = mixer.channels();
+        let mut pass = MixPass::new();
+        pass.tick(&mixer, &channels, 1, false);
+        let base = count_allocs(|| {
+            pass.tick(&mixer, &channels, 1, false);
+        });
+        // What a subscriber that has not dropped last tick's chunk still holds.
+        let held = pass.chunks[0].clone();
+        let n = count_allocs(|| {
+            pass.tick(&mixer, &channels, 1, false);
+        });
+        drop(held);
+        eprintln!("tick with no held chunk: {base} alloc(s); with one held: {n}");
+        assert_eq!(base, 0, "a steady-state tick allocated {base} time(s)");
+        assert_eq!(
+            n, 0,
+            "a held chunk made the tick copy its buffer ({n} allocation(s))"
+        );
+    }
+
+    /// A control change (a fader move) still takes effect on the very next tick, with the
+    /// ping-pong buffers in place.
+    #[test]
+    fn a_control_change_takes_effect_on_the_next_tick() {
+        let mixer = Mixer::default();
+        let ch = mixer.source_channel("desktop", "Desktop Audio");
+        ch.set_tracks(1);
+        let channels = vec![ch.clone()];
+        let mut pass = MixPass::new();
+        let feed = vec![0.5f32; CHUNK_FRAMES * CHANNELS];
+        ch.push(&feed);
+        pass.tick(&mixer, &channels, 1, false);
+        assert!(
+            pass.chunks[0].iter().all(|s| (*s - 0.5).abs() < 1e-6),
+            "the first tick plays the channel at unity"
+        );
+        ch.set_volume(0.5);
+        ch.push(&feed);
+        pass.tick(&mixer, &channels, 1, false);
+        assert!(
+            pass.chunks[0].iter().all(|s| (*s - 0.25).abs() < 1e-6),
+            "the fader change took effect on the next tick"
+        );
+    }
+
+    /// The capture handoff is a fixed SPSC ring: pushing a backlog into a full ring drops the newest
+    /// samples, counts them, and never grows. (The old `VecDeque` grew 960 → 96,960 samples.)
+    #[test]
+    fn the_capture_ring_drops_the_newest_and_counts_it_without_growing() {
+        let ring = Arc::new(SampleRing::new());
+        let full = vec![0.25f32; CAPTURE_RING_SAMPLES];
+        ring.push(&full);
+        assert_eq!(ring.used_samples(), CAPTURE_RING_SAMPLES);
+        assert_eq!(ring.dropped_samples(), 0);
+        let extra = vec![0.5f32; CHUNK_FRAMES * CHANNELS];
+        ring.push(&extra);
+        assert_eq!(ring.used_samples(), CAPTURE_RING_SAMPLES, "no growth");
+        assert_eq!(
+            ring.dropped_samples(),
+            (CHUNK_FRAMES * CHANNELS) as u64,
+            "the newest block is dropped and counted"
+        );
+    }
+
+    /// The reader trims to the mixer's 60 ms hold, keeps whole stereo frames in order, and counts
+    /// the trim. A ramp proves which samples survive.
+    #[test]
+    fn the_capture_ring_trims_to_the_mixers_hold_and_counts_it() {
+        let ring = Arc::new(SampleRing::new());
+        let mut next = 0u32;
+        for _ in 0..200 {
+            let block: Vec<f32> = (0..CHUNK_FRAMES * CHANNELS)
+                .map(|_| {
+                    next = next.wrapping_add(1);
+                    next as f32
+                })
+                .collect();
+            ring.push(&block);
+        }
+        // 2 s offered; the ring holds the first second (drop-newest overflow) and the reader trims
+        // that to the newest 60 ms of it.
+        assert_eq!(ring.dropped_samples(), CAPTURE_RING_SAMPLES as u64);
+        let mut out = [0.0f32; CHUNK_FRAMES * CHANNELS];
+        ring.drain(&mut out, 5_760);
+        let keep_start = CAPTURE_RING_SAMPLES - 5_760; // first sample the trim keeps
+        assert_eq!(out[0], (keep_start + 1) as f32);
+        assert_eq!(out[out.len() - 1], (keep_start + out.len()) as f32);
+        assert_eq!(ring.used_samples(), 5_760 - out.len());
+        assert_eq!(
+            ring.dropped_samples(),
+            CAPTURE_RING_SAMPLES as u64 + (CAPTURE_RING_SAMPLES - 5_760) as u64,
+            "overflow plus trim"
+        );
+    }
+
+    /// The capture callback's steady state (a 10 ms block in, the mixer draining it) allocates
+    /// nothing. The ring has no mutex: the producer and consumer only touch atomics.
+    #[test]
+    fn the_capture_ring_never_allocates_in_the_callback() {
+        let ring = Arc::new(SampleRing::new());
+        let block = vec![0.0f32; CHUNK_FRAMES * CHANNELS];
+        let mut out = [0.0f32; CHUNK_FRAMES * CHANNELS];
+        for _ in 0..8 {
+            ring.push(&block);
+            ring.drain(&mut out, usize::MAX);
+        }
+        let n = count_allocs(|| {
+            for _ in 0..100 {
+                ring.push(&block);
+                ring.drain(&mut out, usize::MAX);
+            }
+        });
+        assert_eq!(n, 0, "steady-state ring push/drain allocated {n} time(s)");
+    }
+
+    /// `buffered_ms` is a lock-free gauge over the ring's indices.
+    #[test]
+    fn buffered_ms_reads_the_ring() {
+        let ch = AudioChannel::new("t", "Test", false);
+        ch.push(&vec![0.0f32; CHUNK_FRAMES * CHANNELS]); // 10 ms
+        let ms = ch.buffered_ms();
+        assert!((ms - 10.0).abs() < 0.1, "{ms}");
+        assert_eq!(ch.dropped_samples(), 0);
+    }
+
+    /// The monitor callback trims after every chunk, so a 50-chunk burst cannot grow its queue past
+    /// the capacity it was opened with.
+    #[test]
+    fn the_monitor_queue_never_grows_across_a_burst() {
+        let cap = (SAMPLE_RATE as usize / 10) * CHANNELS;
+        let mut queue: VecDeque<f32> = VecDeque::with_capacity(cap * 2);
+        let capacity = queue.capacity();
+        let chunk = vec![0.0f32; CHUNK_FRAMES * CHANNELS];
+        for _ in 0..50 {
+            queue.extend(chunk.iter().copied());
+            trim_monitor_queue(&mut queue, cap);
+        }
+        assert_eq!(queue.capacity(), capacity, "the monitor queue reallocated");
+        assert!(queue.len() <= cap);
     }
 }
