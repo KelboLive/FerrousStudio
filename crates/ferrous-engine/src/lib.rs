@@ -1446,6 +1446,12 @@ struct CachedSource {
     /// cursor whose shape did not change reuses the frame (and with it the compositor's texture);
     /// the per-compose cost is then just the position in the sprite's transform.
     cursor: Option<(std::sync::Arc<ferrous_capture::CursorImage>, VideoFrame)>,
+    /// The source's own `frame_serial` at the last compose: equal means it produced no new picture.
+    /// `None` is "the source cannot tell", which the static gate treats as always-changing.
+    frame_serial: Option<u64>,
+    /// The cursor overlay last composed, so a pointer move on an otherwise still source still
+    /// forces a compose (DXGI reports those without a new desktop image).
+    cursor_key: Option<(i32, i32, i32, i32, usize)>,
 }
 
 /// The per-item audio block as last **applied** to a source's mixer channel.
@@ -6414,11 +6420,24 @@ fn step_video(
 
 /// The vertical renderer for a configured size (`None` = the canvas is off), built the way the loop
 /// builds it at start and after a loss. Both axes are rounded down to even.
+///
+/// It is built **on the program renderer's device** (R7 follow-up: one device for both canvases).
+/// `Renderer::new_sharing` keeps the program's `wgpu::Device`, queue and adapter and creates only the
+/// vertical canvas's own pipelines, targets and rings; `Renderer::new` would create a second D3D12
+/// device, which is what made a Landscape↔Both↔Vertical toggle cost seconds of GPU time. The CPU
+/// backend has no device to lend, so there the vertical canvas keeps its own CPU compositor.
 fn vertical_renderer(
+    program: &Renderer,
     vertical: Option<(u32, u32)>,
     prefer_gpu: bool,
 ) -> Option<((u32, u32), Renderer)> {
-    vertical_size(vertical).map(|(w, h)| ((w, h), Renderer::new(w, h, prefer_gpu).0))
+    vertical_size(vertical).map(|(w, h)| {
+        let renderer = program.new_sharing(w, h).unwrap_or_else(|| {
+            log::warn!("vertical canvas: no device to share; building its own");
+            Renderer::new(w, h, prefer_gpu).0
+        });
+        ((w, h), renderer)
+    })
 }
 
 /// The render-loop state one in-place video change updates (R7 follow-up).
@@ -6466,7 +6485,7 @@ impl VideoTarget<'_> {
             // The engine's publication holds a lease on the old ring; end it before the renderer it
             // was made on goes, so the ring is retired rather than kept pinned by a dead picture.
             self.shared.shared_preview.lock()[CanvasTarget::Vertical.index()] = None;
-            *self.vertical = vertical_renderer(new.vertical, self.prefer_gpu);
+            *self.vertical = vertical_renderer(self.compositor, new.vertical, self.prefer_gpu);
             log::info!(
                 "vertical renderer rebuilt in place: {:?}",
                 self.vertical.as_ref().map(|(size, _)| *size)
@@ -6663,7 +6682,7 @@ fn render_loop(
     // Read GPU results a frame late instead of waiting for them (always: waiting only adds stalls).
     let mut pipelined_readback = on_gpu;
     let prefer_gpu = video.renderer != ferrous_core::RendererMode::Cpu;
-    let mut vertical = vertical_renderer(video.vertical, prefer_gpu);
+    let mut vertical = vertical_renderer(&compositor, video.vertical, prefer_gpu);
     // M2: the loss record of every compositor device (program and vertical), read once per frame (one
     // atomic load each), the debug hook that destroys the program device on a chosen frame (debug
     // builds only; see `ForceLoss`) and the rule for when to stop rebuilding on the GPU.
@@ -6732,6 +6751,10 @@ fn render_loop(
     // the hot path must not look up environment variables.
     let force_compose_base =
         std::env::var_os("FERROUS_COMPOSE_BASE").is_some_and(|v| !v.is_empty() && v != "0");
+    // Lever A A/B switch: `FERROUS_STATIC_SKIP=0` keeps composing a still scene every frame, so the
+    // gate's saving can be measured against the old behaviour without rebuilding. Read once.
+    let static_skip_enabled =
+        !std::env::var_os("FERROUS_STATIC_SKIP").is_some_and(|v| !v.is_empty() && v == "0");
     // `FERROUS_NV12_FUSE=0` keeps the pre-P1-1 output scale: a scaled output reads BGRA back and
     // converts on the CPU (A/B evidence for the benchmark; read once, like the switch above).
     let nv12_fuse =
@@ -7083,7 +7106,8 @@ fn render_loop(
         // the resulting layer set. A memo hit draws nothing and publishes no window preview, so the
         // pane would otherwise keep the previous picture: the item would not follow the first
         // pointer movement, and would stay at the dragged place after the gesture ended.
-        if overrides.generation() != last_override_generation {
+        let drag_moved = overrides.generation() != last_override_generation;
+        if drag_moved {
             last_override_generation = overrides.generation();
             compositor.force_next_draw();
             if let Some((_, vr)) = vertical.as_mut() {
@@ -7703,6 +7727,33 @@ fn render_loop(
         // One read of the ring's shape, used by the publication gate and the compose gate below.
         let program_ring_live = applied_shared[CanvasTarget::Program.index()].is_some()
             && shared.shared_preview_support.lock().supported;
+        // Lever A: a still scene must not compose (nor publish a second identical preview). The
+        // gate is deliberately conservative: every visible source must say it produced no new
+        // picture, and nothing else that changes pixels may be in flight. A source that cannot tell
+        // is always-changing; a missed change would freeze the preview, which is worse than a
+        // wasted compose. Skipping keeps the last picture in the preview ring and the window
+        // preview texture; the next changed frame composes and publishes normally.
+        let ring_has_picture = !program_ring_live
+            || shared.shared_preview.lock()[CanvasTarget::Program.index()].is_some();
+        let static_candidate = static_skip_enabled
+            && !main_idle
+            && !in_transition
+            && !encoding
+            && !any_link_on
+            && !outputs_active
+            && !studio_on
+            && !preview_shared_wanted
+            && !shared.multiview.load(Ordering::Relaxed)
+            && shared.source_watch.lock().is_none()
+            && !vcam_on
+            && !drag_moved
+            && !collection_changed
+            && ring_has_picture
+            && program_last
+                .as_ref()
+                .is_some_and(|f| (f.width, f.height) == compositor.size())
+            && !presence_animating(&scenes, &cache);
+        let static_scene = static_candidate && !sources_new_picture(&mut cache);
         // R1/R11: this frame's program-ring facts, from one function, so the compose gate and the
         // three counters (`compose_skips`, `ring_publishes`, `ring_gated`) cannot disagree.
         let ring_now = ring_frame(RingInputs {
@@ -7714,14 +7765,14 @@ fn render_loop(
                 .as_ref()
                 .is_some_and(|f| (f.width, f.height) == compositor.size()),
         });
-        let shared_on = ring_now.published;
+        let shared_on = ring_now.published && !static_scene;
         compositor.set_shared_preview_live(shared_on);
         // R1: the ring's rate gate has to gate the *composition*, not only the publication. When the
         // ring is the program picture's only consumer and this is not one of its due frames, the
         // picture it published last time is the one it would show now: reuse it instead of composing
         // (and publishing nothing). Every other consumer keeps `main_idle` false here, so the gate
         // can never starve an output, a Link, the camera or studio mode (brief 7.9).
-        let program_ring_skip = ring_now.skip_compose;
+        let program_ring_skip = ring_now.skip_compose || static_scene;
         // The perf log's "main canvas rendered" is a compose count, so a ring-only skip frame does not
         // count as rendered (the reasons array still shows the ring's *demand* at 100 %).
         if let Some(p) = &mut perf_log {
@@ -7783,8 +7834,9 @@ fn render_loop(
         // Capture the program's preview now: Link Scene compositions below reuse the same compositor
         // and would clear its "preview drawn" state before it is published.
         let program_fresh = !compositor.last_was_memoized();
-        program_static_last = !program_fresh;
-        let program_window_preview = if main_due && !in_transition && program_fresh {
+        program_static_last = !program_fresh || static_scene;
+        let program_window_preview = if main_due && !in_transition && program_fresh && !static_scene
+        {
             compositor.window_preview()
         } else {
             None
@@ -9004,9 +9056,9 @@ fn render_loop(
         pipe.vram_cache_bytes += vpipe.vram_cache_bytes;
         pipe.vram_bytes += vpipe.vram_bytes;
         // R11: the program ring's own accounting for this frame (the gate's answer, and the two
-        // publication facts behind it). Loop-counted, not compositor-counted: the rate gate is the
-        // loop's decision (see `ring_frame`).
-        pipe.compose_skips += u64::from(ring_now.skip_compose);
+        // publication facts behind it). Loop-counted, not compositor-counted: the rate gate and the
+        // still-scene gate are the loop's decisions (see `ring_frame` and `static_scene`).
+        pipe.compose_skips += u64::from(program_ring_skip);
         pipe.ring_publishes += u64::from(ring_now.published);
         pipe.ring_gated += u64::from(ring_now.gated);
         pipe_total += pipe;
@@ -9241,7 +9293,11 @@ fn rebuild_compositors(
     let (new, gpu_error) = Renderer::new(w, h, prefer_gpu);
     *compositor = new;
     if let Some((size, vr)) = vertical.as_mut() {
-        *vr = Renderer::new(size.0, size.1, prefer_gpu).0;
+        // R7 follow-up: after a loss the vertical canvas joins the **new** program device too, so a
+        // rebuild leaves the same one-device shape a start does.
+        *vr = compositor
+            .new_sharing(size.0, size.1)
+            .unwrap_or_else(|| Renderer::new(size.0, size.1, prefer_gpu).0);
     }
     phases.mark("after new compositors created");
     phases.finish();
@@ -10874,6 +10930,78 @@ fn item_frame_with(
     src.latest_frame()
 }
 
+/// Whether any cached source produced a new picture since the last call, or cannot say.
+///
+/// This is the cheap half of the static gate: a source that reuses its frame buffer on an unchanged
+/// picture (`frame_serial` unchanged) does not force a compose. A source that cannot answer returns
+/// `None`, which is treated as changed every frame — conservative, never a frozen picture.
+fn sources_new_picture(cache: &mut HashMap<u64, CachedSource>) -> bool {
+    let mut changed = false;
+    for c in cache.values_mut() {
+        let (serial, cursor) = {
+            let Some(src) = c.source.as_ref() else {
+                continue;
+            };
+            (src.frame_serial(), cursor_key(&**src))
+        };
+        if serial.is_none() || serial != c.frame_serial {
+            changed = true;
+            c.frame_serial = serial;
+        }
+        if cursor != c.cursor_key {
+            changed = true;
+            c.cursor_key = cursor;
+        }
+    }
+    changed
+}
+
+fn cursor_key(src: &dyn ferrous_capture::Source) -> Option<(i32, i32, i32, i32, usize)> {
+    #[cfg(windows)]
+    {
+        src.cursor_overlay().map(|o| {
+            (
+                o.position.0,
+                o.position.1,
+                o.origin.0,
+                o.origin.1,
+                Arc::as_ptr(&o.image) as usize,
+            )
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = src;
+        None
+    }
+}
+
+/// Whether any item in the collection is inside a show/hide transition. Those animate by time, not
+/// by a source frame, so the static gate must keep composing while one runs.
+fn presence_animating(scenes: &SceneCollection, cache: &HashMap<u64, CachedSource>) -> bool {
+    scenes
+        .scenes
+        .iter()
+        .flat_map(|scene| scene.items.iter())
+        .any(|item| {
+            let Some(c) = cache.get(&item.id) else {
+                return false;
+            };
+            let Some((visible, at)) = c.shown else {
+                return false;
+            };
+            if visible != item.visible {
+                return true;
+            }
+            let transition = if item.visible {
+                item.show_transition
+            } else {
+                item.hide_transition
+            };
+            transition.is_some_and(|tr| at.elapsed().as_millis() < u128::from(tr.ms))
+        })
+}
+
 /// Adds a composition's per-layer costs to each item's frame accumulator.
 fn attribute(cache: &mut HashMap<u64, CachedSource>, ids: &[u64], out: &ferrous_render::Composed) {
     for (i, id) in ids.iter().enumerate() {
@@ -11157,6 +11285,8 @@ fn sync_sources(
                 starting: None,
                 shown: None,
                 cursor: None,
+                frame_serial: None,
+                cursor_key: None,
             }
         });
         // Sources nobody can see stop after a grace period (and don't start). A monitored source
@@ -14510,6 +14640,8 @@ mod idle_tests {
             starting: None,
             shown: None,
             cursor: None,
+            frame_serial: None,
+            cursor_key: None,
         }
     }
 
@@ -16782,5 +16914,103 @@ mod link_sync_tests {
         // nothing, so the next apply is equally a no-op.
         assert!(apply_link_settings(&mut link, &cfg, &v, Path::new("ffmpeg")).is_none());
         assert_eq!(quality(&link.sender), 85);
+    }
+
+    struct SerialSource(Option<u64>);
+
+    impl Source for SerialSource {
+        fn latest_frame(&mut self) -> Option<VideoFrame> {
+            None
+        }
+
+        fn frame_serial(&self) -> Option<u64> {
+            self.0
+        }
+    }
+
+    fn cached_with_serial(serial: Option<u64>) -> CachedSource {
+        CachedSource {
+            config: SourceConfig::Color {
+                bgra: [0, 0, 0, 255],
+                width: 4,
+                height: 4,
+            },
+            source: Some(Box::new(SerialSource(serial))),
+            last_attempt: Instant::now(),
+            error: None,
+            size: (4, 4),
+            audio: None,
+            audio_applied: None,
+            filters: ferrous_render::filters::VideoFilterChain::default(),
+            filters_preview: ferrous_render::filters::VideoFilterChain::default(),
+            filter_error: None,
+            perf: SourcePerf::default(),
+            acc: (0.0, 0.0, 0.0, false),
+            idle_since: None,
+            starting: None,
+            shown: None,
+            cursor: None,
+            frame_serial: None,
+            cursor_key: None,
+        }
+    }
+
+    /// Lever A: a still source asks for one compose, then none until its serial moves. A source that
+    /// cannot report a serial is always-changing, so it can never freeze the preview.
+    #[test]
+    fn an_unchanged_source_stops_asking_for_a_compose() {
+        let mut cache = HashMap::new();
+        cache.insert(1, cached_with_serial(Some(4)));
+        assert!(
+            sources_new_picture(&mut cache),
+            "the first sighting composes once"
+        );
+        assert!(
+            !sources_new_picture(&mut cache),
+            "the same serial is a still picture"
+        );
+        cache.get_mut(&1).unwrap().source = Some(Box::new(SerialSource(Some(5))));
+        assert!(
+            sources_new_picture(&mut cache),
+            "a new serial resumes composition"
+        );
+        cache.get_mut(&1).unwrap().source = Some(Box::new(SerialSource(None)));
+        assert!(sources_new_picture(&mut cache));
+        assert!(
+            sources_new_picture(&mut cache),
+            "a source that cannot tell is treated as always-changing"
+        );
+    }
+
+    /// A show/hide transition animates by time even when the source frame is still, so the gate must
+    /// stay off while one runs.
+    #[test]
+    fn a_visibility_transition_keeps_the_static_gate_off() {
+        let mut scenes = SceneCollection::default();
+        scenes.current_scene_mut().items.clear();
+        let id = scenes.add_item(
+            "still",
+            SourceConfig::Color {
+                bgra: [0, 0, 0, 255],
+                width: 8,
+                height: 8,
+            },
+        );
+        scenes.scenes[0]
+            .items
+            .iter_mut()
+            .find(|item| item.id == id)
+            .unwrap()
+            .show_transition = Some(ferrous_core::ItemTransition {
+            kind: ferrous_core::ItemTransitionKind::Fade,
+            ms: 300,
+        });
+        let mut cache = HashMap::new();
+        let mut cached = cached_with_serial(Some(0));
+        cached.shown = Some((true, Instant::now()));
+        cache.insert(id, cached);
+        assert!(presence_animating(&scenes, &cache));
+        cache.get_mut(&id).unwrap().shown = Some((true, Instant::now() - Duration::from_secs(1)));
+        assert!(!presence_animating(&scenes, &cache));
     }
 }

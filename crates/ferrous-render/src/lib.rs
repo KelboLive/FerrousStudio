@@ -21,10 +21,10 @@ use rayon::prelude::*;
 pub use ferrous_core::frame::FramePool;
 pub use ferrous_nvenc;
 pub use gpu::{
-    canvas_texture_size, prune_retired_shared_rings, rebuild_experiments, retired_shared_rings,
-    share_window_device, CanvasTarget, DeviceHandoff, DeviceTeardown, EncoderAttachment,
-    EncoderGroupKey, EncoderGroupOptions, EncoderSlotFormat, GpuCompositor, MultiviewTile,
-    PipelineCounters, RetiredRingInfo,
+    canvas_texture_size, device_creations, prune_retired_shared_rings, rebuild_experiments,
+    retired_shared_rings, share_window_device, CanvasTarget, DeviceHandoff, DeviceTeardown,
+    EncoderAttachment, EncoderGroupKey, EncoderGroupOptions, EncoderSlotFormat, GpuCompositor,
+    MultiviewTile, PipelineCounters, RetiredRingInfo,
 };
 pub use health::{
     classify_uncaptured, is_device_removal, DeviceHealth, DeviceOps, ErrorAction, ForceLoss,
@@ -251,6 +251,31 @@ impl Renderer {
         match &self.backend {
             Backend::Gpu(g) => g.device_serial(),
             Backend::Cpu(_) => 0,
+        }
+    }
+
+    /// A second renderer on this one's device — the vertical canvas's renderer (R7 follow-up: one
+    /// device for both canvases).
+    ///
+    /// `None` for the CPU backend: the vertical canvas then keeps its own CPU compositor, exactly as
+    /// before. On the GPU path it shares the `wgpu::Device`, its `Queue`, the adapter and the
+    /// lost-device record, and builds only its own canvas-sized resources (pipelines, canvas,
+    /// read-back slots, its rings) — no device, no driver init. That device work is what a
+    /// Landscape↔Both↔Vertical toggle used to pay for.
+    pub fn new_sharing(&self, width: u32, height: u32) -> Option<Self> {
+        match &self.backend {
+            Backend::Gpu(g) => match g.new_sharing(width, height) {
+                Ok(shared) => Some(Self::with_backend(
+                    Backend::Gpu(Box::new(shared)),
+                    width,
+                    height,
+                )),
+                Err(e) => {
+                    log::warn!("could not build a renderer on the program's device ({e:#})");
+                    None
+                }
+            },
+            Backend::Cpu(_) => None,
         }
     }
 

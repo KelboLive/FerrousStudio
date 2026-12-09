@@ -3813,6 +3813,13 @@ pub struct DeviceHandoff {
 /// it kept its predecessor's device by comparing serials.
 static NEXT_DEVICE_SERIAL: AtomicU64 = AtomicU64::new(1);
 
+/// How many D3D12/wgpu devices this process has created (the counter behind
+/// [`GpuCompositor::device_serial`]): the vertical canvas sharing the program's device must leave it
+/// unchanged (R7 follow-up: one device for both canvases).
+pub fn device_creations() -> u64 {
+    NEXT_DEVICE_SERIAL.load(Ordering::Relaxed) - 1
+}
+
 /// Timestamp queries for a preview target's side render: two queries, one resolve, one read buffer
 /// mapped one frame late.
 struct SideTiming {
@@ -4252,7 +4259,7 @@ impl GpuCompositor {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if let Some((adapter, device, queue)) = window {
-            match Self::from_device(&adapter, device, queue, width, height, true) {
+            match Self::from_device(&adapter, device, queue, width, height, true, None) {
                 Ok(g) => {
                     log::info!(
                         "GPU compositor shares the window's device: the preview stays on the GPU"
@@ -4309,13 +4316,19 @@ impl GpuCompositor {
                 ..Default::default()
             }))?;
         let serial = NEXT_DEVICE_SERIAL.fetch_add(1, Ordering::Relaxed);
-        let mut compositor = Self::from_device(&adapter, device, queue, width, height, false)?;
+        let mut compositor =
+            Self::from_device(&adapter, device, queue, width, height, false, None)?;
         compositor.device_serial = serial;
         Ok(compositor)
     }
 
     /// Builds the compositor on a device that already exists: its own, or the window's (see
     /// [`share_window_device`]), in which case the preview never leaves the GPU.
+    ///
+    /// `shared_with` is the compositor whose device this one is borrowing (the vertical canvas on
+    /// the program's device). Such a sibling must **not** install a second lost-device callback —
+    /// that would silently replace the lender's — and must not re-probe NVENC on a device another
+    /// compositor already probed, so it reuses the lender's health record and skips the probe.
     fn from_device(
         adapter: &wgpu::Adapter,
         device: wgpu::Device,
@@ -4323,6 +4336,7 @@ impl GpuCompositor {
         width: u32,
         height: u32,
         on_window: bool,
+        shared_with: Option<&GpuCompositor>,
     ) -> anyhow::Result<Self> {
         #[cfg(windows)]
         prune_retired_rings();
@@ -4354,7 +4368,12 @@ impl GpuCompositor {
         });
 
         log::info!("GPU compositor: device ready, building pipeline");
-        let health = crate::health::install(&device, on_window);
+        // A sibling on the same device reuses the lender's record: one lost-device callback per
+        // device, shared by both compositors.
+        let health = match shared_with {
+            Some(lender) => lender.health.clone(),
+            None => crate::health::install(&device, on_window),
+        };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("composite"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -4449,7 +4468,7 @@ impl GpuCompositor {
             .collect();
         log::info!("GPU compositor on {adapter_name}");
         #[cfg(windows)]
-        if adapter_is_dx12 {
+        if adapter_is_dx12 && shared_with.is_none() {
             probe_nvenc(&device);
         }
         let align = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(1);
@@ -5204,9 +5223,34 @@ impl GpuCompositor {
             width,
             height,
             false,
+            None,
         )?;
         compositor.device_serial = handoff.serial;
         Ok(compositor)
+    }
+
+    /// A second compositor on **this** compositor's device: the vertical canvas's renderer.
+    ///
+    /// It shares the `wgpu::Device`, its `Queue`, the adapter and the lost-device record, and owns
+    /// everything sized for its own canvas (its pipelines, canvas, read-back slots, its own rings).
+    /// What it does *not* do is create a device: a device (and the driver work behind it) is what a
+    /// Landscape↔Both↔Vertical toggle used to pay for, taking seconds of GPU time. The serial is the
+    /// lender's, so `device_serial` equality is the "same device" proof.
+    pub fn new_sharing(&self, width: u32, height: u32) -> anyhow::Result<Self> {
+        if self.health.is_lost() {
+            anyhow::bail!("the compositor's device was lost");
+        }
+        let mut shared = Self::from_device(
+            &self.adapter,
+            self.device.clone(),
+            self.queue.clone(),
+            width,
+            height,
+            self.on_window,
+            Some(self),
+        )?;
+        shared.device_serial = self.device_serial;
+        Ok(shared)
     }
 
     /// Process-unique id of this compositor's device (0 when it is not the compositor's own, e.g.
@@ -9862,6 +9906,100 @@ mod tests {
         assert_eq!(
             after.data, want.data,
             "the program picture after an aux compose is not the program's"
+        );
+    }
+
+    /// R7 follow-up: the vertical canvas's renderer shares the program's **device** — the toggle that
+    /// used to create a second D3D12 device (seconds of driver/GPU work, two devices at the peak)
+    /// now creates none. Holds the test-only device-creation lock so the process-wide counter cannot
+    /// move under another test's device.
+    #[test]
+    fn a_shared_vertical_renderer_creates_no_device() {
+        let Some(program) = gpu(64, 48) else { return };
+        let _creating = device_creation_lock();
+        let before = super::device_creations();
+        let mut previous = program.device_serial();
+        for i in 0..5u32 {
+            let shared = program
+                .new_sharing(1080, 1920)
+                .expect("a sibling on the program's device");
+            assert_eq!(
+                shared.device_serial(),
+                program.device_serial(),
+                "toggle {i}: a different device"
+            );
+            assert_eq!(shared.adapter_name(), program.adapter_name());
+            previous = shared.device_serial();
+        }
+        assert_eq!(
+            previous,
+            program.device_serial(),
+            "the same device throughout"
+        );
+        assert_eq!(
+            super::device_creations(),
+            before,
+            "a vertical toggle created a device"
+        );
+    }
+
+    /// R7 follow-up parity: the vertical canvas on the shared device draws exactly what it drew on a
+    /// device of its own — same scene, same layers, byte for byte.
+    #[test]
+    fn a_shared_device_draws_the_same_pixels_as_its_own_device() {
+        let Some(program) = gpu(64, 48) else { return };
+        let Some(mut fresh) = gpu(64, 48) else { return };
+        let mut shared = program
+            .new_sharing(64, 48)
+            .expect("a sibling on the program's device");
+        let a = varied(64, 48);
+        let b = VideoFrame::solid(16, 16, [10, 200, 90, 255]);
+        let layers = [
+            layer(&a),
+            Layer {
+                frame: &b,
+                transform: Transform {
+                    x: 12.0,
+                    y: 8.0,
+                    ..Transform::default()
+                },
+                filters: &[],
+            },
+        ];
+        let shared_out = shared.compose(&layers);
+        let fresh_out = fresh.compose(&layers);
+        assert_eq!(
+            shared_out.data, fresh_out.data,
+            "the shared-device canvas differs from a dedicated device's"
+        );
+    }
+
+    /// What a vertical toggle costs now vs what it used to: the shared-device build (its pipelines,
+    /// canvas, read-back slots) against a full `Renderer::new` at the same size (a second device plus
+    /// the same pipelines). The number goes to `--nocapture`; the test only keeps them in the same
+    /// order of magnitude so a regression to a device per toggle shows up.
+    #[test]
+    fn a_vertical_toggle_does_not_create_a_device_timing() {
+        let Some(program) = gpu(64, 48) else { return };
+        let (w, h) = (1080u32, 1920u32);
+        let t = std::time::Instant::now();
+        let shared = program.new_sharing(w, h).expect("a sibling");
+        let shared_ms = t.elapsed().as_secs_f64() * 1000.0;
+        drop(shared);
+        let t = std::time::Instant::now();
+        let own = Renderer::new(w, h, true);
+        let own_ms = t.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            own.0.device_serial() != program.device_serial() || !own.0.is_gpu(),
+            "the comparison must build its own device (or fall back to the CPU)"
+        );
+        eprintln!(
+            "vertical toggle: shared device {shared_ms:.3} ms (pipelines + canvas, no device) vs \
+             own device {own_ms:.3} ms (device + pipelines)"
+        );
+        assert!(
+            shared_ms < 250.0,
+            "a shared-device toggle took {shared_ms:.3} ms: it must not be a device init"
         );
     }
 
@@ -14774,14 +14912,14 @@ mod shared_preview_tests {
         else {
             return;
         };
-        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
-        {
-            Ok(compositor) => compositor,
-            Err(error) => {
-                eprintln!("skip shared preview test: {error:#}");
-                return;
-            }
-        };
+        let mut compositor =
+            match GpuCompositor::from_device(&adapter, device, queue, W, H, false, None) {
+                Ok(compositor) => compositor,
+                Err(error) => {
+                    eprintln!("skip shared preview test: {error:#}");
+                    return;
+                }
+            };
         if let Err(reason) = compositor.shared_preview_supported() {
             eprintln!("skip shared preview test: {reason}");
             return;
@@ -14938,14 +15076,14 @@ mod shared_preview_tests {
         let Some((adapter, device, queue)) = preview_test_device("ferrous-shared-tile-test") else {
             return;
         };
-        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
-        {
-            Ok(compositor) => compositor,
-            Err(error) => {
-                eprintln!("skip shared preview test: {error:#}");
-                return;
-            }
-        };
+        let mut compositor =
+            match GpuCompositor::from_device(&adapter, device, queue, W, H, false, None) {
+                Ok(compositor) => compositor,
+                Err(error) => {
+                    eprintln!("skip shared preview test: {error:#}");
+                    return;
+                }
+            };
         if let Err(reason) = compositor.shared_preview_supported() {
             eprintln!("skip shared preview test: {reason}");
             return;
@@ -15030,14 +15168,14 @@ mod shared_preview_tests {
         else {
             return;
         };
-        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
-        {
-            Ok(compositor) => compositor,
-            Err(error) => {
-                eprintln!("skip shared preview test: {error:#}");
-                return;
-            }
-        };
+        let mut compositor =
+            match GpuCompositor::from_device(&adapter, device, queue, W, H, false, None) {
+                Ok(compositor) => compositor,
+                Err(error) => {
+                    eprintln!("skip shared preview test: {error:#}");
+                    return;
+                }
+            };
         if let Err(reason) = compositor.shared_preview_supported() {
             eprintln!("skip shared preview test: {reason}");
             return;
@@ -15132,14 +15270,14 @@ mod shared_preview_tests {
         else {
             return;
         };
-        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
-        {
-            Ok(compositor) => compositor,
-            Err(error) => {
-                eprintln!("skip shared preview test: {error:#}");
-                return;
-            }
-        };
+        let mut compositor =
+            match GpuCompositor::from_device(&adapter, device, queue, W, H, false, None) {
+                Ok(compositor) => compositor,
+                Err(error) => {
+                    eprintln!("skip shared preview test: {error:#}");
+                    return;
+                }
+            };
         if let Err(reason) = compositor.shared_preview_supported() {
             eprintln!("skip shared preview test: {reason}");
             return;
@@ -15300,7 +15438,7 @@ mod shared_preview_tests {
                 return;
             };
             let mut compositor =
-                match GpuCompositor::from_device(&adapter, device, queue, W, H, false) {
+                match GpuCompositor::from_device(&adapter, device, queue, W, H, false, None) {
                     Ok(compositor) => compositor,
                     Err(error) => {
                         eprintln!("skip retire test: {error:#}");
@@ -15353,13 +15491,14 @@ mod shared_preview_tests {
             else {
                 return;
             };
-            let compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, lent) {
-                Ok(compositor) => compositor,
-                Err(error) => {
-                    eprintln!("skip teardown test: {error:#}");
-                    return;
-                }
-            };
+            let compositor =
+                match GpuCompositor::from_device(&adapter, device, queue, W, H, lent, None) {
+                    Ok(compositor) => compositor,
+                    Err(error) => {
+                        eprintln!("skip teardown test: {error:#}");
+                        return;
+                    }
+                };
             if !lent {
                 compositor.force_device_loss();
             }
@@ -15404,14 +15543,14 @@ mod shared_preview_tests {
         let Some((adapter, device, queue)) = preview_test_device("ferrous-two-targets") else {
             return;
         };
-        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
-        {
-            Ok(compositor) => compositor,
-            Err(error) => {
-                eprintln!("skip two-target test: {error:#}");
-                return;
-            }
-        };
+        let mut compositor =
+            match GpuCompositor::from_device(&adapter, device, queue, W, H, false, None) {
+                Ok(compositor) => compositor,
+                Err(error) => {
+                    eprintln!("skip two-target test: {error:#}");
+                    return;
+                }
+            };
         if compositor.shared_preview_supported().is_err() {
             eprintln!("skip two-target test: not Direct3D 12");
             return;
@@ -15491,14 +15630,14 @@ mod shared_preview_tests {
         let Some((adapter, device, queue)) = preview_test_device("ferrous-vertical-target") else {
             return;
         };
-        let mut vertical = match GpuCompositor::from_device(&adapter, device, queue, VW, VH, false)
-        {
-            Ok(compositor) => compositor,
-            Err(error) => {
-                eprintln!("skip vertical-target test: {error:#}");
-                return;
-            }
-        };
+        let mut vertical =
+            match GpuCompositor::from_device(&adapter, device, queue, VW, VH, false, None) {
+                Ok(compositor) => compositor,
+                Err(error) => {
+                    eprintln!("skip vertical-target test: {error:#}");
+                    return;
+                }
+            };
         if vertical.shared_preview_supported().is_err() {
             eprintln!("skip vertical-target test: not Direct3D 12");
             return;
@@ -15569,7 +15708,7 @@ mod shared_preview_tests {
         let Some((adapter, device, queue)) = preview_test_device("ferrous-main-no-vertical") else {
             return;
         };
-        if let Ok(main) = GpuCompositor::from_device(&adapter, device, queue, W, H, false) {
+        if let Ok(main) = GpuCompositor::from_device(&adapter, device, queue, W, H, false, None) {
             assert!(main.shared_target_vram(CanvasTarget::Vertical).is_none());
             assert_eq!(main.shared_target_consumers(CanvasTarget::Vertical), 0);
         }
@@ -15583,14 +15722,14 @@ mod shared_preview_tests {
         let Some((adapter, device, queue)) = preview_test_device("ferrous-side-render") else {
             return;
         };
-        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
-        {
-            Ok(compositor) => compositor,
-            Err(error) => {
-                eprintln!("skip side-render test: {error:#}");
-                return;
-            }
-        };
+        let mut compositor =
+            match GpuCompositor::from_device(&adapter, device, queue, W, H, false, None) {
+                Ok(compositor) => compositor,
+                Err(error) => {
+                    eprintln!("skip side-render test: {error:#}");
+                    return;
+                }
+            };
         if compositor.shared_preview_supported().is_err() {
             eprintln!("skip side-render test: not Direct3D 12");
             return;
@@ -15652,14 +15791,14 @@ mod shared_preview_tests {
         let Some((adapter, device, queue)) = preview_test_device("ferrous-a1-pipeline") else {
             return;
         };
-        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
-        {
-            Ok(compositor) => compositor,
-            Err(error) => {
-                eprintln!("skip A1 pipeline test: {error:#}");
-                return;
-            }
-        };
+        let mut compositor =
+            match GpuCompositor::from_device(&adapter, device, queue, W, H, false, None) {
+                Ok(compositor) => compositor,
+                Err(error) => {
+                    eprintln!("skip A1 pipeline test: {error:#}");
+                    return;
+                }
+            };
         if compositor.shared_preview_supported().is_err() {
             eprintln!("skip A1 pipeline test: not Direct3D 12");
             return;
@@ -15748,14 +15887,14 @@ mod shared_preview_tests {
         let Some((adapter, device, queue)) = preview_test_device("ferrous-preview-memo") else {
             return;
         };
-        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
-        {
-            Ok(compositor) => compositor,
-            Err(error) => {
-                eprintln!("skip preview memo test: {error:#}");
-                return;
-            }
-        };
+        let mut compositor =
+            match GpuCompositor::from_device(&adapter, device, queue, W, H, false, None) {
+                Ok(compositor) => compositor,
+                Err(error) => {
+                    eprintln!("skip preview memo test: {error:#}");
+                    return;
+                }
+            };
         if compositor.shared_preview_supported().is_err() {
             eprintln!("skip preview memo test: not Direct3D 12");
             return;
@@ -15921,14 +16060,14 @@ mod shared_preview_tests {
         let Some((adapter, device, queue)) = preview_test_device("ferrous-preview-serial") else {
             return;
         };
-        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
-        {
-            Ok(compositor) => compositor,
-            Err(error) => {
-                eprintln!("skip preview serial test: {error:#}");
-                return;
-            }
-        };
+        let mut compositor =
+            match GpuCompositor::from_device(&adapter, device, queue, W, H, false, None) {
+                Ok(compositor) => compositor,
+                Err(error) => {
+                    eprintln!("skip preview serial test: {error:#}");
+                    return;
+                }
+            };
         if compositor.shared_preview_supported().is_err() {
             eprintln!("skip preview serial test: not Direct3D 12");
             return;
@@ -15998,7 +16137,7 @@ mod shared_preview_tests {
         let Some((adapter, device, queue)) = preview_test_device("ferrous-filter-ab-parity") else {
             return;
         };
-        let mut g = match GpuCompositor::from_device(&adapter, device, queue, W, H, false) {
+        let mut g = match GpuCompositor::from_device(&adapter, device, queue, W, H, false, None) {
             Ok(compositor) => compositor,
             Err(error) => {
                 eprintln!("skip filter A/B parity test: {error:#}");
@@ -16134,14 +16273,14 @@ mod shared_preview_tests {
         let Some((adapter, device, queue)) = preview_test_device("ferrous-preview-moving") else {
             return;
         };
-        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
-        {
-            Ok(compositor) => compositor,
-            Err(error) => {
-                eprintln!("skip moving preview test: {error:#}");
-                return;
-            }
-        };
+        let mut compositor =
+            match GpuCompositor::from_device(&adapter, device, queue, W, H, false, None) {
+                Ok(compositor) => compositor,
+                Err(error) => {
+                    eprintln!("skip moving preview test: {error:#}");
+                    return;
+                }
+            };
         if compositor.shared_preview_supported().is_err() {
             eprintln!("skip moving preview test: not Direct3D 12");
             return;
@@ -16178,14 +16317,14 @@ mod shared_preview_tests {
         let Some((adapter, device, queue)) = preview_test_device("ferrous-consumers") else {
             return;
         };
-        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
-        {
-            Ok(compositor) => compositor,
-            Err(error) => {
-                eprintln!("skip consumer-count test: {error:#}");
-                return;
-            }
-        };
+        let mut compositor =
+            match GpuCompositor::from_device(&adapter, device, queue, W, H, false, None) {
+                Ok(compositor) => compositor,
+                Err(error) => {
+                    eprintln!("skip consumer-count test: {error:#}");
+                    return;
+                }
+            };
         if compositor.shared_preview_supported().is_err() {
             eprintln!("skip consumer-count test: not Direct3D 12");
             return;
@@ -16301,7 +16440,8 @@ mod shared_preview_tests {
         let Some((adapter, device, queue)) = preview_test_device("ferrous-rebuild-before") else {
             return;
         };
-        let mut before = match GpuCompositor::from_device(&adapter, device, queue, W, H, true) {
+        let mut before = match GpuCompositor::from_device(&adapter, device, queue, W, H, true, None)
+        {
             Ok(compositor) => compositor,
             Err(error) => {
                 eprintln!("skip rebuild test: {error:#}");
@@ -16343,7 +16483,8 @@ mod shared_preview_tests {
             held.consumer_release();
             return;
         };
-        let mut after = match GpuCompositor::from_device(&adapter, device, queue, W, H, false) {
+        let mut after = match GpuCompositor::from_device(&adapter, device, queue, W, H, false, None)
+        {
             Ok(compositor) => compositor,
             Err(error) => {
                 eprintln!("skip rebuild test: {error:#}");
@@ -16453,14 +16594,14 @@ mod shared_preview_tests {
         let Some((adapter, device, queue)) = preview_test_device("ferrous-mv-still") else {
             return;
         };
-        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
-        {
-            Ok(compositor) => compositor,
-            Err(error) => {
-                eprintln!("skip still-tile test: {error:#}");
-                return;
-            }
-        };
+        let mut compositor =
+            match GpuCompositor::from_device(&adapter, device, queue, W, H, false, None) {
+                Ok(compositor) => compositor,
+                Err(error) => {
+                    eprintln!("skip still-tile test: {error:#}");
+                    return;
+                }
+            };
         if compositor.shared_preview_supported().is_err() {
             eprintln!("skip still-tile test: not Direct3D 12");
             return;
@@ -16532,14 +16673,14 @@ mod shared_preview_tests {
         let Some((adapter, device, queue)) = preview_test_device("ferrous-mv-moving") else {
             return;
         };
-        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
-        {
-            Ok(compositor) => compositor,
-            Err(error) => {
-                eprintln!("skip moving-tile test: {error:#}");
-                return;
-            }
-        };
+        let mut compositor =
+            match GpuCompositor::from_device(&adapter, device, queue, W, H, false, None) {
+                Ok(compositor) => compositor,
+                Err(error) => {
+                    eprintln!("skip moving-tile test: {error:#}");
+                    return;
+                }
+            };
         if compositor.shared_preview_supported().is_err() {
             eprintln!("skip moving-tile test: not Direct3D 12");
             return;
@@ -16629,14 +16770,14 @@ mod shared_preview_tests {
         let Some((adapter, device, queue)) = preview_test_device("ferrous-mv-cells") else {
             return;
         };
-        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
-        {
-            Ok(compositor) => compositor,
-            Err(error) => {
-                eprintln!("skip cell-placement test: {error:#}");
-                return;
-            }
-        };
+        let mut compositor =
+            match GpuCompositor::from_device(&adapter, device, queue, W, H, false, None) {
+                Ok(compositor) => compositor,
+                Err(error) => {
+                    eprintln!("skip cell-placement test: {error:#}");
+                    return;
+                }
+            };
         if compositor.shared_preview_supported().is_err() {
             eprintln!("skip cell-placement test: not Direct3D 12");
             return;
@@ -16681,14 +16822,14 @@ mod shared_preview_tests {
         let Some((adapter, device, queue)) = preview_test_device("ferrous-mv-program") else {
             return;
         };
-        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
-        {
-            Ok(compositor) => compositor,
-            Err(error) => {
-                eprintln!("skip program-untouched test: {error:#}");
-                return;
-            }
-        };
+        let mut compositor =
+            match GpuCompositor::from_device(&adapter, device, queue, W, H, false, None) {
+                Ok(compositor) => compositor,
+                Err(error) => {
+                    eprintln!("skip program-untouched test: {error:#}");
+                    return;
+                }
+            };
         if compositor.shared_preview_supported().is_err() {
             eprintln!("skip program-untouched test: not Direct3D 12");
             return;
@@ -16796,13 +16937,14 @@ mod shared_preview_tests {
         // The window's side of the same device: this test reads the texture back the way the
         // shell would sample it, to prove the picture arrived.
         let (window_device, window_queue) = (device.clone(), queue.clone());
-        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, true) {
-            Ok(compositor) => compositor,
-            Err(error) => {
-                eprintln!("skip window-sheet test: {error:#}");
-                return;
-            }
-        };
+        let mut compositor =
+            match GpuCompositor::from_device(&adapter, device, queue, W, H, true, None) {
+                Ok(compositor) => compositor,
+                Err(error) => {
+                    eprintln!("skip window-sheet test: {error:#}");
+                    return;
+                }
+            };
         if compositor.shared_preview_supported().is_err() {
             eprintln!("skip window-sheet test: not Direct3D 12");
             return;
@@ -16945,14 +17087,14 @@ mod shared_preview_tests {
         let Some((adapter, device, queue)) = preview_test_device("ferrous-mv-own-device") else {
             return;
         };
-        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
-        {
-            Ok(compositor) => compositor,
-            Err(error) => {
-                eprintln!("skip own-device sheet test: {error:#}");
-                return;
-            }
-        };
+        let mut compositor =
+            match GpuCompositor::from_device(&adapter, device, queue, W, H, false, None) {
+                Ok(compositor) => compositor,
+                Err(error) => {
+                    eprintln!("skip own-device sheet test: {error:#}");
+                    return;
+                }
+            };
         if compositor.shared_preview_supported().is_err() {
             eprintln!("skip own-device sheet test: not Direct3D 12");
             return;
@@ -17070,7 +17212,7 @@ mod shared_preview_tests {
         else {
             return;
         };
-        let mut g = match GpuCompositor::from_device(&adapter, device, queue, W, H, false) {
+        let mut g = match GpuCompositor::from_device(&adapter, device, queue, W, H, false, None) {
             Ok(compositor) => compositor,
             Err(error) => {
                 eprintln!("skip canvas generation test: {error:#}");
@@ -17242,6 +17384,7 @@ mod shared_preview_tests {
             W,
             H,
             false,
+            None,
         ) {
             Ok(compositor) => compositor,
             Err(error) => {
@@ -17254,7 +17397,7 @@ mod shared_preview_tests {
             return;
         }
         // The forced full compose of the same state, on the same device, every frame.
-        let mut reference = GpuCompositor::from_device(&adapter, device, queue, W, H, false)
+        let mut reference = GpuCompositor::from_device(&adapter, device, queue, W, H, false, None)
             .expect("reference compositor");
         reference.prefix_enabled = false;
         reference.damage_enabled = false;
@@ -17443,7 +17586,7 @@ mod shared_preview_tests {
         let Some((adapter, device, queue)) = preview_test_device("ferrous-r2b-side") else {
             return;
         };
-        let mut g = match GpuCompositor::from_device(&adapter, device, queue, W, H, false) {
+        let mut g = match GpuCompositor::from_device(&adapter, device, queue, W, H, false, None) {
             Ok(compositor) => compositor,
             Err(error) => {
                 eprintln!("skip R2b side test: {error:#}");

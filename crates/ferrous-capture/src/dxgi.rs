@@ -240,6 +240,9 @@ struct Shared {
     /// Set when a consumer has taken the latest held frame. Its own clone keeps the surface alive;
     /// only then may the source drop its reference and release the duplication frame.
     gpu_polled: Arc<AtomicBool>,
+    /// Advances only when a frame carrying a new desktop image is published. Pointer-only frames
+    /// do not touch it, so the engine can skip a static desktop's compose.
+    serial: AtomicU64,
     epoch: Instant,
     stats_on: bool,
 }
@@ -255,6 +258,7 @@ impl Shared {
             gpu: Arc::new(AtomicBool::new(true)),
             cpu_wanted: Arc::new(AtomicU64::new(0)),
             gpu_polled: Arc::new(AtomicBool::new(false)),
+            serial: AtomicU64::new(0),
             epoch: Instant::now(),
             stats_on,
         }
@@ -262,6 +266,11 @@ impl Shared {
 
     fn gpu_on(&self) -> bool {
         crate::gpu_capture() && self.gpu.load(Ordering::Relaxed)
+    }
+
+    /// Records that a new picture was published (not a pointer-only tick).
+    fn note_picture(&self) {
+        self.serial.fetch_add(1, Ordering::Relaxed);
     }
 
     /// CPU pixels were wanted in the last couple of seconds. Sticky, so a source that is polled once
@@ -1186,6 +1195,7 @@ fn run(
                                 ) {
                                     Ok(frame) => {
                                         *shared.latest.lock() = Some(frame);
+                                        shared.note_picture();
                                         stats.cpu_path += 1;
                                     }
                                     Err(e) => warn_rate!("DXGI CPU read-back failed: {e:#}"),
@@ -1199,6 +1209,7 @@ fn run(
                             match held_ring.publish(&texture, hold) {
                                 Ok(Some(frame)) => {
                                     *shared.latest_gpu.lock() = Some(frame);
+                                    shared.note_picture();
                                     shared.gpu_polled.store(false, Ordering::Relaxed);
                                     stats.published += 1;
                                     stats.held_path += 1;
@@ -1225,6 +1236,7 @@ fn run(
                                         match copy_to_ring(ring_ref, &session.context, &texture) {
                                             Ok(Some(frame)) => {
                                                 *shared.latest_gpu.lock() = Some(frame);
+                                                shared.note_picture();
                                                 shared.gpu_polled.store(false, Ordering::Relaxed);
                                                 stats.published += 1;
                                                 stats.gpu_path += 1;
@@ -1301,6 +1313,7 @@ fn run(
                                 match published {
                                     Ok(frame) => {
                                         *shared.latest_gpu.lock() = Some(frame);
+                                        shared.note_picture();
                                         shared.gpu_polled.store(false, Ordering::Relaxed);
                                         stats.published += 1;
                                         stats.gpu_path += 1;
@@ -1319,6 +1332,7 @@ fn run(
                                             ) {
                                                 Ok(frame) => {
                                                     *shared.latest.lock() = Some(frame);
+                                                    shared.note_picture();
                                                     stats.cpu_path += 1;
                                                 }
                                                 Err(e) => {
@@ -1528,6 +1542,10 @@ impl crate::Source for DxgiDisplaySource {
             Ordering::Relaxed,
         );
         self.shared.latest.lock().clone()
+    }
+
+    fn frame_serial(&self) -> Option<u64> {
+        Some(self.shared.serial.load(Ordering::Relaxed))
     }
 
     fn latest_gpu_frame(&mut self) -> Option<VideoFrame> {

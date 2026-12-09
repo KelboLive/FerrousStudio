@@ -163,6 +163,8 @@ pub struct TextSource {
     from_file: Option<PathBuf>,
     last_check: Instant,
     frame: VideoFrame,
+    /// Advances only when the text (and so the picture) actually changes.
+    serial: u64,
 }
 
 impl TextSource {
@@ -189,6 +191,7 @@ impl TextSource {
             from_file,
             last_check: Instant::now(),
             frame,
+            serial: 0,
         })
     }
 }
@@ -202,11 +205,16 @@ impl Source for TextSource {
                     if t != self.text {
                         self.text = t;
                         self.frame = render_text(&self.font, &self.text, &self.style);
+                        self.serial += 1;
                     }
                 }
             }
         }
         Some(self.frame.clone())
+    }
+
+    fn frame_serial(&self) -> Option<u64> {
+        Some(self.serial)
     }
 }
 

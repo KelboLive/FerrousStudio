@@ -132,6 +132,16 @@ pub trait Source: Send {
     fn latest_gpu_frame(&mut self) -> Option<VideoFrame> {
         None
     }
+    /// A monotonic count of pictures the source has actually produced, when it can tell cheaply.
+    ///
+    /// The engine compares it per frame and skips the compose while every source's count is
+    /// unchanged. `None` means "cannot tell" and is treated as always-changing, so a source that
+    /// does not know can never freeze the preview. A source whose picture is fixed (colour, image,
+    /// text) returns a constant; DXGI returns a count that advances only on a real desktop present,
+    /// not on pointer-only frames.
+    fn frame_serial(&self) -> Option<u64> {
+        None
+    }
     /// False once the source has died (e.g. captured window closed); the
     /// engine will try to recreate it.
     fn is_alive(&self) -> bool {

@@ -879,6 +879,37 @@ place already and were measured (and, for R8/R9, partly extended) here.
 >
 > The bench rows cannot trigger a settings change, so this is an app measurement, not a `render_bench` one.
 
+> **Defect found and fixed 2026-12-08: a canvas/mode toggle created a second device.** The vertical
+> canvas's renderer was built with `Renderer::new` (`vertical_renderer`), i.e. a second
+> wgpu/D3D12 device with its own driver init and full pipeline set, on **every** output-mode toggle
+> (Landscape ↔ Both ↔ Vertical) and at every loop start with a vertical canvas. On the owner's
+> machine that measured **~60 % GPU for ~6 s per toggle**, decaying, memory flat — a second device at
+> the peak, then its teardown.
+>
+> **Fix (one device for both canvases).** `GpuCompositor::new_sharing(w, h)` builds a sibling on the
+> lender's device: it shares the `wgpu::Device`, its `Queue`, the adapter/LUID and the **lost-device
+> record** (a sibling must not install a second lost callback, which would replace the lender's, and
+> it skips the NVENC probe the lender already ran); it owns everything sized for its own canvas — its
+> shader module, bind-group/pipeline layouts, render pipelines, sampler, canvas, read-back slots, UBO,
+> and its own shared rings/preview target. `Renderer::new_sharing` returns `None` on the CPU backend,
+> so the vertical canvas keeps its CPU compositor exactly as before. `vertical_renderer` (loop start
+> and the in-place vertical change) and `rebuild_compositors` (after a loss) all go through it; a
+> `Rebuild` settings change (renderer/`gpu_preview`) still creates a fresh device, which is the case
+> that genuinely replaces it.
+>
+> **Measured (test, real device):** a toggle now costs **3.4 ms** — the vertical canvas's pipelines and
+> targets on the shared device — against **103.2 ms** for its own device (`Renderer::new` at
+> 1080×1920: device + pipelines), a 30× cut on the render thread, and the driver's seconds-scale
+> device init/teardown behind the 60 % spike are gone.
+> - **Counter:** `ferrous_render::device_creations()` (the serial counter). Test
+>   `a_shared_vertical_renderer_creates_no_device`: five vertical toggles create **zero** devices and
+>   every sibling reports the program's `device_serial`.
+> - **Parity:** `a_shared_device_draws_the_same_pixels_as_its_own_device` composes the same scene on
+>   the shared-device renderer and on a fresh device of its own: **byte-identical** `data`.
+> - **App check for the owner:** the log should show `render thread on device serial N` once at
+>   launch and **not again on a mode toggle**; the 6 s GPU spike goes with it.
+
+
 ---
 
 ### R8. `prepare` allocates ~10 vectors per composition, and the engine allocates per-layer plans and cost vectors per frame (MEDIUM)
@@ -1250,6 +1281,25 @@ is in and the number is not (usually because it needs the app, which no agent ru
 | **Q4** | watch | the cursor's `invert` flag is not in `PrefixLayerKey`; unverified, probably harmless (the cursor frame changes identity when the flag does) | measurement / verification |
 | R14 | — | no action: the two ceilings are recorded so they are not "fixed" twice | — |
 | R1, R2, R2b, R3, R4, R5, R6, R9, R11 | — | landed; R1/R3/R4/R5/R6/R9 measured in this batch | — |
+
+**Compose at the consumer's size (P0-6; lever "E", 2026-12-08).** Implemented earlier, measured now:
+`compose_size` (`engine/lib.rs:686`) already composes at the **preview's** width when the preview is
+the only consumer, and at the base whenever a base consumer exists (a shared ring, studio, a
+transition, a vcam, an encoder, an FFmpeg output that needs base, a Link, multiview, a projector, a
+nested scene, or an in-process GPU encoder). The app's preview width (dock `fit()`, 64-px steps) is
+the size; `compose_size` rounds it to even and derives the height from the base aspect, capped at the
+base; a grow to base is immediate, a shrink waits two frames, and a refused resize falls back to base.
+Measured on the `static` row (base 1920×1080, preview 1280, no output), with the `FERROUS_COMPOSE_BASE`
+A/B switch: **1920×1080 (2.07 MPix/frame, work mean 1.25 ms) → 1280×720 (0.92 MPix, 1.10 ms)**,
+`gpu busy` 17.61 → 17.49 ms/s (the bench's other 17 ms/s is the preview read-back, unchanged in size).
+For the owner's shape (2560×1440, ~480-px pane) that is **3.69 → 0.13 MPix/frame** (221 → 7.8 MPix/s).
+The **shared preview ring still forces base** (`any_shared_wanted`): shrinking for it needs the ring's
+slots at the preview size plus a *scaled* publication — a blit pass where R2 has an exact copy today,
+i.e. a `GPU-BUDGET` **needs-proof** change, not a rule change. The cache follows the size:
+`Renderer::set_canvas_size` drops the memo, the frame pool, the in-flight picture and forces a draw,
+and `GpuCompositor::reconfigure` drops the prefix target and bumps the canvas generation, so a
+preview-size entry can never be served to a full-size consumer.
+
 
 ---
 

@@ -17,6 +17,10 @@ impl Source for ColorSource {
     fn latest_frame(&mut self) -> Option<VideoFrame> {
         Some(self.0.clone())
     }
+
+    fn frame_serial(&self) -> Option<u64> {
+        Some(0)
+    }
 }
 
 pub struct ImageSource(VideoFrame);
@@ -38,6 +42,10 @@ impl ImageSource {
 impl Source for ImageSource {
     fn latest_frame(&mut self) -> Option<VideoFrame> {
         Some(self.0.clone())
+    }
+
+    fn frame_serial(&self) -> Option<u64> {
+        Some(0)
     }
 }
 
