@@ -76,7 +76,7 @@ Status vocabulary:
 | 13 | Link receiver per-worker `FramePool`s survive idle | memory | **217.9 MB released at 1080p** = 190.8 BGRA + 24.9 planar + 2.21 bodies; 398 MB pool ceiling; **162 lib + 19 e2e tests** | high | fixed+verified | `HUNT-RSS` rank 1, §12 | release every pool on the C5 idle edge |
 | 14 | Link sender JPEG scratch survives idle | memory | **87 / 155 / 348 MB** @1080p/1440p/4K (14 workers) | high | planned | `HUNT-RSS` rank 2, §13 | release after 1 s with no job |
 | 15 | Vertical canvas composited with no consumer | GPU | **0.76 ms/frame ≈ 22.8 ms/s**; 3.4 ms/frame and 22 MB total measured when off | high | fixed-unverified (unit tests pass; isolated A/B row not built) | `AUDIT-GPU-PASSES` §5 | `vertical_demanded()` gate |
-| 16 | CPU sources clone + upload the whole frame | CPU | **~1.7 ms of the 2.6 ms/composition**; ~3.3 ms at 4K | high | planned | `AUDIT-CPU` §6.3 row 1 | pooled staging buffer or GPU-resident source |
+| 16 | The ~1.7 ms CPU-source cost was **one unavoidable upload plus a full-frame clone only the test pattern made** — **WGC was already zero-copy**, so this row's premise was wrong about it | CPU | **1.80 → 0.82 ms** `sources + compose` @1080p, **2.86 → 1.09** @1440p, **6.01 → 2.13** @4K (`render_bench ring` / `encode4kheavy`, 0 lagged frames) | high | fixed+verified (2026-12-09, `f0fe32d`) | `AUDIT-CPU` §6.3 row 1 | test pattern paints into a pooled buffer (per-buffer sweep strip: 0.41 MB @1080p instead of a frame) |
 | 17 | WGC leaked ~10 handles per source open/close | handles | **392 → 891 (+499, 9.98/cycle)** → **1.00/cycle** after fix | high | fixed+verified (1/session residual) | `AUDIT-HANDLES` R1 | pump `ShutdownQueueAsync` to completion |
 | 18 | Timed-out/stuck capture starts dropped their `JoinHandle` | handles/threads | +1 thread + its D3D device/duplication/session per stuck start; DXGI added a helper thread | high | fixed+verified | `AUDIT-HANDLES` R2/R3 §7 | bounded join, then keep + count in `capture::stuck` |
 | 19 | Rebuilt compositor restarted preview generation at 1 | correctness | frozen preview after a settings change/device rebuild | high | fixed+verified (187 render tests, 165 engine; slot clear has no dedicated test) | `HUNT-PRESENT` P0/§13 | process-wide monotonic `AtomicU64` id; clear the slots when the compositor cannot produce |
@@ -128,9 +128,9 @@ Status vocabulary:
 | 64 | A moving cursor forces a full compose | GPU | **~4.2 ms/s** estimated at 1080p; still cursor **0** | info | declined (correct behaviour) | `AUDIT-GPU-PASSES` §6 | none; a sprite-only compose is a new pass |
 | 65 | D3D12 + driver stack dominates RSS | memory | **89.4 MB** CPU-only vs **450.8 MB** GPU at 720p (**+361 MB**); ~250 MB driver images | info | declined (cost of D3D12) | `HUNT-RSS` §0, §6 | none short of leaving D3D12 |
 
-**Rows: 66. Fixed+verified: 21 (#1, 2, 3, 9, 12, 13, 17, 18, 19, 21, 24, 28, 29, 30, 31, 34, 44,
+**Rows: 66. Fixed+verified: 22 (#1, 2, 3, 9, 12, 13, 16, 17, 18, 19, 21, 24, 28, 29, 30, 31, 34, 44,
 49, 52, 53, 56).** Fixed-unverified: 4 (#10, 11, 15, 50). Partial: 1 (#46). Declined: 9. Needs owner:
-4. The remaining 27 are planned.
+4. The remaining 26 are planned.
 
 > Status notes that matter. #1–#3 are "verified" by the ring tests; a real device session is still
 > owed (`AUDIT-AUDIO` §0). #24's byte caps are code-complete and harness-exercised, but the two unit
