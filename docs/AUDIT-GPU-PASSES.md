@@ -131,12 +131,28 @@ or a startup compose-size switch that is applied before the encoder ring exists.
 `encode4kheavy` row provides the 4K counterfactual (`compose 3840×2160`, prefix 0.00); it is
 documented above rather than invented.
 
-## 5. Vertical demand (code change unverified — owner stopped builds)
+## 5. Vertical demand (verified: the gate is worth ~0.9 ms/frame)
 
-**Status: verified for the vertical change.** `cargo check -p ferrous-engine` compiled and
-`cargo test -p ferrous-engine --lib` passed 165/165 (including `vertical_demand_tests`); example
-clippy passed. The full `--all-targets` clippy is still blocked by another lane's
-`tests/handle_cycles.rs`.
+**Status: verified 2026-12-09 with an isolated A/B.** `render_bench 6 gpu heavy` — the `heavy` scene
+configures a 1080x1920 vertical canvas — run twice, the second with
+`FERROUS_BENCH_VERTICAL_PREVIEW=0` so the canvas stays configured and loses its only consumer:
+
+| | vertical has a consumer | configured, no consumer |
+|---|---:|---:|
+| `vertical canvas` pass | **0.87-0.99 ms/frame** | **0.00** |
+| `compose passes` | 2.00 | **1.00** |
+| `layer draws` | 51.00 | **3.00** |
+| `work mean` | 2.57 ms | **1.49 ms** |
+| frame `sd` / frames >25 ms | 1.71 / 1 | **0.19 / 0** |
+| VRAM (the engine's own gauge) | **43 MB** | **24 MB** |
+
+At 60 fps the gate is worth **~52-59 ms/s of GPU**, **19 MB of VRAM**, one compose pass, 48 layer
+draws and **~1.1 ms/frame of CPU**. The earlier 22.8 ms/s in `AUDIT-SUMMARY` #15 came from
+0.76 ms/frame at 30 fps; this scene runs at 60.
+
+Reproduce: `FERROUS_PERF_LOG=1 render_bench 6 gpu heavy`, then the same with
+`FERROUS_BENCH_VERTICAL_PREVIEW=0`, and read `vertical canvas` and `vram` from the perf line.
+
 ### Consumers (the definition written into the code)
 
 `vertical_demanded(output, preview, ring)` (`crates/ferrous-engine/src/lib.rs:315`) returns true

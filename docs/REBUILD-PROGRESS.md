@@ -705,3 +705,21 @@ clippy `-D warnings` clean for `ferrous-render --all-targets`, `ferrous-engine -
 `docs/wip/occl/summary.md` (+ `runs.txt` and one JSON per row). Not culled: the GPU compositor's own
 side renders (preview target, multiview sheet) and the transition scratch pictures, which compose
 below the `Renderer` - a playing transition still runs both scenes' chains in full.
+
+### 2026-12-09 - vertical demand verified by an isolated A/B (AUDIT #15)
+
+`render_bench 6 gpu heavy` twice, the second with `FERROUS_BENCH_VERTICAL_PREVIEW=0` so the
+1080x1920 vertical canvas stays configured and loses its only consumer:
+
+| | vertical has a consumer | configured, no consumer |
+|---|---:|---:|
+| `vertical canvas` pass | **0.87-0.99 ms/frame** | **0.00** |
+| `compose passes` | 2.00 | **1.00** |
+| `layer draws` | 51.00 | **3.00** |
+| `work mean` | 2.57 ms | **1.49 ms** |
+| frame `sd` / frames >25 ms | 1.71 / 1 | **0.19 / 0** |
+| VRAM (engine gauge) | **43 MB** | **24 MB** |
+
+At 60 fps: **~52-59 ms/s of GPU**, 19 MB of VRAM, one compose pass, 48 layer draws, ~1.1 ms/frame of
+CPU. The earlier 22.8 ms/s in the audit was 0.76 ms/frame at 30 fps; this scene runs at 60. #15 moves
+to fixed+verified.
