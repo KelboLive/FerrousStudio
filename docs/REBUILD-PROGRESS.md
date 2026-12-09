@@ -1,11 +1,36 @@
 # Rebuild progress: Qt shell and pipeline
 
 **Branch:** `ui/modern-shell` · **Since:** `061f0ac` (1.1.6, 2026-12-02) · **Commits:** 459
-**Written:** 2026-12-03; **updated 2026-12-09 at HEAD `6b11177`** (rows below carry their own
+**Written:** 2026-12-03; **updated 2026-12-09 at HEAD `5cd3459`** (rows below carry their own
 commit). Handoff page, not a release note. Sources: commits below, the pipeline/startup status
 logs and the measurement reports they cite.
 
 ## Status
+
+### 2026-12-09 - CI bring-up: the branch's first runs, and the five things that had never worked
+
+`ui/modern-shell` is the GitHub default branch, so CI (`Windows build`) ran on it for the first time.
+It had never been green there; none of the failures was a regression from today's work:
+
+| Failing step | Cause | Fix |
+|---|---|---|
+| build / test, before compiling | `.cargo/config.toml` set `rustc-wrapper = "sccache"`, which exists only on one PC | wrapper removed (`a2aadd3`); sccache is a per-machine `~/.cargo/config.toml` opt-in (`BUILD-DISCIPLINE.md`) |
+| link check | 24 links to the deleted Qt docs, and the checker counted `code spans` as links | `e377e54` fixes both (`tools/check_links.py` strips fenced blocks and inline code) |
+| `cargo machete` | vendored `egui-winit`'s `bytemuck` is optional and reached only through the feature of the same name | `26b5bd8` adds the `[package.metadata.cargo-machete]` ignore with the reason |
+| `cargo deny` | `RUSTSEC-2025-0134`: `rustls-pemfile` is unmaintained | `caed7f5` migrates `ferrous-remote`'s two call sites to `rustls-pki-types` PEM API (no new dependency; it is already in the lock via rustls) |
+| nextest test list | three `harness = false` binaries (`obs_permanent`, `host_requests`, `obs_recovery_e2e`) printed a banner for `--list`, so nextest aborted the **whole job** before running a test | `0a9e3bc`, `e7a10cc` answer `--list`; nextest still skips custom harnesses, so their checks run only under `cargo test` (follow-up in `ROADMAP-NEXT.md`) |
+| test | 7 of 1,928 failed only with 66 binaries in parallel, all 7 pass serially: real encoders, forced device loss and output restarts reading each other's state | `5cd3459` adds `output-e2e` (`max-threads = 1`) and gives the shared-preview ring test the whole runner, the same treatment `link-e2e` already had |
+
+**Evidence.** The exact CI command (`cargo nextest run --workspace --profile ci --cargo-profile
+ci-test --locked`) was run locally twice: **1921/1928** before the groups, **1928/1928 in 401 s**
+after. Isolated serially the seven pass 7/7 in 101 s. `fmt`, `machete`, `deny`, doc tests,
+`check_links.py` and `check-doc-claims.ps1` (11/11) are green locally. This host has more cores than
+the 2-core runner, so the contention is at least as bad there.
+
+**Still owed.** A green `Windows build` run on `5cd3459` (it was building when this was written).
+`main` (`5c2edf6`) is 89 commits off this branch, 87 not patch-equivalent, mostly re-implemented
+here; `docs/ROADMAP-NEXT.md` §4 records the decision to leave it and what moving it would cost.
+
 
 ### 2026-12-09 - the merge batch: 26 branches, gate halved, audit re-counted
 
