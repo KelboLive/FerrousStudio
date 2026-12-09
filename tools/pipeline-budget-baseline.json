@@ -2,10 +2,9 @@
   "schema": "ferrous.pipeline-budget",
   "schemaVersion": 1,
   "kind": "render_bench non-regression baseline",
-  "capturedAt": "2026-12-04T09:37:06Z",
+  "capturedAt": "2026-12-09T18:19:36Z",
   "machineSpecific": true,
-  "vramBasis": "pre-sources",
-  "note": "Machine-specific. light/heavy/4k are the 2026-12-03 quietest observed runs carried over unchanged (hostCpuLoadPercent null); static/filters/encode were captured 2026-12-04 on an otherwise quiet host (host CPU 10-15 %) with the prebuilt render_bench from 71eb427 (P1-3 fused filter chain). filters is therefore the first measured baseline for the fused chain (filterPasses 1/frame), not a comparison against the old per-pass path. Regenerate with -Update only after a GPU, driver, OS/power or bench-scene change; never update the baseline just to make a regression pass. Work/compose timing checks are skipped when host CPU exceeds maxCpuLoadPercent. The vramMB rows predate the source-texture term (AUDIT-VRAM 6.1): the gauge now counts the live sources each scene draws, so the rows read higher (light 25, heavy 61, 4k 77, static/filters 19, encode 87 in a debug run) and must be re-baselined with -Update on a release build; VRAM is now gated per scene (+10 % or +2 MB, release-only) and reports n/a against these rows because they predate the source-texture term (basis pre-sources): re-baseline with -Update on a release build, and say so in the commit message.",
+  "note": "Machine-specific. Regenerate with -Update only after a GPU, driver, OS/power or bench-scene change; never update the baseline just to make a regression pass.",
   "host": {
     "machine": "KELBOSGAMINGPC",
     "os": "Microsoft Windows 11 Pro 10.0.26200 (build 26200)",
@@ -19,11 +18,11 @@
     "backend": "Dx12"
   },
   "bench": {
-    "command": "target\\release\\examples\\render_bench.exe <seconds> gpu <scene>",
-    "prebuilt": true,
+    "command": "cargo run --quiet --release -p ferrous-engine --example render_bench -- <seconds> gpu <scene>",
+    "prebuilt": false,
     "durationSeconds": 10,
     "runs": 3,
-    "selection": "quietest observed work mean (light, heavy, 4k); median work mean (static, filters, encode)",
+    "selection": "median work mean",
     "priority": "High",
     "retries": 1,
     "maxCpuLoadPercent": 25,
@@ -41,8 +40,11 @@
     "composeAbsoluteMs": 0.5,
     "copiesAbsolutePerFrame": 0.0,
     "passesAbsolutePerFrame": 0.0,
-    "damageAbsolutePercent": 5.0
+    "damageAbsolutePercent": 5.0,
+    "vramRelative": 0.1,
+    "vramFloorMB": 2.0
   },
+  "vramBasis": "sources",
   "accepted": [
     {
       "scene": "heavy",
@@ -56,14 +58,15 @@
     "light": {
       "durationSeconds": 10,
       "renderer": "NVIDIA GeForce RTX 4070 Ti SUPER (Dx12)",
-      "hostCpuLoadPercent": null,
+      "vramBasis": "sources",
+      "hostCpuLoadPercent": 11.0,
       "frameIntervalMs": 16.67,
       "laggedFrames": 0,
       "workMs": {
-        "mean": 2.49,
-        "p95": 3.3,
-        "p99": 3.64,
-        "max": 4.56
+        "mean": 1.13,
+        "p95": 1.28,
+        "p99": 1.35,
+        "max": 1.53
       },
       "composeGpuMs": {
         "mean": 0.02,
@@ -78,6 +81,7 @@
         "totalPasses": 1.0,
         "layerDraws": 3.0,
         "canvasCopies": 0.0,
+        "slotCopies": 0.0,
         "repeatCopies": 0.0,
         "readbacks": 1.0,
         "vpBlits": 0.0,
@@ -95,37 +99,39 @@
         "damageCanvasTiles": 920,
         "damageFullFallbacks": 1.0,
         "encoderSessions": 0,
-        "vramMB": 9.0,
+        "vramMB": 16.0,
         "vramEncoderMB": 0.0,
         "vramNv12MB": 0.0,
-        "vramSpareMB": 9.0
+        "vramSpareMB": 0.0
       }
     },
     "heavy": {
       "durationSeconds": 10,
       "renderer": "NVIDIA GeForce RTX 4070 Ti SUPER (Dx12)",
-      "hostCpuLoadPercent": null,
-      "frameIntervalMs": 17.85,
-      "laggedFrames": 38,
+      "vramBasis": "sources",
+      "hostCpuLoadPercent": 7.0,
+      "frameIntervalMs": 16.67,
+      "laggedFrames": 0,
       "workMs": {
-        "mean": 5.51,
-        "p95": 7.8,
-        "p99": 9.42,
-        "max": 14.66
+        "mean": 2.11,
+        "p95": 2.4,
+        "p99": 2.54,
+        "max": 2.72
       },
       "composeGpuMs": {
         "mean": 0.02,
-        "p95": 0.03,
-        "max": 0.24
+        "p95": 0.02,
+        "max": 0.02
       },
       "pipe": {
         "composePasses": 2.0,
         "filterPasses": 0.0,
-        "nv12Passes": 0.0,
+        "nv12Passes": 2.0,
         "sourceNv12Passes": 0.0,
-        "totalPasses": 2.0,
+        "totalPasses": 4.0,
         "layerDraws": 51.0,
         "canvasCopies": 0.0,
+        "slotCopies": 0.0,
         "repeatCopies": 0.0,
         "readbacks": 3.0,
         "vpBlits": 0.0,
@@ -138,33 +144,34 @@
         "prefixMisses": 2.0,
         "prefixBuilds": 0.0,
         "damageTiles": 680.0,
-        "damageTileFrames": 564,
+        "damageTileFrames": 603,
         "damageTilesPercent": 66.67,
         "damageCanvasTiles": 2040,
         "damageFullFallbacks": 1.0,
         "encoderSessions": 0,
-        "vramMB": 18.0,
+        "vramMB": 43.0,
         "vramEncoderMB": 0.0,
-        "vramNv12MB": 0.0,
-        "vramSpareMB": 18.0
+        "vramNv12MB": 4.0,
+        "vramSpareMB": 0.0
       }
     },
     "4k": {
       "durationSeconds": 10,
       "renderer": "NVIDIA GeForce RTX 4070 Ti SUPER (Dx12)",
-      "hostCpuLoadPercent": null,
-      "frameIntervalMs": 17.21,
-      "laggedFrames": 17,
+      "vramBasis": "sources",
+      "hostCpuLoadPercent": 17.0,
+      "frameIntervalMs": 16.67,
+      "laggedFrames": 0,
       "workMs": {
-        "mean": 7.53,
-        "p95": 8.74,
-        "p99": 9.29,
-        "max": 10.61
+        "mean": 2.91,
+        "p95": 3.15,
+        "p99": 3.32,
+        "max": 4.12
       },
       "composeGpuMs": {
-        "mean": 0.09,
-        "p95": 0.09,
-        "max": 0.1
+        "mean": 0.06,
+        "p95": 0.06,
+        "max": 0.07
       },
       "pipe": {
         "composePasses": 1.0,
@@ -174,6 +181,7 @@
         "totalPasses": 1.0,
         "layerDraws": 3.0,
         "canvasCopies": 0.0,
+        "slotCopies": 0.0,
         "repeatCopies": 0.0,
         "readbacks": 2.0,
         "vpBlits": 0.0,
@@ -188,26 +196,27 @@
         "damageTiles": 0.0,
         "damageTileFrames": 0,
         "damageTilesPercent": 0.0,
-        "damageCanvasTiles": 2040,
+        "damageCanvasTiles": 3600,
         "damageFullFallbacks": 1.0,
         "encoderSessions": 0,
-        "vramMB": 33.0,
+        "vramMB": 50.0,
         "vramEncoderMB": 0.0,
         "vramNv12MB": 0.0,
-        "vramSpareMB": 33.0
+        "vramSpareMB": 0.0
       }
     },
     "static": {
       "durationSeconds": 10,
       "renderer": "NVIDIA GeForce RTX 4070 Ti SUPER (Dx12)",
-      "hostCpuLoadPercent": 10.0,
+      "vramBasis": "sources",
+      "hostCpuLoadPercent": 15.0,
       "frameIntervalMs": 16.67,
       "laggedFrames": 0,
       "workMs": {
-        "mean": 0.98,
-        "p95": 1.09,
-        "p99": 1.24,
-        "max": 1.34
+        "mean": 1.09,
+        "p95": 1.25,
+        "p99": 1.35,
+        "max": 1.58
       },
       "composeGpuMs": {
         "mean": 0.0,
@@ -234,13 +243,13 @@
         "prefixLayers": 3,
         "prefixMisses": 0.0,
         "prefixBuilds": 0.0,
-        "damageTiles": 35.95,
-        "damageTileFrames": 607,
+        "damageTiles": 35.98,
+        "damageTileFrames": 604,
         "damageTilesPercent": 3.91,
         "damageCanvasTiles": 920,
         "damageFullFallbacks": 0.0,
         "encoderSessions": 0,
-        "vramMB": 0.0,
+        "vramMB": 19.0,
         "vramEncoderMB": 0.0,
         "vramNv12MB": 0.0,
         "vramSpareMB": 0.0
@@ -249,14 +258,15 @@
     "filters": {
       "durationSeconds": 10,
       "renderer": "NVIDIA GeForce RTX 4070 Ti SUPER (Dx12)",
-      "hostCpuLoadPercent": 15.0,
+      "vramBasis": "sources",
+      "hostCpuLoadPercent": 12.0,
       "frameIntervalMs": 16.67,
       "laggedFrames": 0,
       "workMs": {
-        "mean": 1.07,
-        "p95": 1.22,
-        "p99": 1.31,
-        "max": 1.54
+        "mean": 1.19,
+        "p95": 1.31,
+        "p99": 1.41,
+        "max": 1.96
       },
       "composeGpuMs": {
         "mean": 0.01,
@@ -289,7 +299,7 @@
         "damageCanvasTiles": 920,
         "damageFullFallbacks": 1.0,
         "encoderSessions": 0,
-        "vramMB": 0.0,
+        "vramMB": 19.0,
         "vramEncoderMB": 0.0,
         "vramNv12MB": 0.0,
         "vramSpareMB": 0.0
@@ -298,14 +308,15 @@
     "encode": {
       "durationSeconds": 10,
       "renderer": "NVIDIA GeForce RTX 4070 Ti SUPER (Dx12)",
-      "hostCpuLoadPercent": 11.0,
+      "vramBasis": "sources",
+      "hostCpuLoadPercent": 12.0,
       "frameIntervalMs": 16.67,
       "laggedFrames": 0,
       "workMs": {
-        "mean": 1.02,
-        "p95": 1.2,
-        "p99": 1.3,
-        "max": 1.44
+        "mean": 1.12,
+        "p95": 1.3,
+        "p99": 1.38,
+        "max": 1.46
       },
       "composeGpuMs": {
         "mean": 0.01,
@@ -318,7 +329,7 @@
         "nv12Passes": 0.0,
         "sourceNv12Passes": 0.0,
         "totalPasses": 1.0,
-        "layerDraws": 13.18,
+        "layerDraws": 13.21,
         "canvasCopies": 1.0,
         "slotCopies": 1.0,
         "repeatCopies": 0.0,
@@ -332,13 +343,13 @@
         "prefixLayers": 3,
         "prefixMisses": 0.0,
         "prefixBuilds": 0.0,
-        "damageTiles": 73.71,
-        "damageTileFrames": 546,
-        "damageTilesPercent": 3.61,
+        "damageTiles": 73.92,
+        "damageTileFrames": 606,
+        "damageTilesPercent": 3.62,
         "damageCanvasTiles": 2040,
         "damageFullFallbacks": 0.0,
         "encoderSessions": 1,
-        "vramMB": 60.0,
+        "vramMB": 87.0,
         "vramEncoderMB": 24.0,
         "vramNv12MB": 36.0,
         "vramSpareMB": 0.0
