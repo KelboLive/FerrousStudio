@@ -14348,6 +14348,128 @@ mod tests {
         run(&mut on, "on");
     }
 
+    /// P1-4 measurement: what the timestamp gate saves. The same 1080p composition is submitted N
+    /// times with GPU pass timestamp collection on (a Stats/Performance dock or the perf log is
+    /// watching) and off (nothing reads `gpu_ms`), and the render thread's wall cost per frame is
+    /// printed beside the per-frame resolves and reads.
+    /// Run with:
+    /// `cargo test -p ferrous-render --release --lib timestamps_work_report -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark: prints the cost of GPU pass timestamps; run manually with --ignored --nocapture"]
+    fn timestamps_work_report() {
+        let _serial = prefix_test_lock();
+        const W: u32 = 1920;
+        const H: u32 = 1080;
+        let Some(mut g) = gpu(W, H) else { return };
+
+        let mut bg_data = vec![0u8; (W * H * 4) as usize];
+        for (i, px) in bg_data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (i % W as usize, i / W as usize);
+            px.copy_from_slice(&[
+                (x * 255 / W as usize) as u8,
+                (y * 255 / H as usize) as u8,
+                64,
+                255,
+            ]);
+        }
+        let bg = VideoFrame::new(W, H, bg_data);
+        let logo = VideoFrame::solid(480, 200, [30, 60, 220, 255]);
+        let bar = VideoFrame::solid(1760, 32, [220, 180, 30, 255]);
+        let boxes: Vec<VideoFrame> = (0..4)
+            .map(|i| VideoFrame::solid(320, 180, [40 + i as u8 * 50, 200 - i as u8 * 40, 80, 255]))
+            .collect();
+        fn set<'a>(
+            bg: &'a VideoFrame,
+            logo: &'a VideoFrame,
+            bar: &'a VideoFrame,
+            box_: &'a VideoFrame,
+            x: f32,
+            y: f32,
+        ) -> Vec<Layer<'a>> {
+            vec![
+                Layer {
+                    frame: bg,
+                    transform: Transform::default(),
+                    filters: &[],
+                },
+                Layer {
+                    frame: logo,
+                    transform: Transform {
+                        x: 40.0,
+                        y: 40.0,
+                        ..Transform::default()
+                    },
+                    filters: &[],
+                },
+                Layer {
+                    frame: bar,
+                    transform: Transform {
+                        x: 80.0,
+                        y: 1000.0,
+                        ..Transform::default()
+                    },
+                    filters: &[],
+                },
+                Layer {
+                    frame: box_,
+                    transform: Transform {
+                        x,
+                        y,
+                        ..Transform::default()
+                    },
+                    filters: &[],
+                },
+            ]
+        }
+
+        let mut measured_gpu = true;
+        // One compositor, alternating blocks: the machine may be busy with other work, so a paired
+        // A/B over many short blocks is the only way to see a cost this small.
+        let block = |g: &mut GpuCompositor, on: bool, frames: usize| -> (f64, f64, f64) {
+            // Toggling drops any pending read; the block starts from a clean state.
+            g.set_timestamp_collection(on);
+            let _ = g.take_pipeline_counters();
+            let t = std::time::Instant::now();
+            for i in 0..frames {
+                let f = &boxes[(i + 30) % boxes.len()];
+                let x = ((i + 30) * 37 % (W as usize - 320)) as f32;
+                g.compose_into(&set(&bg, &logo, &bar, f, x, 700.0), Vec::new(), false);
+            }
+            let wall = t.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+            let c = g.take_pipeline_counters();
+            let per = |v: u64| v as f64 / frames as f64;
+            (wall, per(c.timestamp_resolves), per(c.timestamp_reads))
+        };
+        // Warm up the device and the fixture (both modes) before any block is measured.
+        for _ in 0..2 {
+            let _ = block(&mut g, false, 30);
+            let _ = block(&mut g, true, 30);
+        }
+        const PAIRS: usize = 8;
+        const FRAMES: usize = 60;
+        let (mut sum_off, mut sum_on) = (0.0f64, 0.0f64);
+        for k in 0..PAIRS {
+            let (off_wall, off_ts, _) = block(&mut g, false, FRAMES);
+            let (on_wall, on_ts, on_reads) = block(&mut g, true, FRAMES);
+            measured_gpu = measured_gpu && on_ts > 0.0;
+            sum_off += off_wall;
+            sum_on += on_wall;
+            println!(
+                "timestamps pair {k:2} | off {off_wall:6.3} ms/frame (ts {off_ts:.2}) | on {on_wall:6.3} ms/frame (ts {on_ts:.2} resolves, {on_reads:.2} reads)"
+            );
+        }
+        let (off_wall, on_wall) = (sum_off / PAIRS as f64, sum_on / PAIRS as f64);
+        if !measured_gpu {
+            eprintln!("adapter cannot write timestamps on an encoder; no timing work to show");
+        }
+        let delta = on_wall - off_wall;
+        println!(
+            "timestamps | mean off {off_wall:.3} ms/frame, on {on_wall:.3} ms/frame: the gate saves \
+             {delta:.3} ms/frame of render-thread work ({:.1} ms/s at 60 fps)",
+            delta * 60.0
+        );
+    }
+
     /// B3 measurement: the B4 fixture (filtered 1440p background, logo, bar, moving 320x180 box) with
     /// a camera-like pan, comparing no-prefix, B4 and B4 + damage tiles.
     /// Run with:

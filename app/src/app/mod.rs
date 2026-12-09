@@ -422,6 +422,15 @@ impl FerrousApp {
         // the window is asleep (see `mixer::MeterWake` for why it is not a UI probe).
         let meter_wake = crate::mixer::MeterWake::spawn(cc.egui_ctx.clone(), engine.mixer());
         let layout = crate::layout::Layout::load_migrated(&mut settings.ui);
+        // The 1 Hz sampling and the GPU pass timings the Stats/Performance docks read follow those
+        // docks from the very first frame, including one that was already open when the app was
+        // closed. Timestamps are a resolve, a copy and a map per composition, so a streamer with no
+        // stats dock open pays none of it; `FERROUS_GPU_STATS`/`FERROUS_PERF_LOG` still force them
+        // on for the bench and the evidence tools (the engine keeps the environment's request).
+        let sysmon = layout.is_open(crate::layout::Dock::Stats)
+            || layout.is_open(crate::layout::Dock::Performance);
+        engine.set_system_monitor_active(sysmon);
+        engine.set_gpu_timestamps(sysmon);
         // A profile that has never saved a layout gets the width-appropriate built-in one on the
         // first frame; an existing custom layout is the user's and is not reflowed (Simple mode,
         // which is locked to the preset, always is). See `fit_builtin_layout`.
@@ -550,8 +559,8 @@ impl FerrousApp {
             goxlr_misses,
             last_device_notice: None,
             audio_device_errors: [None, None, None],
-            // The engine starts the monitor active; the first UI frame pauses it when no dock needs it.
-            sysmon_active: true,
+            // The engine's monitor and timings were set to match the loaded docks above.
+            sysmon_active: sysmon,
             pad_editor: None,
             pads_holding: HashSet::new(),
         };
@@ -1552,12 +1561,14 @@ impl eframe::App for FerrousApp {
         // second, off-phase frame.
         self.pace.set_max_fps(self.settings.ui.max_fps);
         self.pace.present();
-        // The system monitor samples 1 Hz only while a dock shows its data.
+        // The system monitor samples 1 Hz, and the compositor resolves GPU pass timestamps, only
+        // while a dock shows their data: a closed dock means a composition does no timestamp work.
         let sysmon = self.layout.is_open(crate::layout::Dock::Stats)
             || self.layout.is_open(crate::layout::Dock::Performance);
         if sysmon != self.sysmon_active {
             self.sysmon_active = sysmon;
             self.engine.set_system_monitor_active(sysmon);
+            self.engine.set_gpu_timestamps(sysmon);
         }
         let ctx = ui.ctx().clone();
         // Ctrl+Shift+F12: save a PNG of this window (for bug reports and docs) under the settings folder.
