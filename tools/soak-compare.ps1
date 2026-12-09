@@ -286,7 +286,7 @@ $script:Rules = @(
 $script:PreferredGates = @(
     "app alive at end",
     "app exited by the script",
-    "no orphan ferrous_qt",
+    "no orphan app",
     "no wedge (cycle gap)",
     "no wedge (window hung)",
     "working set growth",

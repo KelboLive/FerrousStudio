@@ -1,9 +1,7 @@
 # Packaging the classic (egui) app
 
-`tools/package-app.ps1` builds the artefact for the app we actually ship: the egui shell,
-`target\release\ferrous.exe`. It is the sibling of `tools/package-qt.ps1`, which packages the
-abandoned Qt shell (`ferrous_qt.exe`, the Qt runtime, KDDockWidgets and the `ferrous_*_ffi.dll`
-set). Neither script touches `release/`.
+`tools/package-app.ps1` builds the artefact for the app we ship: the egui shell,
+`target\release\ferrous.exe`. It never touches `release/`.
 
 The deliverable is:
 
@@ -47,20 +45,17 @@ Everything is copied beside `ferrous.exe` unless a subfolder is shown.
 
 The script refuses to build a package if any staged file is missing or zero-length, and audits the
 staged tree for `ferrous_qt.exe`, `*_ffi.dll`, `Qt6*.dll`, `kddockwidgets*.dll`, `*.pdb`, `*.lib`,
-`*.exp` and `*.ilk`.
+`*.exp` and `*.ilk` (a leftover from the removed Qt package; harmless and still a useful guard).
 
 **Licence coverage of this payload:** Ferrous Studio and the bundled FFmpeg are GPL
 (`GPL-3.0-or-later` and `GPL-3.0-only` respectively); the vendored egui crates are MIT OR
 Apache-2.0; `WebView2Loader.dll` is the Microsoft WebView2 SDK (BSD-3-Clause, notices in
-`licenses\WebView2-*`). No LGPL component is bundled in the classic app — Qt and KDDockWidgets are
-deliberately not staged — so no LGPL text is shipped here. The Qt package (`tools/package-qt.ps1`)
-still ships `licenses\Qt-LGPL-3.0.txt` for that shell.
+`licenses\WebView2-*`). No LGPL component is bundled.
 
 ## What is deliberately not staged
 
-- **Qt, KDDockWidgets, `ferrous_qt.exe` and the `ferrous_*_ffi.dll` set.** Those exist for
-  `ui-qt`; the egui binary links its Rust crates statically and loads none of them. In particular
-  `ferrous-update-ffi` is an rlib dependency of `app`, not a DLL the classic app loads.
+- **Foreign shell runtimes and their ABI DLLs.** The egui binary links its Rust crates statically;
+  `ferrous-update-ffi` is an rlib dependency of `app`, not a DLL the app loads.
 - **`MicrosoftEdgeWebview2Setup.exe`.** The installer runs that bootstrapper on machines without
   the WebView2 runtime; a portable zip does not install system components. Browser docks need the
   runtime already present (Windows 11 ships it).

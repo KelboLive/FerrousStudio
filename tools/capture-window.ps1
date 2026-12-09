@@ -35,7 +35,6 @@ if ([string]::IsNullOrEmpty($ProfileDir)) {
     $ProfileDir = Join-Path $env:TEMP ("ferrous-shot-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
 }
 New-Item -ItemType Directory -Force $ProfileDir | Out-Null
-$env:FERROUS_QT_PROFILE_DIR = $null
 $configDir = Join-Path $ProfileDir "config"
 # Evidence must not touch the operator's settings: clone their config into the throwaway dir so the
 # capture shows their real layout (docks open, collection, profile) without writing to it.

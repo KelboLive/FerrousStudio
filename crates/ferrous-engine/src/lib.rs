@@ -1737,8 +1737,7 @@ fn video_items_for(
                 None => item.visible,
                 Some(c) => {
                     (c.main && item.visible)
-                        || (c.vertical
-                            && sc.vertical_layout_in(item, &group, (1, 1), (1, 1)).1)
+                        || (c.vertical && sc.vertical_layout_in(item, &group, (1, 1), (1, 1)).1)
                 }
             };
             if !video {

@@ -1896,25 +1896,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ferrous-automation-ffi"
-version = "1.1.6"
-dependencies = [
- "log",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "ferrous-autotune-ffi"
-version = "1.1.6"
-dependencies = [
- "ferrous-bench",
- "log",
- "parking_lot",
- "serde_json",
-]
-
-[[package]]
 name = "ferrous-bench"
 version = "1.1.6"
 dependencies = [
@@ -1952,27 +1933,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ferrous-chatrules-ffi"
-version = "1.1.6"
-dependencies = [
- "log",
- "regex",
- "serde_json",
-]
-
-[[package]]
-name = "ferrous-config-ffi"
-version = "1.1.6"
-dependencies = [
- "anyhow",
- "dirs",
- "ferrous-core",
- "log",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "ferrous-core"
 version = "1.1.6"
 dependencies = [
@@ -1983,17 +1943,6 @@ dependencies = [
  "serde",
  "serde_json",
  "windows",
-]
-
-[[package]]
-name = "ferrous-diagnostics-ffi"
-version = "1.1.6"
-dependencies = [
- "ferrous-config-ffi",
- "log",
- "serde",
- "serde_json",
- "zip",
 ]
 
 [[package]]
@@ -2041,45 +1990,6 @@ dependencies = [
 name = "ferrous-ffgpu"
 version = "1.1.6"
 dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "ferrous-ffi"
-version = "1.1.6"
-dependencies = [
- "anyhow",
- "ferrous-audio",
- "ferrous-capture",
- "ferrous-core",
- "ferrous-engine",
- "ferrous-obs",
- "log",
- "parking_lot",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "ferrous-filters-ffi"
-version = "1.1.6"
-dependencies = [
- "anyhow",
- "ferrous-core",
- "log",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "ferrous-hotkeys-ffi"
-version = "1.1.6"
-dependencies = [
- "ferrous-core",
- "global-hotkey",
- "keyboard-types",
- "log",
  "serde",
  "serde_json",
 ]
@@ -2141,30 +2051,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "ferrous-migrate-ffi"
-version = "1.1.6"
-dependencies = [
- "dirs",
- "ferrous-core",
- "log",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "ferrous-multiview"
 version = "1.1.6"
 dependencies = [
  "serde",
- "serde_json",
-]
-
-[[package]]
-name = "ferrous-multiview-ffi"
-version = "1.1.6"
-dependencies = [
- "ferrous-multiview",
- "log",
  "serde_json",
 ]
 
@@ -2203,15 +2093,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ferrous-obsimport-ffi"
-version = "1.1.6"
-dependencies = [
- "ferrous-core",
- "log",
- "serde_json",
-]
-
-[[package]]
 name = "ferrous-output"
 version = "1.1.6"
 dependencies = [
@@ -2241,15 +2122,6 @@ dependencies = [
  "libloading 0.9.1",
  "log",
  "parking_lot",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "ferrous-preflight-ffi"
-version = "1.1.6"
-dependencies = [
- "log",
  "serde",
  "serde_json",
 ]
@@ -2285,26 +2157,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ferrous-remote-dispatch-ffi"
-version = "1.1.6"
-dependencies = [
- "ferrous-remote-dispatch",
- "serde_json",
-]
-
-[[package]]
-name = "ferrous-remote-ffi"
-version = "1.1.6"
-dependencies = [
- "crossbeam-channel",
- "ferrous-remote",
- "log",
- "rcgen",
- "serde_json",
- "tungstenite",
-]
-
-[[package]]
 name = "ferrous-render"
 version = "1.1.6"
 dependencies = [
@@ -2324,25 +2176,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ferrous-scenecheck-ffi"
-version = "1.1.6"
-dependencies = [
- "ferrous-core",
- "log",
- "serde_json",
-]
-
-[[package]]
-name = "ferrous-streamservices-ffi"
-version = "1.1.6"
-dependencies = [
- "ferrous-core",
- "ferrous-encode",
- "log",
- "serde_json",
-]
-
-[[package]]
 name = "ferrous-sysmon"
 version = "1.1.6"
 dependencies = [
@@ -2351,17 +2184,6 @@ dependencies = [
  "parking_lot",
  "sysinfo",
  "windows",
-]
-
-[[package]]
-name = "ferrous-templates-ffi"
-version = "1.1.6"
-dependencies = [
- "dirs",
- "ferrous-core",
- "log",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -2385,18 +2207,6 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "url",
- "wiremock",
-]
-
-[[package]]
-name = "ferrous-tiktok-ffi"
-version = "1.1.6"
-dependencies = [
- "ferrous-tiktok",
- "log",
- "serde",
- "serde_json",
- "tokio",
  "wiremock",
 ]
 
@@ -2433,15 +2243,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ferrous-vertical-ffi"
-version = "1.1.6"
-dependencies = [
- "ferrous-core",
- "log",
- "serde_json",
-]
-
-[[package]]
 name = "ferrous-vst3"
 version = "1.1.6"
 dependencies = [
@@ -2455,28 +2256,6 @@ dependencies = [
  "serde_json",
  "vst3",
  "windows",
-]
-
-[[package]]
-name = "ferrous-vst3-ffi"
-version = "1.1.6"
-dependencies = [
- "ferrous-vst3",
- "log",
- "parking_lot",
- "serde",
- "serde_json",
- "vst3",
- "windows",
-]
-
-[[package]]
-name = "ferrous-watchdog-ffi"
-version = "1.1.6"
-dependencies = [
- "log",
- "serde",
- "serde_json",
 ]
 
 [[package]]

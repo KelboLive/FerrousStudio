@@ -1,10 +1,9 @@
 # Ferrous Studio -- daily-driver soak.
 #
-# Runs ONE real shell through a long, self-driving session and writes one verdict:
-#   - `-Shell classic` (the default) drives target\release\ferrous.exe, the **shipping** egui app;
-#     `-Shell qt` drives ui-qt\build\ferrous_qt.exe, the in-progress Qt shell. Both host the same
-#     obs-websocket v5 server, so the same cycle drives scene switches, source visibility toggles
-#     and record start/stop (checked back through GetCurrentProgramScene / the recording files);
+# Runs the shipping egui app through a long, self-driving session and writes one verdict:
+#   - target\release\ferrous.exe hosts an obs-websocket v5 server, so the cycle drives scene
+#     switches, source visibility toggles and record start/stop (checked back through
+#     GetCurrentProgramScene / the recording files);
 #   - record start/stop and every replay action go through the app's **global hotkeys** (SendInput),
 #     which is what a user does; global hotkeys work unfocused, so no window focus is required;
 #   - the seeded collection gives each scene its own transition (cut / fade / swipe), so a scene
@@ -21,10 +20,8 @@
 # the process is stopped in a finally block, graceful close is a gate, and an orphan shell at the
 # end is a FAIL.
 #
-# What each shell can be driven with (read `docs/wip/perf/SOAK-APP.md` before adding a step):
-#   classic: obs-websocket (scenes, sources, stats) + global hotkeys (record, replay, save, stream);
-#   qt:      obs-websocket (scenes, sources, stats) + the same hotkeys; its remote host answers no
-#            replay request, so replay is hotkey-only and is reported per shell.
+# What the app can be driven with (read `docs/wip/perf/SOAK-APP.md` before adding a step):
+#   obs-websocket (scenes, sources, stats) + global hotkeys (record, replay, save, stream).
 #
 # Output:
 #   <OutDir>\soak.json     ferrous.soak v1: gates, numbers, samples summary, recordings, clips
@@ -46,7 +43,7 @@
 #   pwsh -File tools/soak-app.ps1 -Minutes 120 -Keep
 #   pwsh -File tools/soak-app.ps1 -Minutes 120 -CompareTo D:\soak\accepted\soak.json -Keep
 #   pwsh -File tools/soak-app.ps1 -Minutes 3 -CycleSeconds 20 -RecordSeconds 8 -RecordEveryCycles 1 -Keep
-#   pwsh -File tools/soak-app.ps1 -Shell qt -Exe "D:\...\ferrous_qt.exe" -Minutes 120 -OutDir D:\soak\packaged
+#   pwsh -File tools/soak-app.ps1 -Shell classic -Exe "D:\...\ferrous.exe" -Minutes 120 -OutDir D:\soak\packaged
 #   pwsh -File tools/soak-app.ps1 -Minutes 30 -StreamPreset loopback -Keep
 #
 # Exit codes:
@@ -65,12 +62,12 @@
 
 [CmdletBinding()]
 param(
-    # Which shell. `classic` is the shipping egui app and the default: every soak report should be
-    # evidence about the binary that ships.
-    [ValidateSet("classic", "qt")][string]$Shell = "classic",
+    # Which shell. Only `classic`, the shipping egui app: every soak report should be evidence
+    # about the binary that ships.
+    [ValidateSet("classic")][string]$Shell = "classic",
 
-    # The shell executable. Empty = the default for -Shell (classic: target\release\ferrous.exe,
-    # qt: ui-qt\build\ferrous_qt.exe). Relative paths resolve against the repo root.
+    # The app executable. Empty = target\release\ferrous.exe. Relative paths resolve against the
+    # repo root.
     [string]$Exe = "",
 
     # Soak length in minutes. Fractions are allowed for a short validation run (3 = 3 min).
@@ -112,17 +109,13 @@ param(
     [ValidateSet("off", "loopback")][string]$StreamPreset = "off",
 
     # How recording is started/stopped: the remote channel, the global hotkey, or alternate (remote
-    # on even record cycles, hotkey on odd). Empty = the shell's default (hotkey for both shells:
-    # it is the user path and the only one the Qt host and the classic app share for every action).
+    # on even record cycles, hotkey on odd). Empty = the app's default (hotkey: it is the user path
+    # for every action).
     [ValidateSet("", "remote", "hotkey", "alternate")][string]$RecordVia = "",
 
     # Do not ask for the vertical companion recording (record.vertical_too). On by default: it makes
     # the engine compose the vertical canvas, which is the second canvas this soak is meant to drive.
     [switch]$NoVerticalRecord,
-
-    # Start the shell with --studio-mode (the only startup hook that enables studio mode; the Qt
-    # remote host refuses the studio requests). Off by default: normal daily-driver composition.
-    [switch]$StudioMode,
 
     # Accept a video-only recording (a machine with no audio endpoints). By default a recording must
     # have one video and one audio stream, which is the shipping shape.
@@ -131,7 +124,7 @@ param(
     # Keep the heavy evidence after a passing run. A failing run always keeps it.
     [switch]$Keep,
 
-    # Print the resolved plan, seed, cycle timeline and gate table. Never launches ferrous_qt.
+    # Print the resolved plan, seed, cycle timeline and gate table. Never launches the app.
     [switch]$DryRun,
 
     # Startup waits.
@@ -222,7 +215,7 @@ $script:LogCounters = @{
     PerfWindows       = 0
     TransitionWindows = 0
 }
-$script:LogOffsets = @{ Qt = [long]0; Engine = [long]0 }
+$script:LogOffsets = @{ App = [long]0; Engine = [long]0 }
 $script:LogCountersReady = $false
 $script:ScenesMissingNoted = $false
 $script:Remote = @{
@@ -458,9 +451,9 @@ function Test-PortOpen([int]$Port, [int]$TimeoutMs = 500) {
 }
 
 function Get-EngineLogPath {
-    # The engine's own logger writes `<FERROUS_LOG_DIR>/ferrous-studio.log` (the Qt shell honours
-    # it), and the classic app writes the same file into its config dir instead. Read whichever is
-    # newest, so the log gates are real for both shells; a missing file is not a silent pass.
+    # The engine's own logger writes `<FERROUS_LOG_DIR>/ferrous-studio.log`, and the app also
+    # writes the same file into its config dir. Read whichever is newest, so the log gates are
+    # real; a missing file is not a silent pass.
     $files = @()
     foreach ($dir in @($script:EngineDir, $script:ConfigDir)) {
         if (-not $dir -or -not (Test-Path -LiteralPath $dir)) { continue }
@@ -1060,7 +1053,7 @@ function Get-LatestMatch([string]$Path, [string]$Pattern) {
 }
 
 function Initialize-LogCounters {
-    $script:LogOffsets.Qt = Get-FileLength $script:QtStderr
+    $script:LogOffsets.App = Get-FileLength $script:AppStderr
     $script:LogOffsets.Engine = Get-FileLength (Get-EngineLogPath)
     $script:LogCountersReady = $true
     $script:LogCounters = @{
@@ -1083,20 +1076,20 @@ function Initialize-LogCounters {
 function Update-LogCounters {
     if (-not $script:LogCountersReady) { return }
 
-    $qt = Read-TextFrom $script:QtStderr $script:LogOffsets.Qt
-    $script:LogOffsets.Qt = $qt.Offset
-    if ($qt.Text) {
-        $script:LogCounters.AcquireTimeouts += ([regex]::Matches($qt.Text, 'AcquireSync\(1\) timed out')).Count
-        $m = [regex]::Matches($qt.Text, 'timeouts=(\d+)')
+    $appLog = Read-TextFrom $script:AppStderr $script:LogOffsets.App
+    $script:LogOffsets.App = $appLog.Offset
+    if ($appLog.Text) {
+        $script:LogCounters.AcquireTimeouts += ([regex]::Matches($appLog.Text, 'AcquireSync\(1\) timed out')).Count
+        $m = [regex]::Matches($appLog.Text, 'timeouts=(\d+)')
         if ($m.Count -gt 0) {
             $script:LogCounters.AcquireLast = [int]$m[$m.Count - 1].Groups[1].Value
         }
-        $script:LogCounters.SharedStalls += ([regex]::Matches($qt.Text, 'stalled')).Count
-        $script:LogCounters.LayoutSaves += ([regex]::Matches($qt.Text, '\[layout\] saved')).Count
-        $script:LogCounters.EpochChanges += ([regex]::Matches($qt.Text, 'engine epoch changed')).Count
-        $script:LogCounters.LuidMismatches += ([regex]::Matches($qt.Text, 'LUID mismatch')).Count
-        $script:LogCounters.D3dErrors += ([regex]::Matches($qt.Text, 'D3D11 error')).Count
-        $qm = [regex]::Matches($qt.Text, 'FFI event queue overflow:\s*(\d+)')
+        $script:LogCounters.SharedStalls += ([regex]::Matches($appLog.Text, 'stalled')).Count
+        $script:LogCounters.LayoutSaves += ([regex]::Matches($appLog.Text, '\[layout\] saved')).Count
+        $script:LogCounters.EpochChanges += ([regex]::Matches($appLog.Text, 'engine epoch changed')).Count
+        $script:LogCounters.LuidMismatches += ([regex]::Matches($appLog.Text, 'LUID mismatch')).Count
+        $script:LogCounters.D3dErrors += ([regex]::Matches($appLog.Text, 'D3D11 error')).Count
+        $qm = [regex]::Matches($appLog.Text, 'FFI event queue overflow:\s*(\d+)')
         if ($qm.Count -gt 0) {
             $script:LogCounters.QueueOverflows += $qm.Count
             $script:LogCounters.QueueOverflowLast = [int]$qm[$qm.Count - 1].Groups[1].Value
@@ -1166,7 +1159,7 @@ function Get-PreviewSnapshot {
     $childFrames = $null
     $uiMaxGap = $null
 
-    $line = Get-LatestMatch $script:QtStderr '\[shared-preview-stats\][^\r\n]*'
+    $line = Get-LatestMatch $script:AppStderr '\[shared-preview-stats\][^\r\n]*'
     if ($line) {
         $m = [regex]::Match($line, 'fps=([\d.]+)\s+frames=(\d+).*?active=(\d)')
         if ($m.Success) {
@@ -1177,7 +1170,7 @@ function Get-PreviewSnapshot {
         $p = [regex]::Match($line, 'path=(.*?)\s+fps=')
         if ($p.Success) { $path = $p.Groups[1].Value.Trim() }
     }
-    $child = Get-LatestMatch $script:QtStderr '\[preview-stats\][^\r\n]*'
+    $child = Get-LatestMatch $script:AppStderr '\[preview-stats\][^\r\n]*'
     if ($child) {
         $m = [regex]::Match($child, 'childFPS=([\d.]+)\s+frames=(\d+)\s+uiMaxGap=([\d.]+)')
         if ($m.Success) {
@@ -1830,7 +1823,7 @@ function Wait-ForStartup {
         if (-not (Test-AppAlive)) {
             $code = $null
             try { $script:App.Refresh(); $code = $script:App.ExitCode } catch { }
-            throw "the app exited during startup (exit code $code); see $script:QtStderr"
+            throw "the app exited during startup (exit code $code); see $script:AppStderr"
         }
         if ($script:AppWindow -eq [IntPtr]::Zero) {
             $script:AppWindow = Find-AppWindow $script:AppId
@@ -1856,7 +1849,7 @@ function Wait-ForStartup {
         }
         if ($windowSeen -and $null -ne $windowSeenAt -and
             ((Get-Date) - $windowSeenAt).TotalSeconds -ge 15) {
-            $tail = Read-TailText $script:QtStderr 32768
+            $tail = Read-TailText $script:AppStderr 32768
             if ($tail -match 'engine status:\s*running') {
                 # The window and the engine are up; the remote may still be starting. It is an
                 # optional channel, so do not spend the whole startup timeout waiting for it.
@@ -1976,7 +1969,7 @@ function Invoke-Cycle([int]$Index) {
         }
 
         if ($null -eq $script:Remote.TransitionSet) {
-            # The classic app and the Qt host both answer "request not found" for this; the seeded
+            # The app answers "request not found" for this; the seeded per-scene transition is what
             # per-scene transition is what actually plays. Record the answer once so the report is
             # honest.
             $t = Invoke-Remote "SetCurrentSceneTransition" @{ transitionName = "Fade" }
@@ -2108,9 +2101,9 @@ function Evaluate-Gates {
         # 3. No orphan process (the original failure class).
         $orphans = @(Get-LiveShellProcesses)
         if ($orphans.Count -eq 0) {
-            Add-Check "no orphan ferrous_qt" "PASS" "0" "0" ("no {0} process survived the run" -f $script:ShellName) 0
+            Add-Check "no orphan app" "PASS" "0" "0" ("no {0} process survived the run" -f $script:ShellName) 0
         } else {
-            Add-Check "no orphan ferrous_qt" "FAIL" ("{0} live" -f $orphans.Count) "0" `
+            Add-Check "no orphan app" "FAIL" ("{0} live" -f $orphans.Count) "0" `
                 ("pids {0}" -f (($orphans | ForEach-Object { $_.Id }) -join ", ")) 2
         }
     }
@@ -2358,8 +2351,8 @@ function Evaluate-Gates {
         }
     }
 
-    # 15. Replay buffer (hotkey-driven: Qt's remote host implements no replay request, so this is
-    # the only path both shells share and it is the user's own path).
+    # 15. Replay buffer (hotkey-driven: the remote host implements no replay request, so this is
+    # the only path and it is the user's own path).
     if ($ReplayPreset -eq "off") {
         Add-Check "replay clips" "N/A" "not requested" "n/a" "run with -ReplayPreset soak to exercise it" 0
         Add-Check "replay save" "N/A" "not requested" "n/a" "run with -ReplayPreset soak to exercise it" 0
@@ -2574,7 +2567,6 @@ function Write-Reports([string]$Verdict, [int]$ExitCode) {
             recordVia        = $RecordVia
             streamPreset     = $StreamPreset
             verticalRecord   = (-not $NoVerticalRecord)
-            studioMode       = [bool]$StudioMode
             wallSeconds      = $script:Numbers.wallSeconds
             cycles           = $script:Numbers.cycles
             recordCycles     = $script:Numbers.recordCycles
@@ -2756,12 +2748,12 @@ function Write-Reports([string]$Verdict, [int]$ExitCode) {
     [void]$md.AppendLine("- **No second machine.** Link over a real network, a second PC's ingest and multi-PC timing are not exercised. The Link loopback soak is ``tools/soak-link.ps1``.")
     [void]$md.AppendLine("- **No real stream key.** ``-StreamPreset loopback`` proves handshake, muxing and flush on loopback; it does not prove DNS/NAT/TLS, service auth, CDN rules or a real network drop.")
     [void]$md.AppendLine("- **Projects and Soundboard are not addressable over the remote protocol.** They are not driven. The Soundboard dock can be opened, but no pad is triggered (no request, and the seeded profile has no pads).")
-    [void]$md.AppendLine("- **Studio mode is startup-only here.** The Qt remote host refuses the studio requests (205/506), so it is only driven with ``-StudioMode`` (``--studio-mode``). The default run is the normal composition.")
-    [void]$md.AppendLine("- **``SetCurrentSceneTransition`` is refused by both shells.** The seeded per-scene transition is the transition actually played; a run cannot rotate transition kinds through the remote, only by editing the seed.")
+    [void]$md.AppendLine("- **Studio mode is not driven by this soak.** The classic app's startup has no studio-mode hook; the default run is the normal composition.")
+    [void]$md.AppendLine("- **``SetCurrentSceneTransition`` is refused by the remote.** The seeded per-scene transition is the transition actually played; a run cannot rotate transition kinds through the remote, only by editing the seed.")
     [void]$md.AppendLine("- **The 10-minute baseline gates need a run of at least 11 minutes.** Shorter validation runs report them UNMEASURED instead of inventing a pass.")
     [void]$md.AppendLine("- **ffprobe and nvidia-smi are optional.** Without ffprobe the recording duration/video-span/stream gates are UNMEASURED and a recording is still checked for existence; without nvidia-smi GPU memory is n/a.")
     [void]$md.AppendLine("- **The drift and audio-drops gates read the engine log, not ffprobe.** They need the ``output stop:`` line that ``ferrous-output`` writes when an output finalises; a build from before that line reports them UNMEASURED rather than inventing a pass.")
-    [void]$md.AppendLine("- **Qt stderr has no timestamps.** Log counters are counted from a byte offset taken at the end of the startup window, not from wall-clock parsing.")
+    [void]$md.AppendLine("- **The app's stderr has no timestamps.** Log counters are counted from a byte offset taken at the end of the startup window, not from wall-clock parsing.")
     [void]$md.AppendLine("- **The app is one process on one machine.** A GPU driver TDR, a locked desktop or an RDP session can fail a run for reasons outside the shell; the report keeps the exit code and the log tail so that is visible.")
     [void]$md.AppendLine("")
 
@@ -2790,7 +2782,7 @@ function Clear-PassArtifacts([string]$Verdict) {
             try { Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop } catch { }
         }
     }
-    foreach ($file in @($script:QtStdout, $script:QtStderr, $script:Stream.OutLog, $script:Stream.ErrLog)) {
+    foreach ($file in @($script:AppStdout, $script:AppStderr, $script:Stream.OutLog, $script:Stream.ErrLog)) {
         if ($file -and (Test-Path -LiteralPath $file)) {
             try { Remove-Item -LiteralPath $file -Force -ErrorAction Stop } catch { }
         }
@@ -2798,7 +2790,7 @@ function Clear-PassArtifacts([string]$Verdict) {
 }
 
 function Get-LiveShellProcesses {
-    $names = @("ferrous_qt")
+    $names = @()
     if ($script:ExePath) {
         $exeName = [System.IO.Path]::GetFileNameWithoutExtension($script:ExePath)
         if ($exeName -and ($names -notcontains $exeName)) { $names += $exeName }
@@ -2861,7 +2853,7 @@ function Add-ComparisonToReport([string]$BaselinePath, [string]$CandidatePath) {
 $script:ExePath = if ($Exe) {
     Get-FullPath $Exe $RepoRoot
 } else {
-    Get-FullPath $(if ($Shell -eq "qt") { "ui-qt\build\ferrous_qt.exe" } else { "target\release\ferrous.exe" }) $RepoRoot
+    Get-FullPath "target\release\ferrous.exe" $RepoRoot
 }
 $script:ExeDir = Split-Path -Parent $script:ExePath
 $script:ShellName = $Shell
@@ -2880,13 +2872,12 @@ if (-not $ProfileDir) {
 }
 $script:RecordFolder = Join-Path $script:OutDir "recordings"
 $script:ConfigDir = Join-Path $script:OutDir "config"
-# `profiles/`, `collections/` and `active.json` live in the engine config dir for the classic app
-# (`FERROUS_CONFIG_DIR`) and in the Qt profile store for the Qt shell. Both shells read the same
-# JSON; only the root differs.
-$script:LibraryDir = if ($Shell -eq "qt") { $script:ProfileDir } else { $script:ConfigDir }
+# `profiles/`, `collections/` and `active.json` live in the engine config dir for the app
+# (`FERROUS_CONFIG_DIR`).
+$script:LibraryDir = $script:ConfigDir
 $script:EngineDir = Join-Path $script:OutDir "engine"
-$script:QtStdout = Join-Path $script:OutDir "app.stdout.log"
-$script:QtStderr = Join-Path $script:OutDir "app.stderr.log"
+$script:AppStdout = Join-Path $script:OutDir "app.stdout.log"
+$script:AppStderr = Join-Path $script:OutDir "app.stderr.log"
 $script:CsvPath = Join-Path $script:OutDir "samples.csv"
 $script:EngineLogPath = Join-Path $script:EngineDir "ferrous-studio.log"
 $script:Csv = $null
@@ -2945,7 +2936,7 @@ if (-not $DryRun) {
     if ($live.Count -gt 0) {
         Write-Host "refusing to start: another $($script:ShellName) shell is already running." -ForegroundColor Red
         Write-Host ("  live pid(s): {0}" -f (($live | ForEach-Object { "$($_.Id) ($($_.Path))" }) -join "; ")) -ForegroundColor Red
-        Write-Host "  Both shells hold a single-instance profile lock and the global hotkeys." -ForegroundColor Red
+        Write-Host "  The app holds a single-instance profile lock and the global hotkeys." -ForegroundColor Red
         Write-Host "  Close it (or let the owning session finish) and rerun the soak." -ForegroundColor Red
         exit 3
     }
@@ -3033,7 +3024,7 @@ if ($DryRun) {
     Write-Host "Gates (same numbers the real run enforces):"
     Write-Host ("  app alive at end ............ process still running at the end")
     Write-Host ("  app exited by script ........ WM_CLOSE, exit 0, no force kill")
-    Write-Host ("  no orphan ferrous_qt ........ no process survives the script")
+    Write-Host ("  no orphan app ............... no process survives the script")
     Write-Host ("  no wedge (cycle gap) ........ <= {0} s (2 x {1} s)" -f (2 * $CycleSeconds), $CycleSeconds)
     Write-Host ("  no wedge (window hung) ...... <= {0} s not responding" -f $MaxWindowHungSeconds)
     Write-Host ("  working set growth .......... < {0}% from the 10-minute baseline" -f $MaxWorkingSetGrowthPct)
@@ -3097,10 +3088,6 @@ if (-not (Test-Path -LiteralPath $script:ExePath -PathType Leaf)) {
     [System.IO.File]::WriteAllText((Join-Path $script:LibraryDir "collections\Default.json"), $collectionJson, $Utf8NoBom)
     [System.IO.File]::WriteAllText((Join-Path $script:LibraryDir "active.json"),
         "{`"profile`":`"Default`",`"collection`":`"Default`"}`n", $Utf8NoBom)
-    $seedSettingsPath = Join-Path $script:OutDir "seed-settings.json"
-    $seedCollectionPath = Join-Path $script:OutDir "seed-collection.json"
-    [System.IO.File]::WriteAllText($seedSettingsPath, $settingsJson, $Utf8NoBom)
-    [System.IO.File]::WriteAllText($seedCollectionPath, $collectionJson, $Utf8NoBom)
 
     $script:Csv = [System.IO.StreamWriter]::new($script:CsvPath, $false, $Utf8NoBom)
     $script:Csv.AutoFlush = $true
@@ -3151,18 +3138,7 @@ if (-not (Test-Path -LiteralPath $script:ExePath -PathType Leaf)) {
                 FERROUS_GPU_STATS           = "1"
                 FERROUS_CAPTURE_STATS       = "1"
             }
-            if ($script:ShellName -eq "qt") {
-                # The Qt shell reads its profile store itself and logs to stderr; the classic app
-                # uses the engine's config dir only (same files, same library layout).
-                $appEnv.FERROUS_QT_PROFILE_DIR = $script:ProfileDir
-                $appEnv.QT_ASSUME_STDERR_HAS_CONSOLE = "1"
-            }
-            $arguments = if ($script:ShellName -eq "qt") {
-                @("--window-size", "1440x860", "--theme", "graphite", "--settings", $seedSettingsPath)
-            } else {
-                @()
-            }
-            if ($StudioMode -and $script:ShellName -eq "qt") { $arguments += "--studio-mode" }
+            $arguments = @()
             $argumentLine = ($arguments | ForEach-Object { Quote-Arg $_ }) -join " "
 
             $startParams = @{
@@ -3170,8 +3146,8 @@ if (-not (Test-Path -LiteralPath $script:ExePath -PathType Leaf)) {
                 ArgumentList           = $argumentLine
                 WorkingDirectory       = $script:ExeDir
                 PassThru               = $true
-                RedirectStandardOutput = $script:QtStdout
-                RedirectStandardError  = $script:QtStderr
+                RedirectStandardOutput = $script:AppStdout
+                RedirectStandardError  = $script:AppStderr
             }
             if ((Get-Command Start-Process).Parameters.ContainsKey("Environment")) {
                 $startParams.Environment = $appEnv

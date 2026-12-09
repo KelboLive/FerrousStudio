@@ -539,12 +539,6 @@ mod cache_tests {
         if let Some(p) = std::env::var_os("FERROUS_FFMPEG") {
             candidates.insert(0, PathBuf::from(p));
         }
-        // The repo's shipped build, for a dev run of this probe.
-        candidates.push(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../ui-qt/build/ffmpeg.exe")
-                .to_path_buf(),
-        );
         let Some(ffmpeg) = candidates.into_iter().find(|p| p.is_file()) else {
             println!("probe: no FFmpeg found (set FERROUS_FFMPEG)");
             return;

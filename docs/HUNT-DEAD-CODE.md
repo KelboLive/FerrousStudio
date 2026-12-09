@@ -63,10 +63,9 @@ trait/vtable mechanism grep cannot see.
 | `crates/ferrous-mf-encode/src/lib.rs:138` | `Encoder::sink` — documented as intentionally unread until the stub is implemented. |
 | `crates/ferrous-preflight-ffi/src/checks.rs:694,708` | One per OS (`cfg_attr(windows/not(windows))`); the other OS's parser. **Live per target.** |
 | `crates/ferrous-vst3-ffi/src/lib.rs:673` | `auto_scale` non-Windows stub. Live per target. |
-| `crates/ferrous-capture/src/cursor.rs:89,108`, `dxgi.rs:1462` | Rows 18–19 above. |
+| `crates/ferrous-capture/src/cursor.rs:89,108`, `dxgi.rs:1462` | Rows 18-19 above. |
 | `app/src/webdock.rs:12,21,48` | `cfg_attr(not(windows))`; live on Windows. |
-| `qt-wgpu-share-spike/src/shared.rs:102` | Spike struct whose fields are the published handle; keeping them alive is the point. |
-| `crates/ferrous-link/src/native.rs:25`, `crates/ferrous-vst3-ffi/src/editor.rs:8` | Platform-gated; live on Windows. |
+| `crates/ferrous-link/src/native.rs:25` | Platform-gated; live on Windows. |
 | `vendor/egui/*` | Feature-gated upstream code; out of scope. |
 
 ### What grep calls dead but is not (the useful negative result)
@@ -133,7 +132,7 @@ because it states one as existing.
 
 | Area | Switches → reader |
 |------|-------------------|
-| Bench | `BENCH_AB`/`_AB_HOLD` (`render_bench.rs:1165,1171`), `BENCH_IDLE` (`:1032`), `BENCH_MV{,_TILES,_COLUMNS,_TILE_W}` (`:568,569,574,581`), `BENCH_PROJECTOR_{COUNT,FPS,PREWARM}` (`:361,1240,1246`), `BENCH_RING_AUX` (`:1095`), `BENCH_RING_FPS` (`:1045`), `BENCH_STUDIO_{FPS,HOLD,SHARE}` (`:1111,1110,846`), `BENCH_VERTICAL_PREVIEW` (`:1035`), `MV_TILE_W`/`MV_TILE_FPS` (`multiview_tile_bench.rs:84,89`), `BENCH_STATIC` (`link_bench.rs:409`), `BENCH_LOG`/`BENCH_SIZE`/`BENCH_STRESS` (`qt-spike/main.cpp:85,110,105`) |
+| Bench | `BENCH_AB`/`_AB_HOLD` (`render_bench.rs:1165,1171`), `BENCH_IDLE` (`:1032`), `BENCH_MV{,_TILES,_COLUMNS,_TILE_W}` (`:568,569,574,581`), `BENCH_PROJECTOR_{COUNT,FPS,PREWARM}` (`:361,1240,1246`), `BENCH_RING_AUX` (`:1095`), `BENCH_RING_FPS` (`:1045`), `BENCH_STUDIO_{FPS,HOLD,SHARE}` (`:1111,1110,846`), `BENCH_VERTICAL_PREVIEW` (`:1035`), `MV_TILE_W`/`MV_TILE_FPS` (`multiview_tile_bench.rs:84,89`), `BENCH_STATIC` (`link_bench.rs:409`) |
 | Capture | `CAPTURE_STATS` (`browser.rs:1004`, `dxgi.rs:1486`, `mfmedia.rs:170`, `wgc.rs:1235`), `CAPTURE_HOLD_DXGI` (`dxgi.rs:1028`), `CAPTURE_SDR` (`wgc.rs:1228`), `BROWSER*` (`browser.rs:35,508,980,981,987`), `FFMPEG` (`encode/probe.rs:517`), `FFMPEG_MEDIA`/`_CAMERA` (`capture/lib.rs:275,341`) |
 | Render | `GPU_STATS` (`render/gpu.rs:4482` + engine/benches), `PERF_LOG` (10 sites), `NO_DAMAGE`/`DAMAGE_DEBUG`/`NO_STATIC_PREFIX`/`NO_FILTER_FUSION` (`gpu.rs:4521,4522,4527,4537`), `ENCODER_SLOT_SHARED` (`gpu.rs:1109`), `NV12_SCALE` (`gpu.rs:8853`), `REBUILD_EXPERIMENT` (`gpu.rs:4197`), `REBUILD_STORM` (`health.rs:353`), `REBUILD_TRACE` (`engine:9330`), `FORCE_DEVICE_LOSS` (`health.rs:170`), `FORCE_GPU` (`render/lib.rs:285`), `NO_LOOP_RESTART` (`engine:6307`), `SHARED_CANVAS` (`engine:6807`), `LINK_GPU_YUV` (`engine:812`), `STUDIO_FORCE_AVAILABLE` (`studio.rs:44`), `GPU_PREVIEW` (`app/preview.rs:329`) |
 | Encode | `NVENC_MULTIPASS` (`encoder.rs:543`), `NVENC_BREF` (`:637`), `NVENC_LOOKAHEAD` (`lib.rs:273,308,363`), `NVENC_STATIC_SECS` (`session.rs:1026`), `NVENC_TUNING` (`lib.rs:586`), `SKIP_VP_BLIT` (`fabric.rs:1032`), `NO_VP_FLUSH` (`fabric.rs:1065`) |

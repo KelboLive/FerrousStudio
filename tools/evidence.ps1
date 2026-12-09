@@ -9,8 +9,7 @@
     stage to one git revision and one set of binaries, and writes EVIDENCE.md + evidence.json with
     every raw artefact path.
 
-    The probes/soaks bring the app up themselves. Do not launch ferrous.exe or ferrous_qt.exe
-    while this runs.
+    The probes/soaks bring the app up themselves. Do not launch ferrous.exe while this runs.
 
 .PARAMETER OutDir
     Evidence folder. Must be outside the repository (a file written inside it would change git
@@ -76,7 +75,6 @@ param(
     [double]$LinkMinutes = 1,
 
     [string]$ClassicExe = "target\release\ferrous.exe",
-    [string]$QtExe = "ui-qt\build\ferrous_qt.exe",
     [string]$BenchExe = "target\release\examples\render_bench.exe",
     [string]$LinkSoakExe = "target\release\examples\link_soak.exe",
     # The `link` stage's binary: the dev profile is [optimized + debuginfo], so a loopback smoke does
@@ -345,7 +343,6 @@ function Get-NewestSource {
     $roots = @(
         @{ Path = (Join-Path $script:RepoRoot 'app\src'); Include = @('*.rs') },
         @{ Path = (Join-Path $script:RepoRoot 'crates'); Include = @('*.rs', '*.toml') },
-        @{ Path = (Join-Path $script:RepoRoot 'ui-qt'); Include = @('*.cpp', '*.h', '*.hpp', '*.qml', '*.qrc', '*.js', 'CMakeLists.txt', '*.cmake') },
         @{ Path = (Join-Path $script:RepoRoot 'include'); Include = @('*.h') },
         @{ Path = (Join-Path $script:RepoRoot 'vendor'); Include = @('*.rs') }
     )
@@ -419,7 +416,7 @@ function Status-Worst {
 
 function Stop-StrayApps {
     param([string]$Why = "")
-    $apps = @(Get-Process -Name ferrous, ferrous_qt -ErrorAction SilentlyContinue)
+    $apps = @(Get-Process -Name ferrous -ErrorAction SilentlyContinue)
     if ($apps.Count -eq 0) { return }
     foreach ($app in $apps) {
         Write-Log ("  stopping stray {0} (pid {1}) {2}" -f $app.ProcessName, $app.Id, $Why) "Yellow"
@@ -473,7 +470,7 @@ function Wait-AppShot {
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
     $proc = $null
     while ((Get-Date) -lt $deadline) {
-        $proc = @(Get-Process -Name ferrous, ferrous_qt -ErrorAction SilentlyContinue |
+        $proc = @(Get-Process -Name ferrous -ErrorAction SilentlyContinue |
             Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1)[0]
         if ($proc) { break }
         if ($Child -and $Child.HasExited) { break }
@@ -1224,13 +1221,13 @@ function Test-Prerequisites {
 
     # No other Ferrous output / encoder.
     if ($needGpu) {
-        $apps = @(Get-Process -Name ferrous, ferrous_qt -ErrorAction SilentlyContinue)
+        $apps = @(Get-Process -Name ferrous -ErrorAction SilentlyContinue)
         if ($apps.Count -eq 0) {
-            Add-Check 'no ferrous.exe / ferrous_qt.exe' 'PASS' 'none running'
+            Add-Check 'no ferrous.exe' 'PASS' 'none running'
         }
         else {
             $detail = ($apps | ForEach-Object { "$($_.ProcessName) pid $($_.Id)" }) -join ', '
-            Add-Check 'no ferrous.exe / ferrous_qt.exe' 'FAIL' $detail
+            Add-Check 'no ferrous.exe' 'FAIL' $detail
             $failures.Add("another Ferrous instance is live ($detail)")
         }
         $encoders = @(Get-Process -Name ffmpeg, obs64, obs32, HandBrakeCLI -ErrorAction SilentlyContinue)
@@ -1244,7 +1241,7 @@ function Test-Prerequisites {
         }
     }
     else {
-        Add-Check 'no ferrous.exe / ferrous_qt.exe' 'PASS' 'no GPU stage selected'
+        Add-Check 'no ferrous.exe' 'PASS' 'no GPU stage selected'
         Add-Check 'no other encoder' 'PASS' 'no GPU stage selected'
     }
 
@@ -1292,14 +1289,12 @@ function Test-Prerequisites {
     }
 
     # Builds newer than source (only the exes the selected stages use). The probes and the soak both
-    # drive the classic app: the Qt shell is not measured by this script.
+    # drive the classic app.
     $needClassic = ($Stages -contains 'probe') -or ($Stages -contains 'soak')
-    $needQt = $false
     $newest = Get-NewestSource
     $script:NewestSource = $newest
     $exeChecks = @()
     if ($needClassic) { $exeChecks += @{ Name = 'classic app'; Path = $script:ClassicFull } }
-    if ($needQt) { $exeChecks += @{ Name = 'Qt shell'; Path = $script:QtFull } }
     foreach ($exe in $exeChecks) {
         if (-not (Test-Path -LiteralPath $exe.Path -PathType Leaf)) {
             Add-Check "build: $($exe.Name)" 'FAIL' "missing $($exe.Path)"
@@ -1485,7 +1480,6 @@ function Write-SummaryStage {
     $params['linkMinutes'] = $LinkMinutes
     $params['soakMinutes'] = $SoakMinutes
     $params['classicExe'] = $script:ClassicFull
-    $params['qtExe'] = $script:QtFull
     $params['benchExe'] = $script:BenchFull
     $params['baseline'] = $script:BaselineFull
     $params['twoMachineLink'] = $TwoMachineLink
@@ -1544,7 +1538,7 @@ function Show-Plan {
     $planMedia = @($Stages | Where-Object { $_ -in @('probe', 'soak') }).Count -gt 0
     $planApps = @($Stages | Where-Object { $_ -in @('probe', 'soak') }).Count -gt 0
     if ($planGpu) {
-        $lines.Add('  - no ferrous.exe / ferrous_qt.exe and no ffmpeg/OBS/HandBrake')
+        $lines.Add('  - no ferrous.exe and no ffmpeg/OBS/HandBrake')
     }
     if ($planApps) {
         $lines.Add('  - each required exe is newer than the newest source file')
@@ -1605,7 +1599,7 @@ function Show-Plan {
                 $lines.Add("    artefact: $(Join-Path $OutDir 'probe\hover\samples-*.csv') + hover-shot.png (INFO, no gate)")
                 $lines.Add("    cmd: pwsh -NoProfile -File tools\cursor-probe.ps1 -Exe $($script:ClassicFull) -OutDir $(Join-Path $OutDir 'probe\cursor')")
                 $lines.Add("    artefact: $(Join-Path $OutDir 'probe\cursor') + cursor-shot.png")
-                $lines.Add("    cmd: pwsh -NoProfile -File tools\encode-probe.ps1 -Exe $($script:QtFull) -BenchExe $($script:BenchFull) -OutDir $(Join-Path $OutDir 'probe\encode') -Keep")
+                $lines.Add("    cmd: pwsh -NoProfile -File tools\encode-probe.ps1 -Exe $($script:ClassicFull) -BenchExe $($script:BenchFull) -OutDir $(Join-Path $OutDir 'probe\encode') -Keep")
                 $lines.Add("    artefact: $(Join-Path $OutDir 'probe\encode\encode.json') + encode.md + encode-shot.png")
                 $lines.Add('    a setup/refused probe is SKIPPED (reason), never PASS')
             }
@@ -1675,7 +1669,6 @@ if (-not $OutDir) {
 }
 $OutDir = [IO.Path]::GetFullPath($OutDir)
 $script:ClassicFull = Resolve-RepoPath $ClassicExe
-$script:QtFull = Resolve-RepoPath $QtExe
 $script:BenchFull = Resolve-RepoPath $BenchExe
 $script:LinkSoakFull = Resolve-RepoPath $LinkSoakExe
 $script:LinkSmokeFull = Resolve-RepoPath $LinkSmokeExe
@@ -1699,7 +1692,6 @@ try {
     $script:StartGit = Get-GitState
     $script:StartExe = @{
         'classic' = Get-ExeFacts $script:ClassicFull
-        'qt' = Get-ExeFacts $script:QtFull
     }
     Test-Prerequisites
     Write-Log ("prerequisites: PASS ({0} checks)" -f $script:Checks.Count) "Green"

@@ -1,9 +1,0 @@
-// Windows executable icon for the Qt shell.
-//
-// Without this resource the exe carries the generic Windows icon, which is what
-// the taskbar, Alt-Tab, the installer and the Start-menu shortcut show. The
-// artwork is the same file the egui shell embeds through brand::window_icon().
-//
-// The .ico is copied next to this generated file by CMakeLists.txt, so the
-// resource compiler resolves the bare filename wherever the build tree lives.
-IDI_ICON1 ICON DISCARDABLE "ferrous.ico"

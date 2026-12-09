@@ -26,8 +26,7 @@
 
 .PARAMETER Exe
     The packaged executable to report. Default: the newest of
-    target\qt-package\FerrousStudio-Qt\ferrous_qt.exe, dist\Ferrous Studio.exe, and
-    target\release\ferrous.exe that exists.
+    dist\Ferrous Studio.exe and target\release\ferrous.exe that exists.
 
 .PARAMETER ConfigDir
     Settings folder, used to find a configured FFmpeg path, the portable log and the
@@ -37,7 +36,7 @@
     pwsh -File tools/hardware-report.ps1
 
 .EXAMPLE
-    pwsh -File tools/hardware-report.ps1 -Exe "D:\pkg\FerrousStudio-Qt\ferrous_qt.exe" -OutDir D:\evidence
+    pwsh -File tools/hardware-report.ps1 -Exe "D:\pkg\FerrousStudio\ferrous.exe" -OutDir D:\evidence
 
 .NOTES
     The encoder list is intersected with crates/ferrous-encode/src/catalog.rs; keep
@@ -59,16 +58,8 @@ $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $started = Get-Date
 $script:attention = [System.Collections.Generic.List[string]]::new()
 
-# The staged payload list is installer/payload.manifest.json; the report must not
-# keep its own (historically nine-of-fifteen) copy. If the manifest cannot be
-# read, fall back to no expected-file check rather than failing the report.
-$script:payloadManifest = $null
-try {
-    . (Join-Path $PSScriptRoot 'payload-manifest.ps1')
-    $script:payloadManifest = Import-PayloadManifest -Path (Get-PayloadManifestPath -RepoRoot $repoRoot)
-} catch {
-    Write-Warning "Payload manifest unavailable: $($_.Exception.Message)"
-}
+# The staged package check is name/extension based (see the app inventory below);
+# there is no Qt payload manifest any more.
 
 function Add-Attention([string]$text) {
     if (-not $script:attention.Contains($text)) { $script:attention.Add($text) }
@@ -725,7 +716,7 @@ try {
     if (-not $renderer) {
         try {
             $prefs = Get-ItemProperty 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences' -ErrorAction Stop
-            $exeNames = @('ferrous_qt.exe', 'Ferrous Studio.exe', 'ferrous.exe')
+            $exeNames = @('Ferrous Studio.exe', 'ferrous.exe')
             foreach ($prop in $prefs.PSObject.Properties) {
                 foreach ($n in $exeNames) {
                     if ($prop.Name -like "*\$n" -and $prop.Value -match 'GpuPreference=2') {
@@ -885,7 +876,6 @@ if ($Exe) {
     $exeCandidates = @([pscustomobject]@{ Path = [IO.Path]::GetFullPath($Exe); Source = 'parameter' })
 } else {
     $exeCandidates = @(
-        [pscustomobject]@{ Path = (Join-Path $repoRoot 'target\qt-package\FerrousStudio-Qt\ferrous_qt.exe'); Source = 'Qt package (target\qt-package)' }
         [pscustomobject]@{ Path = (Join-Path $repoRoot 'dist\Ferrous Studio.exe'); Source = 'shipping dist' }
         [pscustomobject]@{ Path = (Join-Path $repoRoot 'target\release\ferrous.exe'); Source = 'local release build' }
     )
@@ -1094,27 +1084,6 @@ try {
         $app.StagedBytes = ($staged | Measure-Object -Property Length -Sum).Sum
 
         $names = @($app.StagedFiles | ForEach-Object { $_.Name })
-        if ($script:payloadManifest -and
-            ($names -contains [string]$script:payloadManifest.executable)) {
-            # Every DLL/EXE the manifest lists: the FFI bridges, the virtual
-            # camera, the OBS host, WebView2Loader, KDDW, the Qt runtime and the
-            # Qt platform plugin. Optional feature bridges are not optional any
-            # more: the manifest requires them, so a missing one is a finding.
-            $missing = New-Object System.Collections.Generic.List[string]
-            foreach ($entry in @($script:payloadManifest.files)) {
-                if (@('dll', 'exe') -notcontains [string]$entry.kind) { continue }
-                $path = Join-Path $app.PackageDir ([string]$entry.path -replace '/', '\')
-                if (-not (Test-Path -LiteralPath $path)) {
-                    $missing.Add([string]$entry.path)
-                }
-            }
-            $app.MissingCoreFiles = @($missing.ToArray())
-            $app.MissingOptionalFiles = @()
-            if ($app.MissingCoreFiles.Count -gt 0) {
-                Add-Attention ("Staged package is missing $($app.MissingCoreFiles -join ', ') " +
-                    '(installer/payload.manifest.json); run tools/package-qt.ps1 before the session.')
-            }
-        }
     }
 
     $logCandidates = [System.Collections.Generic.List[string]]::new()

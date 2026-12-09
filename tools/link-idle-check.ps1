@@ -26,7 +26,7 @@
 #   --seconds <n>  --codec <name>  --width/--height/--fps  --display-fps <n>
 #   --pause-poll-at <sec>  --pause-poll-for <sec>
 #
-# link_soak is not ferrous_qt, so the single-instance lock in docs/QT-CI.md does not apply; this tool
+# link_soak is not the app, so the single-instance lock does not apply; this tool
 # takes its own state paths and a free port, and only one link_soak pair is started at a time.
 #
 # Pass criteria (also written to <OutDir>\idle.json / <OutDir>\overload.json with the numbers):
