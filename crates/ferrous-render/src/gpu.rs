@@ -10576,6 +10576,70 @@ mod tests {
         out
     }
 
+    /// What the window preview pass costs on the 3D engine, in isolation. The pass is one full-screen
+    /// triangle strip with the 4x4 bilinear reduction at a 4:1 downscale; this times it in batches so
+    /// the number is the pass, not a submit or a poll. `#[ignore]`d: it prints, it asserts nothing.
+    ///
+    /// `cargo test -p ferrous-render --lib --release -- --ignored preview_pass_cost --nocapture`
+    #[test]
+    #[ignore = "needs a GPU; prints the preview pass cost per frame"]
+    fn preview_pass_cost_probe() {
+        for (canvas, preview) in [
+            ((1920u32, 1080u32), (480u32, 270u32)),
+            ((1920, 1080), (640, 360)),
+            ((1920, 1080), (1280, 720)),
+            ((480, 270), (480, 270)),
+            ((1280, 720), (1280, 720)),
+        ] {
+            let Some(mut g) = gpu(canvas.0, canvas.1) else {
+                return;
+            };
+            g.set_preview_width(Some(preview.0));
+            let (pw, ph) = g.preview_size().expect("a preview size");
+            g.ensure_preview_pass(pw, ph);
+            let pass = g.preview_pass.as_ref().expect("a preview target");
+            let batches = 500u32;
+            // Warm the pipeline and the source texture.
+            for _ in 0..3 {
+                let mut enc = g
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+                for _ in 0..batches {
+                    pass.draw(&mut enc, wgpu::LoadOp::Load);
+                }
+                g.queue.submit([enc.finish()]);
+            }
+            let _ = g.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_secs(10)),
+            });
+            let started = std::time::Instant::now();
+            for _ in 0..5 {
+                let mut enc = g
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+                for _ in 0..batches {
+                    pass.draw(&mut enc, wgpu::LoadOp::Load);
+                }
+                g.queue.submit([enc.finish()]);
+            }
+            let _ = g.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_secs(10)),
+            });
+            let ms = started.elapsed().as_secs_f64() * 1000.0 / f64::from(5 * batches);
+            println!(
+                "preview pass {}x{} <- canvas {}x{}: {:.4} ms/pass = {:.2} ms/s at 60 fps, {:.2} ms/s at 30 fps",
+                pw,
+                ph,
+                canvas.0,
+                canvas.1,
+                ms,
+                ms * 60.0,
+                ms * 30.0
+            );
+        }
+    }
     /// The preview pass's coverage proof on a real adapter, at the dock's three preview sizes: fill
     /// the target with a value the output cannot contain, draw, and require every texel to be the
     /// picture. The sentinel's alpha byte is `0x00`, which the fragment shader can never emit (it
