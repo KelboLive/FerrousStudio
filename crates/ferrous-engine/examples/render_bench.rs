@@ -46,6 +46,10 @@
 //!        `encode` prints (compose width/height, compose passes, canvas/slot copies, vp blits,
 //!        sessions, VRAM, work mean), which is what makes "compose at 4K vs at 1080p" a measurement
 //!        instead of an argument. Compare with `4k` (FFmpeg path, composes at 1080p).
+//! encode4kheavy: `encode4k` with a **full-canvas moving TestPattern** instead of the static layout
+//!        (and no prefix-cache hit), so the 4× full-canvas compose is paid every frame together
+//!        with the 4K slot copy and encoder VRAM. `encodeheavy` is the same scene at a 1080p canvas:
+//!        the "compose at the encoder's size" counterfactual for the same full fill.
 //! studio: the light layout as the program and a second scene as studio mode's preview, with the
 //!        preview target's ring enabled at 30 fps and one consumer held for the whole run (a pane
 //!        that nobody holds is not composed, so the hold is what makes the cost reproducible).
@@ -168,7 +172,7 @@ fn print_usage() {
     println!(
         "usage: render_bench [secs] [cpu|gpu] [scene] [--warmup <sec>] [--json <path>]\n\
          \n\
-         scenes: light static filters heavy 4k encode encode4k encode4kfile encode-mixed studio projector1 projector2 projector3\n\
+         scenes: light static filters heavy 4k encode encode4k encode4kfile encode4kheavy encodeheavy encode-mixed studio projector1 projector2 projector3\n\
          \x20       projector-idle multiview filters-ab ring luma prefix (default light)\n\
          --warmup <sec>  seconds slept before the counters are read (default 3)\n\
          --json <path>   also write the rows as JSON (ferrous.render-bench v1)"
@@ -518,12 +522,16 @@ fn main() {
     // across builds (`before.mp4` from today's forced 4K canvas, `after.mp4` from the shrunk one) —
     // a stream the row drains itself cannot be captured for SSIM/VMAF.
     let encode4k_file = scene == "encode4kfile";
+    // E2's full-fill shape: the encoder row and the moving full-canvas scene in one row.
+    let encode4k_moving = scene == "encode4kheavy";
+    // Its counterfactual: the same full-canvas scene and in-process stream at a 1080p canvas.
+    let encode_heavy = scene == "encodeheavy";
     // E10's row: the duplicate-conversion shape. A 1080p canvas with **one in-process NVENC
     // recording and one FFmpeg (libx264) destination at the same size**: the encoder converts the
     // canvas BGRA to its NV12 ring, and the compositor's NV12 pass converts the same canvas for the
     // destination. `nv12 consumers/frame` in the perf line shows both.
     let encode_mixed = scene == "encode-mixed";
-    let encode4k = scene == "encode4k" || encode4k_file;
+    let encode4k = scene == "encode4k" || encode4k_file || encode4k_moving;
     let uhd = scene == "4k" || encode4k;
     // Mostly-static canvases (B4/B3) and the encoder variants, all with one small moving box.
     let static_mix = matches!(
@@ -539,7 +547,7 @@ fn main() {
     let ab = scene == "filters-ab";
     let encode = matches!(
         scene,
-        "encode" | "encode4k" | "encode4kfile" | "encode-mixed"
+        "encode" | "encode4k" | "encode4kfile" | "encode4kheavy" | "encodeheavy" | "encode-mixed"
     );
     // Studio mode's row: the light layout on air, a second scene in the preview pane, held.
     let studio = scene == "studio";
@@ -603,6 +611,8 @@ fn main() {
     // `encode4k` gets its 1080p output from the stream instead (see `stream` below).
     let record_dir = if encode4k {
         encode4k_file
+    } else if encode_heavy {
+        false
     } else {
         uhd || encode
     }
@@ -639,8 +649,9 @@ fn main() {
     // E2's row: a 4K canvas with a 1080p60 in-process NVENC *stream* (live profile: no look-ahead,
     // no multipass, a 4-picture NV12 pool). UDP has no handshake, so the output keeps running for
     // the whole run; the row drains the socket itself so a full receive buffer can never
-    // back-pressure the muxer.
-    let udp = (scene == "encode4k").then(StreamSink::bind);
+    // back-pressure the muxer. `encodeheavy` is the same stream shape at a 1080p canvas.
+    let stream_row = (encode4k && !encode4k_file) || encode_heavy;
+    let udp = (scene == "encode4k" || encode4k_moving || encode_heavy).then(StreamSink::bind);
     // E10's row: the recording above is the in-process encoder; this destination is an FFmpeg one at
     // the same size, so it reads the compositor's NV12 pass. Both convert one composed picture.
     let mixed_udp = encode_mixed.then(StreamSink::bind);
@@ -670,7 +681,7 @@ fn main() {
     // What the row is, in one line, printed next to the counters and carried in the JSON. Built from
     // the settings that were actually applied (not restated here), so it cannot drift from them.
     let encode_shape = encode.then(|| {
-        let e = if encode4k && !encode4k_file {
+        let e = if stream_row {
             &settings.stream.encoder
         } else {
             &settings.record.encoder
@@ -683,11 +694,7 @@ fn main() {
         };
         format!(
             "{} {}x{} -> {}x{} {} p{}, {} fps, {rate}, {} profile (zero copy)",
-            if encode4k && !encode4k_file {
-                "STREAM"
-            } else {
-                "RECORD"
-            },
+            if stream_row { "STREAM" } else { "RECORD" },
             base_w,
             base_h,
             settings.video.output_width,
@@ -695,11 +702,7 @@ fn main() {
             e.encoder,
             e.preset,
             settings.video.fps,
-            if encode4k && !encode4k_file {
-                "live"
-            } else {
-                "record"
-            },
+            if stream_row { "live" } else { "record" },
         )
     });
     if heavy {
@@ -1027,10 +1030,14 @@ fn main() {
     // no ring, no output), which is the loop shape the encoder poll and the VRAM walk must cost
     // nothing in. Compare its `work mean` and the `encoder polls`/`vram walks` counters.
     let idle_row = std::env::var_os("FERROUS_BENCH_IDLE").is_some_and(|v| v != "0");
+    // A/B for vertical demand: `FERROUS_BENCH_VERTICAL_PREVIEW=0` leaves the vertical canvas
+    // configured (`heavy`) but gives it no dock/output/ring consumer.
+    let vertical_preview =
+        std::env::var_os("FERROUS_BENCH_VERTICAL_PREVIEW").is_none_or(|v| v.is_empty() || v != "0");
     engine.set_preview_config(PreviewConfig {
         enabled: !idle_row,
         main: true,
-        vertical: true,
+        vertical: vertical_preview,
         max_fps: 0,
         width: 1280,
         vertical_width: 540,

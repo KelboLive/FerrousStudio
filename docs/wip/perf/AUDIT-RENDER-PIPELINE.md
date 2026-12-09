@@ -986,6 +986,38 @@ place already and were measured (and, for R8/R9, partly extended) here.
 > above is the way to judge it: measure a steady `filters` row before deciding whether it clears the
 > audit's own falsifier (<20 allocations per frame with 5 layers).
 
+> **Measured 2026-12-08 — and stopped, because the number does not clear the bar.**
+> Method: `FERROUS_BENCH_ALLOC=1` (the counting allocator) on three rows, plus **rate differencing** on
+> one row to isolate the per-composition cost — `ring` at 30 vs 60 fps changes only the compose count
+> (0.51 → 1.00 composes/frame), so the difference is *per composition*.
+>
+> | row (6 s, dev profile) | allocations / frame | composes / frame | composed size |
+> |---|---|---|---|
+> | `ring` @30 (preview off) | 829.18 | 0.51 | 1920×1080 |
+> | `ring` @60 | 933.12 | 1.00 | 1920×1080 |
+> | **difference = per composition** | **103.9** | 0.49 | — |
+> | `static` (preview on) | 895.37 | 1.01 | 1280×720 |
+> | `filters` (3 layers + 1 filter) | 950.98 | 1.01 | 1280×720 |
+> | `heavy` (+ vertical + Link JPEG) | 1291.01 | 2.01 | 1920×1080 |
+>
+> Coarse attribution (rate differencing + reading the four sites): of the **103.9 per composition**,
+> the engine's own vectors are ~**20–30** — `Composed`'s `areas`/`cpu_ms`/`gpu_ms` (3 with GPU stats on)
+> plus `vec![0.0; n]` on a memo hit, `inputs_of` twice per compose (`in_flight`, `memo.put`: 2 Vecs +
+> n `Arc` clones + n filter Vecs each, 6 + 18 on three layers), `scene_layers`' `slots`/`ids`/
+> `sprite_sets`/`jobs`/`layers` (~5), and `PendingMix`'s overlay list (0 outside a transition). The
+> rest of the 103.9 is wgpu's per-submit command encoding, which a process-wide counter cannot
+> separate — that is the honest limit of this instrument, and the reason the split is "coarse".
+>
+> **Decision: not done.** The engine half is ~20–30 of 104 per composition, i.e. **2–4 % of a row's
+> 830–1290 allocations/frame** (the baseline is sources, the preview read-back, the Link JPEG encoder,
+> audio and wgpu). Removing it cannot bring any row under the audit's own **<20/frame** falsifier — the
+> process baseline is two orders of magnitude above it — and the compositor half's 12.8/composition
+> moved `work mean` by nothing (1.29 vs 1.31 ms), so 2–3× that (≈20–30, mostly `Arc`/small-Vec clones)
+> is expected to be invisible too. R4, R5 and R8-compositor all landed on the same result. The
+> instrument is in place (`FERROUS_BENCH_ALLOC=1`) if a future frame budget makes it matter; the four
+> sites are named above.
+
+
 ---
 
 ### R9. The encoder poll and VRAM walk run every frame even with no consumer, and the VRAM gauge misses the prefix canvas and the fx pool (LOW-MEDIUM)
@@ -1299,6 +1331,22 @@ i.e. a `GPU-BUDGET` **needs-proof** change, not a rule change. The cache follows
 `Renderer::set_canvas_size` drops the memo, the frame pool, the in-flight picture and forces a draw,
 and `GpuCompositor::reconfigure` drops the prefix target and bumps the canvas generation, so a
 preview-size entry can never be served to a full-size consumer.
+
+**The in-process encoder no longer forces base (2026-12-08).** It never needed the *canvas* at its
+size: `zero_copy_config` sets `Config::input` (the group's BGRA slot and the canvas→slot copy size) and
+the video processor scales the slot to `output` when they differ. `input` was the base canvas, so a
+1080p stream on a 4K canvas copied 4K every frame and held 4K slots. `input` is now the encoded size,
+the loop puts the canvas there through the existing in-place `set_canvas_size` before attaching, and an
+encoded output is an ordinary size consumer in `compose_size` (it no longer sets `force_base` alongside
+a shared ring, studio, transition, vcam, base-needing FFmpeg output, Link, multiview, projector or a
+nested scene). Measured on the `encode4kheavy` row (same scene, 1080p h264_nvenc stream): compose
+3840×2160 → **1920×1080**, `gpu busy` 33.62 → **25.74 ms/s**, compose GPU 6.85 → 4.59, slot copy
+31.6 → **7.9 MB/frame**, VRAM 174 → **80 MB** (the encoder term 24 MB), CPU 7.59 → 7.31 ms. Pixels:
+the encoder's `input` now equals `output`, so the VP no longer downscales — the picture comes from a
+1080p compose instead of a 4K one downscaled, a resampling difference (same tolerance class as the
+preview's P0-6), with the same encoded size, cadence and bitstream behaviour (1 submit, 1 vp blit,
+1 slot copy per frame).
+
 
 
 ---

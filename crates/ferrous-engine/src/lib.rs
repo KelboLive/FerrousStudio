@@ -304,6 +304,31 @@ pub(crate) type LinkReceivers = HashMap<u64, Arc<dyn LinkQualitySource>>;
 /// reach the UI through [`Engine::link_stats`] with no engine-side copy to update.
 pub type LinkSenderStats = (String, u16, Arc<ferrous_link::SenderStats>);
 
+/// Whether a vertical canvas has a consumer this frame. Work follows demand: a configured vertical
+/// canvas is not a consumer by itself.
+///
+/// The consumers are exactly: a vertical output (record/stream/replay in `OutputMode::Vertical` or
+/// the vertical companion — `v_outputs`), a vertical preview dock on screen (`preview`), or a
+/// shared ring request for the vertical target (`ring`). A scene transition, studio mode, a
+/// projector or a Link target does not by itself demand the vertical canvas; if one ever shows it,
+/// it must add itself here. Encoders ride on `v_outputs`.
+fn vertical_demanded(output: bool, preview: bool, ring: bool) -> bool {
+    output || preview || ring
+}
+
+#[cfg(test)]
+mod vertical_demand_tests {
+    use super::vertical_demanded;
+
+    #[test]
+    fn a_configured_vertical_canvas_alone_is_not_a_consumer() {
+        assert!(!vertical_demanded(false, false, false));
+        assert!(vertical_demanded(true, false, false));
+        assert!(vertical_demanded(false, true, false));
+        assert!(vertical_demanded(false, false, true));
+    }
+}
+
 /// What the UI wants from the preview: whether to make one at all, how
 /// often (every rendered frame, or a lower cap), and how wide (the size it
 /// is shown at, so a small dock costs little and a large one stays sharp).
@@ -327,7 +352,9 @@ impl Default for PreviewConfig {
         Self {
             enabled: true,
             main: true,
-            vertical: true,
+            // Work follows demand: a vertical canvas is not composed until a vertical dock/output/
+            // ring actually asks. The shell sets this from `preview_px`/the dock's visibility.
+            vertical: false,
             max_fps: 0,
             width: 1280,
             vertical_width: 720,
@@ -1452,6 +1479,9 @@ struct CachedSource {
     /// The cursor overlay last composed, so a pointer move on an otherwise still source still
     /// forces a compose (DXGI reports those without a new desktop image).
     cursor_key: Option<(i32, i32, i32, i32, usize)>,
+    /// What the engine last told the source it needs (AUDIT-CAPTURE finding 5). Kept so a change can
+    /// force one compose on a video resume even for a source whose `frame_serial` does not move.
+    activity: ferrous_capture::SourceActivity,
 }
 
 /// The per-item audio block as last **applied** to a source's mixer channel.
@@ -1671,6 +1701,108 @@ fn shown_items_for(
     }
     out.extend(filter_preview);
     out
+}
+
+/// The subset of [`shown_items_for`] that must actually **produce video**: the items drawn by a
+/// canvas (main/vertical layout), a studio scene, a transition's outgoing scene, a Link target, a
+/// multiview tile (added by the caller) or the filter A/B preview.
+///
+/// The difference from `shown_items_for` is the "visible item that may have audio" clause: that
+/// clause keeps an audio path alive when the item is not drawn, which must not also keep video
+/// acquisition running (AUDIT-CAPTURE finding 5). A hidden, audio-monitored source is told
+/// `audio` only; a `keep_running` source is told neither and parks itself for an instant re-show.
+#[allow(clippy::too_many_arguments)]
+fn video_items_for(
+    scenes: &SceneCollection,
+    program: usize,
+    studio: Option<usize>,
+    from: Option<&ferrous_core::Scene>,
+    links: &[ferrous_core::LinkSourceTarget],
+    canvases: CanvasUse,
+    filter_preview: Option<u64>,
+) -> HashSet<u64> {
+    fn walk<'a>(
+        sc: &'a ferrous_core::Scene,
+        all: &'a SceneCollection,
+        seen: &mut Vec<&'a str>,
+        out: &mut HashSet<u64>,
+        canvases: Option<CanvasUse>,
+    ) {
+        if seen.contains(&sc.name.as_str()) {
+            return;
+        }
+        seen.push(&sc.name);
+        for (item, group) in sc.walk() {
+            let video = match canvases {
+                None => item.visible,
+                Some(c) => {
+                    (c.main && item.visible)
+                        || (c.vertical
+                            && sc.vertical_layout_in(item, &group, (1, 1), (1, 1)).1)
+                }
+            };
+            if !video {
+                continue;
+            }
+            out.insert(item.id);
+            match &item.source {
+                SourceConfig::Scene { name } => {
+                    if let Some(inner) = all.scenes.iter().find(|s| s.name == *name) {
+                        walk(inner, all, seen, out, None);
+                    }
+                }
+                SourceConfig::Clone { source } => {
+                    out.insert(*source);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut out = HashSet::new();
+    let mut roots: Vec<&ferrous_core::Scene> = Vec::new();
+    roots.extend(studio.and_then(|i| scenes.scenes.get(i)));
+    roots.extend(from);
+    for l in links {
+        match l {
+            ferrous_core::LinkSourceTarget::Scene { name } => {
+                roots.extend(scenes.scenes.iter().find(|s| s.name == *name))
+            }
+            ferrous_core::LinkSourceTarget::Source { name } => {
+                out.extend(
+                    scenes
+                        .scenes
+                        .iter()
+                        .flat_map(|s| &s.items)
+                        .filter(|i| i.name == *name)
+                        .map(|i| i.id),
+                );
+            }
+            ferrous_core::LinkSourceTarget::Program => {}
+        }
+    }
+    for sc in roots {
+        walk(sc, scenes, &mut Vec::new(), &mut out, None);
+    }
+    if let Some(sc) = scenes.scenes.get(program) {
+        walk(sc, scenes, &mut Vec::new(), &mut out, Some(canvases));
+    }
+    out.extend(filter_preview);
+    out
+}
+
+/// What the engine should tell a source it needs. Video is the `video_items_for` membership; audio
+/// follows the existing `shown` set (which includes the audio-capable off-canvas clause and every
+/// video item) or an explicit audio monitor. Video is never wider than `shown`.
+fn source_activity(
+    item: &ferrous_core::SceneItem,
+    video: bool,
+    shown: bool,
+) -> ferrous_capture::SourceActivity {
+    ferrous_capture::SourceActivity {
+        video,
+        audio: shown || item.audio_monitor != 0,
+    }
 }
 
 struct StreamRetry {
@@ -2275,6 +2407,31 @@ struct Shared {
 }
 
 impl Shared {
+    /// Forget every window-preview picture: the program canvas, the vertical canvas and the
+    /// multiview sheet.
+    ///
+    /// Called wherever the pictures stop being *produced* — the render thread exits, a compositor
+    /// is rebuilt or its device is lost, the compositor draws on a device of its own. The shell
+    /// re-points its egui texture on a generation change and otherwise keeps what it registered
+    /// (`app/src/app/preview.rs::register_window_preview`), so a slot left holding the last picture
+    /// would keep a texture nobody draws into any more on screen. "No preview" is a state the shell
+    /// already handles: it falls back to the uploaded frame (the CPU path) or shows "Starting…".
+    ///
+    /// **Safe while a frame is in flight.** Each slot holds a [`WindowPreview`], whose `texture` is a
+    /// `wgpu::Texture` handle (an `Arc` internally). Dropping the slot drops only the *engine's*
+    /// handle; a consumer that is still drawing (the shell's egui-wgpu registration) owns its own
+    /// clone, and wgpu keeps the resource alive until the submitted work completes. Nothing here
+    /// frees, rewrites or invalidates the texture.
+    ///
+    /// Not a timer: a compositor that *can* publish but has nothing new (a still scene, a memoised
+    /// composition) must keep its last picture, which is still the current one. The trigger is
+    /// "cannot produce", never "has not produced recently".
+    fn clear_window_previews(&self) {
+        *self.window_preview.lock() = None;
+        *self.window_vertical_preview.lock() = None;
+        *self.window_multiview_sheet.lock() = None;
+    }
+
     /// The drag overrides for one composition, with anything stale dropped first.
     ///
     /// Called once per rendered frame. The map is not shared at this point (the previous frame's
@@ -2533,7 +2690,12 @@ fn zero_copy_config(
     let preset = ferrous_encode::preset_number(&e.encoder, &e.preset)?;
     let config = Config {
         codec,
-        input: (v.base_width, v.base_height),
+        // P0-6 for the in-process encoder: the BGRA slots and the canvas→slot copy are made at
+        // this size when the encoder attaches, and the video processor scales the slot to `output`
+        // when they differ. Composing at the encoded size (rather than the base canvas) makes that
+        // copy 1:1 at the size the encoder wants and keeps the slots that size — measured 118 MB of
+        // VRAM and 24 MB/frame of copies on a 4K canvas with a 1080p stream.
+        input: ferrous_output::encoder_input_size(v),
         output: ferrous_output::encoder_input_size(v),
         fps,
         rate,
@@ -2635,6 +2797,18 @@ fn resolve_preset_for_encoder(shared: &Shared, cfg: &mut OutputConfig) {
     cfg.encoder.preset = corrected.to_string();
 }
 
+/// Runs the process-wide FFmpeg capability probes the first output needs.
+///
+/// Both are cached by binary fingerprint and single-flight, so after the first call this is a
+/// stat plus a mutex, not a spawn. The shell calls it after the first frame is presented; an
+/// output start calls it too, so a Go Live that beats the first present still has the
+/// `-thread_queue_size` answer (it runs inline once). The encoder probe stays asynchronous: the
+/// start path has never waited for it (E13).
+fn warm_ffmpeg_probes(ffmpeg: &std::path::Path) {
+    ferrous_output::prewarm_ffmpeg(ffmpeg);
+    drop(ferrous_encode::probe_async(ffmpeg));
+}
+
 /// [`start_output`] for an output of the vertical canvas (`vertical`) or of the program picture.
 fn start_output_on(
     shared: &Shared,
@@ -2649,11 +2823,16 @@ fn start_output_on(
     // Before either path reads `cfg.encoder`: a preset from another encoder family is a settings
     // left-over, not a choice, and it would fail both paths (see `resolve_preset_for_encoder`).
     resolve_preset_for_encoder(shared, &mut cfg);
-    // E13: the encoder probe runs once in the background from engine start. When its verdict is
-    // already there, an encoder this FFmpeg build does not even list fails the start here, with the
-    // probe's own evidence, instead of spawning a muxer that cannot encode. This never waits: the
-    // probe is not on the start path, which is why the first start after launch costs the same as
-    // the second. A *failed test encode* is deliberately not acted on (the GPU may have been busy).
+    // E13: the shell warms these after the first frame; Go Live can beat it, so make sure the
+    // probes have run before the start path reads their caches. After the warm this is a stat and
+    // a mutex; the first output of a launch that never warmed pays the probe here, exactly as it
+    // did when `Engine::start` ran it inline.
+    warm_ffmpeg_probes(&cfg.ffmpeg);
+    // E13: when the encoder probe's verdict is already there, an encoder this FFmpeg build does
+    // not even list fails the start here, with the probe's own evidence, instead of spawning a
+    // muxer that cannot encode. The probe itself is never waited for: the start path has never
+    // waited, which is why the first start after launch costs the same as the second. A *failed
+    // test encode* is deliberately not acted on (the GPU may have been busy).
     if let Some(probe) = ferrous_encode::cached_probe(&cfg.ffmpeg) {
         if probe.is_absent(&cfg.encoder.encoder) {
             anyhow::bail!(
@@ -2739,9 +2918,13 @@ impl DropWatch {
 /// Returns `(stop, done)`: dropping the lease sets `stop`; the thread then runs the stop protocol in
 /// [`Consumer::drain_until_end`] (flush the session, take everything it still held, detach), and
 /// sets `done` last, so a caller that must close its muxer afterwards can wait for the tail.
+/// The per-output sink the packet drain feeds (O2). It takes the hub's shared packet rather than a
+/// borrowed slice, so an output keeps the bytes with a refcount instead of copying them.
+type DrainSink = Box<dyn FnMut(&ferrous_render::ferrous_nvenc::share::OwnedPacket) -> bool + Send>;
+
 fn spawn_packet_drain(
     attachment: ferrous_render::EncoderAttachment,
-    mut sink: ferrous_render::ferrous_nvenc::Sink,
+    mut sink: DrainSink,
     label: String,
     drops: DropWatch,
 ) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
@@ -2757,12 +2940,7 @@ fn spawn_packet_drain(
             // was behind; the final sample after the drain covers what the last packet missed.
             let mut deliver = |packet: &ferrous_render::ferrous_nvenc::share::OwnedPacket| {
                 drops.sample(consumer.dropped());
-                sink(ferrous_render::ferrous_nvenc::Packet {
-                    data: packet.data(),
-                    pts: packet.pts,
-                    dts: packet.dts,
-                    keyframe: packet.keyframe,
-                })
+                sink(packet)
             };
             let outcome = consumer.drain_until_end(&lease, FLUSH_BOUND, &mut deliver);
             drops.sample(consumer.dropped());
@@ -2906,11 +3084,16 @@ fn start_zero_copy(
     // per packet and once at the end; the stats handle is attached when the output exists.
     let drops = DropWatch::default();
     let encode_stats = attachment.stats.clone();
-    let sink: ferrous_render::ferrous_nvenc::Sink = {
+    // O2: the drain hands over the hub's `Arc<OwnedPacket>`, not a borrowed slice, so the output
+    // shares the packet's bytes (a refcount) instead of copying them once per attached output. The
+    // hub still makes the one copy that must exist (bitstream -> owned bytes, before the driver
+    // buffer is released); from there the bytes are read-only and immutable, which is what lets any
+    // number of outputs - and a queue that holds them past this call - share them safely.
+    let sink: DrainSink = {
         let state = state.clone();
-        Box::new(move |p: ferrous_render::ferrous_nvenc::Packet<'_>| {
+        Box::new(move |p| {
             let owned = || ferrous_output::EncodedFrame {
-                data: p.data.to_vec(),
+                data: p.data_arc(),
                 pts: p.pts,
                 dts: p.dts,
                 keyframe: p.keyframe,
@@ -3036,17 +3219,12 @@ impl Engine {
             settings.video.fps,
             settings.record.encoder.encoder
         );
-        // E13: probe this FFmpeg's encoders once, now, in the background. The verdict is cached for
-        // the process (keyed by the binary's path, size and mtime), so a first Go Live after launch
-        // does not pay for `-encoders` plus a test encode per candidate; the start path only reads
-        // the cache and never waits for it. The cache holds the handle, so dropping this is fine.
-        let ffmpeg = ferrous_encode::ffmpeg::locate(&settings.ffmpeg_path);
-        drop(ferrous_encode::probe_async(&ffmpeg));
-        // E13's other half: the `-thread_queue_size` capability is one FFmpeg process (measured
-        // 23 ms cold / 16 ms warm) and used to run inline in the first output's start. Probe it now,
-        // on this thread at launch, so `Output::start` only reads the cached answer (a stat and a
-        // mutex). This is the crate's own probe, keyed by the binary fingerprint.
-        ferrous_output::prewarm_ffmpeg(&ffmpeg);
+        // E13: the FFmpeg probes (encoder capability and `-thread_queue_size`) are not needed to
+        // draw the first frame and cost ~5 ms warm / ~120 ms on a cold disk (the 165 MiB sidecar
+        // must be read). The shell warms them after the first frame is presented
+        // (`FerrousApp::logic`); an output start also runs them inline, so Go Live in the first
+        // 100 ms still gets the cached answers (`start_output_on`). Both are process-wide,
+        // single-flight caches, so either path is safe.
         // Free text can hold a pasted secret, so it goes through `scrub`. That is best-effort:
         // only the fields above and this summary may be logged, never a whole settings document.
         log::debug!(
@@ -3162,6 +3340,17 @@ impl Engine {
 
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    /// Warms the process-wide FFmpeg probes (encoder capability and `-thread_queue_size`) once.
+    ///
+    /// The shell calls this after the first frame is presented: neither answer is needed to draw
+    /// it, and the `-thread_queue_size` probe is one FFmpeg process (~5 ms warm, ~120 ms on a cold
+    /// disk). An output start runs the same probes inline, so this is a launch-latency
+    /// optimisation, never a correctness gate.
+    pub fn warm_ffmpeg(&self) {
+        let ffmpeg = ferrous_encode::ffmpeg::locate(&self.settings.ffmpeg_path);
+        warm_ffmpeg_probes(&ffmpeg);
     }
 
     /// Output sessions a start opens with the current profile: `1 / 1 / 2` for landscape,
@@ -7026,14 +7215,14 @@ fn render_loop(
             };
             let res = match target {
                 Some(t) => {
-                    // An in-process encoder owns surfaces at its canvas size, so the program
-                    // compositor must be back at base before it attaches (P0-6 never resizes under
-                    // an encoder). The vertical canvas is its own size and is never shrunk.
-                    let want = if r.vertical {
-                        t.size()
-                    } else {
-                        (video.base_width, video.base_height)
-                    };
+                    // An in-process encoder owns surfaces at its `input` size (the group's BGRA
+                    // slots and the canvas→slot copy are made when it attaches, and a resize is
+                    // refused while it is attached). Put the canvas there first — R7's in-place
+                    // `set_canvas_size`, which defers while a ring pins the old size — instead of
+                    // forcing the full base: the encoder's `input` is the encoded size, so this is
+                    // what makes the copy 1:1 and the slots that size (P0-6 for the encoder). The
+                    // vertical canvas is its own size and is never shrunk.
+                    let want = if r.vertical { t.size() } else { r.config.input };
                     let sized = if t.size() == want {
                         Ok(())
                     } else {
@@ -7122,6 +7311,9 @@ fn render_loop(
         let collection_changed = !last_synced
             .as_ref()
             .is_some_and(|p| Arc::ptr_eq(p, &scenes));
+        // A source whose video just became visible must compose once, even if its own serial did not
+        // move while it was hidden (AUDIT-CAPTURE finding 5).
+        let mut visibility_changed = false;
         if collection_changed {
             // A fixed path may be deep again after this edit; report it once more.
             nest_warnings.reported.clear();
@@ -7152,13 +7344,26 @@ fn render_loop(
                 canvas_use,
                 filter_ab_item,
             );
+            let mut video = video_items_for(
+                &scenes,
+                program_idx,
+                studio_idx,
+                transition.as_ref().map(|t| &t.from),
+                &link_targets,
+                canvas_use,
+                filter_ab_item,
+            );
             // Multiview tier (b): the sources a tile names must run even when their scene is not on
-            // air — the grid is showing them. Only while the grid is requested, so a closed dock
+            // air - the grid is showing them. Only while the grid is requested, so a closed dock
             // starts nothing (the same rule as the thumbnail carousel, without its 100 ms composes).
             if let Some(grid) = shared.multiview_grid.lock().as_ref() {
-                shown.extend(tile_item_ids(&scenes, grid));
+                for id in tile_item_ids(&scenes, grid) {
+                    shown.insert(id);
+                    video.insert(id);
+                }
             }
-            sync_sources(&mut cache, &scenes, &env, &shown);
+            visibility_changed |=
+                sync_sources_with_video(&mut cache, &scenes, &env, &shown, &video);
             last_synced = Some(scenes.clone());
             last_sync = Instant::now();
         }
@@ -7514,22 +7719,23 @@ fn render_loop(
         // (shared ring, studio, transition, vcam, source projector, multiview, an in-process
         // encoder, nested scenes, Links, and outputs FFmpeg still scales from base) keep the old
         // path. Otherwise the preview read-back and the FFmpeg outputs' encoder sizes compete.
-        let (output_sizes, outputs_need_base, any_encoded, vcam_on) = {
+        let (output_sizes, outputs_need_base, vcam_on) = {
             let o = shared.outputs.lock();
             let mut sizes = Vec::new();
             let mut need_base = false;
-            let mut encoded = false;
             let outs = program_outputs(&o);
             for out in outs {
                 if out.encoded() {
-                    encoded = true;
+                    // An in-process encoder copies the canvas into its own slot at this size, so it
+                    // is an ordinary size consumer (P0-6): it does not force the base canvas.
+                    sizes.push(out.frame_size());
                 } else if out.needs_base_frames() {
                     need_base = true;
                 } else {
                     sizes.push(out.frame_size());
                 }
             }
-            (sizes, need_base, encoded, o.vcam.is_some())
+            (sizes, need_base, o.vcam.is_some())
         };
         let nested = scenes.scenes.get(program).is_some_and(|s| {
             s.items
@@ -7539,15 +7745,12 @@ fn render_loop(
         let force_base = any_shared_wanted
             || studio_on
             || in_transition
-            || encoding
             || any_link_on
             || shared.multiview.load(Ordering::Relaxed)
             || shared.source_watch.lock().is_some()
             || vcam_on
             || outputs_need_base
-            || any_encoded
-            || nested
-            || compositor.gpu_encoder_count() > 0;
+            || nested;
         let target = compose_size(
             (video.base_width, video.base_height),
             force_base || force_compose_base,
@@ -7748,6 +7951,7 @@ fn render_loop(
             && !vcam_on
             && !drag_moved
             && !collection_changed
+            && !visibility_changed
             && ring_has_picture
             && program_last
                 .as_ref()
@@ -8173,11 +8377,11 @@ fn render_loop(
             && (preview_due || (pipelined_readback && (frame_no + 1).is_multiple_of(divisor)));
         let mut v_gpu_preview = None;
         let mut v_window_preview = None;
-        // Composited only when a vertical output, its preview on screen, a transition, or a
-        // shared-preview consumer showing the "vertical" ring uses it.
+        // Work follows demand: only a vertical output, the vertical preview dock on screen, or a
+        // shared "vertical" ring request composes this canvas. A configured vertical canvas with no
+        // consumer, or a scene transition with no vertical consumer, does not.
         let v_shared_wanted = applied_shared[CanvasTarget::Vertical.index()].is_some();
-        let v_needed =
-            v_outputs || in_transition || (pcfg.enabled && pcfg.vertical) || v_shared_wanted;
+        let v_needed = vertical_demanded(v_outputs, pcfg.enabled && pcfg.vertical, v_shared_wanted);
         // The same VRAM rule as the main canvas: a vertical renderer with no consumer keeps no
         // canvas. `set_canvas_usage(false, v_needed)` is the vertical renderer's own flag.
         if let Some((_, vr)) = vertical.as_mut() {
@@ -8477,6 +8681,14 @@ fn render_loop(
         }
 
         laps.lap(3);
+        // One place decides "the window cannot sample these pictures": a CPU compositor, one on a
+        // device of its own, or a device that was just lost draws none of the three textures, and
+        // the shell must be told (see `Shared::clear_window_previews`). A compositor that *can*
+        // publish keeps its last picture even when it had nothing new to draw — that texture is
+        // still the current one, so this is not a "nothing published for N frames" timer.
+        if !compositor.uses_window_device() {
+            shared.clear_window_previews();
+        }
         // Program preview: every rendered frame unless capped. A memoised composition drew nothing,
         // so there is no new preview texture to publish.
         let window_tex = program_window_preview;
@@ -9106,6 +9318,11 @@ fn render_loop(
             fps_window = (Instant::now(), 0);
         }
     }
+    // The loop that produced the window's pictures has stopped. Say so before anything else here:
+    // the shell must fall back (a re-spawned thread publishes new pictures with a new generation; a
+    // CPU renderer uploads frames) instead of sampling the texture this thread drew last. Safe while
+    // a frame is in flight — the shell holds its own handle; see `Shared::clear_window_previews`.
+    shared.clear_window_previews();
     // R7: this loop is exiting (a settings re-init or shutdown). Hand its device to the render thread
     // that replaces it so a video change that only needs new textures does not create another D3D12
     // device. A lost device hands over nothing, and `apply_settings` clears the slot when the change
@@ -9148,6 +9365,9 @@ fn publish_device_loss(shared: &Shared, report: ferrous_render::LossReport) {
     // instead of carrying a half-faded picture into the new compositor (`DESIGN-TRANSITIONS.md` §8).
     shared.transition_abort.store(true, Ordering::Relaxed);
     shared.transition_aborted.store(true, Ordering::Relaxed);
+    // The preview textures lived on that device: nothing can sample them again, so the shell is told
+    // now — the rebuild that replaces them may be deferred by the retry policy.
+    shared.clear_window_previews();
     let _ = shared.events.try_send(EngineEvent::Error(msg));
 }
 
@@ -9252,12 +9472,13 @@ fn rebuild_compositors(
     // program/preview ones on the main compositor, the vertical one on the vertical renderer)
     // under the new epoch, and until then nothing may claim a studio preview can be shown.
     shared.studio_preview_ring.store(false, Ordering::Relaxed);
-    // …and nothing may claim the window can sample the sheet until the new device is probed (the
-    // slot itself is dropped with the compositor that owned its texture).
+    // No window picture survives the swap: the program and vertical preview textures belong to the
+    // compositor being dropped and the sheet ring goes with it, so the shell must see "none" until
+    // the rebuilt compositor publishes (see `Shared::clear_window_previews`).
+    shared.clear_window_previews();
     shared
         .window_multiview_ready
         .store(false, Ordering::Relaxed);
-    *shared.window_multiview_sheet.lock() = None;
     // The shell's own device is dead too when the compositor drew on it: stop lending it.
     if compositor.uses_window_device() {
         ferrous_render::share_window_device(None);
@@ -9854,12 +10075,14 @@ fn start_link_sender(
             ferrous_output::es_mux::EsKind::H264
         };
         let mut mux = ferrous_output::es_mux::EsMux::new(kind, config.fps, config.output);
-        let sink: ferrous_render::ferrous_nvenc::Sink = Box::new(move |p| {
-            let mut buf = Vec::with_capacity(p.data.len() + p.data.len() / 180 * 8 + 1024);
-            mux.frame(p.data, p.pts, p.dts, p.keyframe, &mut buf);
+        let sink: DrainSink = Box::new(move |p| {
+            let data = p.data();
+            let mut buf = Vec::with_capacity(data.len() + data.len() / 180 * 8 + 1024);
+            mux.frame(data, p.pts, p.dts, p.keyframe, &mut buf);
             match input.send_timeout(buf, Duration::from_millis(500)) {
                 Ok(()) => true,
-                Err(crossbeam_channel::SendTimeoutError::Timeout(_)) => true, // a stalled receiver; it rejoins at a keyframe
+                // A stalled receiver; it rejoins at a keyframe.
+                Err(crossbeam_channel::SendTimeoutError::Timeout(_)) => true,
                 Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => false,
             }
         });
@@ -11218,14 +11441,29 @@ fn publish_link_receiver(env: &SourceEnv, id: u64, source: Option<&dyn Source>) 
     }
 }
 
-/// Creates, recreates and drops sources so the cache matches every item in
-/// every scene. Sources stay warm across scene switches, like OBS.
+/// Compatibility wrapper for tests: a caller that does not distinguish audio-only visibility treats
+/// every shown item as video (the pre-finding-5 behaviour). The render loop calls
+/// [`sync_sources_with_video`] with the precise set.
+#[cfg(test)]
 fn sync_sources(
     cache: &mut HashMap<u64, CachedSource>,
     scenes: &SceneCollection,
     env: &SourceEnv,
     shown: &HashSet<u64>,
-) {
+) -> bool {
+    sync_sources_with_video(cache, scenes, env, shown, shown)
+}
+
+/// Creates, recreates and drops sources so the cache matches every item in
+/// every scene. Sources stay warm across scene switches, like OBS.
+fn sync_sources_with_video(
+    cache: &mut HashMap<u64, CachedSource>,
+    scenes: &SceneCollection,
+    env: &SourceEnv,
+    shown: &HashSet<u64>,
+    video: &HashSet<u64>,
+) -> bool {
+    let mut resumed = false;
     // A retry the UI asked for: the source restarts itself (a plugin host that gave up), so the
     // engine neither drops nor recreates it and the held picture survives.
     let retry: Vec<u64> = env.retry.lock().drain().collect();
@@ -11287,6 +11525,7 @@ fn sync_sources(
                 cursor: None,
                 frame_serial: None,
                 cursor_key: None,
+                activity: ferrous_capture::SourceActivity::VISIBLE,
             }
         });
         // Sources nobody can see stop after a grace period (and don't start). A monitored source
@@ -11306,6 +11545,9 @@ fn sync_sources(
             let since = *entry.idle_since.get_or_insert_with(Instant::now);
             since.elapsed() >= IDLE_GRACE
         };
+        // What this item's video/audio needs, before any start: a source created below is told the
+        // current state at the end of this pass (AUDIT-CAPTURE finding 5).
+        let activity = source_activity(item, video.contains(&id), shown.contains(&id));
         if sleeping {
             entry.starting = None;
             if let Some(s) = entry.source.take() {
@@ -11412,6 +11654,18 @@ fn sync_sources(
                 }
             }
         }
+        if entry.activity != activity {
+            let previous = entry.activity;
+            entry.activity = activity;
+            if activity.video && !previous.video {
+                // A video resume must compose once even if the source's own serial would not move
+                // (a source that had no frame to publish while hidden).
+                resumed = true;
+            }
+        }
+        if let Some(s) = entry.source.as_mut() {
+            s.set_activity(activity);
+        }
         if let Some(ch) = &entry.audio {
             ch.filters.lock().set(&item.audio_filters);
             // Apply the item's audio block only when it changed since the last pass: a channel-only
@@ -11440,6 +11694,7 @@ fn sync_sources(
                 }
             });
     }
+    resumed
 }
 
 /// Puts a newly started source (or its error) in place.
@@ -13280,6 +13535,133 @@ mod multiview_grid_tests {
     }
 }
 
+/// The other half of `HUNT-PRESENT.md` §2 P0: the shell re-points its egui texture only when the
+/// published generation changes, so when the pictures stop being *produced* the engine must publish
+/// "no preview" — a slot left holding the last texture keeps a dead picture on screen because no new
+/// generation is ever compared.
+#[cfg(test)]
+mod window_preview_clear_tests {
+    use std::time::{Duration, Instant};
+
+    use ferrous_core::{RendererMode, SceneCollection, Settings, VideoSettings};
+
+    use super::{Engine, PreviewConfig};
+
+    /// Lends the engine a DX12 device as "the window's" (the real shell does this with eframe's
+    /// device). `false` on a machine with no GPU, where the test must skip.
+    fn lend_a_window_device() -> bool {
+        // A previous test (or a failed one) may have left a loan: start clean so this test's probe
+        // creates its own device rather than reusing someone else's.
+        ferrous_render::share_window_device(None);
+        let (probe, _) = ferrous_render::Renderer::new(320, 180, true);
+        let Some(handoff) = probe.device_handoff() else {
+            return false;
+        };
+        ferrous_render::share_window_device(Some((
+            handoff.adapter.clone(),
+            handoff.device.clone(),
+            handoff.queue.clone(),
+        )));
+        true
+    }
+
+    #[allow(clippy::field_reassign_with_default)] // the settings shape the other engine tests use
+    fn settings(renderer: RendererMode) -> Settings {
+        let mut settings = Settings::default();
+        settings.video = VideoSettings {
+            base_width: 320,
+            base_height: 180,
+            output_width: 320,
+            output_height: 180,
+            fps: 30,
+            renderer,
+            vertical: None,
+            conversion: Default::default(),
+            gpu_priority: false,
+            zero_copy_encoding: false,
+            gpu_preview: true,
+            gpu_link_frames: false,
+        };
+        settings.audio.desktop_enabled = false;
+        settings.audio.mic_enabled = false;
+        settings
+    }
+
+    /// The published generation, once the slot says what `want` asks for (or the last value at the
+    /// deadline, so a failure reports what it actually saw).
+    fn wait_for_preview(engine: &Engine, want: bool) -> Option<u64> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let got = engine.window_preview();
+            if got.is_some() == want {
+                return got.map(|p| p.generation);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        engine.window_preview().map(|p| p.generation)
+    }
+
+    /// GPU → CPU drops the registration; CPU → GPU publishes a generation the shell has never
+    /// registered; stopping the render thread unpublishes again.
+    #[test]
+    fn a_cpu_switch_unpublishes_the_window_preview_and_a_gpu_switch_publishes_a_new_generation() {
+        if !lend_a_window_device() {
+            eprintln!("skip window-preview clear test: no DX12 device");
+            return;
+        }
+        let mut engine = Engine::start(settings(RendererMode::Auto), SceneCollection::default());
+        engine.set_preview_config(PreviewConfig {
+            enabled: true,
+            main: true,
+            vertical: false,
+            max_fps: 0,
+            width: 320,
+            vertical_width: 180,
+        });
+        let Some(first) = wait_for_preview(&engine, true) else {
+            // No publication means the renderer is not on the lent device (a non-DX12 machine):
+            // there is no state to assert, so skip rather than fail on setup.
+            drop(engine);
+            ferrous_render::share_window_device(None);
+            eprintln!("skip window-preview clear test: no window-device publication");
+            return;
+        };
+        let shared = engine.shared.clone();
+
+        // GPU → CPU: `apply_settings` stops and joins the thread that produced the texture, and its
+        // exit clears the slot. Nothing publishes a replacement (a CPU compositor has no window
+        // texture), so the shell must see "none" and fall back to the uploaded frame.
+        engine
+            .apply_settings(settings(RendererMode::Cpu))
+            .expect("the CPU switch restarts the render thread");
+        assert!(
+            engine.window_preview().is_none(),
+            "a CPU renderer produced no window texture: the last one must not stay published"
+        );
+
+        // CPU → GPU: the new compositor takes the lent device again and publishes its own texture
+        // under a generation the shell has never registered, so egui re-points.
+        engine
+            .apply_settings(settings(RendererMode::Auto))
+            .expect("the GPU switch restarts the render thread");
+        let Some(second) = wait_for_preview(&engine, true) else {
+            panic!("the GPU compositor never published a window preview after the switch back");
+        };
+        assert_ne!(
+            first, second,
+            "the rebuilt compositor reused a generation the shell had already registered"
+        );
+
+        // The render thread stopping is the same statement: nothing may be left published.
+        drop(engine);
+        assert!(
+            shared.window_preview.lock().is_none(),
+            "the render thread's exit must unpublish the window previews"
+        );
+        ferrous_render::share_window_device(None);
+    }
+}
+
 /// The window hook (`MULTIVIEW-DESIGN.md` 10.7): when the sheet composes, what the engine hands the
 /// classic shell, and what it refuses to hand it.
 #[cfg(test)]
@@ -14614,6 +14996,106 @@ mod idle_tests {
         }
     }
 
+    /// Finding 5's decision table at the source boundary: visible -> video+audio; hidden and
+    /// audio-monitored -> audio only; hidden otherwise -> neither, whether or not `keep_running`
+    /// holds the source alive.
+    #[test]
+    fn a_hidden_source_is_audio_only_only_when_monitored() {
+        let mut c = SceneCollection::default();
+        c.scenes = vec![ferrous_core::Scene::new("A")];
+        let id = c.add_item_to(0, "Media", media());
+        let mut item = c.scenes[0]
+            .items
+            .iter()
+            .find(|i| i.id == id)
+            .unwrap()
+            .clone();
+        assert_eq!(
+            source_activity(&item, false, false),
+            ferrous_capture::SourceActivity::HIDDEN
+        );
+        assert_eq!(
+            source_activity(&item, true, true),
+            ferrous_capture::SourceActivity::VISIBLE
+        );
+
+        item.audio_monitor = 1;
+        assert_eq!(
+            source_activity(&item, false, false),
+            ferrous_capture::SourceActivity::AUDIO_ONLY
+        );
+
+        item.audio_monitor = 0;
+        item.keep_running = true;
+        assert_eq!(
+            source_activity(&item, false, false),
+            ferrous_capture::SourceActivity::HIDDEN,
+            "keep_running keeps the source alive, not its video"
+        );
+    }
+
+    struct RecordActivity(std::sync::Arc<parking_lot::Mutex<Vec<ferrous_capture::SourceActivity>>>);
+
+    impl Source for RecordActivity {
+        fn latest_frame(&mut self) -> Option<VideoFrame> {
+            None
+        }
+
+        fn set_activity(&mut self, activity: ferrous_capture::SourceActivity) {
+            self.0.lock().push(activity);
+        }
+    }
+
+    /// The integration half of the state table: `sync_sources` actually tells the live source when
+    /// it is hidden, audio-only or visible, and reports a video resume so the render loop composes.
+    #[test]
+    fn a_hidden_source_is_told_audio_only_and_a_resume_is_reported() {
+        let mut c = SceneCollection::default();
+        c.scenes = vec![ferrous_core::Scene::new("A")];
+        let id = c.add_item_to(0, "Media", media());
+        let env = test_env();
+        let seen = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let item = c.scenes[0]
+            .items
+            .iter()
+            .find(|i| i.id == id)
+            .unwrap()
+            .clone();
+        let mut entry = audio_cache(&env, &item);
+        entry.source = Some(Box::new(RecordActivity(seen.clone())));
+        let mut cache = HashMap::new();
+        cache.insert(id, entry);
+
+        let nobody = HashSet::new();
+        assert!(!sync_sources(&mut cache, &c, &env, &nobody));
+        assert_eq!(
+            seen.lock().last().copied(),
+            Some(ferrous_capture::SourceActivity::HIDDEN)
+        );
+
+        c.scenes[0]
+            .items
+            .iter_mut()
+            .find(|i| i.id == id)
+            .unwrap()
+            .audio_monitor = 1;
+        assert!(!sync_sources(&mut cache, &c, &env, &nobody));
+        assert_eq!(
+            seen.lock().last().copied(),
+            Some(ferrous_capture::SourceActivity::AUDIO_ONLY)
+        );
+
+        let shown: HashSet<u64> = [id].into_iter().collect();
+        assert!(
+            sync_sources_with_video(&mut cache, &c, &env, &shown, &shown),
+            "returning to video is reported so the render loop composes once"
+        );
+        assert_eq!(
+            seen.lock().last().copied(),
+            Some(ferrous_capture::SourceActivity::VISIBLE)
+        );
+    }
+
     /// A cached source with its mixer channel but no running capture, and a start throttle that
     /// keeps `sync_sources` from spawning one: the audio apply still runs at the end of the pass.
     fn audio_cache(env: &SourceEnv, item: &ferrous_core::SceneItem) -> CachedSource {
@@ -14642,6 +15124,7 @@ mod idle_tests {
             cursor: None,
             frame_serial: None,
             cursor_key: None,
+            activity: ferrous_capture::SourceActivity::VISIBLE,
         }
     }
 
@@ -15450,6 +15933,23 @@ mod zero_copy_tests {
         assert!(!config.lookahead, "a live stream doesn't look ahead");
     }
 
+    /// P0-6 for the in-process encoder: the group's BGRA slots and the canvas→slot copy are made at
+    /// `Config::input` when the encoder attaches, so `input` is the **encoded size**, not the base
+    /// canvas. A 1080p stream on a 4K base therefore composes (and copies) at 1080p — measured as
+    /// 118 MB of VRAM and 24 MB/frame of copies before this.
+    #[test]
+    fn a_stream_on_a_4k_canvas_encodes_at_its_output_size() {
+        let mut cfg = tiktok(1920, 1080);
+        cfg.video.base_width = 3840;
+        cfg.video.base_height = 2160;
+        let (config, _) = zero_copy_config(&cfg).expect("zero copy applies");
+        assert_eq!(
+            (config.input, config.output),
+            ((1920, 1080), (1920, 1080)),
+            "the encoder's slot and the canvas→slot copy are its output size, not the 4K base"
+        );
+    }
+
     /// P0-1/P0-2 can only share when both outputs have the same encoding identity. The target
     /// profiles deliberately differ today (a recording gets multipass and B-frame references, a live
     /// stream does not), so a recording does not join a running stream even when the user's encoder
@@ -15604,7 +16104,7 @@ mod encoder_lease_tests {
         };
         let packets = Arc::new(AtomicU64::new(0));
         let seen = packets.clone();
-        let sink: ferrous_render::ferrous_nvenc::Sink = Box::new(move |_p| {
+        let sink: DrainSink = Box::new(move |_p| {
             seen.fetch_add(1, Ordering::Relaxed);
             true
         });
@@ -15689,7 +16189,7 @@ mod encoder_lease_tests {
         let (gate_tx, gate_rx) = crossbeam_channel::bounded::<()>(1);
         let (entered_tx, entered_rx) = crossbeam_channel::bounded::<()>(1);
         let mut first = true;
-        let sink: ferrous_render::ferrous_nvenc::Sink = Box::new(move |_p| {
+        let sink: DrainSink = Box::new(move |_p| {
             if first {
                 first = false;
                 let _ = entered_tx.send(());
@@ -16952,6 +17452,7 @@ mod link_sync_tests {
             cursor: None,
             frame_serial: None,
             cursor_key: None,
+            activity: ferrous_capture::SourceActivity::VISIBLE,
         }
     }
 

@@ -248,6 +248,10 @@ pub struct PipelineCounters {
     /// Filter bind groups created (R4). 0 on a steady frame for a layer whose source texture did
     /// not change; a live source needs one per frame because the bind group holds its view.
     pub filter_bind_groups_created: u64,
+    /// Layer bind groups created. 0 on a steady frame while the source's texture (and its view)
+    /// stays in the compositor's cache or spare pool: the view is the slot, so a resampled source
+    /// reuses the same group instead of allocating one per frame (AUDIT-CPU §6, lever D5).
+    pub layer_bind_groups_created: u64,
     /// Queue writes of the filter parameters (R4). 0 when no group's parameters changed; one per
     /// frame that changed any of them.
     pub filter_param_writes: u64,
@@ -379,8 +383,14 @@ pub struct PipelineCounters {
     /// Targets that exist because tiling/filtering is on: the B4 static-prefix texture and the
     /// B5/`Fx` filter pool (gauge, R9). LUT 3D textures are not counted.
     pub vram_cache_bytes: u64,
-    /// Total of all five terms above (encoder slots + NVENC NV12 pool + spare pools + the canvas
-    /// targets + the prefix/filter caches). This is the number `pipeline-budget` gates on.
+    /// Live source textures: every layer's and sprite's picture in the compositor's source cache, and
+    /// the NV12 planes an NV12 source needed (gauge, AUDIT-VRAM V1). These are the largest thing on
+    /// screen - 8 x 4K is 253 MB - and they were the one class the gauge reported as 0, so
+    /// `pipeline-budget` under-reported a scene of large sources by everything on it.
+    pub vram_sources_bytes: u64,
+    /// Total of all six terms above (encoder slots + NVENC NV12 pool + spare pools + the canvas
+    /// targets + the prefix/filter caches + the live source textures). This is the number
+    /// `pipeline-budget` gates on.
     pub vram_bytes: u64,
     /// Encoder stat sweeps (`poll_encoder_stats` calls): work, not a gauge. One per frame **while a
     /// group is attached** and 0 when none is (R9: an idle compositor used to sweep the empty list
@@ -418,6 +428,7 @@ impl PipelineCounters {
         self.filter_passes += other.filter_passes;
         self.filter_buffers_created += other.filter_buffers_created;
         self.filter_bind_groups_created += other.filter_bind_groups_created;
+        self.layer_bind_groups_created += other.layer_bind_groups_created;
         self.filter_param_writes += other.filter_param_writes;
         self.mask_uploads += other.mask_uploads;
         self.nv12_passes += other.nv12_passes;
@@ -474,6 +485,7 @@ impl PipelineCounters {
         self.vram_spare_bytes = other.vram_spare_bytes;
         self.vram_canvas_bytes = other.vram_canvas_bytes;
         self.vram_cache_bytes = other.vram_cache_bytes;
+        self.vram_sources_bytes = other.vram_sources_bytes;
         self.vram_bytes = other.vram_bytes;
         self.compose_width = other.compose_width;
         self.compose_height = other.compose_height;
@@ -494,6 +506,9 @@ impl PipelineCounters {
             filter_bind_groups_created: self
                 .filter_bind_groups_created
                 .saturating_sub(before.filter_bind_groups_created),
+            layer_bind_groups_created: self
+                .layer_bind_groups_created
+                .saturating_sub(before.layer_bind_groups_created),
             filter_param_writes: self
                 .filter_param_writes
                 .saturating_sub(before.filter_param_writes),
@@ -584,7 +599,7 @@ impl PipelineCounters {
              readbacks {:.2} (bgra {:.2}), ts resolves {:.2}, ts reads {:.2}, vp blits {:.2}, encode submits {:.2}, repeats {:.2}, idle {:.2}, skipped {:.2}, \
              prefix hits {:.2} ({} layers), misses {:.2}, builds {:.2} ({} reallocations), publication copies {}, reused {}, program ring {} published, {} gated, {} composes skipped, preview pipelines {}, preview targets {}, preview clears {:.2}, encoder polls {:.2}, vram walks {:.2}, scratch growths {}, \
              damage {:.2} tiles/frame over {} frames ({:.2}% of {} tiles), fallbacks {:.2}, \
-             sessions {}, vram {:.0} MB (encoder {:.0} / nv12 {:.0} / spare {:.0}) + canvas {:.0} MB, cache {:.0} MB",
+             sessions {}, vram {:.0} MB (encoder {:.0} / nv12 {:.0} / spare {:.0}) + canvas {:.0} MB, cache {:.0} MB, sources {:.0} MB, layer bind groups created {}",
             self.compose_width,
             self.compose_height,
             per(self.compose_passes),
@@ -653,6 +668,8 @@ impl PipelineCounters {
             mb(self.vram_spare_bytes),
             mb(self.vram_canvas_bytes),
             mb(self.vram_cache_bytes),
+            mb(self.vram_sources_bytes),
+            self.layer_bind_groups_created,
         )
     }
 }
@@ -1342,7 +1359,7 @@ impl GpuCompositor {
             ph,
         ));
         self.pipe.preview_targets_created += 1;
-        self.preview_generation += 1;
+        self.preview_generation = next_window_preview_generation();
     }
 
     /// R2b: the canvas picture may have changed. **The** single place that decision is recorded.
@@ -2780,7 +2797,79 @@ impl YuvPass {
 /// Source textures no longer on screen, kept for reuse: a live source
 /// brings a new frame every tick, and uploading into an existing texture
 /// is much cheaper than creating (and destroying) one per frame.
+///
+/// The count cap alone was a size trap (AUDIT-VRAM V2): eight textures of *whatever size* was last
+/// evicted - 8 x 4K = 265 MB - so a byte budget bounds it too. Together: 8 textures **and** 64 MiB
+/// (8 x 1080p = 66.4 MB just fits; a 4K source keeps one to two). Evicting is largest-first, so the
+/// pool adapts to the size the scene actually uses instead of pinning an old one.
 const SPARE_TEXTURES: usize = 8;
+/// Byte budget of the BGRA spare pool (and, separately, of the NV12 spare sets).
+const SPARE_BYTES: u64 = 64 << 20;
+
+/// Bytes of one BGRA texture.
+fn bgra_bytes(size: (u32, u32)) -> u64 {
+    u64::from(size.0) * u64::from(size.1) * 4
+}
+
+/// Bytes of one NV12 spare set: the conversion target plus its two source planes.
+fn yuv_set_bytes(size: (u32, u32)) -> u64 {
+    let n = u64::from(size.0) * u64::from(size.1);
+    n * 4 + n + n / 2
+}
+
+/// Pushes a spare BGRA texture, keeping the pool inside **both** caps: [`SPARE_TEXTURES`] and
+/// [`SPARE_BYTES`]. Makes room by evicting the largest resident texture first (a pool of 1080p
+/// spares must not refuse the 4K picture the scene now uses); a texture larger than the whole budget
+/// is not kept at all - one allocation later beats pinning it for the session.
+fn spare_push(
+    spare: &mut Vec<((u32, u32), wgpu::Texture, wgpu::TextureView)>,
+    size: (u32, u32),
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+) {
+    let new = bgra_bytes(size);
+    if new > SPARE_BYTES {
+        return;
+    }
+    let mut total: u64 = spare.iter().map(|(s, ..)| bgra_bytes(*s)).sum();
+    while total + new > SPARE_BYTES || spare.len() >= SPARE_TEXTURES {
+        let Some((i, _)) = spare
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, (s, ..))| bgra_bytes(*s))
+        else {
+            break;
+        };
+        total -= bgra_bytes(spare[i].0);
+        spare.swap_remove(i);
+    }
+    if total + new <= SPARE_BYTES && spare.len() < SPARE_TEXTURES {
+        spare.push((size, texture, view));
+    }
+}
+
+/// [`spare_push`] for the NV12 sets: same two caps, same largest-first eviction.
+fn spare_yuv_push(spare: &mut Vec<YuvSet>, set: YuvSet) {
+    let new = yuv_set_bytes(set.size);
+    if new > SPARE_BYTES {
+        return;
+    }
+    let mut total: u64 = spare.iter().map(|s| yuv_set_bytes(s.size)).sum();
+    while total + new > SPARE_BYTES || spare.len() >= SPARE_TEXTURES {
+        let Some((i, _)) = spare
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, s)| yuv_set_bytes(s.size))
+        else {
+            break;
+        };
+        total -= yuv_set_bytes(spare[i].size);
+        spare.swap_remove(i);
+    }
+    if total + new <= SPARE_BYTES && spare.len() < SPARE_TEXTURES {
+        spare.push(set);
+    }
+}
 
 /// NV12 conversion passes timed per frame (the rest still run, just unmeasured).
 const YUV_TIMED: u32 = 4;
@@ -2798,6 +2887,10 @@ const TOTAL_TS_SLOT: u64 = 16 + 16 * YUV_TIMED as u64;
 
 /// Cache keys at or above this are shared GPU textures (the rest are frame buffer addresses).
 const SHARED_KEY: usize = 1 << (usize::BITS - 1);
+/// Cache keys for program layer slots: one texture per plan position, so a source that produces a
+/// new frame every tick reuses the same texture, view and bind group. Below `SHARED_KEY` so
+/// `view_for` resolves them from the normal cache; far above real `Arc` addresses.
+const SLOT_KEY: usize = 1 << (usize::BITS - 2);
 
 /// A texture captured on the GPU by another device, opened here.
 struct SharedTex {
@@ -3686,6 +3779,20 @@ fn transition_uniform(
 /// new ring for the one a consumer still holds.
 static SHARED_PREVIEW_GENERATION: AtomicU64 = AtomicU64::new(1);
 
+/// Process-wide source of **window-preview** ids, the same shape as the shared-ring counter above
+/// and for the same reason: the shell re-points its egui texture only when the generation it is
+/// handed differs from the one it registered (`app/src/app/preview.rs::register_window_preview`), so
+/// a rebuilt compositor that started again at `1` would leave the pane sampling the previous
+/// compositor's texture (a frozen preview) instead of the live one. One `u64` for the process: it
+/// cannot wrap in a session, and every preview texture a compositor creates — including the first
+/// one after a rebuild, a canvas resize, a released canvas or a preview-size change — takes a value
+/// no earlier texture had.
+static WINDOW_PREVIEW_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_window_preview_generation() -> u64 {
+    WINDOW_PREVIEW_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Rings whose compositor is gone but whose generation a consumer may still hold. A settings
 /// change recreates the compositor and therefore the wgpu device; keeping these rings here (and
 /// hence their wgpu textures, which keep the device alive) makes an in-flight Qt frame safe.
@@ -3929,8 +4036,10 @@ pub struct GpuCompositor {
     sampler: wgpu::Sampler,
     /// Per-layer parameters, one aligned slot each, rewritten every frame (grows on demand).
     ubo: wgpu::Buffer,
-    /// Bind groups of the layers drawn last frame, by texture view, with the frame that used them.
-    layer_binds: HashMap<wgpu::TextureView, (wgpu::BindGroup, u64)>,
+    /// Bind groups of the layers drawn last frame, by texture view. A group is kept while its view
+    /// is still one of the live textures (cache, spare pool or shared set), so it can never hold a
+    /// retired texture.
+    layer_binds: HashMap<wgpu::TextureView, wgpu::BindGroup>,
     ubo_slots: usize,
     ubo_stride: u64,
     /// The private canvas. `None` while no consumer needs it ([`Self::set_canvas_usage`]): an unused
@@ -4127,6 +4236,8 @@ pub struct GpuCompositor {
     /// Device-loss record, fed by wgpu's lost callback and error handler (M2 stage 1).
     health: std::sync::Arc<crate::health::DeviceHealth>,
     /// Counts preview textures made (a new size makes a new one), so the window knows to re-register.
+    /// Ids come from [`WINDOW_PREVIEW_GENERATION`], so a rebuilt compositor can never hand the shell
+    /// a generation it has already registered (see that static).
     preview_generation: u64,
     /// The last composition drew the preview texture.
     preview_drawn: bool,
@@ -4578,7 +4689,7 @@ impl GpuCompositor {
             last_preview: None,
             on_window,
             health,
-            preview_generation: 0,
+            preview_generation: next_window_preview_generation(),
             preview_drawn: false,
             #[cfg(windows)]
             shared_rings: [None, None, None],
@@ -4678,7 +4789,7 @@ impl GpuCompositor {
         }
         // Before the take: the estimate bumps `vram_walks` in `self.pipe`, so the walk must be counted
         // into the interval it belongs to (R9).
-        let (encoder, nv12, spare, canvas_vram, cache_vram) = self.vram_estimate();
+        let (encoder, nv12, spare, canvas_vram, cache_vram, sources_vram) = self.vram_estimate();
         let mut out = std::mem::take(&mut self.pipe);
         // R8: the per-frame scratch's growths belong to this interval, like the pass counters.
         out.scratch_growths = std::mem::take(&mut self.scratch.growths);
@@ -4703,9 +4814,10 @@ impl GpuCompositor {
         out.vram_spare_bytes = spare;
         out.vram_canvas_bytes = canvas_vram;
         out.vram_cache_bytes = cache_vram;
+        out.vram_sources_bytes = sources_vram;
         // The whole compositor footprint: the three pools, its own canvas targets, and the
         // prefix/filter caches (R9).
-        out.vram_bytes = encoder + nv12 + spare + canvas_vram + cache_vram;
+        out.vram_bytes = encoder + nv12 + spare + canvas_vram + cache_vram + sources_vram;
         self.pipe_total.accumulate(&out);
         self.pipe_last = out;
         out
@@ -4717,18 +4829,21 @@ impl GpuCompositor {
     }
 
     /// VRAM estimate in bytes, by what owns it:
-    /// `(encoder, nv12, spare, canvas, cache)`.
+    /// `(encoder, nv12, spare, canvas, cache, sources)`.
     ///
     /// - `encoder` / `nv12` / `spare`: the three pools `pipeline-budget` has always reported, kept
     ///   separate so a delta is attributable (R2/R10's acceptance reads them).
-    /// - `canvas`: the compositor's own canvas-shaped render targets — the persistent canvas, the
+    /// - `canvas`: the compositor's own canvas-shaped render targets - the persistent canvas, the
     ///   CPU preview target when one exists, and a transition's two scratch pictures plus its mask.
     ///   These exist for the compositor's life and were missing from the gauge (R9).
-    /// - `cache`: what tiling and filtering own — the B4 static-prefix texture and the B5/`Fx`
+    /// - `cache`: what tiling and filtering own - the B4 static-prefix texture and the B5/`Fx`
     ///   filter pool's free + in-use targets. Also missing before (R9).
+    /// - `sources`: every live source texture in the cache, and the NV12 planes of an NV12 source
+    ///   (AUDIT-VRAM V1). It was the last class the gauge reported as 0, and it is the biggest.
     ///
     /// The estimate assumes one mip, BGRA8 for the canvases and target pools, and R8 for a luma
-    /// mask. Live source textures and LUT 3D textures are not counted.
+    /// mask. LUT 3D textures and the `shared` wrappers (they wrap a producer's texture, not a new
+    /// allocation) are not counted.
     /// Whether anything the pool walk counts can be non-zero: an encoder group, an NV12 target (and
     /// its read-back buffers), or a spare conversion buffer. `Vec::is_empty`/`Option::is_some` on
     /// three fields — the R9 gate: an idle compositor pays these three checks, not the walk.
@@ -4792,7 +4907,7 @@ impl GpuCompositor {
         (encoder, nv12, spare)
     }
 
-    fn vram_estimate(&mut self) -> (u64, u64, u64, u64, u64) {
+    fn vram_estimate(&mut self) -> (u64, u64, u64, u64, u64, u64) {
         // Zero while the canvas is released (R14), so the gauge and the pipeline budget see the
         // saving a vertical-only or idle landscape session gets.
         let canvas = self.canvas_texture_bytes();
@@ -4829,7 +4944,20 @@ impl GpuCompositor {
             caches += fx.vram_bytes();
         }
 
-        (encoder, nv12, spare, canvas_targets, caches)
+        // AUDIT-VRAM V1: every live source texture. This is the class the gauge used to report as 0
+        // while it was the largest thing on screen (8 x 4K = 253 MB); the walk is over the layers and
+        // sprites of one frame, so it only runs while the cache is non-empty.
+        let mut sources = 0u64;
+        for c in self.cache.values() {
+            sources += bgra_bytes(c.size);
+            if c.yuv.is_some() {
+                // The BGRA conversion target is `c.texture` (counted above); the two planes are extra.
+                let n = u64::from(c.size.0) * u64::from(c.size.1);
+                sources += n + n / 2;
+            }
+        }
+
+        (encoder, nv12, spare, canvas_targets, caches, sources)
     }
 
     /// Milliseconds the last read-back blocked waiting for the GPU.
@@ -5038,7 +5166,7 @@ impl GpuCompositor {
         self.preview_pass = None;
         self.last_preview = None;
         self.preview_drawn = false;
-        self.preview_generation += 1;
+        self.preview_generation = next_window_preview_generation();
         self.prefix = None;
         // The canvas size changed, so the prefix texture is the wrong size: the next build
         // reallocates it once (R5).
@@ -5157,7 +5285,7 @@ impl GpuCompositor {
         self.preview_pass = None;
         self.last_preview = None;
         self.preview_drawn = false;
-        self.preview_generation += 1;
+        self.preview_generation = next_window_preview_generation();
         self.prefix = None;
         self.prefix_target = None;
         self.tile_plan = TilePlan::default();
@@ -5431,7 +5559,7 @@ impl GpuCompositor {
         }
     }
 
-    fn texture_for(&mut self, frame: &VideoFrame) -> usize {
+    fn texture_for(&mut self, frame: &VideoFrame, slot: Option<usize>) -> usize {
         if let Some(shared) = frame.gpu.as_ref() {
             if !self.accepts_shared(frame) && !self.shared.contains_key(&shared.id) {
                 // Can't happen when the engine asked first; draw nothing rather than fail.
@@ -5488,20 +5616,53 @@ impl GpuCompositor {
         if let Some(nv12) = frame.src_nv12.as_ref() {
             return self.texture_for_nv12(frame, nv12, None);
         }
-        let key = Arc::as_ptr(&frame.data) as usize;
-        if self
-            .cache
-            .get(&key)
-            .is_some_and(|c| c.size == (frame.width, frame.height))
-        {
-            return key;
+        let dims = (frame.width, frame.height);
+        let arc_key = Arc::as_ptr(&frame.data) as usize;
+        if self.cache.get(&arc_key).is_some_and(|c| c.size == dims) {
+            return arc_key;
+        }
+        // A program layer keeps one texture (and view) per plan position: a source that hands over
+        // a new Arc every frame is written into the same slot, so its bind group is built once and
+        // reused. Only the full-frame BGRA path reaches here; shared GPU frames and NV12 returned
+        // above. The slot is the *texture object*, which is what the bind group holds, so the key
+        // survives across frames; a size change replaces the texture (and view), a removed layer
+        // evicts it with the rest of the cache, and a device rebuild drops the whole compositor.
+        let key = match slot {
+            Some(index) => SLOT_KEY + index,
+            None => arc_key,
+        };
+        if slot.is_some() {
+            if let Some(c) = self.cache.get(&key) {
+                if c.size == dims {
+                    let tex = c.texture.clone();
+                    self.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        &frame.data,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(frame.width * 4),
+                            rows_per_image: Some(frame.height),
+                        },
+                        wgpu::Extent3d {
+                            width: frame.width,
+                            height: frame.height,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    return key;
+                }
+            }
         }
         let size = wgpu::Extent3d {
             width: frame.width,
             height: frame.height,
             depth_or_array_layers: 1,
         };
-        let dims = (frame.width, frame.height);
         let (tex, view) = match self.spare.iter().position(|(s, ..)| *s == dims) {
             Some(i) => {
                 let (_, t, v) = self.spare.swap_remove(i);
@@ -5540,7 +5701,13 @@ impl GpuCompositor {
         self.cache.insert(
             key,
             CachedTexture {
-                _frame: frame.data.clone(),
+                // A slot key is the texture, not the frame: keeping this frame's buffer alive would
+                // stop the engine's pool from reusing it, so the guard is empty for a slot.
+                _frame: if slot.is_some() {
+                    Arc::new(Vec::new())
+                } else {
+                    frame.data.clone()
+                },
                 texture: tex,
                 view,
                 size: dims,
@@ -6124,14 +6291,20 @@ impl GpuCompositor {
             layers.len(),
             &mut self.scratch.growths,
         );
-        keys.extend(layers.iter().zip(&regions).map(|(l, region)| {
-            layer_draws(l, cw, ch).then(|| match (l.frame.src_nv12.as_ref(), region) {
-                (Some(nv12), Some(r)) if l.frame.gpu.is_none() => {
-                    self.texture_for_nv12(l.frame, nv12, Some(*r))
-                }
-                _ => self.texture_for(l.frame),
-            })
-        }));
+        keys.extend(
+            layers
+                .iter()
+                .zip(&regions)
+                .enumerate()
+                .map(|(index, (l, region))| {
+                    layer_draws(l, cw, ch).then(|| match (l.frame.src_nv12.as_ref(), region) {
+                        (Some(nv12), Some(r)) if l.frame.gpu.is_none() => {
+                            self.texture_for_nv12(l.frame, nv12, Some(*r))
+                        }
+                        _ => self.texture_for(l.frame, (!side).then_some(index)),
+                    })
+                }),
+        );
         // Cursor sprites, grouped by the layer they follow. Their pictures are a few kilobytes and
         // change only when the cursor shape does, so `texture_for` caches them by frame identity: a
         // moving pointer uploads nothing. A sprite scrolled off the canvas costs no texture.
@@ -6153,7 +6326,7 @@ impl GpuCompositor {
             if sprite.after >= layers.len() || !sprite_draws(sprite, cw, ch) {
                 continue;
             }
-            let key = self.texture_for(&sprite.frame);
+            let key = self.texture_for(&sprite.frame, None);
             sprite_keys.push(key);
             sprite_view_groups[sprite.after].push((index, self.view_for(key)));
         }
@@ -6168,16 +6341,8 @@ impl GpuCompositor {
             for k in stale {
                 if let Some(c) = cache.remove(k) {
                     match c.yuv {
-                        Some(set) => {
-                            if spare_yuv.len() < SPARE_TEXTURES {
-                                spare_yuv.push(set);
-                            }
-                        }
-                        None => {
-                            if spare.len() < SPARE_TEXTURES {
-                                spare.push((c.size, c.texture, c.view));
-                            }
-                        }
+                        Some(set) => spare_yuv_push(spare_yuv, set),
+                        None => spare_push(spare, c.size, c.texture, c.view),
                     }
                 }
             }
@@ -6386,8 +6551,18 @@ impl GpuCompositor {
         if !staged.is_empty() {
             self.queue.write_buffer(&self.ubo, 0, &staged);
         }
-        // Only what this frame drew is kept, so a bind group never holds on to a retired texture.
-        self.layer_binds.retain(|_, (_, used)| *used == frames);
+        // Keep a layer's bind group while its texture is still alive. A moving source's texture
+        // comes back out of the spare pool with the same view, so dropping a group whenever its
+        // view was not drawn last frame recreated it every frame (three per composition). A view
+        // that has left the cache, the spare pool and the shared set frees its group here, so a
+        // bind group can never outlive its texture. No allocation: the scans are pointer compares
+        // over at most one entry per live source plus the bounded spare pool.
+        let (cache, spare, shared) = (&self.cache, &self.spare, &self.shared);
+        self.layer_binds.retain(|view, _| {
+            cache.values().any(|c| &c.view == view)
+                || spare.iter().any(|(_, _, v)| v == view)
+                || shared.values().any(|t| &t.view == view)
+        });
 
         let draw_prefix = match plan {
             PrefixPlan::Hit(_) => true,
@@ -6414,12 +6589,13 @@ impl GpuCompositor {
         // Opt-in diagnostics for tracking GPU-resident resources across a long session. The env
         // flag was cached at startup, so this costs one bool test per frame.
         if self.gpu_stats_log && frames.is_multiple_of(300) {
-            let (encoder, nv12, spare, canvas_vram, cache_vram) = self.vram_estimate();
-            let vram = encoder + nv12 + spare + canvas_vram + cache_vram;
+            let (encoder, nv12, spare, canvas_vram, cache_vram, sources_vram) =
+                self.vram_estimate();
+            let vram = encoder + nv12 + spare + canvas_vram + cache_vram + sources_vram;
             let p = &self.pipe_total;
             #[cfg(windows)]
             log::info!(
-                "GPU stats: {frames} frames, cache {}, shared {}, fences {}, binds {}, spare {}/{}, encoders {}, preview gen {} | pipe: compose {} ({} draws), filters {} ({} buffers / {} binds / {} writes), prefix builds {} ({} reallocations), publication copies {}, skipped {}, preview pipelines {}, encoder polls {}, scratch growths {}, nv12 filter {}, nv12 {}, source nv12 {}, canvas copies {}, repeat copies {}, readbacks {}, vp blits {}, encodes {}, repeats {}, idle {}, skipped {} | vram {} MB (encoder {} / nv12 {} / spare {} + canvas {} + cache {})",
+                "GPU stats: {frames} frames, cache {}, shared {}, fences {}, binds {}, spare {}/{}, encoders {}, preview gen {} | pipe: compose {} ({} draws), filters {} ({} buffers / {} binds / {} writes), prefix builds {} ({} reallocations), publication copies {}, skipped {}, preview pipelines {}, encoder polls {}, scratch growths {}, nv12 filter {}, nv12 {}, source nv12 {}, canvas copies {}, repeat copies {}, readbacks {}, vp blits {}, encodes {}, repeats {}, idle {}, skipped {} | vram {} MB (encoder {} / nv12 {} / spare {} + canvas {} + cache {} + sources {})",
                 self.cache.len(),
                 self.shared.len(),
                 self.fences.len(),
@@ -6458,10 +6634,11 @@ impl GpuCompositor {
                 spare / (1024 * 1024),
                 canvas_vram / (1024 * 1024),
                 cache_vram / (1024 * 1024),
+                sources_vram / (1024 * 1024),
             );
             #[cfg(not(windows))]
             log::info!(
-                "GPU stats: {frames} frames, cache {}, shared {}, binds {}, spare {}/{}, preview gen {} | pipe: compose {} ({} draws), filters {} ({} buffers / {} binds / {} writes), prefix builds {} ({} reallocations), publication copies {}, skipped {}, preview pipelines {}, encoder polls {}, scratch growths {}, nv12 filter {}, nv12 {}, source nv12 {}, readbacks {} | vram {} MB (encoder {} / nv12 {} / spare {} + canvas {} + cache {})",
+                "GPU stats: {frames} frames, cache {}, shared {}, binds {}, spare {}/{}, preview gen {} | pipe: compose {} ({} draws), filters {} ({} buffers / {} binds / {} writes), prefix builds {} ({} reallocations), publication copies {}, skipped {}, preview pipelines {}, encoder polls {}, scratch growths {}, nv12 filter {}, nv12 {}, source nv12 {}, readbacks {} | vram {} MB (encoder {} / nv12 {} / spare {} + canvas {} + cache {} + sources {})",
                 self.cache.len(),
                 self.shared.len(),
                 self.layer_binds.len(),
@@ -6491,6 +6668,7 @@ impl GpuCompositor {
                 spare / (1024 * 1024),
                 canvas_vram / (1024 * 1024),
                 cache_vram / (1024 * 1024),
+                sources_vram / (1024 * 1024),
             );
         }
 
@@ -6564,37 +6742,35 @@ impl GpuCompositor {
         // The bind group depends only on the texture view (the parameters sit at a dynamic
         // offset), so a texture that is drawn again next frame keeps its bind group.
         let (device, layout, ubo, sampler) = (&self.device, &self.layout, &self.ubo, &self.sampler);
+        let new_group = !self.layer_binds.contains_key(&view);
         let bg = self.layer_binds.entry(view.clone()).or_insert_with(|| {
-            (
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("layer"),
-                    layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: ubo,
-                                offset: 0,
-                                size: std::num::NonZeroU64::new(
-                                    std::mem::size_of::<Params>() as u64
-                                ),
-                            }),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Sampler(sampler),
-                        },
-                    ],
-                }),
-                0,
-            )
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("layer"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: ubo,
+                            offset: 0,
+                            size: std::num::NonZeroU64::new(std::mem::size_of::<Params>() as u64),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                ],
+            })
         });
-        bg.1 = self.frames;
-        let bg = bg.0.clone();
+        if new_group {
+            self.pipe.layer_bind_groups_created += 1;
+        }
+        let bg = bg.clone();
         let bounds = layer_bounds(t, f.width, f.height).unwrap_or([
             f32::NEG_INFINITY,
             f32::NEG_INFINITY,
@@ -9461,6 +9637,128 @@ mod tests {
         }
     }
 
+    /// D5 of `docs/AUDIT-CPU.md` §6: a moving CPU source is a new `Arc` every frame, but the
+    /// compositor's spare pool hands the same texture (and view) back, so the layer's bind group is
+    /// reused instead of being recreated per frame. Before the live-view retain this grew by one per
+    /// layer per frame.
+    #[test]
+    fn a_moving_source_reuses_its_layer_bind_group() {
+        let Some(mut g) = gpu(64, 48) else { return };
+        let mut after_warmup = 0;
+        for i in 0..12u8 {
+            let frame = VideoFrame::solid(64, 48, [i.saturating_mul(10), 40, 80, 255]);
+            let _ = g.compose_into(&[layer(&frame)], Vec::new(), false);
+            if i == 4 {
+                after_warmup = g.pipe.layer_bind_groups_created;
+            }
+        }
+        assert!(after_warmup >= 1, "the first frame creates the group");
+        assert!(
+            after_warmup <= 2,
+            "one plan slot keeps one texture, not one per frame ({after_warmup})"
+        );
+        assert_eq!(
+            g.pipe.layer_bind_groups_created, after_warmup,
+            "frames after the warm-up reuse the group; a per-frame recreate would keep counting"
+        );
+    }
+
+    /// A genuinely different texture (a new size needs a new view) gets its own group; the same
+    /// size does not.
+    #[test]
+    fn a_new_texture_size_gets_a_new_bind_group() {
+        let Some(mut g) = gpu(64, 48) else { return };
+        let a = VideoFrame::solid(64, 48, [10, 20, 30, 255]);
+        let _ = g.compose_into(&[layer(&a)], Vec::new(), false);
+        let first = g.pipe.layer_bind_groups_created;
+        let b = VideoFrame::solid(64, 48, [40, 50, 60, 255]);
+        let _ = g.compose_into(&[layer(&b)], Vec::new(), false);
+        assert_eq!(
+            g.pipe.layer_bind_groups_created, first,
+            "a same-size frame reuses the spare view"
+        );
+        let c = VideoFrame::solid(32, 24, [70, 80, 90, 255]);
+        let _ = g.compose_into(&[layer(&c)], Vec::new(), false);
+        assert_eq!(
+            g.pipe.layer_bind_groups_created,
+            first + 1,
+            "a different size is a different texture and needs a new bind group"
+        );
+    }
+
+    /// The group cache follows the live textures: many sources stay inside live sources plus the
+    /// bounded spare pool, and the second frame of a 50-source scene does not grow it.
+    #[test]
+    fn a_fifty_source_scene_keeps_the_bind_group_cache_bounded() {
+        let Some(mut g) = gpu(128, 72) else { return };
+        for round in 0..2 {
+            let frames: Vec<VideoFrame> = (0..50u8)
+                .map(|i| VideoFrame::solid(128, 72, [i, round * 40, 90, 255]))
+                .collect();
+            let layers: Vec<Layer<'_>> = frames.iter().map(layer).collect();
+            let _ = g.compose_into(&layers, Vec::new(), false);
+        }
+        assert!(
+            g.layer_binds.len() <= 50 + SPARE_TEXTURES,
+            "{} groups for 50 sources plus at most {SPARE_TEXTURES} spares",
+            g.layer_binds.len()
+        );
+    }
+
+    /// The lifetime rule: a group is kept only while its view is still one of the live textures. A
+    /// size change on the same slot replaces the texture, so the old view (and its group) is gone by
+    /// the end of that composition - a bind group never outlives the texture it samples.
+    #[test]
+    fn a_replaced_slot_texture_drops_its_bind_group_in_the_same_frame() {
+        let Some(mut g) = gpu(64, 48) else { return };
+        let a = VideoFrame::solid(64, 48, [9, 9, 9, 255]);
+        let _ = g.compose_into(&[layer(&a)], Vec::new(), false);
+        assert_eq!(g.layer_binds.len(), 1);
+        let b = VideoFrame::solid(32, 24, [7, 7, 7, 255]);
+        let _ = g.compose_into(&[layer(&b)], Vec::new(), false);
+        assert_eq!(
+            g.layer_binds.len(),
+            1,
+            "the replaced view's group went with its texture"
+        );
+        assert!(
+            g.cache.keys().all(|k| *k >= SLOT_KEY),
+            "the slot owns one texture, sized for the current frame"
+        );
+    }
+
+    /// The reused texture and bind group draw the picture of the frame being composed, never the
+    /// one that was in the slot before it, byte for byte like a compositor that never drew the
+    /// old picture.
+    #[test]
+    fn a_reused_slot_draws_the_new_picture() {
+        let (Some(mut g), Some(mut cold)) = (gpu(64, 48), gpu(64, 48)) else {
+            return;
+        };
+        g.set_want_bgra(true);
+        cold.set_want_bgra(true);
+        let red = VideoFrame::solid(64, 48, [0, 0, 255, 255]);
+        let green = VideoFrame::solid(64, 48, [0, 255, 0, 255]);
+        let first = g.compose_into(&[layer(&red)], Vec::new(), false);
+        let centre = (24 * 64 + 32) * 4;
+        assert_eq!(
+            &first.data[centre..centre + 4],
+            &[0, 0, 255, 255],
+            "the first frame is red"
+        );
+        let reused = g.compose_into(&[layer(&green)], Vec::new(), false);
+        assert_eq!(
+            &reused.data[centre..centre + 4],
+            &[0, 255, 0, 255],
+            "the reused slot shows the new picture, not the old one"
+        );
+        let cold_green = cold.compose_into(&[layer(&green)], Vec::new(), false);
+        assert_eq!(
+            reused.data, cold_green.data,
+            "a reused slot is byte-identical to a compositor that never saw the old picture"
+        );
+    }
+
     /// R5 of `docs/wip/perf/AUDIT-RENDER-PIPELINE.md`: a prefix rebuilt at the same size re-renders
     /// into the texture it already has. Only the first build and the first build after a canvas
     /// resize allocate one.
@@ -11803,8 +12101,9 @@ mod tests {
                 + c.vram_nv12_bytes
                 + c.vram_spare_bytes
                 + c.vram_canvas_bytes
-                + c.vram_cache_bytes,
-            "the total is the five terms"
+                + c.vram_cache_bytes
+                + c.vram_sources_bytes,
+            "the total is the six terms (AUDIT-VRAM V1 adds the sources)"
         );
         assert_eq!(c.canvas_copies, 0, "no encoder slot to copy into");
 
@@ -11828,7 +12127,7 @@ mod tests {
         assert_eq!(c.vram_cache_bytes, 0, "no prefix built, no filter run yet");
         assert_eq!(
             c.vram_bytes, base,
-            "the total is the five terms, even with no encoder"
+            "the total is the six terms, even with no encoder"
         );
 
         // A stable bottom layer with a moving one above it builds a B4 prefix: one more canvas in
@@ -11923,6 +12222,7 @@ mod tests {
                 + c.vram_spare_bytes
                 + c.vram_canvas_bytes
                 + c.vram_cache_bytes
+                + c.vram_sources_bytes
         );
     }
 
@@ -11940,12 +12240,51 @@ mod tests {
         assert_eq!(c.vram_walks, 0, "no pool holds anything: no walk");
         assert_eq!(
             c.vram_bytes,
-            c.vram_canvas_bytes + c.vram_cache_bytes,
-            "the gauge is still exact: canvas + caches, no pools"
+            c.vram_canvas_bytes + c.vram_cache_bytes + c.vram_sources_bytes,
+            "the gauge is still exact: canvas + caches + sources, no pools"
         );
         assert!(c.vram_canvas_bytes > 0, "the canvas is counted");
         let c = g.take_pipeline_counters();
         assert_eq!((c.encoder_polls, c.vram_walks), (0, 0), "and per take");
+    }
+
+    /// AUDIT-VRAM V1: the gauge counts the live source textures - the class it used to report as 0
+    /// while it was the biggest thing on screen (8 x 4K = 253 MB). Asserted against a total computed
+    /// from the frames drawn, not against a constant the gauge itself defines.
+    #[test]
+    fn the_vram_gauge_counts_every_live_source_texture() {
+        let Some(mut g) = gpu(64, 48) else { return };
+        let base = 64u64 * 48 * 4;
+        let a = VideoFrame::solid(64, 48, [10, 20, 30, 255]);
+        let b = VideoFrame::solid(64, 48, [40, 50, 60, 255]);
+        let c = VideoFrame::solid(64, 48, [70, 80, 90, 255]);
+        // Three distinct frames in one composition: three textures, no eviction.
+        let _ = g.compose(&[layer(&a), layer(&b), layer(&c)]);
+        let s = g.take_pipeline_counters();
+        assert_eq!(
+            s.vram_sources_bytes,
+            3 * base,
+            "three 64x48 sources are three textures"
+        );
+        assert_eq!(
+            s.vram_bytes,
+            s.vram_encoder_bytes
+                + s.vram_nv12_bytes
+                + s.vram_spare_bytes
+                + s.vram_canvas_bytes
+                + s.vram_cache_bytes
+                + s.vram_sources_bytes,
+            "the total is exactly the terms the gauge reports"
+        );
+        // A bigger picture costs its own pixels: 128x96 is four times the texture.
+        let big = VideoFrame::solid(128, 96, [10, 20, 30, 255]);
+        let _ = g.compose(&[layer(&big)]);
+        let s = g.take_pipeline_counters();
+        assert_eq!(
+            s.vram_sources_bytes,
+            128 * 96 * 4,
+            "the gauge follows the picture size, not a per-layer constant"
+        );
     }
 
     /// R9, the other side: when a pool is attached the walk runs once per take, so the gauge stays
@@ -12070,6 +12409,10 @@ mod tests {
             "the new VRAM terms come after the split, outside its parentheses: {line}"
         );
         assert!(line.contains("encoder polls 0.00"), "{line}");
+        assert!(
+            line.ends_with("layer bind groups created 0"),
+            "the D5 counter is appended, after every existing field: {line}"
+        );
     }
 
     /// R11: the line a reviewer reads must say what each number counts. `compose passes` is
@@ -12675,7 +13018,7 @@ mod tests {
     fn filter_chain_gpu_time_three_passes_vs_fused() {
         let Some(mut g) = gpu(1920, 1080) else { return };
         let f = varied(1920, 1080);
-        let key = g.texture_for(&f);
+        let key = g.texture_for(&f, None);
         let src = g.view_for(key);
         let mut text = String::from("LUT_3D_SIZE 3\n");
         for b in 0..3 {
@@ -17678,6 +18021,80 @@ mod shared_preview_tests {
             let got = &data[y * pitch as usize..][..row];
             assert_eq!(got, &expected[y * row..][..row], "{what}: row {y}");
         }
+    }
+
+    /// The window re-points its egui texture only when the generation it is handed differs from the
+    /// one it registered (`app/src/app/preview.rs::register_window_preview`). A rebuilt compositor
+    /// owns a preview texture egui has never seen, so the generation must never repeat: with a
+    /// per-compositor counter both compositors publish `1` and the pane keeps sampling the old
+    /// texture, which is a frozen preview. This pins the process-wide id.
+    #[test]
+    fn a_rebuilt_compositor_publishes_a_generation_egui_has_never_seen() {
+        let Some((adapter, device, queue)) = preview_test_device("ferrous-window-gen-a") else {
+            return;
+        };
+        let Some((adapter_b, device_b, queue_b)) = preview_test_device("ferrous-window-gen-b")
+        else {
+            return;
+        };
+        let mut first = match GpuCompositor::from_device(&adapter, device, queue, W, H, true, None)
+        {
+            Ok(compositor) => compositor,
+            Err(error) => {
+                eprintln!("skip window-generation test: {error:#}");
+                return;
+            }
+        };
+        // The re-spawn (`rebuild_compositors` after a settings change or a device loss): a second
+        // compositor, as the engine builds it, on the device it was given next.
+        let mut rebuilt =
+            match GpuCompositor::from_device(&adapter_b, device_b, queue_b, W, H, true, None) {
+                Ok(compositor) => compositor,
+                Err(error) => {
+                    eprintln!("skip window-generation test: {error:#}");
+                    return;
+                }
+            };
+        let frame = pattern_frame(16);
+        let layers = [Layer {
+            frame: &frame,
+            transform: Transform::default(),
+            filters: &[],
+        }];
+        let publish = |g: &mut GpuCompositor, width: u32| {
+            g.set_preview_width(Some(width));
+            let _ = g.compose(&layers);
+            g.window_preview()
+                .expect("an on-window preview after a compose")
+        };
+
+        let (texture, generation) = publish(&mut first, 64);
+        // The same compositor at the same width reuses its pass, so the id the shell registered
+        // still describes what is drawn: the registration must not churn every frame.
+        let (again, generation_again) = publish(&mut first, 64);
+        assert_eq!(texture.width(), again.width());
+        assert_eq!(
+            generation, generation_again,
+            "an unchanged pass keeps its id"
+        );
+
+        // A new preview size is a new texture, so the shell has to re-point.
+        let (resized, generation_resized) = publish(&mut first, 96);
+        assert_ne!(resized.width(), texture.width());
+        assert_ne!(
+            generation_resized, generation,
+            "a new preview texture is a new generation"
+        );
+
+        // The rebuilt compositor must not hand out a generation egui already registered.
+        let (rebuilt_texture, rebuilt_generation) = publish(&mut rebuilt, 64);
+        assert_ne!(
+            rebuilt_generation, generation,
+            "a rebuilt compositor repeated the generation the shell registered: the pane would keep \
+             sampling the old texture"
+        );
+        assert_ne!(rebuilt_generation, generation_resized);
+        assert_eq!(rebuilt_texture.width(), texture.width());
     }
 }
 

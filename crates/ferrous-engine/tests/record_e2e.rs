@@ -1090,11 +1090,15 @@ fn vertical_destination_with_session_key() {
     engine.start_streaming_with(&keys).unwrap();
     assert!(engine.is_streaming());
     // Vertical preview: the 16:9 source fitted to the 9:16 width, black above and below.
-    let v = engine.vertical_preview().expect("vertical preview");
+    // The first vertical frame is asynchronous: poll for it instead of betting on a fixed 500 ms
+    // (that bet lost on a loaded runner, and the test then failed on an honest engine).
+    let v = wait_for("the vertical preview", || engine.vertical_preview());
     assert!(v.height > v.width);
     assert_eq!(&v.rgba[..3], &[0, 0, 0], "top of vertical canvas is empty");
-    std::thread::sleep(Duration::from_secs(4));
-    let live = engine.destination_status();
+    let live = wait_for("the destination to go live", || {
+        let l = engine.destination_status();
+        (l.first().is_some_and(|d| d.1)).then_some(l)
+    });
     assert!(live[0].1, "destination live: {live:?}");
     engine.stop_streaming();
     std::thread::sleep(Duration::from_secs(2));
@@ -1218,6 +1222,10 @@ fn dropped_stream_reconnects() {
     );
     let engine = Engine::start(settings, scenes);
     engine.start_streaming().expect("stream starts");
+    // The render loop's folded frame count: monotonic, so "the picture kept rendering across the
+    // drop" is a counter comparison, not a bet that the machine can hold 10 fps (the old assertion
+    // failed on a loaded runner while the stream was healthy).
+    let render_frames = engine.pipeline_counters().1;
     listener.set_nonblocking(false).unwrap();
     // First connection: read a little, then cut it.
     let (mut first, _) = listener.accept().expect("FFmpeg connects");
@@ -1245,7 +1253,10 @@ fn dropped_stream_reconnects() {
             .any(|e| format!("{e:?}").contains("Reconnecting")),
         "{events:?}"
     );
-    assert!(engine.status().fps > 10.0, "rendering went on");
+    assert!(
+        engine.pipeline_counters().1 > render_frames,
+        "the render loop kept running across the reconnect"
+    );
     engine.stop_streaming();
 }
 

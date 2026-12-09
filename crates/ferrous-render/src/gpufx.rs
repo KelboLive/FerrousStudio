@@ -158,6 +158,13 @@ impl FusedParams {
 
 type Target = ((u32, u32), wgpu::Texture, wgpu::TextureView);
 
+/// How many intermediate targets the filter pool may keep between frames, and their total byte
+/// budget (AUDIT-VRAM V3). The count alone is a size trap: 12 targets of a 4K layer are 398 MB, so
+/// the pool is also capped at 160 MiB - 12 x 1080p (99.5 MB) fits unchanged, 4K keeps 4 (132 MB).
+/// A frame that needs more targets than that still gets them; it just does not *keep* them.
+const FX_TARGETS: usize = 12;
+const FX_TARGET_BYTES: u64 = 160 << 20;
+
 /// The textures a filter bind group binds. The group's parameters live behind a dynamic offset in
 /// one shared buffer, so this is the whole identity of a bind group: a group whose textures did not
 /// change keeps its bind group across frames (R4 of `AUDIT-RENDER-PIPELINE.md`).
@@ -369,7 +376,24 @@ impl Fx {
     /// no longer in use are dropped.
     pub(crate) fn begin_frame(&mut self, live_luts: &[usize]) {
         self.free.append(&mut self.used);
-        self.free.truncate(12);
+        // The count cap alone was a size trap (AUDIT-VRAM V3): 12 targets of *whatever size* the
+        // layers are - 12 x 4K = 398 MB. Keep both caps; evict the largest first so the pool follows
+        // the size the scene actually uses.
+        let target_bytes = |t: &Target| u64::from(t.0 .0) * u64::from(t.0 .1) * 4;
+        let mut total: u64 = self.free.iter().map(target_bytes).sum();
+        while total > FX_TARGET_BYTES || self.free.len() > FX_TARGETS {
+            let Some(i) = self
+                .free
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, t)| target_bytes(t))
+                .map(|(i, _)| i)
+            else {
+                break;
+            };
+            total -= target_bytes(&self.free[i]);
+            self.free.swap_remove(i);
+        }
         self.luts.retain(|k, _| live_luts.contains(k));
         // R4: this frame's parameters start at slot 0; `finish_frame` drops the bind groups it did
         // not use.

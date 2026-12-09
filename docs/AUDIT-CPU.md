@@ -376,3 +376,51 @@ across these rows rather than owned by one.
 Until then, the ranking above is anchored on the measured 2.6 ms slope, the measured 4K delta and
 the code path, and the first change to make is **row 1**: stop cloning the source frame and upload
 from a reused buffer (or keep the capture on the GPU), which is ~1.7 ms of the headline.
+
+### 6.6 D5 as built: one texture per program slot (2026-12-08)
+
+Row 3 of §6.3 landed after this audit was written, so its measurement lives here. A program compose
+now hands `texture_for` the layer's plan position (`SLOT_KEY + index`), so a source that produces a
+new `Arc` every tick is uploaded into the same texture and view; `layer_binds` keeps a group while
+its view is still one of the live textures (cache, spare pool or shared set) instead of dropping
+every group that was not drawn last frame.
+
+`render_bench`, 12 s measured after 3 s warm-up, `FERROUS_PERF_LOG=1`; the "before" column is the
+old behaviour selected by a temporary switch in the same binary, run back to back:
+
+| row | bind groups created | spare | alloc/frame | work mean |
+|---|---:|---:|---:|---:|
+| ring 30, before | 664 (1.00/frame, 2.00/compose) | 9 MB | 553 | 1.22-1.24 ms |
+| ring 30, after | **0** | 0 MB | 516-520 | 1.12-1.27 ms |
+| ring 60, before | 1334 (2.00/frame, 2.00/compose) | 9 MB | 668 | 2.23-2.28 ms |
+| ring 60, after | **0** | 0 MB | 599-602 | 2.02-2.34 ms |
+| static, before | 603 (1.00/frame) | 0 MB | 665 | 1.21-1.63 ms |
+| static, after | **0** | 0 MB | 576-653 | 1.36-1.67 ms |
+| light, before | 1210 (2.00/frame) | 9 MB | 674-676 | 3.15-3.86 ms |
+| light, after | **0** | 0 MB | 544-612 | 2.51-2.81 ms |
+
+Steady state is **0 `create_bind_group` calls per composition** (the first composition of a scene
+creates one per slot); the old path made **2** per 1080p moving-source composition - the two moving
+TestPatterns, while the text layer's `Arc`-cached texture kept its group through the old retain.
+`spare 9 MB -> 0` is the 1080p texture the old path pushed through the spare pool every frame, so
+the change uses **less** VRAM, not more (17 vs 26 MB in `ring`). The allocation and `work mean`
+differences are inside the bench's run-to-run spread on this contended box (other lanes' builds
+were running during the runs); the counters and the spare gauge are the deterministic evidence.
+§6.2's 80-160 us estimate for 3 groups is not resolvable here - the win is the counter, not a wall
+time.
+
+Lifetime: the key is the texture view; a group is retained iff its view is still in `cache` (one
+entry per drawn source, plus `Arc`-keyed and NV12 entries), `spare` (<= 8 textures / 64 MB) or
+`shared` (240 frames). A size change on a slot replaces the texture, and the old view's group is
+dropped in that same composition
+(`a_replaced_slot_texture_drops_its_bind_group_in_the_same_frame`); a source that stops drawing
+leaves its group alive only while its texture sits in the spare pool - the same memory the pool
+already held. 50 sources: 50 slot entries plus at most 8 spares, so the map is bounded by live
+sources + `SPARE_TEXTURES` (`a_fifty_source_scene_keeps_the_bind_group_cache_bounded`), and a
+reused slot is byte-identical to a compositor that never saw the old picture
+(`a_reused_slot_draws_the_new_picture`).
+
+The slot applies to the program compose only: side renders (preview, filters, transitions, the
+multiview sheet) pass no slot and keep the `Arc`-keyed path. A frame drawn twice in one composition
+now uploads twice (each slot writes its own texture) where the old cache shared one texture; the
+engine gives each scene item its own frame, so this is not a path the app takes.
