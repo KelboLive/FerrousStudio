@@ -1169,6 +1169,11 @@ impl std::io::Read for ChanReader {
 const ORDERER_STALL: Duration = Duration::from_secs(1);
 /// How often the orderer wakes while no encode completes, so a stall is noticed without traffic.
 const ORDERER_TICK: Duration = Duration::from_millis(100);
+/// HUNT-LOGGING #8: the encode orderer's stall line is logged once per window, not per stall —
+/// every stall is still counted (`orderer_stalls`), and the line carries the cumulative count, so
+/// a suppressed line loses no evidence. The first stall logs immediately; a persistently missing
+/// picture would otherwise write one line per [`ORDERER_STALL`].
+const ORDERER_STALL_WARN: Duration = Duration::from_secs(5);
 
 /// Puts encoded JPEGs back in dispatch order, and gives up on a sequence that never arrives.
 ///
@@ -1810,6 +1815,10 @@ impl LinkSender {
                     threads.push(thread::Builder::new().name("link-order".into()).spawn(
                         move || {
                             let mut orderer = SenderOrderer::new();
+                            // HUNT-LOGGING #8: starts at "now", so the first stall of this thread
+                            // logs and the rest wait for the window; `orderer_stalls` keeps every
+                            // stall either way.
+                            let mut next_stall_warn = Instant::now();
                             let send = |body: Vec<u8>, kind: Video| {
                                 if body.is_empty() {
                                     return;
@@ -1833,13 +1842,20 @@ impl LinkSender {
                                         };
                                         let (skipped, count) = orderer.skip_ahead();
                                         stats.orderer_stalls.store(count, Ordering::Relaxed);
-                                        log::warn!(
-                                            "Ferrous Link: the encode orderer waited {} ms for a \
-                                             missing picture (stall {}); skipped {skipped} \
-                                             sequence number(s) so the picture keeps moving",
-                                            waited.as_millis(),
-                                            count
-                                        );
+                                        // HUNT-LOGGING #8: the counter keeps every stall; the line
+                                        // keeps the window. The message still carries the
+                                        // cumulative stall count.
+                                        if Instant::now() >= next_stall_warn {
+                                            log::warn!(
+                                                "Ferrous Link: the encode orderer waited {} ms \
+                                                 for a missing picture (stall {}); skipped \
+                                                 {skipped} sequence number(s) so the picture \
+                                                 keeps moving",
+                                                waited.as_millis(),
+                                                count
+                                            );
+                                            next_stall_warn = Instant::now() + ORDERER_STALL_WARN;
+                                        }
                                         for (body, kind) in orderer.drain() {
                                             send(body, kind);
                                         }

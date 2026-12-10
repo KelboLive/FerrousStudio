@@ -2993,6 +2993,11 @@ impl Drop for StreamSink {
 const ORDERER_STALL: Duration = Duration::from_secs(1);
 /// How often the presenter wakes while no decode completes, so a stall is noticed without traffic.
 const ORDERER_TICK: Duration = Duration::from_millis(100);
+/// HUNT-LOGGING #8: the decode orderer's stall line is logged once per window, not per stall —
+/// every stall is still counted (`orderer_stalls`, `orderer_stall_ms`), and the line carries the
+/// cumulative count, so a suppressed line loses no evidence. The first stall logs immediately; a
+/// persistently missing JPEG picture would otherwise write one line per [`ORDERER_STALL`].
+const ORDERER_STALL_WARN: Duration = Duration::from_secs(5);
 
 /// Puts decoded pictures back in sequence order, and gives up on a sequence that never arrives.
 ///
@@ -3943,6 +3948,9 @@ fn session(
                 apply_decode_priority();
                 let mut pacer = Pacer::new(fps, pace);
                 let mut orderer = Orderer::new();
+                // HUNT-LOGGING #8: starts at "now", so the first stall of this session logs and the
+                // rest wait for the window; the counters keep every stall either way.
+                let mut next_stall_warn = Instant::now();
                 // One picture, from decode completion to the timeline (or the counters that say why
                 // it never got there).
                 let mut present = |d: Decoded| {
@@ -4003,17 +4011,22 @@ fn session(
                             };
                             let (skipped, count) = orderer.skip_ahead();
                             stats.record_orderer_stall(waited);
-                            log::warn!(
-                                "Ferrous Link: the decode orderer waited {} ms for a missing picture \
-                                 (stall {}); skipped {skipped} sequence number(s). {}",
-                                waited.as_millis(),
-                                count,
-                                if codec == CodecKind::Lossless {
-                                    "Lossless deltas need a keyframe: reconnecting"
-                                } else {
-                                    "JPEG pictures are independent: continuing with the newest"
-                                }
-                            );
+                            // HUNT-LOGGING #8: the counters keep every stall; the line keeps the
+                            // window. The message still carries the cumulative stall count.
+                            if Instant::now() >= next_stall_warn {
+                                log::warn!(
+                                    "Ferrous Link: the decode orderer waited {} ms for a missing \
+                                     picture (stall {}); skipped {skipped} sequence number(s). {}",
+                                    waited.as_millis(),
+                                    count,
+                                    if codec == CodecKind::Lossless {
+                                        "Lossless deltas need a keyframe: reconnecting"
+                                    } else {
+                                        "JPEG pictures are independent: continuing with the newest"
+                                    }
+                                );
+                                next_stall_warn = Instant::now() + ORDERER_STALL_WARN;
+                            }
                             if codec == CodecKind::Lossless {
                                 // A skipped delta would corrupt every later picture until the next
                                 // keyframe (120 frames away). Reconnect instead: the sender forces a
