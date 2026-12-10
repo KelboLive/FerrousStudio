@@ -2845,6 +2845,26 @@ struct StreamSink {
     hwaccel: bool,
 }
 
+/// The decoder stage a session switches to when the current one cannot show a picture.
+enum Handover {
+    /// FFmpeg with `-hwaccel auto` (the hardware decoder it prefers, if the machine has one).
+    Ffmpeg,
+    /// FFmpeg in software: the machine has no usable video-decode interface.
+    Software,
+}
+
+/// Which stage comes after a decoder stopped consuming chunks (its process died and the pipe
+/// broke, or it refused one for [`STREAM_WRITE_GIVE_UP`]). `None`: the software decoder itself
+/// failed — the session ends and reconnects. Pure, so the decision table is testable without a
+/// machine that lacks a decode device.
+fn handover_after_death(native: bool, hwaccel: bool) -> Option<Handover> {
+    match (native, hwaccel) {
+        (true, _) => Some(Handover::Ffmpeg),
+        (false, true) => Some(Handover::Software),
+        (false, false) => None,
+    }
+}
+
 impl StreamSink {
     fn native(
         w: u32,
@@ -4326,60 +4346,74 @@ fn session(
                         }
                     };
                 }
+                // Bounded offer: the session thread never waits on a decoder channel or pipe for
+                // longer than `STREAM_WRITE_TIMEOUT` at a time, so `stop` is always seen (audit #4).
+                let wrote = stream_sink
+                    .as_ref()
+                    .is_some_and(|sink| sink.write(&p[8..], arrived, stop));
+
                 // The in-process decoder gave up, or showed nothing for a few seconds: hand over to
                 // FFmpeg (which starts showing at the next keyframe, at most a second away). The
                 // same no-picture watchdog takes FFmpeg's **hardware** decoder to software: a
                 // machine whose D3D11 device has no video-decode interface (the CI runner's
                 // `d3d11va` init returns E_NOINTERFACE) plays nothing otherwise, and hardware
                 // decoding is an optimisation while a picture is the contract.
-                enum Handover {
-                    Ffmpeg,
-                    Software,
-                }
+                //
+                // A decoder that **died** with its chunk (its process exited and the pipe broke, or
+                // it refused one for [`STREAM_WRITE_GIVE_UP`]) hands over the same way. Ending the
+                // session instead would only have the reconnect loop walk the same dead end again:
+                // on the runner the `-hwaccel auto` child exits before the 3 s watchdog can see it,
+                // and "decoder stopped" (a non-transient error, so the retry sits at the 2 s cap)
+                // repeated for the whole test — roughly ten identical dead ends in 30 s, no picture.
                 let shown_nothing = stats.frames.load(Ordering::Relaxed) == stream_watch.1
                     && stream_watch.0.elapsed() > Duration::from_secs(3);
-                let handover = match &stream_sink {
-                    Some(sink) if sink.native => {
-                        if sink.failed.load(Ordering::Relaxed) {
-                            log::warn!("Ferrous Link: in-process decoder stopped ({}); switching to FFmpeg", sink.why.lock());
-                            Some(Handover::Ffmpeg)
-                        } else if shown_nothing {
-                            log::warn!("Ferrous Link: in-process decoder showed no picture; switching to FFmpeg");
-                            Some(Handover::Ffmpeg)
-                        } else {
-                            None
+                let handover = if !wrote && !stop.load(Ordering::Relaxed) {
+                    handover_after_death(
+                        stream_sink.as_ref().is_some_and(|s| s.native),
+                        stream_sink.as_ref().is_some_and(|s| s.hwaccel),
+                    )
+                } else {
+                    match &stream_sink {
+                        Some(sink) if sink.native => {
+                            if sink.failed.load(Ordering::Relaxed) {
+                                log::warn!("Ferrous Link: in-process decoder stopped ({}); switching to FFmpeg", sink.why.lock());
+                                Some(Handover::Ffmpeg)
+                            } else if shown_nothing {
+                                log::warn!("Ferrous Link: in-process decoder showed no picture; switching to FFmpeg");
+                                Some(Handover::Ffmpeg)
+                            } else {
+                                None
+                            }
                         }
+                        Some(sink) if sink.hwaccel && shown_nothing => {
+                            log::warn!("Ferrous Link: the hardware decoder showed no picture; decoding in software");
+                            Some(Handover::Software)
+                        }
+                        _ => None,
                     }
-                    Some(sink) if sink.hwaccel && shown_nothing => {
-                        log::warn!("Ferrous Link: the hardware decoder showed no picture; decoding in software");
-                        Some(Handover::Software)
-                    }
-                    _ => None,
                 };
-                if let Some(handover) = handover {
-                    let hwaccel = matches!(handover, Handover::Ffmpeg);
-                    native_ok = false;
-                    match StreamSink::ffmpeg(
-                        ffmpeg,
-                        hello.width,
-                        hello.height,
-                        hello.fps,
-                        timeline.clone(),
-                        stats.clone(),
-                        hwaccel,
-                    ) {
-                        Ok(sink) => stream_sink = Some(sink),
-                        Err(e) => break Err(e),
+                match handover {
+                    Some(handover) => {
+                        let hwaccel = matches!(handover, Handover::Ffmpeg);
+                        native_ok = false;
+                        match StreamSink::ffmpeg(
+                            ffmpeg,
+                            hello.width,
+                            hello.height,
+                            hello.fps,
+                            timeline.clone(),
+                            stats.clone(),
+                            hwaccel,
+                        ) {
+                            Ok(sink) => stream_sink = Some(sink),
+                            Err(e) => break Err(e),
+                        }
+                        stream_watch = (Instant::now(), stats.frames.load(Ordering::Relaxed));
                     }
-                    stream_watch = (Instant::now(), stats.frames.load(Ordering::Relaxed));
-                }
-                // Bounded offer: the session thread never waits on a decoder channel or pipe for
-                // longer than `STREAM_WRITE_TIMEOUT` at a time, so `stop` is always seen (audit #4).
-                let wrote = stream_sink
-                    .as_ref()
-                    .is_some_and(|sink| sink.write(&p[8..], arrived, stop));
-                if !wrote {
-                    break Err(anyhow::anyhow!("decoder stopped"));
+                    // Only the software decoder's own failure ends the session: a hardware stage
+                    // handed over above, and a `stop` ends the loop on its next check anyway.
+                    None if !wrote => break Err(anyhow::anyhow!("decoder stopped")),
+                    None => {}
                 }
                 let frames = stats.frames.load(Ordering::Relaxed);
                 if frames != stream_watch.1 {
@@ -4524,6 +4558,27 @@ mod reconnect_tests {
         let t = Instant::now();
         assert!(!wait_unless_stopped(Duration::from_secs(5), &stop));
         assert!(t.elapsed() < Duration::from_millis(100), "stopped at once");
+    }
+
+    /// A decoder that died with its chunk hands over to the next stage, never to a reconnect: on a
+    /// machine with no usable video-decode interface the reconnect loop would walk the same dead
+    /// end again (the CI runner's `-hwaccel auto` child exits, the pipe breaks, and the session
+    /// used to end — then repeat — for the whole test). Only the software decoder's own failure
+    /// is terminal.
+    #[test]
+    fn a_dead_decoder_hands_over_instead_of_reconnecting() {
+        assert!(matches!(
+            handover_after_death(true, false),
+            Some(Handover::Ffmpeg)
+        ));
+        assert!(matches!(
+            handover_after_death(false, true),
+            Some(Handover::Software)
+        ));
+        assert!(
+            handover_after_death(false, false).is_none(),
+            "the software decoder failing ends the session"
+        );
     }
 
     /// C10: a session that has come up but not shown a picture yet is `Recovering`, not `Live`;
