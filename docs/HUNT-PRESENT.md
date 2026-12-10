@@ -321,7 +321,8 @@ window presents — and with `latency = 2` the app may hold two queued presents 
 drawn, so the scheduled window is at least the flip-queue depth. That matches `GPU-BUDGET.md` §6 and
 predicts:
 
-1. **minimised window** → the app presents nothing (eframe's invisible-window throttle,
+1. **[FALSIFIED 2026-12-09, see `GPU-BUDGET.md` §6.2: minimised, the counter read 76 %, not ~0.]**
+   **minimised window** → the app presents nothing (eframe's invisible-window throttle,
    `run.rs:373-382`) ⇒ the per-process counter must fall to ~0 while `nvidia-smi` and the compositor
    are unchanged. (The Qt shell's equivalent reading, 0.0 % with the preview closed, is already on
    record in `GPU-BUDGET.md` §5.)

@@ -295,6 +295,38 @@ scheduling artefact, but it prints `-` when a process did no work in the sample 
 useful while the thing under test is actually running.
 
 
+### 6.2 Four states on the owner's machine: the counter is not the app (2026-12-09)
+
+> **Do not chase the per-process GPU percentage.** Ten hours were spent on it. Judge the app by
+> whole-card load (`nvidia-smi`) and power draw. The per-process figure is scheduled time (§6, §6.1).
+
+Measured with `gpu-probe.ps1` (30 s per state, per-process `\GPU Engine(*)\Utilization Percentage`
+summed by engine type, then one `nvidia-smi` reading right after). RTX 4070 Ti SUPER, 2560x1440 @ 60,
+`hevc_nvenc`, HDR display (captures tone-mapped), Ferrous 1.1.6 (egui build).
+
+| state | per-process 3D counter | whole card (`nvidia-smi`) | encoder (`nvidia-smi`) | power |
+|---|---|---|---|---|
+| app open, idle, no game | `ferrous` **66.5 %** mean, 75.7 max | **4 %** | 0 % | 47 W |
+| window minimised | `ferrous` **76.1 %** mean, **118.1 max** | **0 %** | 0 % | 47 W |
+| recording, no game | `ffmpeg` **93.1 %** (max 110.8), `ferrous` 0.8 % | **3 %** | 14 % | 49 W |
+| recording + game (CoD) | `cod` 32.7, `ffmpeg` 24.6, `ferrous` 5.1 | **97 %** | 12 % | 199 W |
+
+What it shows:
+
+1. **The counter is not load.** With nothing but Ferrous open the card is at 0-4 % and 47 W while the
+   counter reads 66-76 %. A reading of 118 % is a count of scheduled windows, not a share.
+2. **The prediction in `HUNT-PRESENT.md` §8 item 1 is falsified.** Minimising did *not* bring the
+   counter to ~0 (it rose to 76 %), so the flip-queue/present explanation is not the cause, and
+   lowering `desired_maximum_frame_latency` or the preview rate should not be expected to move it.
+3. **The counter moves between processes.** Once recording starts, the large figure is on the
+   `ffmpeg.exe` child (93 %) and Ferrous drops to 0.8 % while the card stays at 3 %. Why it moves
+   (frame hand-off waits between the two processes) is **not established**.
+4. **Real cost while gaming** is the video encoder, about 12-14 % of the NVENC engine, which is a
+   separate unit from the one the game uses. The 97 % is the game. Whether recording costs the game
+   any fps was **not measured**; that needs a with/without-recording run and an fps reading.
+
+Reproduce: `tools/gpu-engine-sample.ps1` (§6.1), or the owner's `gpu-probe.ps1` + `run-gpu-test.bat`.
+
 ---
 
 ## 7. The instrument: every term of a frame is now named (2026-12-09)
