@@ -1825,10 +1825,15 @@ impl LinkReceiver {
             .spawn(move || {
                 // Reconnect loop (C10). `last_ended`/`ever_connected` turn a bare retry into
                 // observability; `first_failure` drives the fast-then-backoff schedule.
+                // `native_dead` is the machine's verdict on the in-process decoder, kept across
+                // sessions: a box with no usable video-decode device fails it identically every
+                // reconnect, and re-walking that dead end (native eats the join, fails, hands
+                // over, the session dies before a picture) is what kept the CI runner blind.
                 let mut last_ended: Option<Instant> = None;
                 let mut ever_connected = false;
                 let mut first_failure: Option<Instant> = None;
                 let mut failed_attempts: u32 = 0;
+                let mut native_dead = false;
                 while !st2.load(Ordering::Relaxed) {
                     let attempt_start = Instant::now();
                     let reconnect_from = if ever_connected { last_ended } else { None };
@@ -1848,6 +1853,7 @@ impl LinkReceiver {
                                 b2.clone(),
                                 attempt_start,
                                 reconnect_from,
+                                &mut native_dead,
                             ) {
                                 transient = is_transient_failure(&e);
                                 *s2.error.lock() = Some(explain(&addr, &e));
@@ -2709,12 +2715,17 @@ impl StreamDecoder {
             "unusable picture size {w}x{h}"
         );
         let mut command = ferrous_encode::ffmpeg::command(ffmpeg);
+        // Deliberately no `-fflags nobuffer`: on a pipe input it stops the mpegts demuxer
+        // emitting frames at all — measured with FFmpeg 9.0.2 (gyan.dev): the same
+        // clean-start stream decodes 30/30 frames from a file and 0 from `pipe:0` with
+        // `nobuffer`, and 30/30 from `pipe:0` without it (pipe held open or at EOF, with or
+        // without the small probe below). The software decode path showed no picture for
+        // that reason alone on such a machine, keyframe join or not. Latency comes from the
+        // probe settings, which the demuxer honours on its own.
         command.args([
             "-hide_banner",
             "-loglevel",
             "error",
-            "-fflags",
-            "nobuffer",
             "-flags",
             "low_delay",
             "-probesize",
@@ -3612,6 +3623,10 @@ fn session(
     bgra: Arc<Mutex<Option<(usize, VideoFrame)>>>,
     attempt_start: Instant,
     reconnect_from: Option<Instant>,
+    // The reconnect loop's cross-session verdict on the in-process decoder: `true` once this
+    // machine has proven it dead (no usable video-decode device), so later sessions start in
+    // software FFmpeg instead of re-walking the same dead end.
+    native_dead: &mut bool,
 ) -> anyhow::Result<()> {
     let sock = addr
         .to_socket_addrs()?
@@ -4049,7 +4064,9 @@ fn session(
     let mut seq = 0u64;
     let mut stream_sink: Option<StreamSink> = None;
     // In-process decoding is tried first; FERROUS_LINK_FFMPEG=1 (or any failure) keeps FFmpeg doing it.
-    let mut native_ok = std::env::var_os("FERROUS_LINK_FFMPEG").is_none();
+    // A machine that already proved the in-process decoder dead keeps that proof (`native_dead`
+    // in the reconnect loop): software FFmpeg from the first chunk instead of another dead end.
+    let mut native_ok = !*native_dead && std::env::var_os("FERROUS_LINK_FFMPEG").is_none();
     let mut bytes_window = (Instant::now(), 0u64, stats.frames.load(Ordering::Relaxed));
     // Same opt-in as the engine and outputs: FERROUS_PERF_LOG=1 logs the receive-path summary.
     let perf_log = std::env::var_os("FERROUS_PERF_LOG").is_some_and(|v| !v.is_empty() && v != "0");
@@ -4325,6 +4342,8 @@ fn session(
                             Err(e) => {
                                 log::info!("Ferrous Link: in-process decoding unavailable ({e:#}); using FFmpeg");
                                 native_ok = false;
+                                // Machine-level: every later session starts in software too.
+                                *native_dead = true;
                                 // The in-process hardware decoder could not open, which on this
                                 // machine means no usable video-decode device: ask FFmpeg for
                                 // software decode rather than spend the watchdog's 3 s finding out.
@@ -4381,15 +4400,24 @@ fn session(
                 let shown_nothing = stats.frames.load(Ordering::Relaxed) == stream_watch.1
                     && stream_watch.0.elapsed() > Duration::from_secs(3);
                 let handover = if !wrote && !stop.load(Ordering::Relaxed) {
-                    handover_after_death(
-                        stream_sink.as_ref().is_some_and(|s| s.native),
-                        stream_sink.as_ref().is_some_and(|s| s.hwaccel),
-                    )
+                    let (native, hwaccel) = stream_sink
+                        .as_ref()
+                        .map(|s| (s.native, s.hwaccel))
+                        .unwrap_or((false, false));
+                    if native {
+                        // The in-process decoder's writer thread died with its chunk: the same
+                        // machine-level failure as not opening or giving up, so later sessions
+                        // start in software too (`native_dead` in the reconnect loop).
+                        *native_dead = true;
+                    }
+                    handover_after_death(native, hwaccel)
                 } else {
                     match &stream_sink {
                         Some(sink) if sink.native => {
                             if sink.failed.load(Ordering::Relaxed) {
                                 log::warn!("Ferrous Link: in-process decoder stopped ({}); switching to FFmpeg", sink.why.lock());
+                                // Machine-level: see `native_dead` in the reconnect loop.
+                                *native_dead = true;
                                 Some(Handover::Ffmpeg)
                             } else if shown_nothing {
                                 log::warn!("Ferrous Link: in-process decoder showed no picture; switching to FFmpeg");

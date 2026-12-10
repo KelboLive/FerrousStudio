@@ -251,6 +251,58 @@ fn hardware_codec_stream_decodes() {
     );
 }
 
+/// A receiver that connects **mid-GOP** on a static scene: the sender serves the retained join
+/// (tables + the newest keyframe and everything since it) on its next chunk, so the picture
+/// arrives in about a second. Without it the joiner waits for the next *natural* keyframe —
+/// a GOP is `fps × keyframe_interval` frames and a still picture feeds one frame a second, so
+/// that wait is tens of seconds of wall time. This is the exact condition the runner's two
+/// hardware tests timed out against (30 s GOP vs a 30.08 s pump), and the bound that keeps
+/// the test honest: the pre-fix code cannot show a picture inside the window.
+#[test]
+fn a_mid_gop_receiver_gets_the_retained_join() {
+    if std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let s = LinkSender::start(cfg(
+        "MidGOP",
+        LinkCodec::Hardware {
+            encoder: "libx264".into(),
+            bitrate_kbps: 2000,
+            preset: 6,
+        },
+        "",
+    ))
+    .unwrap();
+    // One picture a second, forever: the scene never changes, so the stream is mid-GOP for
+    // almost all of its life (keyframes 30 s apart in wall time at fps 30).
+    let f = frame(200);
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end {
+        s.push_frame(&f);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // The receiver joins now — two seconds into a 30 s GOP.
+    let r = LinkReceiver::start(
+        &format!("127.0.0.1:{}", s.port),
+        "",
+        PathBuf::from("ffmpeg"),
+        None,
+    );
+    let got =
+        pump(&s, &r, &f, 20).expect("a mid-GOP receiver never got the retained join's picture");
+    assert_eq!((got.width, got.height), (320, 180));
+    let i = (90 * 320 + 200) * 4;
+    assert!(
+        (got.data[i + 2] as i32 - 200).abs() < 20,
+        "red ~200, got {}",
+        got.data[i + 2]
+    );
+}
+
 #[test]
 fn discovered_by_name() {
     // Discovery uses a fixed port. Another Ferrous instance on this PC (or a parallel test) holding

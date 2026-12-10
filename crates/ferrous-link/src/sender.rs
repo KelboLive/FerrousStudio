@@ -864,8 +864,9 @@ struct Client {
     alive: Arc<AtomicBool>,
     /// Lossless: this receiver missed a delta and needs a keyframe first.
     needs_key: bool,
-    /// Hardware stream: hasn't been given a keyframe yet, so gets nothing
-    /// until the next one (a decoder joining mid-GOP shows nothing).
+    /// Hardware stream: hasn't been given a join yet. It is served the retained join
+    /// ([`JOIN_DVR`]: tables + the newest keyframe and everything since it) on the next
+    /// chunk — a decoder joining mid-GOP shows nothing until then.
     stream_wait: bool,
     stream: TcpStream,
 }
@@ -1279,17 +1280,28 @@ fn broadcast(clients: &Clients, stats: &SenderStats, budget: u64, body: Vec<u8>)
     stats.clients.store(cs.len() as u32, Ordering::Relaxed);
 }
 
-/// Sends a chunk of the hardware stream. Receivers that have just joined get
-/// it only from a keyframe on, preceded by the stream's tables (`join`).
+/// The retained join's bound: tables + one GOP of packets. A GOP is `fps × keyframe_interval`
+/// *frames*, and on a static scene those frames arrive at the refresh cadence (1 Hz), so a
+/// keyframe can be tens of seconds of wall time away — the DVR is what makes a mid-GOP
+/// joiner's wait one chunk instead of one GOP. The bound is defensive (an encoder cadence
+/// that never produces a keyframe must not grow it without limit); exceeding it drops the
+/// DVR, degrading to waiting for the next keyframe, which is what the code did before the
+/// DVR existed.
+const JOIN_DVR_MAX: usize = 32 * 1024 * 1024;
+
+/// Sends a chunk of the hardware stream. Receivers that have just joined get the retained
+/// join ([`JOIN_DVR`]) instead of a bare chunk: a decoder cannot start mid-GOP, so it is
+/// served the tables + the newest keyframe and everything since it, and its next chunk
+/// continues from there without a gap. `join` is `None` until the stream's first keyframe
+/// has been seen.
 fn broadcast_stream(
     clients: &Clients,
     stats: &SenderStats,
     budget: u64,
     all: Vec<u8>,
-    join: Option<Vec<u8>>,
+    join: Option<&[u8]>,
 ) {
     let all = Arc::new(protocol::frame(kind::STREAM, &all));
-    let join = join.map(|j| Arc::new(protocol::frame(kind::STREAM, &j)));
     let mut cs = clients.lock();
     cs.retain_mut(|c| {
         if !c.alive.load(Ordering::Relaxed) {
@@ -1298,10 +1310,10 @@ fn broadcast_stream(
         let behind = c.queued.load(Ordering::Relaxed);
         if behind > budget {
             // The ordered stream cannot be trimmed without breaking the decoder, so the slow
-            // client is cut instead; its reconnect waits for a keyframe (`stream_wait`).
+            // client is cut instead; its reconnect is served the retained join (`stream_wait`).
             log::warn!(
                 "Ferrous Link: a receiver fell behind the live stream ({} KB queued, over the {} \
-                 KB budget); disconnecting it so it rejoins on a keyframe",
+                 KB budget); disconnecting it so it rejoins from the retained keyframe",
                 behind / 1024,
                 budget / 1024
             );
@@ -1310,10 +1322,14 @@ fn broadcast_stream(
             return false;
         }
         let body = if c.stream_wait {
-            match &join {
+            match join {
                 Some(j) => {
                     c.stream_wait = false;
-                    j.clone()
+                    // The join leaves as one message with its own stamp, exactly like the
+                    // keyframe-carrying chunk's join it replaces.
+                    let mut v = protocol::now_us().to_be_bytes().to_vec();
+                    v.extend_from_slice(j);
+                    Arc::new(protocol::frame(kind::STREAM, &v))
                 }
                 None => return true,
             }
@@ -2243,6 +2259,11 @@ impl LinkSender {
                     move || {
                         let mut buf = vec![0u8; 64 * 1024];
                         let mut scan = crate::ts::Scanner::default();
+                        // The join a mid-GOP receiver is served ([`JOIN_DVR`]): PAT + PMT +
+                        // every packet since the newest keyframe. Reset at each keyframe, grown
+                        // by each chunk after it, so it always ends with the newest bytes — a
+                        // joiner's next chunk continues without a gap or a duplicate.
+                        let mut dvr: Vec<u8> = Vec::new();
                         loop {
                             match stdout.read(&mut buf) {
                                 Ok(0) | Err(_) => break,
@@ -2251,23 +2272,28 @@ impl LinkSender {
                                     if packets.is_empty() {
                                         continue;
                                     }
-                                    // Where a keyframe starts in this chunk, a new
-                                    // receiver can join: tables first, then from there.
-                                    let join = packets
+                                    // Where a keyframe starts in this chunk, the DVR resets to
+                                    // it: tables first, then from there.
+                                    if let Some(at) = packets
                                         .iter()
                                         .position(|p| p.1 == crate::ts::Packet::Keyframe)
-                                        .and_then(|at| {
-                                            let (pat, pmt) = (scan.pat?, scan.pmt?);
-                                            let mut j = Vec::with_capacity(
-                                                crate::ts::PACKET * (packets.len() - at + 2),
-                                            );
-                                            j.extend_from_slice(&pat);
-                                            j.extend_from_slice(&pmt);
+                                    {
+                                        if let (Some(pat), Some(pmt)) = (scan.pat, scan.pmt) {
+                                            dvr.clear();
+                                            dvr.extend_from_slice(&pat);
+                                            dvr.extend_from_slice(&pmt);
                                             for p in &packets[at..] {
-                                                j.extend_from_slice(&p.0);
+                                                dvr.extend_from_slice(&p.0);
                                             }
-                                            Some(j)
-                                        });
+                                        }
+                                    } else if !dvr.is_empty() {
+                                        for p in &packets {
+                                            dvr.extend_from_slice(&p.0);
+                                        }
+                                        if dvr.len() > JOIN_DVR_MAX {
+                                            dvr.clear();
+                                        }
+                                    }
                                     let mut all =
                                         Vec::with_capacity(packets.len() * crate::ts::PACKET + 8);
                                     // A chunk from FFmpeg cannot be attributed to the frame that
@@ -2279,17 +2305,12 @@ impl LinkSender {
                                     for p in &packets {
                                         all.extend_from_slice(&p.0);
                                     }
-                                    let join = join.map(|mut j| {
-                                        let mut v = protocol::now_us().to_be_bytes().to_vec();
-                                        v.append(&mut j);
-                                        v
-                                    });
                                     broadcast_stream(
                                         &clients,
                                         &stats,
                                         budget.load(Ordering::Relaxed),
                                         all,
-                                        join,
+                                        if dvr.is_empty() { None } else { Some(&dvr) },
                                     );
                                 }
                             }
