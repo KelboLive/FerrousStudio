@@ -1,7 +1,7 @@
 # Rebuild progress: Qt shell and pipeline
 
 **Branch:** `ui/modern-shell` · **Since:** `061f0ac` (1.1.6, 2026-12-02) · **Commits:** 459
-**Written:** 2026-12-03; **updated 2026-12-09 at HEAD `5cd3459`** (rows below carry their own
+**Written:** 2026-12-03; **updated 2026-12-10** (rows below carry their own
 commit). Handoff page, not a release note. Sources: commits below, the pipeline/startup status
 logs and the measurement reports they cite.
 
@@ -75,6 +75,39 @@ gyan, instead of hanging. `cargo fmt --all -- --check` clean; `cargo clippy --wo
 **Still owed.** A green `Windows build` run on the pushed commit. Open evidence: the runner's WGC
 `handle_cycles` grew 483 handles over 50 cycles (9.66/cycle) on CI while this host is clean, so the
 GPU-less/session-specific path needs a runner-like environment before a fix can be claimed.
+
+### 2026-12-10 - the second run: 24 failures became 4, and all four have a reproduced cause
+
+CI run `48580175963` on `bb875e3`: **build and checks green** (first time on this branch), the hang
+gone (no SLOW entries in the junit), and **test failures down from 24 to 4**. All four are the same
+tests at the same lines the 2026-12-09 junit already named — none is a regression from the hang fix
+— and each cause reproduced locally against the pinned FFmpeg under the 2-core + 3-hog harness:
+
+| Failure (junit) | Cause | Fix |
+|---|---|---|
+| record_e2e `an_apply_under_a_live_output_is_in_place_unless_it_restarts_the_renderer` — "the recording kept writing after the refusal" (`record_e2e.rs:1424`) | The runner's 2 cores fail `resolved_conversion`'s `cores >= 8` gate, so the record output pipes BGRA through **FFmpeg** at `base_*`. The test's in-place canvas change (64→128) then lands at a frame boundary and desyncs the pipe: the writer drops every frame whose size differs from the base FFmpeg opened with, so `frames_written` freezes while `is_recording()` still says true. On the loaded runner the boundary landed between the test's two write checks — which is why `:1401` passed and `:1424` caught the freeze. | A canvas or vertical-canvas resize now defers while any output `needs_base_frames()`; the new `vertical_outputs()` helper (`ferrous-engine/src/lib.rs`) is the counterpart of `program_outputs`. The defer-and-retry mechanism already existed (`a_refused_canvas_resize_defers_and_is_retried`); the fix extends what pins the canvas. |
+| link_e2e `hardware_codec_stream_decodes` — "no decoded frame from the H.264 link" (`:243`); `receiver_follows_encoder_switches` — "no picture from the first encoder" (`:372`) | The runner's D3D11 device exposes no video-decode interface (`d3d11va` → `E_NOINTERFACE` / `0x80004002`); the receiver's FFmpeg runs `-hwaccel auto`, which produces no picture there. | `StreamDecoder::start`/`StreamSink::ffmpeg` take `hwaccel` (`receiver.rs`): an in-process decoder that cannot open falls back to software FFmpeg, and the watchdog handover restarts with software decode when a hardware FFmpeg sink shows no picture for 3 s (`Handover::Software`; `stream_watch` resets on every swap, so the stages are sequential). |
+| handle_cycles `fifty_wgc_source_cycles_have_a_zero_handle_and_thread_slope` — "handles grew by 471 over 50 cycles (9.420/cycle; allowed 52.0)" (`:166`) | Unattributed: the pump completes but ~9.4 handles/cycle still leak on the runner. This adds the attribution, not the fix. | `CloseReport` (`ferrous-capture::close_report`): per-close counts of `ShutdownQueueAsync` errors and pump completions plus the process-handle delta at each step (remove/close, pump, drop), printed and embedded in both assertion messages — the next red run names its own owner. |
+
+The instrumentation compiles against windows 0.62's actual API: `ShutdownQueueAsync`'s action is
+`windows_future::IAsyncAction` (new direct dependency on `windows-future` 0.3.2 — already in the
+lock as a transitive of `windows` 0.62, so no version churn), `GetProcessHandleCount` returns
+`Result<()>` there rather than `BOOL`, and `close_and_drop` was restructured so `shutdown` is
+consumed once (the old `and_then` + `match` was a use-after-move the type errors had masked).
+
+**Measured.** The exact CI command (`cargo nextest run --workspace --profile ci --cargo-profile
+ci-test --locked`) against the pinned build: **1928/1928 passed in 703.5 s, exit 0** — the summary
+line verbatim is "1 slow, 4 leaky", 50 skipped as before (the slow one is the known ~6-minute
+loudness-history test; "leaky" is nextest's informational marker for tests that leave
+non-daemon threads at exit and does not fail the run). Doc tests exit 0. All four CI-failing tests
+pass in it, and the three fixes were each verified under the 2-core + 3-hog harness against the
+pinned FFmpeg: record_e2e 3.14 s, the two `stream_decodes` tests 15.74 s. `fmt`, `clippy
+--all-targets -- -D warnings`, `check_links.py` (260 files), `machete` and `deny` are clean
+locally.
+
+**Still owed.** A green `Windows build` run on the pushed commit, and the WGC leak's owner: the
+`CloseReport` deltas will attribute the runner's ~9.4 handles/cycle on the next red run (this host's
+slope is clean, so the instrumentation is the only way to see the runner's side).
 
 
 ### 2026-12-09 - the merge batch: 26 branches, gate halved, audit re-counted
