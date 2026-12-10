@@ -1945,8 +1945,8 @@ impl GpuCompositor {
         }
     }
 
-    /// Picks and stages the next shared slot of `target` before a submit. Disables that target if
-    /// the ring cannot stage its fence operations (for example a non-DX12 queue), so the private
+    /// Picks and stages the next shared slot of `target` before a submit. Retires that target's ring
+    /// if the ring cannot stage its fence operations (for example a non-DX12 queue), so the private
     /// canvas is used again instead of failing the frame.
     #[cfg(windows)]
     fn begin_shared_frame(&mut self, target: CanvasTarget) -> Option<usize> {
@@ -1960,13 +1960,33 @@ impl GpuCompositor {
             Ok(slot) => Some(slot),
             Err(error) => {
                 log::error!(
-                    "shared {} preview: {error:#}; falling back to the private canvas",
+                    "shared {} preview: {error:#}; retiring the ring and falling back to the \
+                     private canvas (re-enable the target to retry)",
                     target.as_str()
                 );
+                // HUNT-LOGGING #7: the failure is deterministic — a non-DX12 queue can never stage
+                // ring fences, and a staged fence does not fail transiently — so retire the ring
+                // instead of re-attempting it every frame and writing the same line 60 times a
+                // second. The engine re-arms `shared_live` from config each frame, but
+                // `set_shared_target_live` filters a target without a ring, so the private canvas
+                // takes over with no further log lines. The engine's compose gates read config, not
+                // ring health, and fail conservatively (`ring_has_picture` forces a compose when the
+                // ring holds no picture), so the preview keeps compositing and cannot freeze. A
+                // config change (off/on, format or consumer count) builds a fresh generation. Rings
+                // a consumer still holds stay alive in `shared_retired`, exactly as
+                // `disable_shared_target` leaves them.
+                if let Some(old) = self.shared_rings[target.index()].take() {
+                    self.shared_retired.push(old.ring);
+                    self.shared_retired.retain(|r| r.in_use());
+                }
+                prune_retired_rings();
                 if self.shared_live == Some(target) {
                     self.shared_live = None;
                 }
                 self.shared_last[target.index()] = None;
+                // B4: nothing is published for this target any more, so nothing is reusable either
+                // (as in `disable_shared_target`).
+                self.side_memo[target.index()] = None;
                 None
             }
         }
