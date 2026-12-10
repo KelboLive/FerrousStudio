@@ -125,3 +125,51 @@ Either way, this task's deliverable is the attribution above, not a fix: the two
 named by path (open-path creation vs. frame-path release) and by stage, which is strictly more than
 "the leak does not reproduce locally" — but not yet a named kernel-object type, so the quarantine
 stands.
+
+---
+
+## Addendum (2026-12-10): adapter identity retrieved — component 1 is very likely an environment property
+
+Probe run [48667168457](https://github.com/KelboLive/FerrousStudio/actions/runs/48667168457)
+(branch `audit/wgc-adapter-identity`, commit `70cc32e`, on the merged tree `6290127`) closes §3's
+first bullet and takes §4's option 1 by the echo route instead of the UI: the probe's "Describe the
+runner" step now also echoes the adapter block to stdout, because job step summaries are not part of
+the log stream (§3's first bullet had identified exactly that as the reason the CLI could not read
+it back).
+
+```
+Name                 : Microsoft Hyper-V Video
+AdapterCompatibility : Microsoft
+DriverVersion        : 10.0.26100.1150
+VideoProcessor       : (empty)
+AdapterRAM           : (empty)
+Session ID: 2
+```
+
+The runner is **not** headless (Session 2, a real display session), but its display adapter is
+**virtual/paravirtualized**: `Microsoft Hyper-V Video`, no physical `VideoProcessor`, no
+`AdapterRAM`. That is exactly hypothesis 3's scenario (§0, §4.1): the D3D device, WinRT interop and
+capture machinery on a Hyper-V Video adapter are a different driver stack from a physical GPU's.
+
+**Reading:** component 1's ~4.85/cycle no-frame residual is very likely an environment property of
+the virtual-adapter path, not a defect of this tree — the same tree measures ~1.0/cycle on desktop
+hardware. Per §4.1's own honesty criterion, the outcome for component 1 is documented
+non-reproducibility on this runner, not a patch. Component 2 (~5.15/cycle frame-path teardown
+release) is **not** explained by the adapter difference alone and stays open; if a fix is still
+wanted, §4.2's step-4 move (bracket `on_frame` with `process_handles()` type-diffing) is the next
+step.
+
+**Stability cross-check (fourth reproduction, on the merged tree):** the same run re-measured the
+slopes, and they match the cited runs — no-frame +4.85/cycle (threads +5), with-frame +10.00/cycle
+(threads +0); stage deltas item 15.65/13.70, device 24.30/24.00, pool+session 9.25/9.00,
+events+StartCapture 3.00 — within 0.1/cycle of §1's numbers (the with-frame item moved 13.60 →
+13.70). Four probe runs now agree: 48659634236, 48661653502, 48664093852, 48667168457.
+
+**The quarantine stands, now for a stated reason.** The slope test asserts a zero slope; on a
+virtual-adapter runner it can never be zero, whatever this tree does.
+`fifty_wgc_source_cycles_have_a_zero_handle_and_thread_slope` stays `#[ignore]`d, and its ignore
+message now carries this finding.
+
+**Owner decision (2026-12-10): stop here.** No step 4; component 2 stays an open, documented
+runner-only finding rather than a fix target. The attribution lane for AUDIT-HANDLES R1 is closed
+at "two components named by path and stage, adapter identified, quarantine stands."

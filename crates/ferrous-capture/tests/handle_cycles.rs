@@ -231,13 +231,15 @@ fn measure(label: &str, config: SourceConfig, wait_frames: bool, allow_per_cycle
 }
 
 #[test]
-#[ignore = "AUDIT-HANDLES R1 residual, runner-specific: the CI runner measures +9.4 handles/cycle \
-            over 50 WGC open/close (run-5; threads +0, teardown clean: completed +50, \
-            shutdown_errors +0), ~ the pre-fix 9.980/cycle, while a real desktop measures the \
-            documented ~1.0/cycle and stays inside this allowance, and the leak does not \
-            reproduce off the runner. Un-attributed; a code change now would be a guess. Run \
-            wgc_handle_slope_probe on a runner-like host to split setup-vs-frame. Kept as \
-            evidence (row-48 pattern); it still fails a return to the old unbounded slope."]
+#[ignore = "AUDIT-HANDLES R1 residual, runner-specific, and attributed 2026-12-10 \
+            (docs/wip/wgc-leak/REPORT.md): +4.85 handles/cycle with no frame, +10.00 with one, \
+            split into an open-path creation residual and a frame-path teardown shortfall \
+            (~+5.15/cycle). The runner's display adapter is Microsoft Hyper-V Video (virtual), \
+            so the open-path component is very likely an environment property of that driver \
+            path; a real desktop measures the documented ~1.0/cycle. The frame-path component \
+            stays open. Quarantined because on a virtual-adapter runner the slope can never be \
+            zero; kept as evidence (row-48 pattern); it still fails a return to the old \
+            unbounded slope."]
 fn fifty_wgc_source_cycles_have_a_zero_handle_and_thread_slope() {
     // R1: the dispatcher-queue shutdown is driven now, but one handle per session still remains
     // (measured 1.000/cycle, from 9.980 before the fix). The allowance keeps that documented
