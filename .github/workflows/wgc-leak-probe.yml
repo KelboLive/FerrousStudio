@@ -39,7 +39,7 @@ jobs:
           # the display adapter(s) actually enumerated (physical vs. WARP/Basic Render), which bears
           # directly on candidate hypothesis 3 in the brief ("environment-shaped creation").
           "## Runner description" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
-          "```text" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          '```text' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
           Get-CimInstance Win32_OperatingSystem |
             Select-Object Caption, Version, BuildNumber, OSArchitecture |
             Format-List | Out-String | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
@@ -50,7 +50,7 @@ jobs:
           # context (bears on whether WGC's capture item even has a real monitor to bind to).
           "Session ID: $((Get-Process -Id $PID).SessionId)" |
             Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
-          "```" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -81,9 +81,9 @@ jobs:
           cargo test -p ferrous-capture --test handle_cycles -- --ignored wgc_handle_slope_probe --nocapture `
             2>&1 | Tee-Object -FilePath wgc-probe-output.txt
           "## wgc_handle_slope_probe output" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
-          "```text" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          '```text' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
           Get-Content wgc-probe-output.txt | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
-          "```" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
 
       - name: Upload probe output
         if: always()
