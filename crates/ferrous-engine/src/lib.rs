@@ -2252,6 +2252,27 @@ fn program_outputs(o: &Outputs) -> Vec<&Output> {
         .collect()
 }
 
+/// The outputs fed by the vertical picture: the vertical companion, the vertical replay buffer, a
+/// vertical destination stream and a primary started in [`OutputMode::Vertical`].
+///
+/// The counterpart of [`program_outputs`]: used for the per-frame vertical demand and, like it, for
+/// the canvas-resize deferral (a live output that reads the canvas at its own size pins it).
+fn vertical_outputs(o: &Outputs) -> Vec<&Output> {
+    o.replay_vertical
+        .iter()
+        .map(|(r, _)| r)
+        .chain(o.record_vertical.iter())
+        .chain(o.record.iter().filter(|_| o.record_primary_vertical))
+        .chain(o.stream.iter().filter(|_| o.stream_primary_vertical))
+        .chain(
+            o.extras
+                .iter()
+                .filter(|e| e.vertical)
+                .filter_map(|e| e.output.as_ref()),
+        )
+        .collect()
+}
+
 /// The message both the primary and the destination path give when `Vertical` was chosen without a
 /// vertical canvas (`video.vertical`).
 const VERTICAL_OFF: &str = "turn on the vertical canvas in Settings > Video";
@@ -6791,6 +6812,24 @@ impl VideoTarget<'_> {
             anyhow::bail!("an in-process encoder is attached to the vertical canvas");
         }
         if actions.canvas {
+            // An output whose FFmpeg input is the canvas size (`needs_base_frames`: FFmpeg
+            // conversion, or custom encoder arguments) reads BGRA at `video.base_*`. A new base
+            // desyncs that pipe: the writer drops every frame whose size is not the base it opened
+            // FFmpeg with, so the recording silently stops writing while `is_recording()` still
+            // says true (found by CI on a 2-core runner, where `resolved_conversion` picks FFmpeg).
+            // Defer instead, exactly like a ring or an in-process encoder on the old surface. On
+            // the Ferrous conversion path no output needs the old base, so the resize still applies
+            // in place.
+            let needs_base = {
+                let outputs = self.shared.outputs.lock();
+                program_outputs(&outputs)
+                    .iter()
+                    .any(|out| out.needs_base_frames())
+            };
+            anyhow::ensure!(
+                !needs_base,
+                "an output reads the canvas at its current size (FFmpeg conversion)"
+            );
             // Fails (and changes nothing) when a ring or an encoder is attached: the caller defers.
             self.compositor
                 .set_base_size(new.base_width, new.base_height)?;
@@ -6798,6 +6837,18 @@ impl VideoTarget<'_> {
             self.env.canvas = (new.base_width, new.base_height);
         }
         if actions.vertical {
+            // The same pin on the vertical canvas: an output that pipes the vertical canvas to
+            // FFmpeg at its own size cannot take a new one under it.
+            let needs_base = {
+                let outputs = self.shared.outputs.lock();
+                vertical_outputs(&outputs)
+                    .iter()
+                    .any(|out| out.needs_base_frames())
+            };
+            anyhow::ensure!(
+                !needs_base,
+                "a vertical output reads the vertical canvas at its current size (FFmpeg conversion)"
+            );
             // The engine's publication holds a lease on the old ring; end it before the renderer it
             // was made on goes, so the ring is retired rather than kept pinned by a dead picture.
             self.shared.shared_preview.lock()[CanvasTarget::Vertical.index()] = None;
@@ -8475,22 +8526,7 @@ fn render_loop(
         // size/format the pass cannot write) keeps the old path, exactly as on the program.
         let (v_outputs, v_plan, v_bgra) = {
             let o = shared.outputs.lock();
-            let outs: Vec<&Output> = o
-                .replay_vertical
-                .iter()
-                .map(|(r, _)| r)
-                .chain(o.record_vertical.iter())
-                // A primary started in Vertical mode reads this renderer, exactly like a vertical
-                // destination: the vertical canvas is composed for it.
-                .chain(o.record.iter().filter(|_| o.record_primary_vertical))
-                .chain(o.stream.iter().filter(|_| o.stream_primary_vertical))
-                .chain(
-                    o.extras
-                        .iter()
-                        .filter(|e| e.vertical)
-                        .filter_map(|e| e.output.as_ref()),
-                )
-                .collect();
+            let outs: Vec<&Output> = vertical_outputs(&o);
             let sizes: Vec<(u32, u32)> = outs
                 .iter()
                 .filter(|x| x.takes_nv12())
