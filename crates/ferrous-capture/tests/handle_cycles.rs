@@ -8,6 +8,8 @@
 
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+use ferrous_capture::close_report;
 use ferrous_capture::{create_source, SourceContext};
 use ferrous_core::SourceConfig;
 
@@ -90,6 +92,23 @@ mod sys {
     }
 }
 
+/// The WGC teardown's own account of what it did (R1); a no-op off Windows, where no cycle runs.
+#[cfg(not(windows))]
+#[derive(Clone, Copy, Default)]
+struct CloseReport {
+    closes: u64,
+    shutdown_errors: u64,
+    completed: u64,
+    step_handles: i64,
+    pump_handles: i64,
+    drop_handles: i64,
+}
+
+#[cfg(not(windows))]
+fn close_report() -> CloseReport {
+    CloseReport::default()
+}
+
 fn context() -> SourceContext {
     SourceContext {
         ffmpeg: "ffmpeg".into(),
@@ -141,6 +160,7 @@ fn measure(label: &str, config: SourceConfig, wait_frames: bool, allow_per_cycle
     }
     let handles_before = sys::handles();
     let threads_before = sys::threads();
+    let report_before = close_report();
     let started = Instant::now();
     let mut ok = 0usize;
     for _ in 0..CYCLES {
@@ -152,20 +172,37 @@ fn measure(label: &str, config: SourceConfig, wait_frames: bool, allow_per_cycle
     std::thread::sleep(Duration::from_millis(500));
     let handles_after = sys::handles();
     let threads_after = sys::threads();
+    let report_after = close_report();
     let dh = handles_after as i64 - handles_before as i64;
     let dt = threads_after as i64 - threads_before as i64;
+    // The teardown's own account (R1): if the slope is positive here, this says whether the
+    // dispatcher-queue shutdown errored, never completed, or leaked somewhere we don't count.
+    let report = format!(
+        "WGC close report: closes {:+}, shutdown_errors {:+}, completed {:+}, \
+         step_handles {:+}, pump_handles {:+}, drop_handles {:+}",
+        report_after.closes - report_before.closes,
+        report_after.shutdown_errors - report_before.shutdown_errors,
+        report_after.completed - report_before.completed,
+        report_after.step_handles - report_before.step_handles,
+        report_after.pump_handles - report_before.pump_handles,
+        report_after.drop_handles - report_before.drop_handles,
+    );
     println!(
         "{label}: {ok}/{CYCLES} open/close in {elapsed:.2?}; handles {handles_before} -> \
          {handles_after} ({dh:+}, {:+.3}/cycle); threads {threads_before} -> {threads_after} \
-         ({dt:+}, {:+.3}/cycle)",
+         ({dt:+}, {:+.3}/cycle); {report}",
         dh as f64 / CYCLES as f64,
         dt as f64 / CYCLES as f64,
     );
-    assert!(ok == CYCLES, "{label}: {ok} of {CYCLES} cycles started");
+    assert!(
+        ok == CYCLES,
+        "{label}: {ok} of {CYCLES} cycles started; {report}"
+    );
     let allowed = allow_per_cycle * CYCLES as f64 + 2.0;
     assert!(
         dh as f64 <= allowed,
-        "{label}: handles grew by {dh} over {CYCLES} cycles ({:.3}/cycle; allowed {allowed:.1})",
+        "{label}: handles grew by {dh} over {CYCLES} cycles ({:.3}/cycle; allowed {allowed:.1}); \
+         {report}",
         dh as f64 / CYCLES as f64
     );
     assert!(

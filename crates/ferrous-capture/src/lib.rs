@@ -25,6 +25,8 @@ pub mod stuck;
 pub mod text;
 #[cfg(windows)]
 mod wgc;
+#[cfg(windows)]
+pub use wgc::{close_report, CloseReport};
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;

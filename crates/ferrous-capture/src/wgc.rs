@@ -7,7 +7,7 @@
 //! closed only when the compositor's last clone is dropped. If every surface is held, the newest
 //! frame is closed and dropped instead of stalling the capture.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use ferrous_core::{DisplayId, VideoFrame, WindowId};
@@ -25,7 +25,9 @@ use windows::Win32::Graphics::Gdi::{
     HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
 };
 use windows::Win32::System::Com::CoIncrementMTAUsage;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThreadId, GetProcessHandleCount,
+};
 use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DispatcherQueueOptions, RoInitialize, RoUninitialize,
     DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, RO_INIT_MULTITHREADED,
@@ -1021,6 +1023,56 @@ fn dispatcher_options() -> DispatcherQueueOptions {
     }
 }
 
+/// What the WGC teardown actually did, summed over every session this process closed (R1).
+///
+/// The R1 fix (drive the dispatcher queue's async shutdown to completion) is only meaningful if
+/// `ShutdownQueueAsync` itself works: on a machine where it returns an error, or its action never
+/// reaches `Completed`, the queue's kernel objects leak whatever we do, and the handle slope says
+/// nothing about our code. The `handle_cycles` test reads this to tell the two apart, and the
+/// numbers are in the failure message so a red CI run attributes itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CloseReport {
+    /// Sessions whose teardown ran.
+    pub closes: u64,
+    /// Of those, the ones where `ShutdownQueueAsync` returned an error.
+    pub shutdown_errors: u64,
+    /// Of those, the ones whose shutdown action reached `Completed` within the pump bound.
+    pub completed: u64,
+    /// Handles the four `Close()`/`RemoveFrameArrived` calls added (negative if they released).
+    pub step_handles: i64,
+    /// Handles the pump loop added.
+    pub pump_handles: i64,
+    /// Handles dropping the WinRT objects after the pump added.
+    pub drop_handles: i64,
+}
+
+static CLOSES: AtomicU64 = AtomicU64::new(0);
+static SHUTDOWN_ERRORS: AtomicU64 = AtomicU64::new(0);
+static COMPLETED: AtomicU64 = AtomicU64::new(0);
+static STEP_HANDLES: AtomicI64 = AtomicI64::new(0);
+static PUMP_HANDLES: AtomicI64 = AtomicI64::new(0);
+static DROP_HANDLES: AtomicI64 = AtomicI64::new(0);
+
+/// The process's kernel handle count. `None` if the query fails (never on Windows).
+fn process_handles() -> Option<i64> {
+    let mut count = 0u32;
+    // SAFETY: plain kernel32 query on the current process.
+    let ok = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
+    ok.is_ok().then_some(count as i64)
+}
+
+/// See [`CloseReport`]. Cheap: six relaxed loads.
+pub fn close_report() -> CloseReport {
+    CloseReport {
+        closes: CLOSES.load(Ordering::Relaxed),
+        shutdown_errors: SHUTDOWN_ERRORS.load(Ordering::Relaxed),
+        completed: COMPLETED.load(Ordering::Relaxed),
+        step_handles: STEP_HANDLES.load(Ordering::Relaxed),
+        pump_handles: PUMP_HANDLES.load(Ordering::Relaxed),
+        drop_handles: DROP_HANDLES.load(Ordering::Relaxed),
+    }
+}
+
 /// Everything that must live on the dispatcher thread: the WinRT session, the pool, and the handler.
 struct ThreadSession {
     pool: Direct3D11CaptureFramePool,
@@ -1036,48 +1088,87 @@ struct ThreadSession {
 }
 
 impl ThreadSession {
-    /// Closes the pool/session/item and drives the dispatcher queue's shutdown to completion.
-    fn close(&mut self) {
+    /// Closes the pool/session/item and drives the dispatcher queue's shutdown to completion, then
+    /// drops everything while the thread's apartment is still initialised. Every step's handle delta
+    /// is summed into [`close_report`] so the slope can be attributed.
+    fn close_and_drop(mut self) {
+        let at_entry = process_handles();
+        let shutdown = self.pool_remove_and_close();
+        let after_steps = process_handles();
+        if shutdown.is_err() {
+            SHUTDOWN_ERRORS.fetch_add(1, Ordering::Relaxed);
+        }
+        let pumped = match shutdown {
+            Ok(action) => self.pump_queue(action),
+            Err(_) => None,
+        };
+        let after_pump = process_handles();
+        drop(self);
+        let after_drop = process_handles();
+        CLOSES.fetch_add(1, Ordering::Relaxed);
+        if pumped == Some(true) {
+            COMPLETED.fetch_add(1, Ordering::Relaxed);
+        }
+        if let (Some(a), Some(b)) = (at_entry, after_steps) {
+            STEP_HANDLES.fetch_add(b - a, Ordering::Relaxed);
+        }
+        if let (Some(a), Some(b)) = (after_steps, after_pump) {
+            PUMP_HANDLES.fetch_add(b - a, Ordering::Relaxed);
+        }
+        if let (Some(a), Some(b)) = (after_pump, after_drop) {
+            DROP_HANDLES.fetch_add(b - a, Ordering::Relaxed);
+        }
+    }
+
+    /// The C1 calls: stop the callback, then close the pool, the session and the item.
+    fn pool_remove_and_close(&mut self) -> windows::core::Result<windows_future::IAsyncAction> {
         let _ = self.pool.RemoveFrameArrived(self.frame_token);
         let _ = self.pool.Close();
         let _ = self.session.Close();
         let _ = self.item.RemoveClosed(self.closed_token);
         // The dispatcher queue is `DQTYPE_THREAD_CURRENT`: its shutdown is an async action that only
         // completes while this thread pumps. Dropping the controller and leaving the apartment with
-        // the action still pending leaks the queue's kernel objects — measured ~10 handles per WGC
+        // the action still pending leaks the queue's kernel objects - measured ~10 handles per WGC
         // source open/close cycle (AUDIT-HANDLES.md R1). Pump until it completes, bounded.
-        if let Ok(action) = self.controller.ShutdownQueueAsync() {
-            let deadline = std::time::Instant::now() + SHUTDOWN_PUMP_BOUND;
-            while std::time::Instant::now() < deadline {
-                // SAFETY: standard message pump for this thread's own queue.
-                unsafe {
-                    let mut message = MSG::default();
-                    while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-                        let _ = TranslateMessage(&message);
-                        DispatchMessageW(&message);
-                    }
+        self.controller.ShutdownQueueAsync()
+    }
+
+    /// Pumps this thread's queue until the shutdown action completes or the bound expires. Returns
+    /// whether it completed.
+    fn pump_queue(&self, action: windows_future::IAsyncAction) -> Option<bool> {
+        let deadline = std::time::Instant::now() + SHUTDOWN_PUMP_BOUND;
+        let mut completed = false;
+        while std::time::Instant::now() < deadline {
+            // SAFETY: standard message pump for this thread's own queue.
+            unsafe {
+                let mut message = MSG::default();
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
                 }
-                // AsyncStatus is a transparent i32: Completed == 1.
-                if action.Status().is_ok_and(|s| s.0 == 1) {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(2));
             }
-            // The queue's teardown is posted as messages: one more pass after completion lets the
-            // last of them run before the controller and the apartment go away.
-            let extra = std::time::Instant::now() + std::time::Duration::from_millis(20);
-            while std::time::Instant::now() < extra {
-                // SAFETY: as above.
-                unsafe {
-                    let mut message = MSG::default();
-                    while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-                        let _ = TranslateMessage(&message);
-                        DispatchMessageW(&message);
-                    }
-                }
-                std::thread::sleep(std::time::Duration::from_millis(2));
+            // AsyncStatus is a transparent i32: Completed == 1.
+            if action.Status().is_ok_and(|s| s.0 == 1) {
+                completed = true;
+                break;
             }
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
+        // The queue's teardown is posted as messages: one more pass after completion lets the
+        // last of them run before the controller and the apartment go away.
+        let extra = std::time::Instant::now() + std::time::Duration::from_millis(20);
+        while std::time::Instant::now() < extra {
+            // SAFETY: as above.
+            unsafe {
+                let mut message = MSG::default();
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        Some(completed)
     }
 }
 
@@ -1241,7 +1332,7 @@ fn capture_thread(
             return;
         }
     }
-    let (thread_id, mut session) = match setup_session(item, &shared, refresh_hz, capture_cursor) {
+    let (thread_id, session) = match setup_session(item, &shared, refresh_hz, capture_cursor) {
         Ok(s) => (s.thread_id, s),
         Err(e) => {
             let _ = ready.send(Err(format!("{e:#}")));
@@ -1257,10 +1348,9 @@ fn capture_thread(
         let _ = PeekMessageW(&mut warm, None, 0, 0, PM_NOREMOVE);
     }
     if ready.send(Ok(thread_id)).is_err() {
-        session.close();
-        // Release the WinRT session objects while the thread's apartment is still initialised
-        // (their releases must not outlive `RoUninitialize`).
-        drop(session);
+        // Close and release the WinRT session objects while the thread's apartment is still
+        // initialised (their releases must not outlive `RoUninitialize`).
+        session.close_and_drop();
         // SAFETY: balances RoInitialize above.
         unsafe { RoUninitialize() };
         return;
@@ -1300,10 +1390,9 @@ fn capture_thread(
             let _ = KillTimer(None, timer);
         }
     }
-    session.close();
     // Release the capture pool, session, item and dispatcher controller while this thread's
     // apartment is still initialised. `RoUninitialize` must be the last WinRT call on the thread.
-    drop(session);
+    session.close_and_drop();
     shared.alive.store(false, Ordering::Relaxed);
     // SAFETY: balances RoInitialize above.
     unsafe { RoUninitialize() };
