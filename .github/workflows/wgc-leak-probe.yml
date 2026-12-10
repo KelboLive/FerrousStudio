@@ -1,0 +1,108 @@
+name: WGC leak probe (diagnostic)
+
+# Diagnostic only, for docs/AUDIT-HANDLES.md R1's un-attributed runner-only WGC handle leak
+# (crates/ferrous-capture/tests/handle_cycles.rs's `fifty_wgc_source_cycles_have_a_zero_handle_and_thread_slope`
+# is #[ignore]d pending attribution; see that test's own ignore message and docs/wip/wgc-leak/REPORT.md).
+#
+# This workflow must NEVER gate the main "Windows build" (windows.yml): it runs only on
+# workflow_dispatch or a push to an audit/** branch, never on push to main/ui/modern-shell and never
+# on pull_request, and it is a separate job in a separate file so a failure here cannot fail that
+# workflow's required checks.
+#
+# It runs the existing `wgc_handle_slope_probe` test (crates/ferrous-capture/tests/handle_cycles.rs),
+# which asserts nothing and cannot go red — it only prints the no-frame vs. with-frame handle slope,
+# per the attribution plan's step 2 (a diagnostic CI job, read-only data, never a gate).
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["audit/**"]
+
+permissions:
+  contents: read
+
+env:
+  # Same pin as windows.yml's `test` job, so these numbers sit on the same toolchain as the two CI
+  # runs already cited in docs/wip/wgc-leak/REPORT.md (48626879339, 48645247757).
+  RUST_VERSION: 1.100.0
+
+jobs:
+  wgc-probe:
+    runs-on: windows-latest
+    steps:
+      - name: Describe the runner (task zero)
+        shell: pwsh
+        run: |
+          # Attribution plan step 1: OS build/SKU and display adapter, read-only, into the job
+          # summary. The two cited CI runs' own "Set up job" logs already give the OS/image/cloud
+          # (Windows Server 2025, windows-2025-vs2026, Azure); this adds what those logs don't carry -
+          # the display adapter(s) actually enumerated (physical vs. WARP/Basic Render), which bears
+          # directly on candidate hypothesis 3 in the brief ("environment-shaped creation").
+          "## Runner description" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          '```text' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          Get-CimInstance Win32_OperatingSystem |
+            Select-Object Caption, Version, BuildNumber, OSArchitecture |
+            Format-List | Out-String | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          Get-CimInstance Win32_VideoController |
+            Select-Object Name, AdapterCompatibility, DriverVersion, VideoProcessor, AdapterRAM |
+            Format-List | Out-String | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          # A session/display-session check: whether this is an interactive Session 0/headless
+          # context (bears on whether WGC's capture item even has a real monitor to bind to).
+          "Session ID: $((Get-Process -Id $PID).SessionId)" |
+            Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # A diagnostic job on its own branch should not compete for or evict the main workflow's
+          # cache entries (windows.yml's `test` job already owns the `ci-test` key).
+          save-if: false
+          key: wgc-leak-probe
+
+      - name: Build the probe (ferrous-capture only, not the workspace)
+        # Only this crate and its dependencies: the probe needs no FFmpeg binary (WGC/DXGI source
+        # open/close never spawns one) and no other workspace member, so skipping the full
+        # `--workspace` build this diagnostic doesn't need keeps it cheap and fast on top of never
+        # gating anything.
+        run: cargo test -p ferrous-capture --test handle_cycles --no-run --locked
+
+      - name: Run wgc_handle_slope_probe
+        shell: pwsh
+        run: |
+          # The brief's exact command (attribution plan step 2); --nocapture so the per-label lines
+          # print even on success (the test asserts nothing, so "pass" carries no information on its
+          # own - the printed slopes are the only output that matters).
+          cargo test -p ferrous-capture --test handle_cycles -- --ignored wgc_handle_slope_probe --nocapture `
+            2>&1 | Tee-Object -FilePath wgc-probe-output.txt
+          "## wgc_handle_slope_probe output" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          '```text' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          Get-Content wgc-probe-output.txt | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+
+      - name: Run wgc_open_stage_probe
+        shell: pwsh
+        run: |
+          # Attribution plan step 3: per-stage handle deltas inside WgcSource::new's open path
+          # (OpenReport), same no-frame vs. with-frame split, printed only - asserts nothing.
+          cargo test -p ferrous-capture --test handle_cycles -- --ignored wgc_open_stage_probe --nocapture `
+            2>&1 | Tee-Object -FilePath wgc-open-stage-output.txt
+          "## wgc_open_stage_probe output" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          '```text' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          Get-Content wgc-open-stage-output.txt | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+
+      - name: Upload probe output
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: wgc-probe-output
+          path: |
+            wgc-probe-output.txt
+            wgc-open-stage-output.txt
+          if-no-files-found: warn

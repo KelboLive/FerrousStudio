@@ -1045,3 +1045,41 @@ below the `Renderer` - a playing transition still runs both scenes' chains in fu
 At 60 fps: **~52-59 ms/s of GPU**, 19 MB of VRAM, one compose pass, 48 layer draws, ~1.1 ms/frame of
 CPU. The earlier 22.8 ms/s in the audit was 0.76 ms/frame at 30 fps; this scene runs at 60. #15 moves
 to fixed+verified.
+
+### 2026-12-10 - runner-only WGC handle leak attributed to two components, by path and stage (AUDIT-HANDLES R1)
+
+Branch `audit/wgc-runner-leak`. Attribution only, per the task brief's "measure, don't guess" rule -
+`fifty_wgc_source_cycles_have_a_zero_handle_and_thread_slope` stays `#[ignore]`d; nothing in
+`crates/ferrous-capture/src/wgc.rs`'s open/close control flow changed. A diagnostic-only
+`workflow_dispatch`/`audit/**`-only workflow (`.github/workflows/wgc-leak-probe.yml`, never gates
+`windows.yml`) ran the attribution plan's steps 1-3 on the real `windows-latest` runner:
+
+- **Step 2** (already-in-tree `wgc_handle_slope_probe`, run
+  [48659634236](https://github.com/KelboLive/FerrousStudio/actions/runs/48659634236)): split the
+  slope into **+4.85 handles/cycle with no frame ever taken** and **+10.00/cycle with one** (20
+  cycles each; thread slope +0, the earlier +5 was one-time thread-pool warm-up).
+- **Step 3** (new `wgc_open_stage_probe` + `OpenReport`, same style/cost as the existing
+  `CloseReport`, run
+  [48661653502](https://github.com/KelboLive/FerrousStudio/actions/runs/48661653502)): per-stage
+  creation inside `setup_session`/`capture_thread` is **item ~15.65, device ~24.30, controller
+  ~0.00, pool+session ~9.25, events+StartCapture ~3.00 handles/cycle (no-frame)**, and nearly
+  identical **with a frame (item ~13.60, device ~24.00, pool+session ~9.00, events+StartCapture
+  ~3.00)** - creation is not where the frame path adds anything; it is *slightly lower* with a frame.
+
+**Reading:** two separate components, both outside `close_and_drop`. (1) A baseline ~4.85/cycle:
+open-path creation (~52.2/cycle, dominated by `GraphicsCaptureItem` creation and the D3D
+device/interop wrapper) slightly outpaces its own teardown release (~47.35/cycle), even when no
+frame is ever delivered. (2) A further ~5.15/cycle once `on_frame` has run at least once: not extra
+creation (with-frame creation is ~49.6/cycle, lower than no-frame's ~52.2) but *less complete
+teardown release* (~39.6/cycle vs ~47.35/cycle) - something the frame-arrival path binds is not
+released by `Close()`/drop once a frame has been taken. Full writeup, numbers and what was not run
+(task zero's adapter identity - not retrievable through `gh run view --log`, a job's step summary is
+not part of its log stream; step 4's `NtQuerySystemInformation` type-diffing, not needed to reach
+this level of attribution) in `docs/wip/wgc-leak/REPORT.md`.
+
+**Status:** attributed to path and stage, not yet to a named kernel-object type. Still not
+reproducible off the runner (~1.0/cycle on a real desktop). Recommendation in the report: read the
+two cited runs' job summaries for the adapter name before any further attribution work, since a
+software/virtual adapter on the runner would make component (1) an environment property rather than
+a bug in this tree. The slope test stays quarantined; `docs/AUDIT-HANDLES.md` R1 and
+`docs/AUDIT-SUMMARY.md` row 17 updated to match.

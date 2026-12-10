@@ -1073,6 +1073,52 @@ pub fn close_report() -> CloseReport {
     }
 }
 
+/// What `WgcSource::new`'s open path actually cost, summed over every session this process opened
+/// (AUDIT-HANDLES R1 follow-up: the runner's slope was traced to the open and/or frame path, not
+/// teardown — see `docs/AUDIT-HANDLES.md` and `wgc_handle_slope_probe`). Diagnostic only, in the
+/// same style as [`CloseReport`]: read by `wgc_open_stage_probe`, never asserted on in the shipping
+/// path, and cheap enough (seven relaxed loads, one `GetProcessHandleCount` per stage boundary) to
+/// leave compiled in rather than feature-gating it out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OpenReport {
+    /// Sessions whose open path ran (successfully reached `StartCapture`).
+    pub opens: u64,
+    /// Handles added between the capture thread starting and `setup_session` being called:
+    /// `keep_mta_alive` + `RoInitialize`.
+    pub thread_roinit_handles: i64,
+    /// Handles `GraphicsCaptureItem` creation (`source.into_item()`) plus the size query added.
+    pub item_handles: i64,
+    /// Handles the D3D device and its `IDirect3DDevice` WinRT interop wrapper added.
+    pub device_handles: i64,
+    /// Handles the dispatcher queue controller added.
+    pub controller_handles: i64,
+    /// Handles the frame pool, capture session, and the cursor/border/interval settings calls added.
+    pub pool_session_handles: i64,
+    /// Handles the `FrameArrived`/`Closed` event registrations and `StartCapture` added.
+    pub events_start_handles: i64,
+}
+
+static OPENS: AtomicU64 = AtomicU64::new(0);
+static THREAD_ROINIT_HANDLES: AtomicI64 = AtomicI64::new(0);
+static ITEM_HANDLES: AtomicI64 = AtomicI64::new(0);
+static DEVICE_HANDLES: AtomicI64 = AtomicI64::new(0);
+static CONTROLLER_HANDLES: AtomicI64 = AtomicI64::new(0);
+static POOL_SESSION_HANDLES: AtomicI64 = AtomicI64::new(0);
+static EVENTS_START_HANDLES: AtomicI64 = AtomicI64::new(0);
+
+/// See [`OpenReport`]. Cheap: seven relaxed loads.
+pub fn open_report() -> OpenReport {
+    OpenReport {
+        opens: OPENS.load(Ordering::Relaxed),
+        thread_roinit_handles: THREAD_ROINIT_HANDLES.load(Ordering::Relaxed),
+        item_handles: ITEM_HANDLES.load(Ordering::Relaxed),
+        device_handles: DEVICE_HANDLES.load(Ordering::Relaxed),
+        controller_handles: CONTROLLER_HANDLES.load(Ordering::Relaxed),
+        pool_session_handles: POOL_SESSION_HANDLES.load(Ordering::Relaxed),
+        events_start_handles: EVENTS_START_HANDLES.load(Ordering::Relaxed),
+    }
+}
+
 /// Everything that must live on the dispatcher thread: the WinRT session, the pool, and the handler.
 struct ThreadSession {
     pool: Direct3D11CaptureFramePool,
@@ -1179,6 +1225,11 @@ fn setup_session(
     refresh_hz: u32,
     capture_cursor: bool,
 ) -> anyhow::Result<ThreadSession> {
+    // Diagnostic-only stage brackets (OpenReport, AUDIT-HANDLES R1 follow-up): each stage's handle
+    // delta is summed below, after the session is up, so a failed `?` above never records a partial
+    // stage. Never asserted on; `process_handles()` is the same cheap GetProcessHandleCount the R1
+    // teardown accounting already pays on every close.
+    let at_entry = process_handles();
     let item = match source.into_item()? {
         GraphicsCaptureItemType::Monitor((item, _))
         | GraphicsCaptureItemType::Window((item, _))
@@ -1187,6 +1238,7 @@ fn setup_session(
     let size = item
         .Size()
         .map_err(|e| anyhow::anyhow!("capture size: {e}"))?;
+    let after_item = process_handles();
     let (device, context) =
         windows_capture::d3d11::create_d3d_device().map_err(|e| anyhow::anyhow!("{e}"))?;
     let dxgi: IDXGIDevice = device.cast()?;
@@ -1194,6 +1246,7 @@ fn setup_session(
         // SAFETY: the DXGI device is live; the returned WinRT wrapper owns its own reference.
         unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast::<IDirect3DDevice>()?,
     );
+    let after_device = process_handles();
     let format = if shared.hdr_white.is_some() {
         DirectXPixelFormat(10) // R16G16B16A16Float (scRGB)
     } else {
@@ -1206,6 +1259,7 @@ fn setup_session(
         unsafe { CreateDispatcherQueueController(dispatcher_options()) }
             .map_err(|e| anyhow::anyhow!("dispatcher queue: {e}"))?
     };
+    let after_controller = process_handles();
     let thread_id = {
         // SAFETY: plain thread-local query.
         unsafe { GetCurrentThreadId() }
@@ -1233,6 +1287,7 @@ fn setup_session(
             let _ = session.SetMinUpdateInterval(interval.into());
         }
     }
+    let after_pool_session = process_handles();
 
     let handler = Arc::new(Mutex::new(HandlerState::new(
         shared.clone(),
@@ -1274,6 +1329,25 @@ fn setup_session(
     session
         .StartCapture()
         .map_err(|e| anyhow::anyhow!("start capture: {e}"))?;
+    let after_events_start = process_handles();
+
+    OPENS.fetch_add(1, Ordering::Relaxed);
+    if let (Some(a), Some(b)) = (at_entry, after_item) {
+        ITEM_HANDLES.fetch_add(b - a, Ordering::Relaxed);
+    }
+    if let (Some(a), Some(b)) = (after_item, after_device) {
+        DEVICE_HANDLES.fetch_add(b - a, Ordering::Relaxed);
+    }
+    if let (Some(a), Some(b)) = (after_device, after_controller) {
+        CONTROLLER_HANDLES.fetch_add(b - a, Ordering::Relaxed);
+    }
+    if let (Some(a), Some(b)) = (after_controller, after_pool_session) {
+        POOL_SESSION_HANDLES.fetch_add(b - a, Ordering::Relaxed);
+    }
+    if let (Some(a), Some(b)) = (after_pool_session, after_events_start) {
+        EVENTS_START_HANDLES.fetch_add(b - a, Ordering::Relaxed);
+    }
+
     Ok(ThreadSession {
         pool,
         session,
@@ -1320,6 +1394,9 @@ fn capture_thread(
     ready: std::sync::mpsc::SyncSender<Result<u32, String>>,
     stop: Arc<AtomicBool>,
 ) {
+    // Diagnostic-only stage bracket (OpenReport, AUDIT-HANDLES R1 follow-up): the thread itself is
+    // already spawned by the time this runs, so this covers `keep_mta_alive` + `RoInitialize` only.
+    let at_thread_start = process_handles();
     // Before the apartment is entered: the process-wide factories already cached by the `windows`
     // crate must survive this thread leaving again (see [`keep_mta_alive`]).
     keep_mta_alive();
@@ -1331,6 +1408,9 @@ fn capture_thread(
             let _ = ready.send(Err(format!("WinRT init: {e}")));
             return;
         }
+    }
+    if let (Some(a), Some(b)) = (at_thread_start, process_handles()) {
+        THREAD_ROINIT_HANDLES.fetch_add(b - a, Ordering::Relaxed);
     }
     let (thread_id, session) = match setup_session(item, &shared, refresh_hz, capture_cursor) {
         Ok(s) => (s.thread_id, s),
