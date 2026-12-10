@@ -26,7 +26,7 @@ pub mod text;
 #[cfg(windows)]
 mod wgc;
 #[cfg(windows)]
-pub use wgc::{close_report, CloseReport};
+pub use wgc::{close_report, open_report, CloseReport, OpenReport};
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;

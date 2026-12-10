@@ -9,7 +9,7 @@
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
-use ferrous_capture::close_report;
+use ferrous_capture::{close_report, open_report};
 use ferrous_capture::{create_source, SourceContext};
 use ferrous_core::SourceConfig;
 
@@ -107,6 +107,24 @@ struct CloseReport {
 #[cfg(not(windows))]
 fn close_report() -> CloseReport {
     CloseReport::default()
+}
+
+/// The WGC open path's own account of what it did (OpenReport); a no-op off Windows.
+#[cfg(not(windows))]
+#[derive(Clone, Copy, Default)]
+struct OpenReport {
+    opens: u64,
+    thread_roinit_handles: i64,
+    item_handles: i64,
+    device_handles: i64,
+    controller_handles: i64,
+    pool_session_handles: i64,
+    events_start_handles: i64,
+}
+
+#[cfg(not(windows))]
+fn open_report() -> OpenReport {
+    OpenReport::default()
 }
 
 fn context() -> SourceContext {
@@ -249,6 +267,45 @@ fn wgc_handle_slope_probe() {
             sys::handles(),
             dh as f64 / 20.0,
             sys::threads()
+        );
+    }
+}
+
+/// Step 3 of the attribution plan: per-stage handle deltas inside `WgcSource::new`'s open path
+/// (OpenReport), for the same no-frame vs. with-frame split as `wgc_handle_slope_probe`. Localises
+/// the handles `wgc_handle_slope_probe` already showed are created somewhere in the open and/or
+/// frame path. Prints only and asserts nothing, so it can be run while the finding is open.
+#[test]
+#[ignore = "diagnostic: prints the WGC open-path per-stage handle deltas (AUDIT-HANDLES.md R1)"]
+fn wgc_open_stage_probe() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (label, wait) in [("WGC no frames", false), ("WGC with a frame", true)] {
+        let before = open_report();
+        for _ in 0..20 {
+            let _ = cycle(&wgc(), wait);
+        }
+        let after = open_report();
+        let opens = after.opens - before.opens;
+        println!(
+            "{label}: {opens} opens; per-stage handles (total, /cycle): thread+RoInitialize {t:+} \
+             ({tc:+.2}), item {i:+} ({ic:+.2}), device {d:+} ({dc:+.2}), controller {c:+} \
+             ({cc:+.2}), pool+session {p:+} ({pc:+.2}), events+StartCapture {e:+} ({ec:+.2})",
+            t = after.thread_roinit_handles - before.thread_roinit_handles,
+            i = after.item_handles - before.item_handles,
+            d = after.device_handles - before.device_handles,
+            c = after.controller_handles - before.controller_handles,
+            p = after.pool_session_handles - before.pool_session_handles,
+            e = after.events_start_handles - before.events_start_handles,
+            tc = (after.thread_roinit_handles - before.thread_roinit_handles) as f64
+                / opens.max(1) as f64,
+            ic = (after.item_handles - before.item_handles) as f64 / opens.max(1) as f64,
+            dc = (after.device_handles - before.device_handles) as f64 / opens.max(1) as f64,
+            cc =
+                (after.controller_handles - before.controller_handles) as f64 / opens.max(1) as f64,
+            pc = (after.pool_session_handles - before.pool_session_handles) as f64
+                / opens.max(1) as f64,
+            ec = (after.events_start_handles - before.events_start_handles) as f64
+                / opens.max(1) as f64,
         );
     }
 }
