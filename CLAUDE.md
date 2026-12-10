@@ -71,26 +71,31 @@ pwsh -File tools/package-app.ps1                  # classic app payload + zip
 
 ## Current queue (the live list is `docs/AUDIT-SUMMARY.md` §6; this is the short version)
 
-**Open and measured, in the audit's order:** **#25** the two always-allocated BGRA readback slots
-(16.6 / 29.5 / 66.4 MB — make `Slot.bgra` an `Option<Buffer>`, allocate on first use, and **do not**
-add them to the VRAM gauge: they are `MAP_READ` host memory) and **#35** the MF media double
-conversion (a **132.7 MB** ring at 4K; `mfmedia.rs` only, ~40 lines). **#36** is P1-5, which
-`GPU-BUDGET.md` rejects — an owner decision, not a lane's to start.
-
-**Landed 2026-12-09:** #16 (the test pattern's clone; WGC was already zero-copy), #14 (Link sender
-scratch, **−218 / −388 MB**), #25b (capture pool trim, **−41.5 / −73.7 MB** per source), #10 (the
-A/B ring), the compose-size policy (**2× the pane**), the occlusion cull, and the Qt shell removal.
+**Landed 2026-12-09/10:** #16 (the test pattern's clone; WGC was already zero-copy), #14 (Link sender
+JPEG scratch, **−218 / −388 MB**), #25 (`Slot.bgra` is now an `Option<Buffer>` the first copying frame
+allocates, counted as `host readback` and **not** in the VRAM gauge; the measured private-byte saving
+is ~0 MB — the slots lived inside an already-committed 64 MiB host-visible block), #25b (capture pool
+trim, **−41.5 / −73.7 MB** per source), #35 (MF media no longer pays a second conversion when no GPU
+consumer exists — a `GPU_GRACE` gate in `mfmedia.rs`, **−133.7 MB** dedicated at 4K60), the logging
+lane (audit rows 4/7/8: log-once audio errors, the shared ring retires on the first `prepare`
+failure, orderer stall warns first-then-every-5-s), #10 (the A/B ring), the compose-size policy
+(**2× the pane**), the occlusion cull, and the Qt shell removal.
 
 **Landed — do not re-open without checking the code first:** output lifecycle
 (`ferrous-output/src/lifecycle.rs`: `StopOutcome`, `StopReport`, `bytes_written`), the vertical canvas
 and its demand gate (`vertical_demanded`), the startup budget (#34), the source "unchanged" serial
 (`frame_serial` on basic/browser/dxgi), the egui A/B ring sizing (#10 —
 `SHELL_DRAWS_THE_PREVIEW_RING = false` is in, the screen claim is owed), the output converter's
-scale/convert allocations, and the Qt shell (removed; the tag
-`qt-dogfood-2026-12-08-b2` is the record).
+scale/convert allocations, the Link's retained join-DVR + receiver `native_dead` latch, and the Qt
+shell (removed; the tag `qt-dogfood-2026-12-08-b2` is the record).
 
-**Ambiguous — read the row's source document before acting:** #25 (laziness unproven),
-#35 (cameras covered by `cpu_wanted`; media unclear), #36 (nested-scene GPU compose).
+**Open:** #36 is P1-5, which `GPU-BUDGET.md` rejects — an owner decision, not a lane's to start. §6's
+named next move is the idle-edge convergence across the capture and render pools (`HUNT-RSS` §13.5);
+the remaining planned and owner-gated rows are in `AUDIT-SUMMARY.md` §1's table and
+`DECISIONS-OPEN.md`.
+
+**Verification owed:** #11 (`frame_serial` "unchanged" — fixed-unverified), #50 (preview-rect
+whole-pixel snap — screen claim owed), #46's `vertical_destination_with_session_key` fix (unverified).
 
 Owner decisions live in `docs/DECISIONS-OPEN.md`; the hardware validation matrix is the owner's.
 1.1.6 artifacts predate all of this and are rebuilt only when preparing a release.
@@ -109,6 +114,9 @@ Owner decisions live in `docs/DECISIONS-OPEN.md`; the hardware validation matrix
   hosts them; design around airspace.
 - Use `FERROUS_PERF_LOG=1`, `FERROUS_GPU_STATS=1`, `FERROUS_CAPTURE_STATS=1`,
   `FERROUS_STARTUP_LOG=1` for evidence.
+- **Never re-add `-fflags nobuffer` to the Link's software decode child** (pipe stdin): the mpegts
+  demuxer then emits 0 frames, on both FFmpeg 9.0.2 (gyan.dev) and the runner-pinned BtbN N-129398.
+  The child's stderr is `Stdio::null()`, so it fails silently — a 0-frame decode, not an error.
 - **Never share `CARGO_TARGET_DIR` across git worktrees.** Cargo can serve a crate artifact built from
   another tree, which shows up as phantom errors (functions that exist in the source reported missing).
   Give each worktree its own target dir.
