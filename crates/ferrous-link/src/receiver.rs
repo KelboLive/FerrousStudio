@@ -2701,17 +2701,37 @@ impl StreamDecoder {
         fps: u32,
         timeline: Arc<Mutex<Timeline>>,
         stats: Arc<ReceiverStats>,
+        hwaccel: bool,
     ) -> anyhow::Result<Self> {
         let (w, h) = ((w & !1).max(2), (h & !1).max(2));
         anyhow::ensure!(
             codec::frame_bytes(w, h).is_some(),
             "unusable picture size {w}x{h}"
         );
-        let mut child = ferrous_encode::ffmpeg::command(ffmpeg)
-            .args(["-hide_banner", "-loglevel", "error", "-fflags", "nobuffer", "-flags", "low_delay", "-probesize", "32", "-analyzeduration", "0"])
+        let mut command = ferrous_encode::ffmpeg::command(ffmpeg);
+        command.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+            "-probesize",
+            "32",
+            "-analyzeduration",
+            "0",
+        ]);
+        if hwaccel {
             // The stream starts on PAT + PMT + keyframe, so the parameters are in the first few
             // packets; waiting to fill a bigger probe would stall a quiet scene for seconds.
-            .args(["-hwaccel", "auto"])
+            //
+            // A machine whose D3D11 device has no video-decode interface (the CI runner:
+            // `d3d11va` init returns E_NOINTERFACE) cannot take this and shows no picture at all;
+            // the receiver's watchdog restarts the decoder with `hwaccel = false` in that case.
+            command.args(["-hwaccel", "auto"]);
+        }
+        let mut child = command
             // One output frame per decoded frame: without passthrough, FFmpeg
             // duplicates frames to fill timestamp gaps.
             .args(["-f", "mpegts", "-i", "pipe:0", "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "nv12"])
@@ -2820,6 +2840,9 @@ struct StreamSink {
     /// The FFmpeg child, shared so teardown can kill it even if the writer thread is parked.
     child: Option<Arc<Mutex<Child>>>,
     native: bool,
+    /// Whether FFmpeg was started with `-hwaccel auto`. A hardware decoder on a machine without a
+    /// usable video-decode interface shows nothing; the session watchdog restarts it in software.
+    hwaccel: bool,
 }
 
 impl StreamSink {
@@ -2858,6 +2881,7 @@ impl StreamSink {
             why,
             child: None,
             native: true,
+            hwaccel: false,
         })
     }
 
@@ -2868,8 +2892,9 @@ impl StreamSink {
         fps: u32,
         timeline: Arc<Mutex<Timeline>>,
         stats: Arc<ReceiverStats>,
+        hwaccel: bool,
     ) -> anyhow::Result<Self> {
-        let decoder = StreamDecoder::start(ffmpeg, w, h, fps, timeline, stats)?;
+        let decoder = StreamDecoder::start(ffmpeg, w, h, fps, timeline, stats, hwaccel)?;
         let child = decoder.child();
         let (tx, rx) = crossbeam_channel::bounded::<(Vec<u8>, u64)>(STREAM_QUEUE);
         let stop = Arc::new(AtomicBool::new(false));
@@ -2894,6 +2919,7 @@ impl StreamSink {
             why: Arc::new(Mutex::new(String::new())),
             child: Some(child),
             native: false,
+            hwaccel,
         })
     }
 
@@ -4266,6 +4292,9 @@ fn session(
                             Err(e) => {
                                 log::info!("Ferrous Link: in-process decoding unavailable ({e:#}); using FFmpeg");
                                 native_ok = false;
+                                // The in-process hardware decoder could not open, which on this
+                                // machine means no usable video-decode device: ask FFmpeg for
+                                // software decode rather than spend the watchdog's 3 s finding out.
                                 match StreamSink::ffmpeg(
                                     ffmpeg,
                                     hello.width,
@@ -4273,6 +4302,7 @@ fn session(
                                     hello.fps,
                                     timeline.clone(),
                                     stats.clone(),
+                                    false,
                                 ) {
                                     Ok(sink) => Some(sink),
                                     // Break so the teardown still clears the timeline.
@@ -4281,6 +4311,7 @@ fn session(
                             }
                         }
                     } else {
+                        // No in-process decoder at all: software decode (see above).
                         match StreamSink::ffmpeg(
                             ffmpeg,
                             hello.width,
@@ -4288,31 +4319,45 @@ fn session(
                             hello.fps,
                             timeline.clone(),
                             stats.clone(),
+                            false,
                         ) {
                             Ok(sink) => Some(sink),
                             Err(e) => break Err(e),
                         }
                     };
                 }
-                // The in-process decoder gave up, or showed nothing for a few seconds: hand over to FFmpeg
-                // (which starts showing at the next keyframe, at most a second away).
-                let give_up = match &stream_sink {
+                // The in-process decoder gave up, or showed nothing for a few seconds: hand over to
+                // FFmpeg (which starts showing at the next keyframe, at most a second away). The
+                // same no-picture watchdog takes FFmpeg's **hardware** decoder to software: a
+                // machine whose D3D11 device has no video-decode interface (the CI runner's
+                // `d3d11va` init returns E_NOINTERFACE) plays nothing otherwise, and hardware
+                // decoding is an optimisation while a picture is the contract.
+                enum Handover {
+                    Ffmpeg,
+                    Software,
+                }
+                let shown_nothing = stats.frames.load(Ordering::Relaxed) == stream_watch.1
+                    && stream_watch.0.elapsed() > Duration::from_secs(3);
+                let handover = match &stream_sink {
                     Some(sink) if sink.native => {
                         if sink.failed.load(Ordering::Relaxed) {
                             log::warn!("Ferrous Link: in-process decoder stopped ({}); switching to FFmpeg", sink.why.lock());
-                            true
-                        } else if stats.frames.load(Ordering::Relaxed) == stream_watch.1
-                            && stream_watch.0.elapsed() > Duration::from_secs(3)
-                        {
+                            Some(Handover::Ffmpeg)
+                        } else if shown_nothing {
                             log::warn!("Ferrous Link: in-process decoder showed no picture; switching to FFmpeg");
-                            true
+                            Some(Handover::Ffmpeg)
                         } else {
-                            false
+                            None
                         }
                     }
-                    _ => false,
+                    Some(sink) if sink.hwaccel && shown_nothing => {
+                        log::warn!("Ferrous Link: the hardware decoder showed no picture; decoding in software");
+                        Some(Handover::Software)
+                    }
+                    _ => None,
                 };
-                if give_up {
+                if let Some(handover) = handover {
+                    let hwaccel = matches!(handover, Handover::Ffmpeg);
                     native_ok = false;
                     match StreamSink::ffmpeg(
                         ffmpeg,
@@ -4321,6 +4366,7 @@ fn session(
                         hello.fps,
                         timeline.clone(),
                         stats.clone(),
+                        hwaccel,
                     ) {
                         Ok(sink) => stream_sink = Some(sink),
                         Err(e) => break Err(e),
