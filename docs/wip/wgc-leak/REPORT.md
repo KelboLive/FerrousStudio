@@ -169,3 +169,7 @@ events+StartCapture 3.00 — within 0.1/cycle of §1's numbers (the with-frame i
 virtual-adapter runner it can never be zero, whatever this tree does.
 `fifty_wgc_source_cycles_have_a_zero_handle_and_thread_slope` stays `#[ignore]`d, and its ignore
 message now carries this finding.
+
+**Owner decision (2026-12-10): stop here.** No step 4; component 2 stays an open, documented
+runner-only finding rather than a fix target. The attribution lane for AUDIT-HANDLES R1 is closed
+at "two components named by path and stage, adapter identified, quarantine stands."
