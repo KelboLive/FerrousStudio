@@ -86,7 +86,28 @@ microseconds: the cost model is stated once below and used consistently.
 - **Hot-path log sites:** 16 rows above (12 logging sites, 4 logger/format findings). Of these, **5 are
   unbounded or per-frame/per-callback** and are the actionable ones; the 5 s/state-change lines are
   volume, not CPU.
-- **Fixed: 0.** Every actionable site is in a file another lane owns (`ferrous-render`, `ferrous-audio`,
-  `ferrous-link/src/receiver.rs`), so no edit was made. The `log_enabled!` pattern and the rate-limit
-  fixes are recorded for their owners.
-- **Verified:** nothing; this is a read-only report. No build was run for it.
+- **Fixed: 0** as of this report (read-only; every actionable site is in a file another lane owns, so
+  no edit was made then). The `log_enabled!` pattern and the rate-limit fixes are recorded for their
+  owners. Landed since, 2026-12-10 (logging lane, `ui/modern-shell`):
+  - **Finding 1** (`gpu.rs` shared-ring prepare error, audit row 7): **fixed+verified.**
+    `begin_shared_frame` now retires the target's ring on the first `prepare` failure and logs once
+    (mirroring `disable_shared_target` and the multiview-sheet pattern this report praises); held
+    rings stay alive in `shared_retired` while consumers hold them. The failure is deterministic
+    (non-DX12 queues never stage ring fences), so one line replaces up to 60/s; a config change
+    builds a fresh generation and re-arms. Engine compose gates read config, not ring health, and
+    fail conservatively (`ring_has_picture` forces a compose), so the preview cannot freeze.
+    Evidence: `cargo test -p ferrous-render` 202 ✓, workspace clippy `-D warnings` ✓.
+  - **Finding 2** (`audio/lib.rs` cpal error callback, audit row 4): **already fixed before this
+    lane** by the `StreamHealth` system: the callback only sets `failed` and bumps `errors`; the
+    device-thread 50 ms tick logs one line per episode with a suppressed count
+    (`lib.rs:1750`). Evidence: `ferrous-audio` 81 ✓ including
+    `a_stream_error_is_logged_once_per_state_change_with_a_suppression_count`. No code change needed.
+  - **Finding 3** (Link orderer stalls, audit row 8): **fixed+verified.** Receiver (presenter
+    thread) and sender (link-order thread) both keep a per-thread `next_stall_warn` window
+    (`ORDERER_STALL_WARN`, 5 s): the first stall logs immediately, the rest wait for the window.
+    Counters (`orderer_stalls`, `orderer_stall_ms`) still record every stall and the line carries
+    the cumulative count, so a suppressed line loses no evidence. Evidence: `cargo test -p
+    ferrous-link` 187 ✓ (167 lib + 20 `link_e2e`), workspace clippy `-D warnings` ✓.
+- **Verified:** the report itself was read-only. The three fixes above were verified with
+  `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and the
+  named crate test suites on 2026-12-10.

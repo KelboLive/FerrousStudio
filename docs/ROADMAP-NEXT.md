@@ -22,14 +22,14 @@ That takes the planned list from 20 to **17**.
 
 | row | cost | why it is cheap |
 |---|---|---|
-| **#7** GPU shared-ring error logs every frame | 60 lines/s, 1.7 MB/session, 1-2.4 ms/s | log the first, then every N seconds (the counter exists) |
-| **#8** Link orderer stalls log per picture | up to 60 lines/s | same shape as #7 |
-| **#4** audio error callback logs on the stream thread | 1-4 ms/s, format + logger lock on the error thread | set a flag, log from the 50 ms tick |
+| **#7** GPU shared-ring error logs every frame | 60 lines/s, 1.7 MB/session, 1-2.4 ms/s | **done 2026-12-10** — retire the ring on first `prepare` failure, log once (`begin_shared_frame`, mirrors `disable_shared_target`) |
+| **#8** Link orderer stalls log per picture | up to 60 lines/s | **done 2026-12-10** — first-then-every-5-s window per thread; counters keep every stall |
+| **#4** audio error callback logs on the stream thread | 1-4 ms/s, format + logger lock on the error thread | **done — already fixed before this lane** by `StreamHealth`: callback sets a flag, the 50 ms tick logs one line per episode |
 | **#43** media `gpu_failed` latched for the session | one transient error downgrades a 4K source for the session | retry/retire instead of latching |
 | **#37** DXGI `copies` omits the readback | 8.29 MB/frame uncounted | count it — an honesty fix, no behaviour |
 | **#54** decimal vs binary units | 1 GiB reads 1.07 GB in one place, 1.0 GB in another | one 1024 convention |
 
-Six rows, no shared risk, each independently testable.
+Three done (2026-12-10 logging lane), three rows left, no shared risk, each independently testable.
 
 ### Medium — a lane each
 
