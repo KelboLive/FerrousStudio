@@ -135,6 +135,36 @@ pure function with a table test. The re-budgeted scratch test measures 1.8 ms (1
 narrowed to the open path (the close is exonerated by the runner's own `CloseReport`) but is not
 fixed — it needs the per-object accounting or a runner-like environment.
 
+### 2026-12-10 - the fourth run: the link's two deeper causes, measured on the runner's own build
+
+CI run `48626879339` on `a044628`: **build and checks green**, the test job red: 1929 run, 1926
+passed (1 slow, 3 leaky), **3 failed**, 50 skipped, 898.6 s. The run-3 handover chain did its job
+— no more "decoder stopped" session-ending loops — but the two link tests still timed out: the
+dead end sits *below* the handover chain, in two causes that reproduce here with the runner's
+exact FFmpeg build. The WGC slope leaked again, close exonerated a third time.
+
+| Failure (junit) | What the run showed | Fix |
+|---|---|---|
+| link_e2e `hardware_codec_stream_decodes` — "no decoded frame from the H.264 link" (`:243`, 30.08 s); `receiver_follows_encoder_switches` — "no picture from the first encoder" (`:372`, 15.12 s) | Two independent causes. **(1) Mid-GOP join:** a receiver that reconnects after the sender's first keyframe waits for the next *natural* one — a GOP is `fps × keyframe_interval` frames and the static test scene feeds one frame a second, so the wait is ~30 s of wall time, longer than both windows (30.08 s / 15.12 s). **(2) The software decode child decodes 0 frames from a pipe:** `-fflags nobuffer` on a pipe input stops this mpegts demuxer emitting frames at all — measured on FFmpeg 9.0.2 (gyan.dev) *and* the runner-pinned BtbN `N-129398` (downloaded locally, sha256 verified against `windows.yml`): the same clean-start stream decodes 30/30 from a file, 0 from `pipe:0` with `nobuffer`, 30/30 without it; pipe held open or at EOF, and `-probesize` / `-analyzeduration` / `-fps_mode` / `-flags low_delay` / `-s` each proved innocent in isolation (a 10-variant flag matrix). So every software sink on the runner showed no picture for that reason alone, keyframe join or not — and the child's stderr was nulled, so nothing about it reached the run's logs. | The link-stream thread keeps a per-thread **join DVR** (PAT + PMT + every packet since the newest keyframe, capped at `JOIN_DVR_MAX` 32 MB) and `broadcast_stream` serves it to `stream_wait` joiners — updated before the broadcast and stamped like the join it replaces, so coverage is contiguous (no hole, no duplicate) and an encoder switch self-heals at the next keyframe. `native_dead` latches in the reconnect loop at the three machine-proven sites (native sink open failure, `sink.failed` handover, writer death with a native sink) so later sessions start straight on software FFmpeg; `shown_nothing` stays unlatched — it is not a machine proof. `-fflags nobuffer` is removed from the software child. New e2e `a_mid_gop_receiver_gets_the_retained_join` pins cause 1: the pre-fix code cannot show a picture inside its window. |
+| handle_cycles `fifty_wgc_source_cycles_have_a_zero_handle_and_thread_slope` — "handles grew by 500 over 50 cycles (10.000/cycle; allowed 52.0)" (9.26 s) | The `CloseReport` exonerates the close path a third time: closes +50, shutdown_errors +0, completed +50, step_handles −499, pump_handles +1. The ~10 handles/cycle are created in the open/frame-generation path; this host's slope is clean (the WGC tests pass locally with native MF), so the runner's numbers stay the only window. | Not fixed here — still owed: per-object accounting of what 50 opens create (per-cycle D3D/COM objects), or a runner-like environment. |
+
+**Measured.** `cargo fmt --all -- --check` clean; `cargo clippy -p ferrous-link --all-targets -- -D
+warnings` clean; `cargo test -p ferrous-link` **167 unit + 21 e2e green** (native MF carries them
+here). The runner's post-latch path — `FERROUS_LINK_FFMPEG=1`, the same `StreamSink::ffmpeg`
+software branch the latch selects — is **21/21 e2e** on both FFmpeg builds: gyan.dev 9.0.2 and the
+runner-pinned BtbN `N-129398` on PATH (hash-verified download). That is the first time the software
+decode path has been proven end-to-end on this host: before the flag removal it produced 0 frames
+from pipe stdin on both builds. Baseline check: with the fix stashed, the env-var run fails
+`hardware_codec_stream_decodes` identically (30.14 s) — the proxy exercises the same broken path
+the runner walked.
+
+The push carrying this record also carries the logging lane (`3b14616` retire-ring, `5c1b132`
+stall-warn window, `5e90103` docs — audit rows 4/7/8), landed after run-4 and unpushed until now.
+
+**Still owed.** A green `Windows build` run on the pushed commit. The two link causes above are
+measured and fixed; the WGC open-path leak remains the one failure without an owner — it needs the
+per-object accounting or a runner-like environment.
+
 
 ### 2026-12-09 - the merge batch: 26 branches, gate halved, audit re-counted
 
