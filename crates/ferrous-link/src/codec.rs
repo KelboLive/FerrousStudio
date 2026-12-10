@@ -1428,13 +1428,28 @@ mod tests {
                 warmed as f64 / 1e6,
                 realloc_us - warm_us,
             );
+            // The re-allocation bound scales with the bytes being re-allocated, because that is
+            // what the cost is: committing and faulting them. Measured 2026-12-10: 0.1 ms/MB on
+            // the desktop (1.8 ms for 15.6 MB) vs 1.9 ms/MB on the loaded 2-core CI runner (29.9
+            // ms for the same 15.6 MB) — the same code, 17x apart, because the page faults
+            // contend for the runner's two cores. 4 ms/MB over a 25 ms base covers the runner
+            // ~3x and still fails any re-allocation that dwarfs the encode; the byte-identity
+            // and counter asserts carry the contract, this is the pathology tripwire.
+            let budget_us = 25_000.0 + warmed as f64 / 1e6 * 4_000.0;
             assert!(
-                realloc_us - warm_us < 20_000.0,
-                "{w}x{h}: the re-allocation cost {:.0} us is not in the measured 0.5-3 ms order",
-                realloc_us - warm_us
+                realloc_us - warm_us < budget_us,
+                "{w}x{h}: the re-allocation cost {:.0} us is over the {:.0} us budget for \
+                 {:.1} MB",
+                realloc_us - warm_us,
+                budget_us,
+                warmed as f64 / 1e6
             );
+            // "Does not stick": the next encode is a warm one again. The absolute term doubles
+            // the old 10 ms for the same reason — on the loaded runner the best-of-three warm
+            // reference itself ran 11 ms, and the residual noise there is the scheduler, not
+            // the code.
             assert!(
-                again_us <= warm_us + 10_000.0,
+                again_us <= warm_us + 20_000.0,
                 "{w}x{h}: the allocation cost carried over: {again_us:.0} us vs warm {warm_us:.0} us"
             );
         }
