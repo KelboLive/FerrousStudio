@@ -1754,9 +1754,10 @@ mod tests {
         for _ in 0..100 {
             std::thread::sleep(Duration::from_millis(100));
             // The animated div is the only red pixel; early frames are the blank page before it loads.
+            // Widened to u16: the red channel can be 235+, and `u8 + 20` overflows in a debug build.
             if let Some(f) = src
                 .latest_frame()
-                .filter(|f| f.data[3] == 255 && f.data[2] > f.data[0] + 20)
+                .filter(|f| f.data[3] == 255 && u16::from(f.data[2]) > u16::from(f.data[0]) + 20)
             {
                 first = Some(f);
                 break;

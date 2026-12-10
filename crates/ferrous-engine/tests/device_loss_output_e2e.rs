@@ -46,8 +46,15 @@ fn have_ffmpeg() -> bool {
 }
 
 fn have_ffmpeg_uncached() -> bool {
-    Command::new("ffprobe").arg("-version").output().is_ok()
-        && Command::new("ffmpeg").arg("-version").output().is_ok()
+    let available = Command::new("ffprobe").arg("-version").output().is_ok()
+        && Command::new("ffmpeg").arg("-version").output().is_ok();
+    if available {
+        // The app prewarms the `-thread_queue_size` probe at engine start; these tests start
+        // outputs through the engine without that startup, so on a build that refuses the option
+        // in front of an input (the pinned CI FFmpeg) every output fails at input open.
+        ferrous_output::prewarm_ffmpeg(Path::new("ffmpeg"));
+    }
+    available
 }
 
 fn settings(dir: &Path, zero_copy: bool) -> Settings {

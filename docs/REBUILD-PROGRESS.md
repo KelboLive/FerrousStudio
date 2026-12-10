@@ -31,6 +31,51 @@ the 2-core runner, so the contention is at least as bad there.
 `main` (`5c2edf6`) is 89 commits off this branch, 87 not patch-equivalent, mostly re-implemented
 here; `docs/ROADMAP-NEXT.md` §4 records the decision to leave it and what moving it would cost.
 
+### 2026-12-10 - the hung test job: a bounded peer, a hang guard, and the pinned FFmpeg's queue option
+
+The first `ui/modern-shell` CI run hung its test job for 5.7 h and was killed at 02:07:59Z
+(`0xc000013a`). The junit shows two `ferrous-output` socket tests at SLOW >20,000 s — not a slow
+suite.
+
+**Root cause (reproduced).** The pinned BtbN FFmpeg (`N-129398-gbfce5ca571-20261129`) treats
+`-thread_queue_size` as a muxer-only option and exits `0xffffffea` (`Error opening input files:
+Invalid argument`) when it precedes an input. The app already handles this: `prewarm_ffmpeg`
+fingerprints the binary and caches the answer at engine start (`ferrous-output/src/lib.rs:450`,
+called by the engine at `lib.rs:2905`). The tests never did — and nextest runs **one process per
+test**, so every test that started an `Output` hit a cold cache, emitted the option, and failed at
+input open. In the two socket tests FFmpeg died before connecting, a bare `listener.accept()` never
+returned, and `peer.join()` waited forever.
+
+**Fixes.**
+- `silent_tcp_peer`/`draining_tcp_peer` poll `accept()` non-blocking and observe a stop flag (both
+  return it now); `peer.join()` is bounded on any FFmpeg build. The healthy test sets the flag
+  before joining. The connection behaviour under test is unchanged.
+- `.config/nextest.toml` gains `slow-timeout = { period = "120s", terminate-after = 10 }` in the
+  `ci` profile: the slowest legitimate test ever measured here is 367.7 s, so 20 min is >3x real; a
+  hang becomes a named 20-minute failure instead of a 6-hour kill.
+- The probe is warmed where the app warms it: one `probe_queue_once()` (`Once` + `prewarm_ffmpeg`)
+  in the `ferrous-output` unit tests, and `ferrous_output::prewarm_ffmpeg` beside the `have_ffmpeg`
+  check in the engine e2e binaries, the engine unit tests and `ferrous-output`'s integration tests.
+- Flakes with CI junit evidence, no assertion loosened: the dropped-second drift test and the JPEG
+  scratch microbenchmark get `threads-required = "num-cpus"` (the first missed its 150 ms bound by
+  0.5 ms under load; a loaded runner inflated one 11 MB reallocation from ~1 ms to 64 ms, and
+  best-of-three alone still measured 27 ms); the browser red-channel test widened `u8 + 20` to
+  `u16` (it overflowed at 236+); the DXGI and MF shared-texture tests skip on `NoGpu` /
+  `0x80004002` like their no-device siblings instead of panicking on a GPU-less runner. The
+  corrupt-recovered-segment test truncates the failed segment to its EBML header: its "header but
+  no cluster" premise held on gyan and not on the pinned build, where the join succeeded and the
+  failure wait timed out.
+
+**Measured.** The exact CI command against the pinned build: `ferrous-output` **102/102**, workspace
+**1928/1928 in 672 s**, exit 0 (the +290 s over the 401 s run is the 367.7 s slow test plus the two
+exclusive tests). Both socket tests against both builds: 1.2 s / 3.7 s pinned and 1.2 s / 3.5 s
+gyan, instead of hanging. `cargo fmt --all -- --check` clean; `cargo clippy --workspace
+--all-targets -- -D warnings` clean.
+
+**Still owed.** A green `Windows build` run on the pushed commit. Open evidence: the runner's WGC
+`handle_cycles` grew 483 handles over 50 cycles (9.66/cycle) on CI while this host is clean, so the
+GPU-less/session-specific path needs a runner-like environment before a fix can be claimed.
+
 
 ### 2026-12-09 - the merge batch: 26 branches, gate halved, audit re-counted
 

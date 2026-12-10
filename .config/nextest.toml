@@ -3,6 +3,12 @@ fail-fast = false
 
 [profile.ci]
 fail-fast = false
+# Hang guard: a test that runs 20 minutes (10 × 120 s periods) is terminated and named as a
+# failure instead of pinning the job until the runner's 6-hour limit kills everything. The slowest
+# legitimately-contended test ever measured on a two-core runner is `the_history_is_bounded` at
+# 367.7 s, so this bound is >3× anything real; the 2026-12-09 run hung two `ferrous-output`
+# socket tests for 5.7 h because neither the peer threads nor `peer.join()` had a bound.
+slow-timeout = { period = "120s", terminate-after = 10 }
 
 # The Link end-to-end tests each start senders and receivers on a small port range and encode
 # continuously. Running several at once on a two-core runner made one test take 8 minutes and
@@ -22,6 +28,20 @@ test-group = 'link-e2e'
 [[profile.ci.overrides]]
 filter = 'binary(device_loss_output_e2e) or binary(output_recovery_e2e) or binary(record_e2e)'
 test-group = 'output-e2e'
+
+# The dropped-second test measures A/V drift from real wall-clock feeding and asserts it stays
+# within 150 ms; on a loaded runner it missed by half a millisecond (2026-12-10) and it failed in
+# CI too. Give it the whole runner, like the browser and shared-preview tests.
+[[profile.ci.overrides]]
+filter = 'test(tests::a_dropped_second_is_a_gap_not_a_shorter_recording)'
+threads-required = "num-cpus"
+
+# The JPEG scratch test times a real 11 MB re-allocation and asserts it is in the 0.5-3 ms order
+# (20 ms budget). Under 66 parallel binaries the allocation itself costs 27-64 ms of page-zeroing
+# (measured 2026-12-09 in CI and 2026-12-10 here); the bound stays, the test gets the runner.
+[[profile.ci.overrides]]
+filter = 'test(codec::tests::jpeg_scratch_release_reallocates_and_encodes_the_same_bytes)'
+threads-required = "num-cpus"
 
 # The shared-preview ring test drives the compositor's GPU queue; sharing a runner with every other
 # GPU and encoder test made it read a slot another test had just used.

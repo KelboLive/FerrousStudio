@@ -3127,6 +3127,7 @@ mod tests {
             eprintln!("no ffmpeg; skipping");
             return;
         }
+        probe_queue_once();
         let dir = std::env::temp_dir().join(format!("ferrous-killed-mp4-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -3701,6 +3702,16 @@ mod tests {
         );
     }
 
+    /// The app prewarms the `-thread_queue_size` probe at engine start; a test process does not.
+    /// nextest runs each test in its own process, so on a build that refuses the option in front of
+    /// an input (the pinned CI FFmpeg does: `Error opening input files: Invalid argument`) the first
+    /// start in every test would fail before the thing under test ran. Warm the cache once per
+    /// process, synchronously (~50 ms), in any test that starts a real output or builds its argv.
+    fn probe_queue_once() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| prewarm_ffmpeg(Path::new("ffmpeg")));
+    }
+
     /// The compressed (zero-copy) path builds its own timestamps, so a stall there is compensated
     /// in the sink: a packet covers one frame interval, anything longer adds the missing frames to
     /// this and every later packet. A burst adds nothing, so a healthy output is unchanged.
@@ -3733,6 +3744,7 @@ mod tests {
             eprintln!("no ffmpeg; skipping");
             return;
         }
+        probe_queue_once();
         let dir =
             std::env::temp_dir().join(format!("ferrous-gap-{}-{}", std::process::id(), line!()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -4020,6 +4032,7 @@ mod tests {
             eprintln!("no ffmpeg; skipping");
             return;
         }
+        probe_queue_once();
         let dir = std::env::temp_dir().join("ferrous-convert-e2e");
         std::fs::create_dir_all(&dir).unwrap();
         // A colourful gradient with fine detail, 640x360 -> 320x180.
@@ -4199,6 +4212,7 @@ mod tests {
         {
             return;
         }
+        probe_queue_once();
         let dir = test_dir("stop-report");
         let path = dir.join("clip.mkv");
         let (tx, rx) = crossbeam_channel::unbounded();
@@ -4276,6 +4290,7 @@ mod tests {
         {
             return;
         }
+        probe_queue_once();
         let dir = test_dir("replay-status");
         let ring = dir.join("ring");
         std::fs::create_dir_all(&ring).unwrap();
@@ -4375,6 +4390,7 @@ mod tests {
         {
             return;
         }
+        probe_queue_once();
         let dir = test_dir("write-failure");
         let path = dir.join("first.mkv");
         let (tx, rx) = crossbeam_channel::unbounded();
@@ -4433,6 +4449,7 @@ mod tests {
         {
             return;
         }
+        probe_queue_once();
         let dir = test_dir("av-drift");
         let path = dir.join("drift.mkv");
         let (tx, rx) = crossbeam_channel::unbounded();
@@ -4675,6 +4692,7 @@ mod tests {
         {
             return;
         }
+        probe_queue_once();
         let dir = test_dir("packet-gaps");
         let path = dir.join("gapped.mkv");
         let (tx, rx) = crossbeam_channel::unbounded();
@@ -4722,47 +4740,86 @@ mod tests {
     /// A local TCP peer that accepts one connection and then **never reads**: a stream whose network
     /// went away while the socket stayed open. Returns `(port, stop flag, thread)`; set the flag to
     /// let the thread close the socket and finish.
+    ///
+    /// The accept is a bounded poll, never a bare `listener.accept()`: if FFmpeg exits or fails
+    /// before it ever connects (a build without the muxer/protocol, a rejected argument), a bare
+    /// accept blocks forever and the caller's `peer.join()` hangs the whole test binary — which is
+    /// how two of these tests ate a 6-hour CI run on 2026-12-09. Polling keeps the stop flag able
+    /// to end the thread in every case; the connection behaviour itself is unchanged.
     fn silent_tcp_peer() -> (u16, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let peer = std::thread::spawn(move || {
-            if let Ok((client, _)) = listener.accept() {
-                // Accept, then stop reading: the kernel buffers fill and FFmpeg's write blocks,
-                // exactly like a peer that vanished without an RST.
-                while !flag.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(20));
+            listener
+                .set_nonblocking(true)
+                .expect("test listener nonblocking");
+            let client = loop {
+                if flag.load(Ordering::Relaxed) {
+                    return;
                 }
-                let _ = client.shutdown(Shutdown::Both);
+                match listener.accept() {
+                    Ok((client, _)) => break client,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => return,
+                }
+            };
+            // Accept, then stop reading: the kernel buffers fill and FFmpeg's write blocks,
+            // exactly like a peer that vanished without an RST.
+            while !flag.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(20));
             }
+            let _ = client.shutdown(Shutdown::Both);
         });
         (port, stop, peer)
     }
 
-    /// A local TCP peer that drains everything until EOF: a healthy stream connection.
-    fn draining_tcp_peer() -> (u16, std::thread::JoinHandle<()>) {
+    /// A local TCP peer that drains everything until EOF: a healthy stream connection. Returns
+    /// `(port, stop flag, thread)`; the flag ends the thread even if FFmpeg never connects (see
+    /// [`silent_tcp_peer`] for why the accept must not block unboundedly).
+    fn draining_tcp_peer() -> (u16, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
         let peer = std::thread::spawn(move || {
-            if let Ok((mut client, _)) = listener.accept() {
-                let _ = client.set_read_timeout(Some(Duration::from_millis(200)));
-                let mut buf = [0u8; 64 * 1024];
-                loop {
-                    match client.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(_) => {}
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                            ) => {}
-                        Err(_) => break,
+            listener
+                .set_nonblocking(true)
+                .expect("test listener nonblocking");
+            let mut client = loop {
+                if flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                match listener.accept() {
+                    Ok((client, _)) => break client,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(20));
                     }
+                    Err(_) => return,
+                }
+            };
+            let _ = client.set_read_timeout(Some(Duration::from_millis(200)));
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                if flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                match client.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => break,
                 }
             }
         });
-        (port, peer)
+        (port, stop, peer)
     }
 
     /// A high-entropy frame (so an encoder produces enough data to fill a socket's buffers). The
@@ -4811,6 +4868,9 @@ mod tests {
         {
             return;
         }
+        // Warm the `-thread_queue_size` probe first: the app does it at engine start, and a cold
+        // cache on a refusing build (the pinned CI FFmpeg) fails this first start at input open.
+        probe_queue_once();
         let (port, stop_peer, peer) = silent_tcp_peer();
         let out = Output::start(stream_config(port), vec![]).unwrap();
         // High-entropy frames so the socket buffers actually fill (a solid colour can stay under
@@ -4878,7 +4938,9 @@ mod tests {
         {
             return;
         }
-        let (port, peer) = draining_tcp_peer();
+        // Warm the `-thread_queue_size` probe first (see the dead-stream test for why).
+        probe_queue_once();
+        let (port, stop_peer, peer) = draining_tcp_peer();
         let out = Output::start(stream_config(port), vec![]).unwrap();
         let frame = VideoFrame::solid(640, 360, [20, 60, 200, 255]);
         let start = Instant::now();
@@ -4889,6 +4951,7 @@ mod tests {
         let stop_started = Instant::now();
         let report = out.stop_report();
         let stop_took = stop_started.elapsed();
+        stop_peer.store(true, Ordering::Relaxed);
         let _ = peer.join();
         assert!(
             stop_took < Duration::from_secs(3),
@@ -4956,6 +5019,7 @@ mod tests {
         {
             return;
         }
+        probe_queue_once();
         let dir = test_dir("e7-file");
         let path = dir.join("unchanged.mkv");
         let (tx, rx) = crossbeam_channel::unbounded();

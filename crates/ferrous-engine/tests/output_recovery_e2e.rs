@@ -26,8 +26,15 @@ fn have_ffmpeg() -> bool {
 }
 
 fn have_ffmpeg_uncached() -> bool {
-    Command::new("ffprobe").arg("-version").output().is_ok()
-        && Command::new("ffmpeg").arg("-version").output().is_ok()
+    let available = Command::new("ffprobe").arg("-version").output().is_ok()
+        && Command::new("ffmpeg").arg("-version").output().is_ok();
+    if available {
+        // The app prewarms the `-thread_queue_size` probe at engine start; these tests start
+        // outputs through the engine without that startup, so on a build that refuses the option
+        // in front of an input (the pinned CI FFmpeg) every output fails at input open.
+        ferrous_output::prewarm_ffmpeg(Path::new("ffmpeg"));
+    }
+    available
 }
 
 fn small_settings(dir: &Path) -> Settings {
@@ -877,9 +884,14 @@ fn a_corrupt_recovered_segment_reports_the_join_failure() {
     wait_for("the first frame", || engine.preview());
     let base = engine.start_recording().expect("start recording");
 
-    // 1.5 s: the file holds the Matroska header but no cluster, so it cannot be demuxed.
+    // 1.5 s, then a hard kill. Whether a cluster reached the disk by then depends on the muxer's
+    // buffering — the pinned CI build leaves a demuxable file, gyan leaves a header only — so make
+    // the corruption explicit: keep the EBML header alone, which no build can demux.
     std::thread::sleep(Duration::from_millis(1500));
     kill_output(&engine, "Recording encoder");
+    let mut header = std::fs::read(&base).expect("the failed segment exists");
+    header.truncate(64);
+    std::fs::write(&base, &header).expect("truncate the failed segment to its header");
     let corrupt_bytes = std::fs::read(&base).expect("the failed segment exists");
     let recovered = wait_for("the recovered segment", || {
         let st = engine.status();

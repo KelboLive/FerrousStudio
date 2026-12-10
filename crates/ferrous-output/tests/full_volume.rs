@@ -50,14 +50,21 @@ fn have_ffmpeg() -> bool {
 }
 
 fn have_ffmpeg_uncached() -> bool {
-    std::process::Command::new("ffmpeg")
+    let available = std::process::Command::new("ffmpeg")
         .arg("-version")
         .output()
         .is_ok()
         && std::process::Command::new("ffprobe")
             .arg("-version")
             .output()
-            .is_ok()
+            .is_ok();
+    if available {
+        // The app prewarms the `-thread_queue_size` probe at engine start; this test starts an
+        // output directly, so a build that refuses the option in front of an input (the pinned CI
+        // FFmpeg) would fail at input open without this.
+        ferrous_output::prewarm_ffmpeg(std::path::Path::new("ffmpeg"));
+    }
+    available
 }
 
 /// Removes files this test suite may have left on the volume, so either test can run first.

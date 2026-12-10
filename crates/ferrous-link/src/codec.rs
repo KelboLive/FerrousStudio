@@ -1373,23 +1373,37 @@ mod tests {
                 "one allocation for each buffer, the first time"
             );
 
-            // A warm encode is the reference duration.
-            let t = Instant::now();
-            let warm = enc.encode_jfif_nv12(w, h, &yuv, 90, 7).expect("warm");
-            let warm_us = t.elapsed().as_secs_f64() * 1e6;
+            // A warm encode is the reference duration, taken as the best of three: one sample
+            // carries the scheduler's noise, and a loaded CI runner inflated it by 64 ms once
+            // (2026-12-09), failing an allocation test for timing rather than allocation.
+            let mut warm_bytes = None;
+            let mut warm_us = f64::INFINITY;
+            for _ in 0..3 {
+                let t = Instant::now();
+                let bytes = enc.encode_jfif_nv12(w, h, &yuv, 90, 7).expect("warm");
+                warm_us = warm_us.min(t.elapsed().as_secs_f64() * 1e6);
+                warm_bytes = Some(bytes);
+            }
+            let warm = warm_bytes.unwrap();
             assert_eq!(first, warm, "the same input encodes to the same bytes");
 
-            assert!(enc.release_scratch() >= n * 3);
-            assert_eq!(
-                enc.scratch_bytes(),
-                0,
-                "the allocation is gone, not cleared"
-            );
-
-            // The first encode after the release pays the allocation and nothing else.
-            let t = Instant::now();
-            let reacquired = enc.encode_jfif_nv12(w, h, &yuv, 90, 7).expect("reacquired");
-            let realloc_us = t.elapsed().as_secs_f64() * 1e6;
+            // The first encode after a release pays the allocation and nothing else, measured as
+            // the best of three release/encode pairs for the same reason as the warm reference.
+            let mut reacquired = None;
+            let mut realloc_us = f64::INFINITY;
+            for _ in 0..3 {
+                assert!(enc.release_scratch() >= n * 3);
+                assert_eq!(
+                    enc.scratch_bytes(),
+                    0,
+                    "the allocation is gone, not cleared"
+                );
+                let t = Instant::now();
+                let bytes = enc.encode_jfif_nv12(w, h, &yuv, 90, 7).expect("reacquired");
+                realloc_us = realloc_us.min(t.elapsed().as_secs_f64() * 1e6);
+                reacquired = Some(bytes);
+            }
+            let reacquired = reacquired.unwrap();
             assert_eq!(
                 reacquired, warm,
                 "a frame sent after the release is byte-identical"
@@ -1401,10 +1415,13 @@ mod tests {
             );
             assert!(enc.scratch_bytes() >= n * 3);
 
-            // ... and the cost does not stick.
-            let t = Instant::now();
-            enc.encode_jfif_nv12(w, h, &yuv, 90, 7).expect("again");
-            let again_us = t.elapsed().as_secs_f64() * 1e6;
+            // ... and the cost does not stick (again the best of three).
+            let mut again_us = f64::INFINITY;
+            for _ in 0..3 {
+                let t = Instant::now();
+                enc.encode_jfif_nv12(w, h, &yuv, 90, 7).expect("again");
+                again_us = again_us.min(t.elapsed().as_secs_f64() * 1e6);
+            }
             eprintln!(
                 "{w}x{h} JPEG scratch: {:.1} MB released, warm encode {warm_us:.0} us, first \
                  after release {realloc_us:.0} us (re-allocation {:.0} us), next {again_us:.0} us",

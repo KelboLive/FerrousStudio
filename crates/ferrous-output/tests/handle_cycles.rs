@@ -151,7 +151,10 @@ fn fifty_output_cycles_have_a_zero_handle_and_thread_slope() {
         return;
     }
     // Warm process-wide state (the log writer, the queue-size probe cache) so the first cycle does
-    // not look like a leak.
+    // not look like a leak. The probe must be warmed explicitly: the app does it at engine start,
+    // and on a build that refuses `-thread_queue_size` in front of an input (the pinned CI FFmpeg)
+    // a cold first cycle fails at input open before it can warm anything.
+    ferrous_output::prewarm_ffmpeg(std::path::Path::new("ffmpeg"));
     cycle(0);
     let handles_before = sys::handles();
     let threads_before = sys::threads();

@@ -16933,8 +16933,15 @@ mod joined_report_tests {
     }
 
     fn have_ffmpeg_uncached() -> bool {
-        Command::new("ffmpeg").arg("-version").output().is_ok()
-            && Command::new("ffprobe").arg("-version").output().is_ok()
+        let available = Command::new("ffmpeg").arg("-version").output().is_ok()
+            && Command::new("ffprobe").arg("-version").output().is_ok();
+        if available {
+            // The app prewarms the `-thread_queue_size` probe at engine start; a test process does
+            // not, and on a build that refuses the option in front of an input (the pinned CI
+            // FFmpeg) the first output start fails at input open.
+            ferrous_output::prewarm_ffmpeg(Path::new("ffmpeg"));
+        }
+        available
     }
 
     /// One Matroska segment with video and audio, the way `stop_recording` leaves one.
@@ -17516,6 +17523,10 @@ mod quit_tests {
         {
             return None;
         }
+        // The app prewarms the `-thread_queue_size` probe at engine start; this test starts its
+        // outputs directly, so on a build that refuses the option in front of an input (the pinned
+        // CI FFmpeg) both starts would fail and leave 0-byte files.
+        ferrous_output::prewarm_ffmpeg(&ffmpeg);
         let start = |name: &str| -> Option<Output> {
             let path = dir.join(name);
             let cfg = OutputConfig {
