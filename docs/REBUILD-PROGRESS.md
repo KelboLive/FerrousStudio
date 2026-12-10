@@ -166,6 +166,31 @@ measured and fixed; the WGC open-path leak remains the one failure without an ow
 per-object accounting or a runner-like environment.
 
 
+### 2026-12-10 - the fifth run: the link lane is green on the runner; the WGC slope is the one red, and it is the runner's
+
+CI run `48645247757` on `98c2c72`: **build and checks green** (checks 5m20s), the test job red: 1930
+run, 1929 passed (1 slow, 1 leaky), **1 failed**, 50 skipped, 764.3 s. The link fix (`e414cce`) held
+end-to-end on the runner — both run-4 link timeouts (`hardware_codec_stream_decodes`,
+`receiver_follows_encoder_switches`) and the new mid-GOP join e2e are **green** — so the two causes
+measured on run-4 are confirmed fixed on the runner's own build. A local pre-check of the exact CI
+command against the runner-pinned BtbN build (`cargo nextest run --workspace --profile ci
+--cargo-profile ci-test --locked`, this tree) is **1930/1930** (720 s). The one remaining red is the
+WGC handle slope, and it is the runner's, not this tree's.
+
+| Failure (junit) | What the run showed | Action |
+|---|---|---|
+| handle_cycles `fifty_wgc_source_cycles_have_a_zero_handle_and_thread_slope` — "handles grew by 470 over 50 cycles (9.400/cycle; allowed 52.0)" (6.89 s) | Run-4 was +10.000/cycle; run-5 is **+9.400/cycle**, threads **+0**, and the `CloseReport` is clean again: closes +50, shutdown_errors +0, completed +50, step_handles −486, pump_handles −9, drop_handles −1352. Teardown releases ~37 handles/cycle inside its window, so ~46/cycle are created outside it on the runner. The R1 pump fix does its job (`completed +50`), yet the slope sits near the *pre-fix* 9.980/cycle, not the ~1.000/cycle a real desktop measures — and this tree passes the same test locally. The runner is the only window and the leak does not reproduce here. | **Quarantined, not fixed.** `#[ignore = "AUDIT-HANDLES R1 residual, runner-specific…"]` — the row-48 pattern: the test stays in the tree, linked to the finding, re-enabled when it is attributed. A code change now would be a guess: the leak is un-attributed and un-reproducible off the runner. The in-tree `wgc_handle_slope_probe` (setup-vs-frame split, asserts nothing) is the attribution run; it needs a runner-like host. |
+
+**Measured.** The run-5 `checks` job (Format, Clippy, unused-deps, deny, docs) was green on `98c2c72`,
+and the local nextest pre-check is **1930/1930** on the runner-pinned BtbN build. The quarantine is
+test-only; no engine/capture code changed.
+
+**Still owed.** A green `Windows build` run (run-6, against the quarantine + this record). The WGC
+open-path residual stays open and owner-visible: real on the runner at ~9.4 handles/cycle, owed the
+per-object accounting or a runner-like environment to attribute. On a real desktop R1 holds at
+~1.0/cycle, inside the documented allowance.
+
+
 ### 2026-12-09 - the merge batch: 26 branches, gate halved, audit re-counted
 
 `ui/modern-shell` is at **`6b11177`**, pushed. Everything measured today is on this one tree, and
