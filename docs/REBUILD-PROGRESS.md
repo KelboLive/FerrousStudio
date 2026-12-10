@@ -109,6 +109,32 @@ locally.
 `CloseReport` deltas will attribute the runner's ~9.4 handles/cycle on the next red run (this host's
 slope is clean, so the instrumentation is the only way to see the runner's side).
 
+### 2026-12-10 - the third run: the link dead end traced to the write, and the WGC close exonerated
+
+CI run `48617637173` on `a3a8abb`: **build green** (15m39s), **checks green** (8m56s), dependency
+audit green. Test job red: 1928 run, 1924 passed (1 slow — the known ~6-minute loudness-history
+test — 3 leaky), **4 failed**, 50 skipped, 807.6 s. The `dcdf93a` record_e2e fix worked:
+`an_apply_under_a_live_output_is_in_place_unless_it_restarts_the_renderer` passed this run (it
+failed the second). The four remaining failures are two causes, both fixed here:
+
+| Failure (junit) | What the run showed | Fix |
+|---|---|---|
+| link_e2e `hardware_codec_stream_decodes` — "no decoded frame from the H.264 link" (`:243`, 30.17 s); `receiver_follows_encoder_switches` — "no picture from the first encoder" (`:372`, 15.10 s) | Code trace of the runner's dead end: the native MF decoder fails fast (no D3D11-aware H.264 decoder), the session hands over to FFmpeg `-hwaccel auto` (`38f7ce4`); there the child dies, the next STREAM packet hits the broken pipe, `sink.write` returns false, and the old code ended the session with `"decoder stopped"`. The sender is healthy, so the reconnect succeeds, HELLO arrives, streaming resumes — the same dead end. `"decoder stopped"` is not transient, so the retry sits at the 2 s cap: ~10 identical cycles inside a 30 s test, zero decoded frames. The 3 s `shown_nothing` handover never got its turn because the write failed first. | A decoder that **died** with its chunk now hands over instead of ending the session: native → FFmpeg hardware, hardware → FFmpeg software; only the software sink's own failure ends the session. The decision is the pure `handover_after_death(native, hwaccel)` with a table test (`a_dead_decoder_hands_over_instead_of_reconnecting`), so the runner's path is verified on machines that have a decode device. |
+| codec `jpeg_scratch_release_reallocates_and_encodes_the_same_bytes` — "1920x1080: the re-allocation cost 29922 us is not in the measured 0.5-3 ms order" (warm 11 037 µs, first-after-release 40 959 µs) | The same code 17x apart: the re-allocation measures 0.1 ms/MB on the desktop (1.8 ms for 15.6 MB) and 1.9 ms/MB on the loaded 2-core runner (29.9 ms) — page faults contending for two cores. The old absolute 20 ms bound encoded the desktop's number. | The bound now scales with the bytes re-allocated: `25 ms + 4 ms/MB` (covers the runner ~3x and still fails any re-allocation that dwarfs the encode), and the carry-over bound doubles (10 → 20 ms) for the same reason. The byte-identity and counter asserts carry the contract; this is the pathology tripwire. |
+| handle_cycles `fifty_wgc_source_cycles_have_a_zero_handle_and_thread_slope` — "handles grew by 468 over 50 cycles (9.360/cycle; allowed 52.0)" | The `CloseReport` (`890f690`) did its job and **exonerated the close path**: closes +50, shutdown_errors +0, completed +50, step_handles −500, pump_handles +1, drop_handles −1352 — the teardown is net negative, every session closes cleanly, and threads stay flat 10→10. The ~9.4 handles/cycle leak in the **open/frame-generation** path; the R1 queue-shutdown hypothesis is refuted by the runner's own numbers. | Not fixed here — attributing it was this batch's purpose. The next step is per-object accounting of what 50 opens create (per-cycle D3D/COM objects) or a runner-like environment; this host's slope is clean, so the instrumentation stays the only window. |
+
+**Measured.** `cargo test -p ferrous-link --lib` **167/167** (the new decision-table test and the
+re-budgeted scratch test included); `--test link_e2e` **20/20 in 11.85 s** on this host — hardware
+decode works here, so the two e2e tests exercise the unchanged happy path; the handover change
+fires only on the failure path this host cannot produce, which is exactly why the decision is a
+pure function with a table test. The re-budgeted scratch test measures 1.8 ms (1080p, budget
+87 ms) and 2.2 ms (1440p, budget 136 ms) locally, against the runner's 29.9 ms. `cargo fmt
+--all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` clean.
+
+**Still owed.** A green `Windows build` run on the pushed commit. The WGC leak's owner is now
+narrowed to the open path (the close is exonerated by the runner's own `CloseReport`) but is not
+fixed — it needs the per-object accounting or a runner-like environment.
+
 
 ### 2026-12-09 - the merge batch: 26 branches, gate halved, audit re-counted
 
