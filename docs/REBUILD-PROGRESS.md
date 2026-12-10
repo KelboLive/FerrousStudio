@@ -191,6 +191,37 @@ per-object accounting or a runner-like environment to attribute. On a real deskt
 ~1.0/cycle, inside the documented allowance.
 
 
+### 2026-12-10 - the sixth run: the first green `Windows build` on this branch, after two browser-timing flakes
+
+CI run `48651561706` on `61cca53` (the quarantine commit): **green on attempt 3**. The test job ran
+1929 and passed all of them — the WGC slope test correctly skipped under its `#[ignore]`, so the
+quarantine behaves as designed — checks and build green, release skipped (non-tag, as usual).
+Attempts 1 and 2 were each red on one browser timing test, two *different* tests, once each:
+
+| Attempt | Failure (junit) |
+|---|---|
+| 1 | `browser::tests::decodes_nothing_while_nobody_polls` — `browser.rs:1791` (10.8 s) |
+| 2 | `browser::tests::auto_size_resizes_capture_without_restarting_the_page` — `browser.rs:2119`, "no 160x90 frame from the first capture" (18.04 s) |
+
+**Why this is runner timing variance, not a regression.** The run-5 → run-6 diff (`98c2c72..61cca53`)
+is CLAUDE.md + the slope test's `#[ignore]` + three docs — it cannot reach `browser.rs` (empty diff
+for that file). Both tests did real WebView2 work on run-5 (2.61 s / 7.65 s, not trivial skips), and
+attempt 2's machine was slower: `decodes_nothing_while_nobody_polls` *passed* there in 12.6 s against
+run-5's 7.65 s, so attempt 2's `auto_size` lost the race for the first frame on a loaded 2-core
+runner. Attempt 3 passes both with real durations (3.76 s / 7.86 s).
+
+**Follow-up (not done).** These two timing asserts do not self-report the observed state the way the
+run-2 `CloseReport` pattern does: attempt 2's message says "no 160x90 frame from the first capture"
+but not how many frames/bytes did arrive, nor the poll count. Next time one goes red, make the
+message carry the observed frame count/sizes/poll counts *before* the rerun, so a third attempt is
+not spent on a bare timeout.
+
+**Still owed.** The WGC open-path residual: attributed to two components on `audit/wgc-runner-leak`
+(diagnostic-only probe workflow + writeup in `docs/wip/wgc-leak/REPORT.md`; merge is an owner
+decision), fix not done — the slope test stays quarantined until a fix is verified on a runner-like
+host. Plus the browser-assert diagnosability follow-up above.
+
+
 ### 2026-12-09 - the merge batch: 26 branches, gate halved, audit re-counted
 
 `ui/modern-shell` is at **`6b11177`**, pushed. Everything measured today is on this one tree, and
