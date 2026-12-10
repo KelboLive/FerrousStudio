@@ -51,6 +51,14 @@ jobs:
           "Session ID: $((Get-Process -Id $PID).SessionId)" |
             Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
           '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          # Also echoed to stdout: the job's step summary is NOT part of the run's log stream, so
+          # the CLI (gh run view --log) cannot see it - verified 2026-12-10 on 48659634236 - and
+          # the attribution needs the adapter identity in the log itself. Purely additive: the
+          # summary writes above are unchanged; this push triggers this workflow (audit/**).
+          Get-CimInstance Win32_VideoController |
+            Select-Object Name, AdapterCompatibility, DriverVersion, VideoProcessor, AdapterRAM |
+            Format-List | Out-String | Write-Host
+          "Session ID: $((Get-Process -Id $PID).SessionId)" | Write-Host
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
