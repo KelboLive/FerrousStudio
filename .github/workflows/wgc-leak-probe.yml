@@ -85,10 +85,24 @@ jobs:
           Get-Content wgc-probe-output.txt | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
           '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
 
+      - name: Run wgc_open_stage_probe
+        shell: pwsh
+        run: |
+          # Attribution plan step 3: per-stage handle deltas inside WgcSource::new's open path
+          # (OpenReport), same no-frame vs. with-frame split, printed only - asserts nothing.
+          cargo test -p ferrous-capture --test handle_cycles -- --ignored wgc_open_stage_probe --nocapture `
+            2>&1 | Tee-Object -FilePath wgc-open-stage-output.txt
+          "## wgc_open_stage_probe output" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          '```text' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          Get-Content wgc-open-stage-output.txt | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+
       - name: Upload probe output
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: wgc-probe-output
-          path: wgc-probe-output.txt
+          path: |
+            wgc-probe-output.txt
+            wgc-open-stage-output.txt
           if-no-files-found: warn
