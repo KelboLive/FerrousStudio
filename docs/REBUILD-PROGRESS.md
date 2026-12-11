@@ -210,11 +210,12 @@ attempt 2's machine was slower: `decodes_nothing_while_nobody_polls` *passed* th
 run-5's 7.65 s, so attempt 2's `auto_size` lost the race for the first frame on a loaded 2-core
 runner. Attempt 3 passes both with real durations (3.76 s / 7.86 s).
 
-**Follow-up (not done).** These two timing asserts do not self-report the observed state the way the
-run-2 `CloseReport` pattern does: attempt 2's message says "no 160x90 frame from the first capture"
-but not how many frames/bytes did arrive, nor the poll count. Next time one goes red, make the
-message carry the observed frame count/sizes/poll counts *before* the rerun, so a third attempt is
-not spent on a bare timeout.
+**Follow-up (landed 2026-12-10, `4817050`).** These two timing asserts did not self-report the
+observed state the way the run-2 `CloseReport` pattern does: attempt 2's message said "no 160x90
+frame from the first capture" but not how many frames/bytes did arrive, nor the poll count. They
+now do - every failure message in both tests carries the observed frame counts, sizes and poll
+counts, so the next flake attributes itself instead of spending a rerun. Wait budgets and
+thresholds are unchanged; diagnosability only.
 
 **Still owed.** The WGC open-path residual: attributed to two components on `audit/wgc-runner-leak`
 (diagnostic-only probe workflow + writeup in `docs/wip/wgc-leak/REPORT.md`; merge is an owner
@@ -1083,3 +1084,41 @@ two cited runs' job summaries for the adapter name before any further attributio
 software/virtual adapter on the runner would make component (1) an environment property rather than
 a bug in this tree. The slope test stays quarantined; `docs/AUDIT-HANDLES.md` R1 and
 `docs/AUDIT-SUMMARY.md` row 17 updated to match.
+
+### 2026-12-10 - the attribution lane closes: adapter identity retrieved, merged tree green, browser-assert diagnosability landed
+
+**Adapter identity** - the report's own recommendation, executed. Run
+[48667168457](https://github.com/KelboLive/FerrousStudio/actions/runs/48667168457) echoed it to
+stdout: the runner's display is **Microsoft Hyper-V Video** (virtual/paravirtualized, driver
+10.0.26100.1150), Session 2 (not headless), no `VideoProcessor`, no `AdapterRAM`. Component 1
+(the ~4.85 handles/cycle no-frame open-path creation residual) is therefore very likely an
+environment property of that driver path, not a defect in this tree - which is exactly what the
+recommendation said to check before further attribution work. The slope stayed stable across the
+probe runs (48659634236, 48661653502, 48664093852, 48667168457, 48668332534), and the final one,
+[48668482329](https://github.com/KelboLive/FerrousStudio/actions/runs/48668482329) on the last
+docs commit `67fdfb8`, came back **success** - the sixth reproduction, and a compile check for the
+quarantine's updated ignore message.
+
+**Owner decision (2026-12-10): stop here.** Component 2 (the ~5.15/cycle frame-path teardown
+shortfall) stays an open, documented runner-only finding; step 4's kernel-object type-diffing is
+not run. Recorded in `docs/wip/wgc-leak/REPORT.md`'s addendum (`67fdfb8`); the slope test stays
+`#[ignore]`d with the attributed state in its message. The lane is closed by decision, not by fix.
+
+**Merged tree verified green.** `audit/wgc-adapter-identity` merged into `ui/modern-shell` as
+`05c7afe` (clean --no-ff, +67/-9); CI run
+[48668532769](https://github.com/KelboLive/FerrousStudio/actions/runs/48668532769) on that commit:
+**build, test and checks green** (release skipped, non-tag as usual). Both previously-red tests ran
+and passed. The `6290127` test job (run 48666981054) had failed on two flakes -
+`decodes_nothing_while_nobody_polls` (the known browser timing flake, now self-reporting, see
+below) and `an_idle_1080p_jpeg_link_releases_pools_bodies_and_decode_scratch` (`link_e2e.rs:1108`,
+"assertion failed: reacquired > 0"; the run-5 -> merged diff cannot reach ferrous-link) - and was
+superseded by the green superset run rather than rerun. The link flake gets flagged only if it
+recurs (own lane, not this task).
+
+**Browser-assert diagnosability landed** (`4817050`): the four timing asserts in
+`decodes_nothing_while_nobody_polls` and `auto_size_resizes_capture_without_restarting_the_page`
+now carry the observed state in the failure message - poll counts, frames arrived, size histogram,
+red-channel movement range, source liveness - the run-2 `CloseReport` pattern applied to browser
+waits. Wait budgets and thresholds unchanged. Gates: `cargo fmt --all --check` clean,
+`cargo clippy -p ferrous-capture --tests -D warnings` clean, `cargo test -p ferrous-capture`
+137 passed / 0 failed on this desktop, both changed tests green.
