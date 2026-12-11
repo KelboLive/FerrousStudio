@@ -1771,26 +1771,42 @@ mod tests {
         // Nothing samples the source for 6 s: 1 s of decoding at most, not 6.
         std::thread::sleep(Duration::from_secs(6));
         let last = src.latest_frame().expect("the last picture is kept");
-        let ticks = (last.data[2] as i32 - r0).rem_euclid(200);
+        let last_red = last.data[2] as i32;
+        let ticks = (last_red - r0).rem_euclid(200);
         assert!(
             ticks <= 30,
-            "frames kept being decoded while nothing sampled the source ({ticks} ticks in 6 s)"
+            "frames kept being decoded while nothing sampled the source ({ticks} ticks in 6 s; red went {r0} -> {last_red})"
         );
         // Sampling again restarts it, so a preview that wakes up isn't left on the old picture.
+        // The failure message carries the observed state (run-6 follow-up): a bare "didn't resume"
+        // spends a rerun to attribute it; frames-arrived plus the observed red movement does not.
         let mut resumed = false;
+        let mut polls = 0u32;
+        let mut frames = 0u32;
+        let mut moved_min = i32::MAX;
+        let mut moved_max = i32::MIN;
         for _ in 0..30 {
             std::thread::sleep(Duration::from_millis(100));
+            polls += 1;
             if let Some(f) = src.latest_frame() {
+                frames += 1;
                 let moved = (f.data[2] as i32 - last.data[2] as i32).rem_euclid(200);
+                moved_min = moved_min.min(moved);
+                moved_max = moved_max.max(moved);
                 if (3..60).contains(&moved) {
                     resumed = true;
                     break;
                 }
             }
         }
+        let movement = match (moved_min, moved_max) {
+            (i32::MAX, i32::MIN) => "no frame arrived in any poll".to_string(),
+            (lo, hi) if lo == hi => format!("every frame's red moved {lo}"),
+            (lo, hi) => format!("red movement ranged {lo}..={hi}"),
+        };
         assert!(
             resumed,
-            "the picture doesn't resume once the source is sampled again"
+            "the picture doesn't resume once the source is sampled again ({polls} polls, {frames} frames arrived, {movement}; need a red move of 3..=59)"
         );
     }
 
@@ -2106,22 +2122,40 @@ mod tests {
         let page = "data:text/html,<html><body style='margin:0;background:%23fff'><div style='width:64px;height:64px;background:%230000ff;animation:a 1s linear infinite alternate'></div><style>@keyframes a{from{opacity:0.6}to{opacity:1}}</style></body></html>";
         let (mut src, size) =
             BrowserSource::start_auto(page, (640, 360), (160, 90), 60, "").expect("start");
+        // Both waits self-report the observed state on failure (run-6 follow-up): which sizes
+        // actually arrived, how many frames, how long was polled - a bare "no frame" spends a
+        // rerun to attribute it.
         let mut first = None;
+        let mut polls = 0u32;
+        let mut sizes: std::collections::BTreeMap<(u32, u32), u32> = Default::default();
         for _ in 0..100 {
             std::thread::sleep(Duration::from_millis(100));
+            polls += 1;
             if let Some(f) = src.latest_frame() {
+                *sizes.entry((f.width, f.height)).or_default() += 1;
                 if (f.width, f.height) == (160, 90) {
                     first = Some(f);
                     break;
                 }
             }
         }
-        assert!(first.is_some(), "no 160x90 frame from the first capture");
+        assert!(
+            first.is_some(),
+            "no 160x90 frame from the first capture ({} polls, {} frames seen, sizes: {}, source alive: {})",
+            polls,
+            sizes.values().sum::<u32>(),
+            summarize_sizes(&sizes),
+            src.is_alive()
+        );
         size.set(320, 180);
         let mut resized = None;
+        let mut resize_polls = 0u32;
+        let mut resize_sizes: std::collections::BTreeMap<(u32, u32), u32> = Default::default();
         for _ in 0..40 {
             std::thread::sleep(Duration::from_millis(100));
+            resize_polls += 1;
             if let Some(f) = src.latest_frame() {
+                *resize_sizes.entry((f.width, f.height)).or_default() += 1;
                 if (f.width, f.height) == (320, 180) {
                     resized = Some(f);
                     break;
@@ -2130,9 +2164,24 @@ mod tests {
         }
         assert!(
             resized.is_some(),
-            "the capture size did not follow the item while it ran"
+            "the capture size did not follow the item while it ran ({} polls, {} frames seen, sizes: {}, source alive: {})",
+            resize_polls,
+            resize_sizes.values().sum::<u32>(),
+            summarize_sizes(&resize_sizes),
+            src.is_alive()
         );
         assert!(src.is_alive(), "the page kept running");
+    }
+
+    /// The observed frame sizes and their counts, for a timing assert's failure message.
+    fn summarize_sizes(seen: &std::collections::BTreeMap<(u32, u32), u32>) -> String {
+        if seen.is_empty() {
+            return "none".to_string();
+        }
+        seen.iter()
+            .map(|((w, h), n)| format!("{w}x{h}={n}"))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// A UI-like frame: flat areas, text-sized detail, edges and a photo-like patch, so the
