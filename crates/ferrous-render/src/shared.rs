@@ -444,6 +444,7 @@ mod dx12 {
                     | wgpu::TextureUsages::COPY_SRC
                     | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             };
 
             // SAFETY: the resource was created on this device with exactly the size/format/mip/
@@ -456,6 +457,7 @@ mod dx12 {
                     wgpu_size,
                     1,
                     1,
+                    None,
                 )
             };
 
@@ -465,6 +467,10 @@ mod dx12 {
                     hal_texture,
                     &desc,
                     wgpu::TextureUses::UNINITIALIZED,
+                    // The resource was created with `Some(&clear)` above, so its contents are
+                    // already valid; marking it cleared keeps wgpu's init tracker from attempting a
+                    // lazy clear, which HAL-imported textures refuse (`clear_mode: None`).
+                    true,
                 )
             };
             if let Some(err) = pollster::block_on(scope.pop()) {
@@ -1054,6 +1060,7 @@ fn fs(v: V) -> @location(0) vec4<f32> {
             format: wgpu::TextureFormat::Bgra8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         };
         let hal_texture = unsafe {
             wgpu::hal::dx12::Device::texture_from_raw(
@@ -1063,6 +1070,7 @@ fn fs(v: V) -> @location(0) vec4<f32> {
                 size,
                 1,
                 1,
+                None,
             )
         };
         let scope = consumer_device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -1071,6 +1079,9 @@ fn fs(v: V) -> @location(0) vec4<f32> {
                 hal_texture,
                 &desc,
                 wgpu::TextureUses::UNINITIALIZED,
+                // The producer cleared the slot to red before publishing, so its contents are
+                // valid; without this, wgpu's lazy clear fails against `clear_mode: None`.
+                true,
             )
         };
         assert!(
@@ -1093,6 +1104,7 @@ fn fs(v: V) -> @location(0) vec4<f32> {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let target_view = target.create_view(&Default::default());
         let module = consumer_device.create_shader_module(wgpu::ShaderModuleDescriptor {
