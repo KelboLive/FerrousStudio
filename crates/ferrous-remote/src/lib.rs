@@ -343,7 +343,11 @@ fn load_tls_config(tls: &TlsConfig) -> anyhow::Result<Arc<ServerConfig>> {
     let certs = read_certs(&tls.cert_pem)?;
     let key = read_key(&tls.key_pem)?;
     // The ring provider explicitly: it is the one already linked into this build, and naming it
-    // keeps the server independent of any process-wide rustls default provider.
+    // keeps the server independent of any process-wide rustls default provider. rustls 0.23.48
+    // deprecated `ring::default_provider` in favour of the post-quantum-capable aws-lc-rs provider,
+    // but ring is still the linked provider here (the workspace enables only the `ring` feature) and
+    // the call is unchanged, so the allow just silences the deprecation lint.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -901,6 +905,9 @@ mod tests {
     fn tls_client(port: u16, ca: &CertificateDer<'static>) -> TlsClient {
         let mut roots = RootCertStore::empty();
         roots.add(ca.clone()).unwrap();
+        // Same ring-provider reason as load_tls_config: rustls 0.23.48 deprecated
+        // `ring::default_provider`, but ring is still the linked provider here.
+        #[allow(deprecated)]
         let config =
             ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
                 .with_safe_default_protocol_versions()

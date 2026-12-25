@@ -1,6 +1,6 @@
 # egui-winit (Ferrous fork)
 
-This is a copy of the `egui-winit` 0.37.0 crate source (<https://crates.io/crates/egui-winit>),
+This is a copy of the `egui-winit` 0.38.1 crate source (<https://crates.io/crates/egui-winit>),
 vendored so Ferrous can carry one small patch.
 
 ## Patch

@@ -2229,6 +2229,7 @@ impl GpuCompositor {
                         wgpu::TextureUsages::empty()
                     },
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             };
             let hal_usage = if self.slot_shared {
                 // The first recorded use is the composite render pass that draws into the slot.
@@ -2250,9 +2251,14 @@ impl GpuCompositor {
                             size,
                             1,
                             1,
+                            None,
                         );
                         self.device.create_texture_from_hal::<wgpu::hal::api::Dx12>(
                             hal_tex, &desc, hal_usage,
+                            // The ring's BG resources are created with a clear value, so their
+                            // contents are valid; without this, wgpu's lazy clear fails against
+                            // `clear_mode: None`.
+                            true,
                         )
                     }
                 })
@@ -3670,6 +3676,7 @@ impl TransitionPass {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let view = texture.create_view(&Default::default());
             (texture, view)
@@ -3769,6 +3776,7 @@ fn mask_texture(device: &wgpu::Device, size: (u32, u32)) -> (wgpu::Texture, wgpu
         format: wgpu::TextureFormat::R8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = texture.create_view(&Default::default());
     (texture, view)
@@ -4618,6 +4626,7 @@ impl GpuCompositor {
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let target_view = target.create_view(&Default::default());
         let padded_row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
@@ -5244,6 +5253,7 @@ impl GpuCompositor {
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let target_view = target.create_view(&Default::default());
         let padded_row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
@@ -5592,6 +5602,7 @@ impl GpuCompositor {
                 size,
                 1,
                 1,
+                None,
             );
             drop(hal);
             let desc = wgpu::TextureDescriptor {
@@ -5603,11 +5614,15 @@ impl GpuCompositor {
                 format: wgpu::TextureFormat::Bgra8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             };
             let texture = self.device.create_texture_from_hal::<wgpu::hal::api::Dx12>(
                 hal_tex,
                 &desc,
                 wgpu::TextureUses::RESOURCE,
+                // The producer already wrote the texture's contents; without this, wgpu's lazy
+                // clear fails against `clear_mode: None`.
+                true,
             );
             let view = texture.create_view(&Default::default());
             Some(SharedTex {
@@ -5699,6 +5714,7 @@ impl GpuCompositor {
                     format: wgpu::TextureFormat::Bgra8Unorm,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 });
                 let view = texture.create_view(&Default::default());
                 if self.shared.is_empty() {
@@ -5800,6 +5816,7 @@ impl GpuCompositor {
                     format: wgpu::TextureFormat::Bgra8Unorm,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 });
                 let v = t.create_view(&Default::default());
                 (t, v)
@@ -5881,6 +5898,7 @@ impl GpuCompositor {
                         format,
                         usage,
                         view_formats: &[],
+                        texture_binding_view_dimension: None,
                     });
                     let v = t.create_view(&Default::default());
                     (t, v)
@@ -7156,6 +7174,7 @@ impl GpuCompositor {
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                         | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 });
                 let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
                 let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -7882,7 +7901,7 @@ impl GpuCompositor {
         s.has_bgra = bgra;
         s.has_preview = preview.is_some();
         s.has_ts = has_ts;
-        s.sub = Some(sub);
+        s.sub = sub;
         // Keep the (now empty, allocated) tile plan for the next frame. A pipelined prime calls
         // `record` twice for the same picture: leaving `tile` set makes the second call copy the
         // finished canvas out instead of composing it again.
@@ -9019,6 +9038,7 @@ impl PreviewPass {
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("preview"),
@@ -9556,6 +9576,7 @@ impl Nv12Pass {
                 format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let y_tex = tex("nv12 y", w, h, wgpu::TextureFormat::R8Unorm);
