@@ -68,9 +68,9 @@ Apache-2.0 are compatible with Ferrous Studio's GPL-3.0 distribution.
 - License: MIT **or** Apache-2.0 (`MIT OR Apache-2.0`)
 - Copyright: Nils Hasenbanck, embotech, Emil Ernerfeldt and the egui contributors.
 
-`vendor/egui-wgpu/` is a vendored copy of the `egui-wgpu` 0.38.1 crate. It is locally modified so a
-window drawn with Direct3D 12 can be shown through Direct3D 11. The change is marked with `Ferrous
-patch` comments and described in `vendor/egui-wgpu/FERROUS-PATCH.md`; everything else is upstream.
+`vendor/egui-wgpu/` is a vendored copy of the `egui-wgpu` 0.38.1 crate. It is locally modified so
+the app can do something right after a window is presented. The change is marked with `Ferrous patch`
+comments and described in `vendor/egui-wgpu/FERROUS-PATCH.md`; everything else is upstream.
 
 The license texts are at `vendor/egui-wgpu/LICENSE-MIT` and `vendor/egui-wgpu/LICENSE-APACHE`. Both
 MIT and Apache-2.0 are compatible with Ferrous Studio's GPL-3.0 distribution.

@@ -235,6 +235,7 @@ impl GpuCompositor {
             }
         }
         self.queue.submit([enc.finish()]);
+        super::settle(&self.queue);
         if !shown {
             let done = Arc::new(AtomicU8::new(WAITING));
             let flag = done.clone();

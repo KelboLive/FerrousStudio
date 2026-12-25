@@ -11,8 +11,6 @@ mod canvas_handles;
 mod clipboard_image;
 mod covered;
 mod crash;
-#[cfg(all(test, windows))]
-mod d3d11_window_tests;
 mod diagnostics;
 mod docks;
 mod eric;
@@ -216,16 +214,13 @@ fn dx12_adapter_available() -> bool {
     .unwrap_or(false)
 }
 
-/// `FERROUS_D3D11_WINDOW=1`: draw as usual, but hand each finished window to Direct3D 11 to put on
-/// screen. Task Manager reports far less GPU use that way on some systems. Off unless asked for,
-/// while it is being tried out.
-fn show_window_through_d3d11() -> bool {
-    std::env::var("FERROUS_D3D11_WINDOW").is_ok_and(|value| {
-        !matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "" | "0" | "off" | "false"
-        )
-    })
+/// The window has been shown: see [`ferrous_render::settle`].
+#[cfg(windows)]
+fn settle_window(queue: &eframe::wgpu::Queue) {
+    // SAFETY: only used to reach the raw queue, which is a counted reference.
+    if let Some(hal) = unsafe { queue.as_hal::<eframe::wgpu::hal::api::Dx12>() } {
+        ferrous_render::settle::after(hal.as_raw());
+    }
 }
 
 /// The window draws with Direct3D 12 on Windows, like the compositor, instead of Vulkan (eframe's
@@ -252,10 +247,8 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
         config.surface.present_mode,
         config.surface.desired_maximum_frame_latency
     );
-    if show_window_through_d3d11() {
-        log::info!("FERROUS_D3D11_WINDOW is set: showing windows through Direct3D 11");
-        eframe::egui_wgpu::winit::show_through_d3d11(true);
-    }
+    #[cfg(windows)]
+    eframe::egui_wgpu::winit::set_after_present(settle_window);
     if let WgpuSetup::CreateNew(create) = &mut config.wgpu_setup {
         // With *GPU preview* the compositor runs on this device too, and times its passes with these.
         let base = create.device_descriptor.clone();

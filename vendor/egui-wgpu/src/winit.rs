@@ -19,48 +19,16 @@ cfg_select! {
     }
 }
 
-cfg_select! {
-    target_os = "windows" => {
-        mod present11;
-        use present11::Present11;
-    }
-    _ => {
-        /// Ferrous patch: only exists on Windows.
-        type Present11 = core::convert::Infallible;
-    }
-}
+/// Ferrous patch: see [`set_after_present`].
+static AFTER_PRESENT: std::sync::OnceLock<fn(&wgpu::Queue)> = std::sync::OnceLock::new();
 
-/// Ferrous patch: see [`show_through_d3d11`].
-static THROUGH_D3D11: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-/// Ferrous patch: show windows through Direct3D 11 while drawing them with Direct3D 12.
-///
-/// Call before the first window is made. Ignored except on Windows with the DX12 backend. A window
-/// that can't be shown this way is shown the usual way, and the log says so.
-pub fn show_through_d3d11(on: bool) {
-    THROUGH_D3D11.store(on, core::sync::atomic::Ordering::Relaxed);
-}
-
-/// The raw window handle, or 0 where [`Present11`] doesn't exist.
-fn raw_window(window: &winit::window::Window) -> isize {
-    use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-    match window.window_handle().map(|h| h.as_raw()) {
-        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
-        _ => 0,
-    }
+/// Ferrous patch: calls `hook` with the queue each time a window has been presented. The first hook
+/// stays.
+pub fn set_after_present(hook: fn(&wgpu::Queue)) {
+    _ = AFTER_PRESENT.set(hook);
 }
 
 struct SurfaceState {
-    /// Ferrous patch: shows the window instead of [`Self::surface`], which then stays unconfigured:
-    /// a window can have only one swap chain.
-    present11: Option<Present11>,
-
-    /// Ferrous patch: it was tried for this window and did not work.
-    present11_failed: bool,
-
-    /// Ferrous patch: see [`raw_window`].
-    raw_window: isize,
-
     surface: wgpu::Surface<'static>,
 
     /// The visual that [`Self::surface`] presents into, with
@@ -83,54 +51,6 @@ struct SurfaceState {
 }
 
 impl SurfaceState {
-    /// Ferrous patch: gives [`Self::present11`] the window's size, making it if it should exist.
-    /// True when it shows this window, so the surface must not be configured.
-    fn size_present11(&mut self, render_state: &RenderState, config: &SurfaceConfig) -> bool {
-        cfg_select! {
-            target_os = "windows" => {
-                let wanted = THROUGH_D3D11.load(core::sync::atomic::Ordering::Relaxed)
-                    && !self.present11_failed
-                    && !self.transparent
-                    && self.topmost_visual.is_none()
-                    && self.raw_window != 0;
-                if !wanted {
-                    self.present11 = None;
-                    return false;
-                }
-                let size = (self.width, self.height);
-                let result = if let Some(present11) = &mut self.present11 {
-                    present11.resize(&render_state.device, size)
-                } else {
-                    let latency = config.desired_maximum_frame_latency.unwrap_or(2);
-                    let format = render_state.target_format;
-                    Present11::new(&render_state.device, format, self.raw_window, size, latency)
-                        .map(|new| {
-                            log::info!("window shown through Direct3D 11");
-                            self.present11 = Some(new);
-                        })
-                };
-                if let Err(err) = result {
-                    self.give_up_present11(&err);
-                    return false;
-                }
-                true
-            }
-            _ => {
-                _ = (self, render_state, config);
-                false
-            }
-        }
-    }
-
-    /// Ferrous patch: back to showing the window the usual way.
-    #[cfg(target_os = "windows")]
-    fn give_up_present11(&mut self, err: &windows::core::Error) {
-        log::warn!("can't show this window through Direct3D 11 ({err}); showing it the usual way");
-        self.present11 = None;
-        self.present11_failed = true;
-        self.needs_reconfigure = true;
-    }
-
     /// Makes a Metal surface present in the current Core Animation transaction, or not.
     ///
     /// Does nothing for other surfaces.
@@ -296,14 +216,6 @@ impl Painter {
     /// Will return [`None`] if the render state has not been initialized yet.
     pub fn render_state(&self) -> Option<RenderState> {
         self.render_state.clone()
-    }
-
-    /// Ferrous patch: whether this window is being shown through Direct3D 11, see
-    /// [`show_through_d3d11`].
-    pub fn is_shown_through_d3d11(&self, viewport_id: ViewportId) -> bool {
-        self.surfaces
-            .get(&viewport_id)
-            .is_some_and(|surface| surface.present11.is_some())
     }
 
     /// The surface configuration (present mode, frame latency) the surfaces are configured with.
@@ -484,9 +396,14 @@ impl Painter {
         let Some(old_state) = self.surfaces.remove(&viewport_id) else {
             return Ok(());
         };
-        let (width, height) = (old_state.width, old_state.height);
-        let (resizing, transparent) = (old_state.resizing, old_state.transparent);
-        let present_with_transaction = old_state.present_with_transaction;
+        let SurfaceState {
+            width,
+            height,
+            resizing,
+            transparent,
+            present_with_transaction,
+            ..
+        } = old_state;
         // Drop the old surface before creating the new one, because some backends allow only
         // one surface per window. For example, DirectComposition allows only one target per
         // window.
@@ -497,7 +414,6 @@ impl Painter {
             surface,
             topmost_visual,
             viewport_id,
-            raw_window(window),
             width,
             height,
             resizing,
@@ -650,7 +566,7 @@ impl Painter {
             // This only fails while picking the adapter, before anything is installed.
             // So we can try again with a normal surface.
             match self
-                .add_surface(surface, Some(topmost_visual), viewport_id, raw_window(window), size)
+                .add_surface(surface, Some(topmost_visual), viewport_id, size)
                 .await
             {
                 Ok(()) => return Ok(()),
@@ -661,8 +577,7 @@ impl Painter {
             }
         }
         let surface = create_normal_surface(&self.instance)?;
-        self.add_surface(surface, None, viewport_id, raw_window(window), size)
-            .await
+        self.add_surface(surface, None, viewport_id, size).await
     }
 
     async fn add_surface(
@@ -670,7 +585,6 @@ impl Painter {
         surface: wgpu::Surface<'static>,
         topmost_visual: Option<TopmostVisual>,
         viewport_id: ViewportId,
-        raw_window: isize,
         size: winit::dpi::PhysicalSize<u32>,
     ) -> Result<(), crate::WgpuError> {
         if self.render_state.is_none() {
@@ -683,7 +597,6 @@ impl Painter {
             surface,
             topmost_visual,
             viewport_id,
-            raw_window,
             size.width,
             size.height,
             false,
@@ -702,7 +615,6 @@ impl Painter {
         surface: wgpu::Surface<'static>,
         topmost_visual: Option<TopmostVisual>,
         viewport_id: ViewportId,
-        raw_window: isize,
         width: u32,
         height: u32,
         resizing: bool,
@@ -722,9 +634,6 @@ impl Painter {
         self.surfaces.insert(
             viewport_id,
             SurfaceState {
-                present11: None,
-                present11_failed: false,
-                raw_window,
                 surface,
                 topmost_visual,
                 transparent,
@@ -776,10 +685,7 @@ impl Painter {
         surface_state.width = width;
         surface_state.height = height;
 
-        if !surface_state.size_present11(render_state, &self.config.surface) {
-            Self::configure_surface(surface_state, render_state, &self.config.surface);
-            surface_state.needs_reconfigure = false;
-        }
+        Self::configure_surface(surface_state, render_state, &self.config.surface);
 
         if let Some(depth_format) = self.options.depth_stencil_format {
             self.depth_texture_view.insert(
@@ -995,40 +901,29 @@ impl Painter {
         };
 
         if surface_state.needs_reconfigure {
-            if !surface_state.size_present11(render_state, &self.config.surface) {
-                Self::configure_surface(surface_state, render_state, &self.config.surface);
-            }
+            Self::configure_surface(surface_state, render_state, &self.config.surface);
             surface_state.needs_reconfigure = false;
         }
 
-        // Ferrous patch: the surface has no swap chain then, so it must not be asked for a frame.
-        let through_d3d11 = surface_state.present11.is_some();
-        let output_frame = if through_d3d11 {
-            if capture {
-                // A screenshot is drawn to its own texture; show the same thing on the next frame.
-                self.context.request_repaint_of(viewport_id);
-            }
-            None
-        } else {
+        let output_frame = {
             profiling::scope!("get_current_texture");
             // This is what vsync-waiting happens on my Mac.
             let start = web_time::Instant::now();
             let output_frame = surface_state.surface.get_current_texture();
             vsync_sec += start.elapsed().as_secs_f32();
-            Some(output_frame)
+            output_frame
         };
 
         // `None` when there is no frame to present to. A capture is rendered to its own
         // texture and copied back to the cpu, so it is served even then — that is how a hidden
         // window, which the compositor gives no surface texture, is screenshotted at all.
         let output_frame = match output_frame {
-            None => None,
-            Some(wgpu::CurrentSurfaceTexture::Success(frame)) => Some(frame),
-            Some(wgpu::CurrentSurfaceTexture::Suboptimal(frame)) => {
+            wgpu::CurrentSurfaceTexture::Success(frame) => Some(frame),
+            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
                 surface_state.needs_reconfigure = true;
                 Some(frame)
             }
-            Some(other) => {
+            other => {
                 match (*self.config.on_surface_status)(&other) {
                     SurfaceErrorAction::Reconfigure => {
                         Self::configure_surface(surface_state, render_state, &self.config.surface);
@@ -1086,8 +981,6 @@ impl Painter {
                 &capture_state.texture
             } else if let Some(output_frame) = &output_frame {
                 &output_frame.texture
-            } else if let Some(target) = present11_target(surface_state) {
-                target
             } else {
                 // Unreachable: without a frame to present to, and with nothing to capture,
                 // we returned above.
@@ -1173,24 +1066,6 @@ impl Painter {
             encoder.finish()
         };
 
-        // Ferrous patch: only what is drawn into its texture is shown through Direct3D 11.
-        #[cfg(target_os = "windows")]
-        let show11 = through_d3d11
-            && !capture
-            && match surface_state
-                .present11
-                .as_mut()
-                .map(|p| p.before_submit(&render_state.queue))
-            {
-                Some(Ok(())) => true,
-                Some(Err(err)) => {
-                    surface_state.give_up_present11(&err);
-                    self.context.request_repaint_of(viewport_id);
-                    false
-                }
-                None => false,
-            };
-
         // Submit the commands: both the main buffer and user-defined ones.
         let submission = {
             profiling::scope!("Queue::submit");
@@ -1233,16 +1108,9 @@ impl Painter {
             // wgpu doesn't document where vsync can happen. Maybe here?
             let start = web_time::Instant::now();
             render_state.queue.present(output_frame);
-            vsync_sec += start.elapsed().as_secs_f32();
-        }
-
-        #[cfg(target_os = "windows")]
-        if show11 {
-            window.pre_present_notify();
-            let start = web_time::Instant::now();
-            if let Some(Err(err)) = surface_state.present11.as_mut().map(|p| p.show()) {
-                surface_state.give_up_present11(&err);
-                self.context.request_repaint_of(viewport_id);
+            // Ferrous patch.
+            if let Some(hook) = AFTER_PRESENT.get() {
+                hook(&render_state.queue);
             }
             vsync_sec += start.elapsed().as_secs_f32();
         }
@@ -1286,17 +1154,6 @@ impl Painter {
     #[expect(clippy::needless_pass_by_ref_mut, clippy::unused_self)]
     pub fn destroy(&mut self) {
         // TODO(emilk): something here?
-    }
-}
-
-/// Ferrous patch: where to draw a window shown through Direct3D 11.
-fn present11_target(surface_state: &SurfaceState) -> Option<&wgpu::Texture> {
-    cfg_select! {
-        target_os = "windows" => surface_state.present11.as_ref().map(Present11::target),
-        _ => {
-            _ = &surface_state.present11;
-            None
-        }
     }
 }
 

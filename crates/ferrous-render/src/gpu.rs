@@ -1847,6 +1847,7 @@ impl GpuCompositor {
                     .device
                     .create_command_encoder(&Default::default())
                     .finish()]);
+                settle(&self.queue);
                 if let Some(sheet) = self.multiview_sheet.as_mut() {
                     let published = sheet.ring.publish(slot);
                     sheet.last = Some(published.clone());
@@ -4099,6 +4100,17 @@ fn take_scratch<T>(v: &mut Vec<T>, n: usize, growths: &mut u64) -> Vec<T> {
     }
     v.clear();
     v
+}
+
+/// The frame's last work has gone to `queue`: see [`crate::settle`].
+fn settle(queue: &wgpu::Queue) {
+    #[cfg(windows)]
+    // SAFETY: only used to reach the raw queue, which is a counted reference.
+    if let Some(hal) = unsafe { queue.as_hal::<wgpu::hal::api::Dx12>() } {
+        crate::settle::after(hal.as_raw());
+    }
+    #[cfg(not(windows))]
+    let _ = queue;
 }
 
 pub struct GpuCompositor {
@@ -7970,6 +7982,7 @@ impl GpuCompositor {
             }
         }
         let sub = self.queue.submit([enc.finish()]);
+        settle(&self.queue);
         #[cfg(windows)]
         for (k, p, pts) in fed {
             if let Some(g) = self.encoders.get(k) {
@@ -8466,6 +8479,7 @@ impl GpuCompositor {
             leave_readable(&mut enc, view.texture());
         }
         let _ = self.queue.submit([enc.finish()]);
+        settle(&self.queue);
         let timing = if sheet {
             self.multiview_sheet_timing.as_mut()
         } else {

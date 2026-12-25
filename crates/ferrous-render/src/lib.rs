@@ -11,6 +11,8 @@ mod gpufx;
 mod health;
 pub mod matte;
 pub mod overrides;
+#[cfg(windows)]
+pub mod settle;
 mod share;
 mod shared;
 pub mod transitions;
