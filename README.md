@@ -51,6 +51,9 @@ Ferrous Studio is developed and tested on NVIDIA RTX cards, where it encodes vid
 AMD and Intel encoders are included but have not been tested on real hardware yet. The
 [known issues](docs/KNOWN-ISSUES.md) and [tested hardware](docs/HARDWARE.md) lists have the details.
 
+Uses about as much of your graphics card as OBS: under 1% in Task Manager with the preview on, tested on an
+RTX 4070 Ti SUPER. This is in the newest test builds, and not in 1.1.6 yet.
+
 ## Build it yourself
 
 You need [Rust](https://rustup.rs) with the Visual Studio C++ Build Tools, and
