@@ -115,6 +115,8 @@ bytemuck = { version = "1", features = ["derive"] }
 [patch.crates-io]
 egui = { path = "vendor/egui" }
 egui-winit = { path = "vendor/egui-winit" }
+# Ferrous patch: can show the window through Direct3D 11 (see its FERROUS-PATCH.md).
+egui-wgpu = { path = "vendor/egui-wgpu" }
 
 [profile.release]
 opt-level = 3

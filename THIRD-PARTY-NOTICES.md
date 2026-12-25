@@ -62,6 +62,19 @@ in `vendor/egui/FERROUS-PATCH.md`; everything else is upstream.
 The license texts are at `vendor/egui/LICENSE-MIT` and `vendor/egui/LICENSE-APACHE`. Both MIT and
 Apache-2.0 are compatible with Ferrous Studio's GPL-3.0 distribution.
 
+## egui-wgpu
+
+- Project: egui-wgpu — <https://github.com/emilk/egui/tree/main/crates/egui-wgpu>
+- License: MIT **or** Apache-2.0 (`MIT OR Apache-2.0`)
+- Copyright: Nils Hasenbanck, embotech, Emil Ernerfeldt and the egui contributors.
+
+`vendor/egui-wgpu/` is a vendored copy of the `egui-wgpu` 0.38.1 crate. It is locally modified so a
+window drawn with Direct3D 12 can be shown through Direct3D 11. The change is marked with `Ferrous
+patch` comments and described in `vendor/egui-wgpu/FERROUS-PATCH.md`; everything else is upstream.
+
+The license texts are at `vendor/egui-wgpu/LICENSE-MIT` and `vendor/egui-wgpu/LICENSE-APACHE`. Both
+MIT and Apache-2.0 are compatible with Ferrous Studio's GPL-3.0 distribution.
+
 ## TikTok LIVE dock — Loukious/StreamLabsTikTokStreamKeyGenerator
 
 - Project: StreamLabsTikTokStreamKeyGenerator —

@@ -216,7 +216,7 @@ jobs:
           Copy-Item docs/FFMPEG_SOURCE.md dist/ffmpeg/SOURCE.md
           Copy-Item README.md, LICENSE, CHANGELOG.md, SECURITY.md, CONTRIBUTING.md, PRIVACY.md dist/
           Copy-Item THIRD-PARTY-NOTICES.md dist/
-          # Licences and provenance for the two vendored egui crates (see THIRD-PARTY-NOTICES.md).
+          # Licences and provenance for the vendored egui crates (see THIRD-PARTY-NOTICES.md).
           New-Item -ItemType Directory dist/licenses | Out-Null
           Copy-Item vendor/egui/LICENSE-MIT dist/licenses/egui-LICENSE-MIT
           Copy-Item vendor/egui/LICENSE-APACHE dist/licenses/egui-LICENSE-APACHE
@@ -224,6 +224,9 @@ jobs:
           Copy-Item vendor/egui-winit/LICENSE-MIT dist/licenses/egui-winit-LICENSE-MIT
           Copy-Item vendor/egui-winit/LICENSE-APACHE dist/licenses/egui-winit-LICENSE-APACHE
           Copy-Item vendor/egui-winit/FERROUS-PATCH.md dist/licenses/egui-winit-FERROUS-PATCH.md
+          Copy-Item vendor/egui-wgpu/LICENSE-MIT dist/licenses/egui-wgpu-LICENSE-MIT
+          Copy-Item vendor/egui-wgpu/LICENSE-APACHE dist/licenses/egui-wgpu-LICENSE-APACHE
+          Copy-Item vendor/egui-wgpu/FERROUS-PATCH.md dist/licenses/egui-wgpu-FERROUS-PATCH.md
           # The WebView2 loader, if this build links it dynamically (browser sources and docks).
           # Always shipped (harmless if the exe links the loader statically).
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE/.cargo" }

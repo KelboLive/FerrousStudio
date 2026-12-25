@@ -1571,8 +1571,6 @@ dependencies = [
 [[package]]
 name = "egui-wgpu"
 version = "0.38.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e82e660b4546ed85f3130a3aed566861d59fa3b01ed2dc61c42b63224c64088e"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -1585,6 +1583,7 @@ dependencies = [
  "type-map",
  "web-time",
  "wgpu 30.0.2",
+ "windows",
  "winit",
 ]
 
