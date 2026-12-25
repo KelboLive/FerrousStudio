@@ -42,11 +42,11 @@ pub mod encoder;
 pub mod fabric;
 #[cfg(windows)]
 pub mod session;
+#[cfg(windows)]
+pub mod settle;
 /// Sharing one session between outputs: config hash and bounded packet fan-out (platform-neutral).
 pub mod share;
 pub mod sys;
-#[cfg(windows)]
-pub mod tail;
 
 use std::ffi::c_void;
 use std::fmt;

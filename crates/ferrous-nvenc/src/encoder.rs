@@ -1037,7 +1037,7 @@ struct Worker {
     /// The session's own D3D11 device and its immediate context (NVENC drives both).
     _device: ID3D11Device,
     _context: ID3D11DeviceContext,
-    tail: Option<crate::tail::Tail>,
+    settle: Option<crate::settle::Source>,
 }
 
 impl Worker {
@@ -1146,7 +1146,7 @@ impl Worker {
             output: config.output,
             depth_claim: Some(depth_claim),
             _api: api,
-            tail: crate::tail::Tail::new(&device, &context, crate::tail::Settle::All),
+            settle: crate::settle::Source::context(&device, &context, crate::settle::Level::All),
             _device: device,
             _context: context,
         })
@@ -1367,7 +1367,9 @@ impl Worker {
         let started = Instant::now();
         let result = self.submit(input, bitstream, pts);
         self.stats.record_encode(started.elapsed());
-        crate::tail::show(&mut self.tail);
+        if let Some(settle) = &mut self.settle {
+            settle.done();
+        }
         result
     }
 

@@ -11,8 +11,6 @@ mod gpufx;
 mod health;
 pub mod matte;
 pub mod overrides;
-#[cfg(windows)]
-pub mod settle;
 mod share;
 mod shared;
 pub mod transitions;
@@ -23,6 +21,9 @@ use rayon::prelude::*;
 
 pub use ferrous_core::frame::FramePool;
 pub use ferrous_nvenc;
+/// Keeps Task Manager honest about our use of the card.
+#[cfg(windows)]
+pub use ferrous_nvenc::settle;
 pub use gpu::{
     canvas_texture_size, device_creations, prune_retired_shared_rings, rebuild_experiments,
     retired_shared_rings, share_window_device, AsideKind, AsidePixels, AsideSize, CanvasTarget,
