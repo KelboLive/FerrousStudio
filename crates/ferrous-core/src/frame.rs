@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::ops::Range;
+use std::sync::{Arc, Weak};
 
 /// A tightly packed BGRA8 frame (4 bytes per pixel, no row padding).
 ///
@@ -26,6 +27,31 @@ pub struct VideoFrame {
     /// itself, so the picture is never converted to BGRA on the CPU. Anything else that needs pixels asks
     /// for [`VideoFrame::to_bgra`].
     pub src_nv12: Option<Arc<Vec<u8>>>,
+    /// Which rows differ from the pictures just before it, when the source knows.
+    pub changes: Option<Arc<Changes>>,
+}
+
+/// The rows of a picture that differ from each of the last few before it.
+///
+/// An overlay page repaints all of itself to move one small alert. Whoever holds one of those earlier
+/// pictures, such as the texture on the graphics card, only has to take these rows.
+#[derive(Default)]
+pub struct Changes {
+    /// Newest first: the earlier picture, and the rows between it and this one.
+    since: Vec<(Weak<Vec<u8>>, Range<u32>)>,
+}
+
+/// How many pictures back [`Changes`] reaches: a source may repaint more often than it is drawn.
+const CHANGES_KEPT: usize = 4;
+
+impl Changes {
+    /// The rows to replace in a copy of `held` to make it this picture; `None`: all of them.
+    pub fn since(&self, held: *const Vec<u8>) -> Option<Range<u32>> {
+        self.since
+            .iter()
+            .find(|(w, _)| std::ptr::eq(w.as_ptr(), held))
+            .map(|(_, rows)| rows.clone())
+    }
 }
 
 /// A frame in a shared GPU texture, as Windows capture produces it: a D3D11 texture shared through an
@@ -67,6 +93,7 @@ impl VideoFrame {
             nv12_jfif: false,
             gpu: None,
             src_nv12: None,
+            changes: None,
         }
     }
 
@@ -88,6 +115,7 @@ impl VideoFrame {
             nv12_jfif: false,
             gpu: Some(Arc::new(shared)),
             src_nv12: None,
+            changes: None,
         }
     }
 
@@ -103,6 +131,7 @@ impl VideoFrame {
             nv12_jfif: false,
             gpu: None,
             src_nv12: Some(nv12),
+            changes: None,
         }
     }
 
@@ -130,6 +159,37 @@ impl VideoFrame {
 
     pub fn byte_len(&self) -> usize {
         self.data.len()
+    }
+
+    /// Finds out which rows differ from `before`, the source's previous picture, and remembers it in
+    /// [`Self::changes`]. Returns whether any do. Reads only the rows that are the same, from both
+    /// ends inwards, so a picture that changed everywhere costs nothing.
+    pub fn compare_with(&mut self, before: &VideoFrame) -> bool {
+        let size = (self.width, self.height);
+        if size != (before.width, before.height) || self.is_gpu_only() || before.is_gpu_only() {
+            return true;
+        }
+        let line = self.width as usize * 4;
+        let differ = |(a, b): (&[u8], &[u8])| a != b;
+        let rows = || {
+            self.data
+                .chunks_exact(line)
+                .zip(before.data.chunks_exact(line))
+        };
+        let Some(first) = rows().position(differ) else {
+            return false;
+        };
+        let last = rows().rposition(differ).unwrap_or(first);
+        let rows = first as u32..last as u32 + 1;
+        let mut since = vec![(Arc::downgrade(&before.data), rows.clone())];
+        for (held, r) in before.changes.iter().flat_map(|c| &c.since) {
+            if since.len() == CHANGES_KEPT {
+                break;
+            }
+            since.push((held.clone(), r.start.min(rows.start)..r.end.max(rows.end)));
+        }
+        self.changes = Some(Arc::new(Changes { since }));
+        true
     }
 }
 
@@ -266,6 +326,37 @@ impl FramePool {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Changed rows add up over the last few pictures, and a picture that did not change says so.
+    #[test]
+    fn changes_reach_back_a_few_pictures() {
+        let with = |rows: &[usize]| {
+            let mut d = vec![0u8; 4 * 10 * 4];
+            for &y in rows {
+                d[y * 16] = 1;
+            }
+            VideoFrame::new(4, 10, d)
+        };
+        let a = with(&[]);
+        let mut b = with(&[3]);
+        assert!(b.compare_with(&a));
+        let mut c = with(&[3, 7]);
+        assert!(c.compare_with(&b));
+        let seen = c.changes.as_ref().unwrap();
+        assert_eq!(seen.since(Arc::as_ptr(&b.data)), Some(7..8));
+        assert_eq!(seen.since(Arc::as_ptr(&a.data)), Some(3..8));
+        assert_eq!(seen.since(Arc::as_ptr(&with(&[]).data)), None);
+        assert!(!with(&[3, 7]).compare_with(&c));
+        let mut last = c;
+        for i in 0..6 {
+            let mut next = with(&[i]);
+            assert!(next.compare_with(&last));
+            assert!(next.changes.as_ref().unwrap().since.len() <= CHANGES_KEPT);
+            last = next;
+        }
+        // Another size has nothing in common.
+        assert!(VideoFrame::solid(4, 9, [0; 4]).compare_with(&last));
+    }
 
     struct DropCount(Arc<AtomicUsize>);
 

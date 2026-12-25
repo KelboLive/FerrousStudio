@@ -8439,6 +8439,7 @@ fn render_loop(
                 nv12_jfif: false,
                 gpu: None,
                 src_nv12: None,
+                changes: None,
             }
         } else {
             compose_nested(

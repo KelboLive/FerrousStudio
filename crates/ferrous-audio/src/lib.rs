@@ -51,6 +51,7 @@
 //! and started *before* the old one is dropped, so a failed switch leaves the previous device
 //! running and returns the reason instead of quietly silencing the channel.
 
+mod device_watch;
 pub mod filters;
 pub mod goxlr;
 pub mod loudness;
@@ -1706,6 +1707,7 @@ impl AudioEngine {
                     // second (and a *different* target — the fallback — is still tried at once).
                     const TICK: Duration = Duration::from_millis(50);
                     let mut last_poll = Instant::now();
+                    let mut watch = device_watch::DeviceWatch::start();
                     let mut retry: [Option<(String, Instant)>; 3] = Default::default();
                     // The reopen-after-error schedule is separate from `retry` (which covers failed
                     // *opens*): a stream that opens and then errors immediately would clear the
@@ -1804,10 +1806,15 @@ impl AudioEngine {
                                 }
                             }
                         }
-                        if last_poll.elapsed() >= DEVICE_POLL {
+                        let settled = DeviceKind::ALL.into_iter().all(|k| {
+                            !watched[k.index()] || mixer.device_state(k).open.is_some()
+                        });
+                        if watch.due(last_poll, settled) {
                             last_poll = Instant::now();
                             let outputs = enumerate_devices(&host, DeviceKind::Output);
                             let inputs = enumerate_devices(&host, DeviceKind::Input);
+                            *KNOWN_DEVICES.lock() =
+                                Some((outputs.labels.clone(), inputs.labels.clone()));
                             for kind in DeviceKind::ALL {
                                 if !watched[kind.index()] {
                                     continue;
@@ -2326,7 +2333,8 @@ impl MixPass {
         // outputs are about to get, so metering cannot change what is heard. One unsolicited
         // atomic load when the meter is off.
         if mixer.loudness_enabled() {
-            for (t, chunk) in self.chunks.iter().enumerate() {
+            // Track 1 is the master, so it is measured once, below, and read as both.
+            for (t, chunk) in self.chunks.iter().enumerate().skip(1) {
                 if wanted & (1 << t) != 0 && chunk.len() == n {
                     mixer.loudness.feed(t, chunk);
                 }
@@ -2421,6 +2429,17 @@ pub fn device_label(d: &cpal::Device) -> String {
     d.description()
         .map(|desc| desc.name().to_string())
         .unwrap_or_else(|_| d.to_string())
+}
+
+/// The output and input names the device thread last read, while an audio engine runs.
+static KNOWN_DEVICES: Mutex<Option<(Vec<String>, Vec<String>)>> = Mutex::new(None);
+
+/// Output and input device names without asking the system when the device thread already has them
+/// (at most a second old, see [`device_watch`]). For the window's thread: asking takes long enough
+/// to drop a frame, and longer the more devices there are.
+pub(crate) fn known_devices() -> (Vec<String>, Vec<String>) {
+    let known = KNOWN_DEVICES.lock().clone();
+    known.unwrap_or_else(|| (list_output_devices(), list_input_devices()))
 }
 
 /// Names of output devices (the ones desktop audio can be captured from).

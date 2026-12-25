@@ -3207,6 +3207,7 @@ mod tests {
             nv12_jfif: false,
             gpu: None,
             src_nv12: None,
+            changes: None,
         };
         assert!(matches!(jpeg_source(&f, 64, 32, false), JpegSource::Empty));
     }

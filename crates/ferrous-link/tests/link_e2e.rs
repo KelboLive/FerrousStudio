@@ -1190,6 +1190,7 @@ fn a_static_1080p_jpeg_link_releases_the_sender_scratch_and_resumes_identical() 
             nv12_jfif: true,
             gpu: None,
             src_nv12: None,
+            changes: None,
         }
     }
     // Pure blue and pure red in JFIF: high chroma, so the decoded colour identifies the picture.

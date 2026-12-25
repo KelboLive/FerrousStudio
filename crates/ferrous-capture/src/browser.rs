@@ -174,6 +174,7 @@ fn decode_frame(
     bytes: &[u8],
     pool: &mut FramePool,
     rgb: &mut Vec<u8>,
+    png: &mut PngReader,
     classify: bool,
     measure: bool,
 ) -> Option<Decoded> {
@@ -185,13 +186,15 @@ fn decode_frame(
             classify,
             measure,
         ),
-        image::ImageFormat::Png => decode_with(
-            image::codecs::png::PngDecoder::new(Cursor::new(bytes)).ok()?,
-            pool,
-            rgb,
-            classify,
-            measure,
-        ),
+        image::ImageFormat::Png => png.decode(bytes, pool, classify, measure).or_else(|| {
+            decode_with(
+                image::codecs::png::PngDecoder::new(Cursor::new(bytes)).ok()?,
+                pool,
+                rgb,
+                classify,
+                measure,
+            )
+        }),
         image::ImageFormat::WebP => decode_with(
             image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).ok()?,
             pool,
@@ -201,6 +204,199 @@ fn decode_frame(
         ),
         _ => None,
     }
+}
+
+/// Reads the PNGs a transparent page arrives as. Those are always whole-canvas 8-bit RGBA, so this
+/// unpacks one in a single step and then turns each row into finished BGRA in one pass, which costs
+/// about a third of what a general decoder does. Any other PNG is left to that.
+struct PngReader {
+    inflate: libdeflater::Decompressor,
+    /// The compressed stream, when the file has it in several pieces.
+    packed: Vec<u8>,
+    /// The unpacked rows, still filtered.
+    rows: Vec<u8>,
+}
+
+impl Default for PngReader {
+    fn default() -> Self {
+        Self {
+            inflate: libdeflater::Decompressor::new(),
+            packed: Vec::new(),
+            rows: Vec::new(),
+        }
+    }
+}
+
+impl PngReader {
+    fn decode(
+        &mut self,
+        bytes: &[u8],
+        pool: &mut FramePool,
+        classify: bool,
+        measure: bool,
+    ) -> Option<Decoded> {
+        let started = measure.then(Instant::now);
+        let (w, h) = self.unpack(bytes)?;
+        let line = w as usize * 4;
+        let (mut buf, _) = pool.take(line * h as usize);
+        let mut all = 0xffu8;
+        let mut done = 0;
+        for (row, dst_start) in self.rows.chunks_exact(line + 1).zip((0..).step_by(line)) {
+            let (above, rest) = buf.split_at_mut(dst_start);
+            let above = &above[dst_start.saturating_sub(line)..];
+            all &= unfilter_to_bgra(row[0], &row[1..], above, &mut rest[..line])?;
+            done += 1;
+        }
+        if done != h {
+            return None;
+        }
+        let frame = VideoFrame::new(w, h, buf);
+        pool.track(&frame);
+        Some(Decoded {
+            frame,
+            opaque: classify && all == 0xff,
+            decode_us: started.map_or(0, |t| t.elapsed().as_micros() as u64),
+            convert_us: 0,
+        })
+    }
+
+    /// Fills `rows` and returns the picture's size.
+    fn unpack(&mut self, bytes: &[u8]) -> Option<(u32, u32)> {
+        let mut rest = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
+        let mut size = None;
+        self.packed.clear();
+        let mut whole: Option<&[u8]> = None;
+        while let Some((head, tail)) = rest.split_first_chunk::<8>() {
+            let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+            let data = tail.get(..len)?;
+            match &head[4..] {
+                b"IHDR" => {
+                    let [a, b, c, d, e, f, g, i, 8, 6, 0, 0, 0] = *data else {
+                        return None;
+                    };
+                    let (w, h) = (
+                        u32::from_be_bytes([a, b, c, d]),
+                        u32::from_be_bytes([e, f, g, i]),
+                    );
+                    if w == 0 || h == 0 || w > 16384 || h > 16384 {
+                        return None;
+                    }
+                    size = Some((w, h));
+                }
+                b"IDAT" => match whole {
+                    None => whole = Some(data),
+                    Some(first) => {
+                        if self.packed.is_empty() {
+                            self.packed.extend_from_slice(first);
+                        }
+                        self.packed.extend_from_slice(data);
+                    }
+                },
+                b"IEND" => break,
+                _ => {}
+            }
+            // Past the data and its checksum.
+            rest = tail.get(len + 4..)?;
+        }
+        let (w, h) = size?;
+        let need = (w as usize * 4 + 1) * h as usize;
+        self.rows.resize(need, 0);
+        let packed = if self.packed.is_empty() {
+            whole?
+        } else {
+            &self.packed
+        };
+        // Without the zlib wrapper's checksum: this comes over a local socket from our own browser.
+        let packed = packed.get(2..packed.len().checked_sub(4)?)?;
+        let got = self
+            .inflate
+            .deflate_decompress(packed, &mut self.rows)
+            .ok()?;
+        (got == need).then_some((w, h))
+    }
+}
+
+/// Undoes one PNG row filter and writes the row as BGRA. `above` is the finished row before it,
+/// empty for the first. Returns all the row's alpha values ANDed together, or `None` for a filter
+/// that does not exist.
+///
+/// PNG filters work on each colour by itself, so they can be undone after the swap to BGRA. Whole
+/// words and no branches, which the compiler turns into vector code for the first and third filter,
+/// the ones Chromium sends.
+fn unfilter_to_bgra(filter: u8, src: &[u8], above: &[u8], dst: &mut [u8]) -> Option<u8> {
+    fn swapped(s: [u8; 4]) -> u32 {
+        let v = u32::from_le_bytes(s);
+        (v & 0xff00_ff00) | ((v >> 16) & 0xff) | ((v & 0xff) << 16)
+    }
+    fn swap(s: [u8; 4]) -> [u8; 4] {
+        swapped(s).to_le_bytes()
+    }
+    /// Four byte additions in one word, none carrying into the next.
+    fn add(a: u32, b: u32) -> u32 {
+        const LOW: u32 = 0x7f7f_7f7f;
+        ((a & LOW) + (b & LOW)) ^ ((a ^ b) & !LOW)
+    }
+    fn paeth(a: u8, b: u8, c: u8) -> u8 {
+        let (x, y, z) = (i16::from(a), i16::from(b), i16::from(c));
+        let p = x + y - z;
+        let (pa, pb, pc) = ((p - x).abs(), (p - y).abs(), (p - z).abs());
+        if pa <= pb && pa <= pc {
+            a
+        } else if pb <= pc {
+            b
+        } else {
+            c
+        }
+    }
+    let src = src.as_chunks::<4>().0;
+    let dst = dst.as_chunks_mut::<4>().0;
+    let above = above.as_chunks::<4>().0;
+    let first = above.is_empty();
+    let up = |x: usize| if first { [0; 4] } else { above[x] };
+    let mut left = [0u8; 4];
+    match filter {
+        2 if !first => {
+            for ((d, s), b) in dst.iter_mut().zip(src).zip(above) {
+                *d = add(swapped(*s), u32::from_le_bytes(*b)).to_le_bytes();
+            }
+        }
+        0 | 2 => {
+            for (d, s) in dst.iter_mut().zip(src) {
+                *d = swap(*s);
+            }
+        }
+        1 => {
+            for (d, s) in dst.iter_mut().zip(src) {
+                let s = swap(*s);
+                left = std::array::from_fn(|i| s[i].wrapping_add(left[i]));
+                *d = left;
+            }
+        }
+        3 => {
+            for (x, (d, s)) in dst.iter_mut().zip(src).enumerate() {
+                let (s, b) = (swap(*s), up(x));
+                left = std::array::from_fn(|i| {
+                    s[i].wrapping_add(((u16::from(left[i]) + u16::from(b[i])) / 2) as u8)
+                });
+                *d = left;
+            }
+        }
+        4 => {
+            let mut corner = [0u8; 4];
+            for (x, (d, s)) in dst.iter_mut().zip(src).enumerate() {
+                let (s, b) = (swap(*s), up(x));
+                left = std::array::from_fn(|i| s[i].wrapping_add(paeth(left[i], b[i], corner[i])));
+                corner = b;
+                *d = left;
+            }
+        }
+        _ => return None,
+    }
+    Some(
+        (dst.iter()
+            .fold(u32::MAX, |all, d| all & u32::from_le_bytes(*d))
+            >> 24) as u8,
+    )
 }
 
 /// Decodes with an `image` decoder straight into a recycled BGRA buffer. RGBA payloads are
@@ -236,13 +432,13 @@ fn decode_with<D: image::ImageDecoder>(
             decoder.read_image(buf.as_mut_slice()).ok()?;
             let decode_us = decoded(started);
             let convert_started = measure.then(Instant::now);
-            let mut opaque = true;
+            let mut all = u32::MAX;
             for px in buf.as_chunks_mut::<4>().0.iter_mut() {
-                px.swap(0, 2);
-                if classify && px[3] != 255 {
-                    opaque = false;
-                }
+                let v = u32::from_le_bytes(*px);
+                all &= v;
+                *px = ((v & 0xff00_ff00) | ((v >> 16) & 0xff) | ((v & 0xff) << 16)).to_le_bytes();
             }
+            let opaque = all >> 24 == 0xff;
             let convert_us = decoded(convert_started);
             let frame = VideoFrame::new(w as u32, h as u32, buf);
             pool.track(&frame);
@@ -519,6 +715,18 @@ fn screencast_params(format: &str, width: u32, height: u32, every_nth: u32) -> V
         "maxHeight": height,
         "everyNthFrame": every_nth,
     })
+}
+
+/// Hands over a new picture together with which rows changed. One that came out the same as the last
+/// is dropped, so nothing downstream does any work for it.
+fn publish(latest: &Mutex<Option<VideoFrame>>, serial: &AtomicU64, mut frame: VideoFrame) {
+    // Only this thread replaces it, so it can be compared without holding up a reader.
+    let before = latest.lock().clone();
+    if before.is_some_and(|b| !frame.compare_with(&b)) {
+        return;
+    }
+    *latest.lock() = Some(frame);
+    serial.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Restarts the screencast in another format. Both commands are sent without waiting for their
@@ -1088,6 +1296,7 @@ fn run(
     // buffers (the latter come back from `FramePool` once every consumer has dropped them).
     let mut payload = Vec::new();
     let mut rgb = Vec::new();
+    let mut png = PngReader::default();
     let mut pool = FramePool::default();
     let mut repeats = RepeatFilter::default();
     let mut geometry: Option<FrameGeometry> = None;
@@ -1210,13 +1419,17 @@ fn run(
                     // client-side route, an overlay) is moved back to lossless instead of keeping
                     // its background black.
                     let classify = jpeg_allowed;
-                    if let Some(decoded) =
-                        decode_frame(&payload[..n], &mut pool, &mut rgb, classify, stats.on)
-                    {
+                    if let Some(decoded) = decode_frame(
+                        &payload[..n],
+                        &mut pool,
+                        &mut rgb,
+                        &mut png,
+                        classify,
+                        stats.on,
+                    ) {
                         let transparent = classify && !decoded.opaque;
                         stats.add(&decoded);
-                        *latest.lock() = Some(decoded.frame);
-                        serial.fetch_add(1, Ordering::Relaxed);
+                        publish(latest, serial, decoded.frame);
                         if transparent && format == JPEG && !forced_jpeg {
                             format = lossless_format;
                             opaque_frames = 0;
@@ -1286,6 +1499,7 @@ fn run(
                 &payload[..n],
                 &mut pool,
                 &mut rgb,
+                &mut png,
                 jpeg_allowed && format != JPEG,
                 stats.on,
             ) {
@@ -1313,8 +1527,7 @@ fn run(
                     } else if format != JPEG {
                         opaque_frames = 0;
                     }
-                    *latest.lock() = Some(decoded.frame);
-                    serial.fetch_add(1, Ordering::Relaxed);
+                    publish(latest, serial, decoded.frame);
                 }
                 None => {
                     bad_frames += 1;
@@ -1449,6 +1662,7 @@ mod tests {
             bytes,
             &mut FramePool::default(),
             &mut Vec::new(),
+            &mut PngReader::default(),
             classify,
             false,
         )
@@ -1479,6 +1693,53 @@ mod tests {
         assert_eq!(&f.frame.data[4..8], &[30, 20, 10, 0]);
         // Some pixels are transparent, so the page must stay on a lossless format.
         assert!(!f.opaque);
+    }
+
+    /// Every row filter, against the general decoder, on a picture where they all matter.
+    #[test]
+    fn the_quick_png_reader_agrees_with_the_general_one() {
+        let (w, h) = (67u32, 41u32);
+        let noise = |x: u32, y: u32, c: u32| {
+            let v = (x * 7 + y * 13 + c * 31) ^ (x * y + c);
+            (v % 256) as u8
+        };
+        let data: Vec<u8> = (0..h)
+            .flat_map(|y| (0..w).flat_map(move |x| (0..4).map(move |c| (x, y, c))))
+            .map(|(x, y, c)| if y % 9 == 4 { 0 } else { noise(x, y, c) })
+            .collect();
+        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+        for filter in [
+            FilterType::NoFilter,
+            FilterType::Sub,
+            FilterType::Up,
+            FilterType::Avg,
+            FilterType::Paeth,
+            FilterType::Adaptive,
+        ] {
+            let mut bytes = Vec::new();
+            PngEncoder::new_with_quality(&mut bytes, CompressionType::Fast, filter)
+                .write_image(&data, w, h, image::ExtendedColorType::Rgba8)
+                .unwrap();
+            let quick = PngReader::default()
+                .decode(&bytes, &mut FramePool::default(), true, false)
+                .expect("reads it");
+            let general = decode_with(
+                image::codecs::png::PngDecoder::new(Cursor::new(&bytes)).unwrap(),
+                &mut FramePool::default(),
+                &mut Vec::new(),
+                true,
+                false,
+            )
+            .unwrap();
+            assert_eq!(quick.frame.data, general.frame.data, "{filter:?}");
+            assert_eq!(quick.opaque, general.opaque);
+            // Cut short or damaged, it says so instead of making something up.
+            for cut in [0, 7, 20, bytes.len() / 2] {
+                assert!(PngReader::default()
+                    .decode(&bytes[..cut], &mut FramePool::default(), true, false)
+                    .is_none());
+            }
+        }
     }
 
     #[test]
@@ -1526,8 +1787,24 @@ mod tests {
         let jpeg = encode_jpeg(&vec![120u8; (W * H * 3) as usize]);
         let mut pool = FramePool::default();
         let mut rgb = Vec::new();
-        let first = decode_frame(&jpeg, &mut pool, &mut rgb, false, true).expect("first");
-        let second = decode_frame(&jpeg, &mut pool, &mut rgb, false, true).expect("second");
+        let first = decode_frame(
+            &jpeg,
+            &mut pool,
+            &mut rgb,
+            &mut PngReader::default(),
+            false,
+            true,
+        )
+        .expect("first");
+        let second = decode_frame(
+            &jpeg,
+            &mut pool,
+            &mut rgb,
+            &mut PngReader::default(),
+            false,
+            true,
+        )
+        .expect("second");
         assert_eq!(first.frame.width, second.frame.width);
         // The RGB scratch was filled once, then reused (its capacity survives).
         assert_eq!(rgb.len(), (W * H * 3) as usize);
@@ -1600,6 +1877,77 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(100));
                 let _ = src.latest_frame();
             }
+        }
+    }
+
+    /// Diagnostic only: processor time of a typical see-through overlay (a chat box and an alert that
+    /// keep moving), for this process and for the browser. Linux only (`/proc`).
+    /// `cargo test --release -p ferrous-capture bench_overlay -- --ignored --nocapture`
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "starts a browser and measures for a while; run with --ignored --nocapture"]
+    fn bench_overlay() {
+        // Clock ticks (10 ms) used by a process, and by every browser process under it.
+        fn ticks(stat: &str) -> u64 {
+            let rest = stat.rsplit(") ").next().unwrap_or("");
+            rest.split(' ')
+                .skip(11)
+                .take(2)
+                .flat_map(str::parse::<u64>)
+                .sum()
+        }
+        fn browser_ticks() -> u64 {
+            std::fs::read_dir("/proc")
+                .unwrap()
+                .flatten()
+                .filter_map(|d| std::fs::read_to_string(d.path().join("stat")).ok())
+                .filter(|s| s.contains("chrom") || s.contains("headless_shell"))
+                .map(|s| ticks(&s))
+                .sum()
+        }
+        let _one = SERIAL.lock();
+        let page = "data:text/html,<html><body style='margin:0;overflow:hidden;font:28px sans-serif;color:white'>\
+            <div id=a style='position:absolute;left:40px;top:120px;width:420px;height:160px;border-radius:24px;\
+            background:rgba(40,20,90,.7);padding:20px'>New follower<br><b>somebody</b></div>\
+            <div id=c style='position:absolute;right:40px;bottom:60px;width:460px;height:520px;padding:16px;\
+            background:rgba(0,0,0,.45)'></div><script>let n=0;function f(){n++;\
+            a.style.transform=`translateX(${40*Math.sin(n/20)}px)`;\
+            if(n%2530==0){c.innerHTML=Array.from({length:12},(_,i)=>`<div>viewer${n/30+i}: hello there</div>`).join('')}\
+            requestAnimationFrame(f)}f()</script>";
+        for fps in [30, 60] {
+            let mut src = BrowserSource::start(page, 1920, 1080, fps, "").expect("start browser");
+            std::thread::sleep(Duration::from_secs(2));
+            let _ = src.latest_frame();
+            std::thread::sleep(Duration::from_millis(500));
+            let own = || ticks(&std::fs::read_to_string("/proc/self/stat").unwrap());
+            let (o, b, n) = (own(), browser_ticks(), src.frame_serial().unwrap());
+            let (mut held, mut rows, mut drawn) = (Arc::new(Vec::new()), 0usize, 0usize);
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(8) {
+                std::thread::sleep(Duration::from_millis(16));
+                let Some(f) = src.latest_frame() else {
+                    continue;
+                };
+                if !Arc::ptr_eq(&held, &f.data) {
+                    let changed = f.changes.as_ref().and_then(|c| c.since(Arc::as_ptr(&held)));
+                    rows += changed.map_or(f.height, |r| r.end - r.start) as usize;
+                    drawn += 1;
+                    held = f.data;
+                }
+            }
+            eprintln!(
+                "rows that changed: {:.0} of 1080",
+                rows as f64 / drawn.max(1) as f64
+            );
+            let secs = t.elapsed().as_secs_f64();
+            let n = src.frame_serial().unwrap() - n;
+            eprintln!(
+                "{fps} fps cap: {:.1} pictures/s; own {:.1}% of a core ({:.1} ms a picture); browser {:.0}%",
+                n as f64 / secs,
+                (own() - o) as f64 / secs,
+                (own() - o) as f64 * 10.0 / n.max(1) as f64,
+                (browser_ticks() - b) as f64 / secs
+            );
         }
     }
 
@@ -1678,8 +2026,15 @@ mod tests {
             let mut wall_us = 0u64;
             for _ in 0..ITERS {
                 let t = Instant::now();
-                let d =
-                    decode_frame(payload, &mut pool, &mut scratch, classify, true).expect("decode");
+                let d = decode_frame(
+                    payload,
+                    &mut pool,
+                    &mut scratch,
+                    &mut PngReader::default(),
+                    classify,
+                    true,
+                )
+                .expect("decode");
                 wall_us += u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX);
                 decode_us += d.decode_us;
                 convert_us += d.convert_us;
@@ -2049,6 +2404,7 @@ mod tests {
                 &last,
                 &mut FramePool::default(),
                 &mut Vec::new(),
+                &mut PngReader::default(),
                 true,
                 false,
             )

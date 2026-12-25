@@ -5,10 +5,8 @@
 //! Music, Sample) that any program can send audio to, and a "Chat Mic" recording device for the
 //! microphone. Reading each playback channel back is a WASAPI loopback capture, the same
 //! mechanism Desktop Audio already uses; the mic is a normal input. Detection only reads device
-//! names (`list_output_devices`/`list_input_devices`, a cheap enumeration), no stream is opened,
-//! so it's fine to call this every few seconds.
-
-use crate::{list_input_devices, list_output_devices};
+//! names, which the audio device thread keeps current, and opens no stream, so it's fine to call
+//! this every few seconds.
 
 /// One of the GoXLR's channels as Ferrous can use it.
 #[derive(Clone, Debug, PartialEq)]
@@ -45,8 +43,7 @@ fn has_word(label: &str, word: &str) -> bool {
 
 /// Looks for a connected GoXLR or GoXLR Mini by its Windows device names.
 pub fn detect() -> Option<GoxlrDevice> {
-    let outputs = list_output_devices();
-    let inputs = list_input_devices();
+    let (outputs, inputs) = crate::known_devices();
     if !outputs.iter().chain(&inputs).any(|d| is_goxlr(d)) {
         return None;
     }

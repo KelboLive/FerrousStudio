@@ -4144,6 +4144,8 @@ pub struct GpuCompositor {
     share_sources: bool,
     /// Source pictures sent to the GPU since the start.
     uploads: u64,
+    /// Rows sent into textures that already existed (see `ferrous_core::Changes`).
+    uploaded_rows: u64,
     /// Cache keys the last preview side render used. The side render evicts only its own stale
     /// source textures, never the program's, and returns them to the spare pool for reuse.
     side_used: Vec<usize>,
@@ -4714,6 +4716,7 @@ impl GpuCompositor {
                 .map_or_else(crate::share::PictureStore::new, |g| g.store.for_another()),
             share_sources: std::env::var_os("FERROUS_NO_SOURCE_SHARE").is_none(),
             uploads: 0,
+            uploaded_rows: 0,
             side_used: Vec::new(),
             side_held: Vec::new(),
             asides: Default::default(),
@@ -5812,6 +5815,13 @@ impl GpuCompositor {
                     {
                         return key;
                     }
+                    // The slot holds one of the pictures just before this: only what changed since.
+                    let rows = frame
+                        .changes
+                        .as_ref()
+                        .and_then(|ch| ch.since(c.content.as_ptr()))
+                        .filter(|r| r.start < r.end && r.end <= dims.1)
+                        .unwrap_or(0..dims.1);
                     c.content = Arc::downgrade(&frame.data);
                     let tex = c.texture.clone();
                     let whole = [0, 0, dims.0, dims.1];
@@ -5821,21 +5831,27 @@ impl GpuCompositor {
                         wgpu::TexelCopyTextureInfo {
                             texture: &tex,
                             mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
+                            origin: wgpu::Origin3d {
+                                x: 0,
+                                y: rows.start,
+                                z: 0,
+                            },
                             aspect: wgpu::TextureAspect::All,
                         },
-                        &frame.data,
+                        &frame.data[rows.start as usize * dims.0 as usize * 4
+                            ..rows.end as usize * dims.0 as usize * 4],
                         wgpu::TexelCopyBufferLayout {
                             offset: 0,
                             bytes_per_row: Some(frame.width * 4),
-                            rows_per_image: Some(frame.height),
+                            rows_per_image: Some(rows.end - rows.start),
                         },
                         wgpu::Extent3d {
                             width: frame.width,
-                            height: frame.height,
+                            height: rows.end - rows.start,
                             depth_or_array_layers: 1,
                         },
                     );
+                    self.uploaded_rows += u64::from(rows.end - rows.start);
                     return key;
                 }
             }
@@ -6111,6 +6127,7 @@ impl GpuCompositor {
             nv12_jfif: false,
             gpu: None,
             src_nv12: None,
+            changes: None,
         }
     }
 
@@ -8791,6 +8808,7 @@ impl GpuCompositor {
                 nv12_jfif: false,
                 gpu: None,
                 src_nv12: None,
+                changes: None,
             }
         };
         let mut handed = None;
@@ -10201,6 +10219,17 @@ mod tests {
                 if r.below(1 + i as u64) == 0 {
                     sources[i] = if i == 3 {
                         nv12(&mut r, sizes[i])
+                    } else if r.below(3) != 0 {
+                        // A page where only a few rows moved, and the source says which.
+                        let mut data = sources[i].data.to_vec();
+                        let line = sizes[i].0 as usize * 4;
+                        for _ in 0..1 + r.below(2) {
+                            let y = r.below(u64::from(sizes[i].1)) as usize;
+                            data[y * line..][..line].fill(r.below(256) as u8);
+                        }
+                        let mut f = VideoFrame::new(sizes[i].0, sizes[i].1, data);
+                        f.compare_with(&sources[i]);
+                        f
                     } else {
                         picture(&mut r, sizes[i])
                     };
@@ -10210,6 +10239,13 @@ mod tests {
                 let i = r.below(4) as usize;
                 filters[i] = r.below(4) as usize;
             }
+            let unsaid: Vec<VideoFrame> = sources
+                .iter()
+                .map(|f| VideoFrame {
+                    changes: None,
+                    ..f.clone()
+                })
+                .collect();
             let mut order: Vec<usize> = (0..4).filter(|_| r.below(5) != 0).collect();
             if r.below(6) == 0 {
                 order.reverse();
@@ -10217,7 +10253,7 @@ mod tests {
             if r.below(7) == 0 {
                 order.push(r.below(4) as usize); // the same source twice
             }
-            let layers: Vec<Layer<'_>> = order
+            let mut layers: Vec<Layer<'_>> = order
                 .iter()
                 .map(|&i| Layer {
                     frame: &sources[i],
@@ -10237,7 +10273,14 @@ mod tests {
                     continue;
                 }
                 let got = a.compose_into(&layers, Vec::new(), false);
+                // The plain ones are not told what changed either.
+                for (l, &i) in layers.iter_mut().zip(&order) {
+                    l.frame = &unsaid[i];
+                }
                 let want = b.compose_into(&layers, Vec::new(), false);
+                for (l, &i) in layers.iter_mut().zip(&order) {
+                    l.frame = &sources[i];
+                }
                 assert!(
                     got.data == want.data,
                     "frame {frame}: {order:?} {filters:?}"
@@ -10245,6 +10288,13 @@ mod tests {
             }
         }
         assert!(main.uploads + vertical.uploads < plain_main.uploads + plain_vertical.uploads);
+        let rows = |a: &GpuCompositor| a.uploaded_rows as f64 / a.uploads as f64;
+        assert!(
+            rows(&main) < 0.8 * rows(&plain_main),
+            "only what changed is sent: {} rows a picture against {}",
+            rows(&main),
+            rows(&plain_main)
+        );
         let passes =
             |a: &GpuCompositor, b: &GpuCompositor| a.pipe.filter_passes + b.pipe.filter_passes;
         assert!(passes(&main, &vertical) < passes(&plain_main, &plain_vertical));

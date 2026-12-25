@@ -67,6 +67,8 @@ const FEED_LEN: usize = CHUNK_FRAMES * CHANNELS;
 /// Chunks the analysis thread may fall behind by (640 ms), and the number of recycled buffers, so a
 /// buffer taken from the pool always has room in the queue.
 const QUEUE: usize = 64;
+/// How long the analysis thread leaves chunks to gather between looks.
+const GATHER: Duration = Duration::from_millis(50);
 /// How often the analysis thread recomputes the published numbers while the history is short
 /// (4 Hz).
 pub const PUBLISH_INTERVAL: Duration = Duration::from_millis(250);
@@ -333,8 +335,10 @@ impl LoudnessTap {
         for (slot, entry) in self.shared.slots.iter().enumerate() {
             let snap = entry.load();
             if slot == MASTER_SLOT {
+                // The first track is what the master sends (see `MixPass::tick`).
+                out.tracks[0] = snap;
                 out.master = snap;
-            } else {
+            } else if slot != 0 {
                 out.tracks[slot] = snap;
             }
         }
@@ -342,6 +346,7 @@ impl LoudnessTap {
     }
 
     pub(crate) fn snapshot(&self, slot: usize) -> LoudnessSnapshot {
+        let slot = if slot == 0 { MASTER_SLOT } else { slot };
         self.shared
             .slots
             .get(slot)
@@ -440,6 +445,9 @@ fn analysis_loop(
             bank.publish(&shared);
             next = Instant::now() + bank.publish_interval();
         }
+        // Let a few chunks gather: the reading is refreshed four times a second, so there is no
+        // use in waking for each 10 ms of sound. The queue holds nine such ticks of every track.
+        thread::sleep(GATHER);
     }
 }
 
@@ -814,17 +822,28 @@ mod tests {
         a.push(&chunk);
         b.push(&chunk);
 
-        // Tracks 1 and 2 are mixed, so slots 0, 1 and the master are fed.
+        // Tracks 1 and 2 are mixed. Track 1 is the master, so that is one feed and not two.
         pass.tick(&mixer, &channels, 0b011, false);
-        assert_eq!(mixer.loudness_queued(), 3);
+        assert_eq!(mixer.loudness_queued(), 2);
         // Track 3 is not mixed: nothing is fed for it, and the tap never invents audio.
         pass.tick(&mixer, &channels, 0b011, false);
-        assert_eq!(mixer.loudness_queued(), 6);
+        assert_eq!(mixer.loudness_queued(), 4);
+
+        // The first track's reading is the master's.
+        mixer.loudness.shared.slots[MASTER_SLOT].store(&LoudnessSnapshot {
+            integrated_lufs: Some(-14.0),
+            ..Default::default()
+        });
+        assert_eq!(mixer.loudness.snapshot(0).integrated_lufs, Some(-14.0));
+        assert_eq!(
+            mixer.loudness.report().tracks[0].integrated_lufs,
+            Some(-14.0)
+        );
 
         // Off: the tick feeds nothing at all.
         mixer.set_loudness_enabled(false);
         pass.tick(&mixer, &channels, 0b011, false);
-        assert_eq!(mixer.loudness_queued(), 6);
+        assert_eq!(mixer.loudness_queued(), 4);
     }
 
     /// Cost of the meter: `cargo test --release -p ferrous-audio loudness_meter_cost --
@@ -920,22 +939,21 @@ mod tests {
 
     #[test]
     fn a_dropped_chunk_is_counted_not_fatal() {
-        // No analysis thread: every tick feeds track 1 and the master, so the pool of 64 buffers
-        // absorbs 32 ticks; after that the chunks are dropped and counted, and the mix keeps
-        // running.
+        // No analysis thread: every tick feeds the master, so the pool of 64 buffers absorbs 64
+        // ticks; after that the chunks are dropped and counted, and the mix keeps running.
         let mixer = Mixer::default();
         let channel = mixer.source_channel("a", "a");
         let channels = [channel.clone()];
         let mut pass = MixPass::new();
         let chunk = vec![0.05f32; FEED_LEN];
-        for _ in 0..(QUEUE / 2) {
+        for _ in 0..QUEUE {
             channel.push(&chunk);
             pass.tick(&mixer, &channels, 0b1, false);
         }
         assert_eq!(
             mixer.loudness_dropped_chunks(),
             0,
-            "the pool absorbs the first 32 ticks"
+            "the pool absorbs the first 64 ticks"
         );
         for _ in 0..4 {
             channel.push(&chunk);

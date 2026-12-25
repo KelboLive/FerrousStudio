@@ -40,6 +40,7 @@ fn jfif(w: u32, h: u32, y: u8, cb: u8, cr: u8) -> VideoFrame {
         nv12_jfif: true,
         gpu: None,
         src_nv12: None,
+        changes: None,
     }
 }
 

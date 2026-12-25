@@ -81,7 +81,7 @@ pub(crate) fn mb(bytes: usize) -> f64 {
 /// Test-only helpers for the hardware measurement of the idle trim (AUDIT-SUMMARY #25b): a probe
 /// window WGC can capture at an exact client size, its animation (a window that never changes
 /// delivers no frames at all), and the process's private bytes.
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) mod probe {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;

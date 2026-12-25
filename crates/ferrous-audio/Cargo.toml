@@ -21,4 +21,6 @@ nnnoiseless.workspace = true
 ferrous-vst3.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_System_Threading", "Win32_Media_MediaFoundation", "Win32_System_Com"] }
+windows = { workspace = true, features = ["Win32_System_Threading", "Win32_Media_MediaFoundation", "Win32_Media_Audio", "Win32_System_Com"] }
+# The `implement` macro refers to it by name.
+windows-core = "0.62"

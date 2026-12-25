@@ -13,7 +13,7 @@ pub mod settings;
 pub mod source_id;
 
 pub use cpu::{CpuMode, Topology};
-pub use frame::{nv12_to_bgra, FramePool, SharedFence, SharedFrame, VideoFrame};
+pub use frame::{nv12_to_bgra, Changes, FramePool, SharedFence, SharedFrame, VideoFrame};
 pub use groups::{GroupMap, GroupState, SceneWalk, MAX_GROUP_DEPTH, SCHEMA_VERSION};
 pub use scene::{
     BlendMode, HandleDrag, ItemTransition, ItemTransitionKind, ScaleFilter, Scene, SceneCollection,

@@ -169,6 +169,8 @@ impl SoundboardEngine {
 impl Drop for SoundboardEngine {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // It may be asleep until the next command.
+        let _ = self.cmd.send(Cmd::StopAll);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -196,6 +198,24 @@ fn run(
     let mut mix = vec![0f32; n];
     let mut last_playing: Vec<String> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
+        // Nothing playing and nothing left to fade back: sleep until a pad is pressed. The mixer
+        // hears silence from a channel that sends nothing.
+        let mut woken = None;
+        if voices.is_empty() && last_playing.is_empty() && (duck_db >= 0.0 || duck_now > 0.999) {
+            if duck_db < 0.0 && duck_now != 1.0 {
+                duck_now = 1.0;
+                for id in &duck_channels {
+                    if let Some(c) = mixer.channel(id) {
+                        c.set_duck(1.0);
+                    }
+                }
+            }
+            let Ok(cmd) = rx.recv() else { break };
+            woken = Some(cmd);
+            // One tick ahead of the mixer, so a late wake-up cannot leave a gap in the sound.
+            channel.push(&vec![0f32; n]);
+            next = Instant::now();
+        }
         let now = Instant::now();
         if next > now {
             thread::sleep(next - now);
@@ -204,7 +224,7 @@ fn run(
         if Instant::now() > next + period * 10 {
             next = Instant::now() + period;
         }
-        for cmd in rx.try_iter() {
+        for cmd in woken.into_iter().chain(rx.try_iter()) {
             match cmd {
                 Cmd::Play(pad) => trigger(&mut cache, &mut voices, &pad),
                 Cmd::Release(pad) => voices.retain(|v| !(v.pad == pad && v.held)),
