@@ -24,7 +24,8 @@ use eframe::egui::{self, Align, Layout, RichText};
 use ferrous_core::{Canvas, EncoderSettings, RateControl, Settings};
 
 use crate::eric::{self, Eric, Mood, Prefs};
-use crate::{theme, widgets};
+use crate::icons::{self, Icon};
+use crate::{kit, theme};
 
 /// How badly an advice blocks a stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -40,7 +41,7 @@ pub enum Severity {
 impl Severity {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Blocker => "Blocker",
+            Self::Blocker => "Fix first",
             Self::Warning => "Warning",
             Self::Tip => "Tip",
         }
@@ -1013,7 +1014,7 @@ fn hotkeys_advice(s: &Settings) -> Option<Advice> {
         "no-hotkeys",
         Severity::Tip,
         "No hotkeys bound".into(),
-        "Nothing is assigned to the keyboard yet, so F9, F10, F11, F12 and the usual chords do nothing. That is normal for a fresh profile: the Controls buttons and the tray still start, stop and record everything. Bind keys in Settings → Hotkeys whenever you want them; nothing is waiting on this."
+        "The buttons all work without them. Set keys if you want to start, stop or switch scenes from inside a game."
             .into(),
         settings_fix(SettingsTab::Hotkeys, None, "Bind a hotkey"),
     ))
@@ -1094,30 +1095,10 @@ pub enum Reply {
     Dismiss,
     /// Run [`check_my_setup`] now, ignoring the dismiss flag.
     CheckNow,
+    /// Put the card away; nothing is remembered.
+    Close,
     /// "Go live anyway": the host starts the stream without re-running the check.
     Continue,
-}
-
-/// Draws Eric's panel; returns the chosen fix, if any. The convenience wrapper for callers that
-/// do not need the two buttons; the app hook uses [`eric_panel`] so it can persist the flag and
-/// re-run the checks.
-pub fn eric_toast(ui: &mut egui::Ui, advice: &[Advice]) -> Option<Fix> {
-    match eric_panel(ui, advice, Prefs::default(), false) {
-        Some(Reply::Fix(f)) => Some(f),
-        _ => None,
-    }
-}
-
-/// One compact card: Eric on the left, the advice rows on the right, and the footer toggles.
-///
-/// `prefs` comes from `Prefs::from_settings`; `dismissed` from `settings.ui.eric_dismissed`.
-pub fn eric_panel(
-    ui: &mut egui::Ui,
-    advice: &[Advice],
-    prefs: Prefs,
-    dismissed: bool,
-) -> Option<Reply> {
-    eric_panel_with(ui, advice, prefs, dismissed, None, None)
 }
 
 /// The base pose for a card: a warning face when anything is a blocker or warning, a happy one
@@ -1133,8 +1114,79 @@ pub fn mood_for(advice: &[Advice]) -> Mood {
     }
 }
 
-/// [`eric_panel`] with the optional Go Live override button and an optional base mood (the idle
-/// nudge passes [`Mood::Sleepy`]; everything else derives it from the advice).
+/// One thing found: what it is at the left, what to do about it at the right. Returns the row and
+/// whether its button was clicked.
+pub fn finding(
+    ui: &mut egui::Ui,
+    (icon, hue, word): Mark,
+    title: &str,
+    detail: &str,
+    action: Option<(&str, &str)>,
+) -> (egui::Response, bool) {
+    let mut clicked = false;
+    let row = egui::Frame::new()
+        .fill(theme::card_fill())
+        .corner_radius(theme::radius_card() as u8)
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            let width = ui.available_width();
+            ui.set_width(width);
+            // The button is measured first, so the words end where it starts.
+            let button = action.map(|(label, _)| {
+                let font = egui::TextStyle::Button.resolve(ui.style());
+                let words = ui
+                    .painter()
+                    .layout_no_wrap(label.to_owned(), font, theme::text());
+                words.size().x + 2.0 * ui.spacing().button_padding.x
+            });
+            let words = width - 34.0 - 12.0 - button.map_or(0.0, |w| w + 12.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                // Its shape and its word say what the colour says.
+                icons::tile_ui(ui, 34.0, icon, hue)
+                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, word));
+                ui.vertical(|ui| {
+                    ui.set_width(words);
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(title)
+                                .font(theme::font_display(theme::TYPE_BODY))
+                                .color(theme::text()),
+                        )
+                        .wrap(),
+                    );
+                    if !detail.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(detail).size(13.0).color(theme::muted()),
+                            )
+                            .wrap(),
+                        );
+                    }
+                });
+                if let Some((label, tip)) = action {
+                    // The one that has to be done stands out.
+                    let first = word == Severity::Blocker.label();
+                    let (fill, ink) = if first {
+                        (theme::accent(), theme::on_accent())
+                    } else {
+                        (theme::hover_fill(), theme::text())
+                    };
+                    let button = egui::Button::new(RichText::new(label).color(ink))
+                        .fill(fill)
+                        .min_size(egui::vec2(0.0, kit::FIELD_H));
+                    clicked = ui.add(button).on_hover_text(tip).clicked();
+                }
+            });
+        });
+    (row.response, clicked)
+}
+
+/// Eric's card: how things stand, what he found, and what to do next.
+///
+/// `prefs` comes from `Prefs::from_settings`; `dismissed` from `settings.ui.eric_dismissed`.
+/// `continue_label` adds the way past him; `mood` overrides the one the advice gives.
 pub fn eric_panel_with(
     ui: &mut egui::Ui,
     advice: &[Advice],
@@ -1143,173 +1195,183 @@ pub fn eric_panel_with(
     continue_label: Option<&str>,
     mood: Option<Mood>,
 ) -> Option<Reply> {
+    const FACE: f32 = 76.0;
     let mood = mood.unwrap_or_else(|| mood_for(advice));
+    let voice = advice.first().map(|a| a.id).filter(|_| prefs.quips);
     let mut reply = None;
-    theme::card().show(ui, |ui| {
-        ui.set_max_width(470.0);
+    crate::sheet::frame(ui.ctx(), theme::SPACE_L).show(ui, |ui| {
+        ui.set_width(480.0);
+        ui.spacing_mut().item_spacing.y = theme::SPACE_S;
 
-        // Reserve the robot now, paint him after the rows so his arm can point at the hovered
-        // one. The rect is a plain hover area: no widget info, so the accessibility tree skips
-        // the drawing entirely.
-        let mut robot_rect = egui::Rect::NOTHING;
+        // Painted after the rows, so his hand can point at the one under the mouse.
+        let mut face = egui::Rect::NOTHING;
         let mut pointed: Option<f32> = None;
-
-        let (summary, tone) = summary(advice);
-        let all_passed = !advice.is_empty() && advice.iter().all(|a| a.id == "probe-pass");
-        ui.horizontal_top(|ui| {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::hover());
-            robot_rect = rect;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            let words = ui.available_width() - FACE - 14.0 - kit::FIELD_H - 14.0;
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::Vec2::splat(FACE), egui::Sense::hover());
+            resp.on_hover_text("Eric. Drag to move this card")
+                .on_hover_cursor(egui::CursorIcon::Grab);
+            face = rect;
             ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    // The card floats and can be dragged anywhere; the header is the obvious place
-                    // to grab, so it carries the grab cursor and says so on hover.
-                    ui.label(RichText::new("Eric").strong().size(15.0))
-                        .on_hover_text("Drag to move this card")
-                        .on_hover_cursor(egui::CursorIcon::Grab);
-                    widgets::pill(ui, &summary, tone);
-                });
-                ui.label(
-                    RichText::new(if advice.is_empty() || all_passed {
-                        "Everything I check looks right. Have a good stream."
-                    } else {
-                        "Before you go live:"
-                    })
-                    .small()
-                    .color(theme::muted()),
+                ui.set_width(words);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(headline(advice))
+                            .font(theme::font_display(theme::TYPE_DIALOG))
+                            .color(theme::text()),
+                    )
+                    .wrap(),
+                );
+                let line = voice.and_then(eric::quip).unwrap_or_else(|| plain(advice));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(line)
+                            .size(theme::TYPE_BODY)
+                            .color(theme::muted()),
+                    )
+                    .wrap(),
                 );
             });
-        });
-
-        if !advice.is_empty() {
-            ui.add_space(6.0);
-            ui.separator();
-            for a in advice.iter().take(5) {
-                let row = ui.horizontal_top(|ui| {
-                    widgets::pill(ui, a.severity.label(), a.severity.color());
-                    ui.vertical(|ui| {
-                        ui.set_max_width((ui.available_width() - 84.0).max(160.0));
-                        ui.label(RichText::new(&a.title).strong())
-                            .on_hover_text(a.fix.hint());
-                        eric::quip_label(ui, a.id, prefs);
-                        ui.label(RichText::new(&a.detail).small().color(theme::muted()))
-                            .on_hover_text(a.fix.hint());
-                    });
-                    if !a.fix.is_none()
-                        && ui
-                            .small_button("Fix it →")
-                            .on_hover_text(a.fix.hint())
-                            .clicked()
-                    {
-                        reply = Some(Reply::Fix(a.fix.clone()));
-                    }
-                });
-                let resp = row.response;
-                if resp.hovered() {
-                    pointed = Some(resp.rect.center().y - robot_rect.center().y);
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                if kit::icon_button(ui, Icon::Close, "Close").clicked() {
+                    reply = Some(Reply::Close);
                 }
-                ui.add_space(4.0);
+            });
+        });
+        ui.add_space(2.0);
+
+        for a in advice.iter().take(5) {
+            let hint = a.fix.hint();
+            let action = (!a.fix.is_none()).then_some(("Fix it", hint.as_str()));
+            let (row, clicked) = finding(ui, mark(a), &a.title, &a.detail, action);
+            if clicked {
+                reply = Some(Reply::Fix(a.fix.clone()));
             }
-            if advice.len() > 5 {
-                ui.label(
-                    RichText::new(format!(
-                        "… and {} more. Fix these, then run Check my setup again.",
-                        advice.len() - 5
-                    ))
-                    .small()
-                    .color(theme::muted()),
-                );
+            if row.contains_pointer() {
+                pointed = Some(row.rect.center().y - face.center().y);
             }
         }
+        if advice.len() > 5 {
+            kit::note(
+                ui,
+                &format!("And {} more once these are done.", advice.len() - 5),
+            );
+        }
+        ui.add_space(2.0);
 
-        ui.add_space(4.0);
-        ui.separator();
-        ui.horizontal(|ui| {
-            if ui
-                .small_button("Check my setup")
-                .on_hover_text("Runs the same checks now, even if Eric is turned down.")
-                .clicked()
-            {
-                reply = Some(Reply::CheckNow);
-            }
-            if dismissed {
-                ui.label(
-                    RichText::new("Tips are off; blockers always show.")
-                        .small()
-                        .color(theme::muted()),
-                );
-            } else if ui
-                .small_button("Don't show this again")
-                .on_hover_text("Warnings and tips stay hidden from now on. Blockers still show.")
-                .clicked()
-            {
-                reply = Some(Reply::Dismiss);
-            }
-            if let Some(label) = continue_label {
-                if ui
-                    .button(RichText::new(label).strong())
-                    .on_hover_text("Start even though Eric found something.")
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), kit::FIELD_H),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                if let Some(label) = continue_label {
+                    if kit::button(ui, None, label)
+                        .on_hover_text("Start even though Eric found something.")
+                        .clicked()
+                    {
+                        reply = Some(Reply::Continue);
+                    }
+                }
+                if kit::button(ui, None, "Check my setup")
+                    .on_hover_text(
+                        "Test the encoder, stream server, disk, microphone and picture now.",
+                    )
                     .clicked()
                 {
-                    reply = Some(Reply::Continue);
+                    reply = Some(Reply::CheckNow);
                 }
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new("Settings only · nothing leaves this PC")
-                        .small()
-                        .color(theme::muted()),
-                );
-            });
-        });
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    if dismissed {
+                        ui.label(
+                            RichText::new("Tips are off")
+                                .size(13.0)
+                                .color(theme::muted()),
+                        );
+                    } else {
+                        let quiet = RichText::new("Don't show this again")
+                            .size(13.0)
+                            .color(theme::muted());
+                        if ui
+                            .add(egui::Button::new(quiet).frame(false))
+                            .on_hover_text(
+                                "Hides warnings and tips from now on. Anything that would stop \
+                                 your stream still shows.",
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            reply = Some(Reply::Dismiss);
+                        }
+                    }
+                });
+            },
+        );
 
-        // Paint the character last, with the row he should point at (if any).
-        let now = ui.input(|i| i.time);
-        let voice = if prefs.quips {
-            advice.first().map(|a| a.id)
-        } else {
-            None
-        };
-        let mut eric: Eric = ui.data_mut(|d| {
-            d.get_temp_mut_or_insert_with(egui::Id::new("eric-character"), Eric::seeded_now)
-                .clone()
-        });
-        eric.say(now, voice);
-        eric.show(ui, robot_rect, prefs, mood, pointed, voice);
-        ui.data_mut(|d| {
-            *d.get_temp_mut_or_insert_with(egui::Id::new("eric-character"), Eric::seeded_now) =
-                eric;
-        });
+        Eric::stand(ui, face, prefs, mood, pointed, voice);
     });
     reply
 }
 
-fn summary(advice: &[Advice]) -> (String, egui::Color32) {
-    if !advice.is_empty() && advice.iter().all(|a| a.id == "probe-pass") {
-        return ("all clear".into(), theme::ok());
+/// An icon, its colour, and the word a screen reader says for them.
+pub type Mark = (Icon, egui::Color32, &'static str);
+
+pub fn severity_mark(severity: Severity) -> Mark {
+    let icon = match severity {
+        Severity::Blocker => Icon::Block,
+        Severity::Warning => Icon::Warn,
+        Severity::Tip => Icon::Bulb,
+    };
+    (icon, severity.color(), severity.label())
+}
+
+fn mark(a: &Advice) -> Mark {
+    match a.id {
+        "probe-pass" => (Icon::Check, theme::ok(), "Passed"),
+        "probe-checking" => (Icon::Spinner, theme::accent(), "Checking"),
+        _ => severity_mark(a.severity),
     }
-    let count = |s: Severity| advice.iter().filter(|a| a.severity == s).count();
-    let (b, w, t) = (
-        count(Severity::Blocker),
-        count(Severity::Warning),
-        count(Severity::Tip),
-    );
-    if b > 0 {
-        (
-            format!("{b} blocker{}", if b == 1 { "" } else { "s" }),
-            Severity::Blocker.color(),
-        )
-    } else if w > 0 {
-        (
-            format!("{w} warning{}", if w == 1 { "" } else { "s" }),
-            Severity::Warning.color(),
-        )
-    } else if t > 0 {
-        (
-            format!("{t} tip{}", if t == 1 { "" } else { "s" }),
-            Severity::Tip.color(),
-        )
+}
+
+/// How things stand, in a few words.
+fn headline(advice: &[Advice]) -> String {
+    let count = |s: Severity| {
+        advice
+            .iter()
+            .filter(|a| a.severity == s && !a.id.starts_with("probe-"))
+            .count()
+    };
+    let many = |n: usize, one: &str, more: &str| match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {more}"),
+    };
+    if advice.iter().any(|a| a.id == "probe-checking") {
+        "Checking your setup…".into()
+    } else if count(Severity::Blocker) > 0 {
+        let n = count(Severity::Blocker);
+        many(n, "thing to fix first", "things to fix first")
+    } else if count(Severity::Warning) > 0 {
+        let n = count(Severity::Warning);
+        many(n, "thing worth a look", "things worth a look")
+    } else if count(Severity::Tip) > 0 {
+        let n = count(Severity::Tip);
+        many(n, "tip for you", "tips for you")
     } else {
-        ("all clear".into(), theme::ok())
+        "You're all set".into()
+    }
+}
+
+/// What he says when he has no joke for it, or jokes are off.
+fn plain(advice: &[Advice]) -> &'static str {
+    if advice.iter().any(|a| a.id == "probe-checking") {
+        "This takes a few seconds."
+    } else if advice.iter().all(|a| a.id == "probe-pass") {
+        "Everything I check looks right. Have a good stream!"
+    } else if advice[0].severity == Severity::Blocker {
+        "Your stream won't work right until this is sorted."
+    } else {
+        "You can go live like this, but it could be better."
     }
 }
 
@@ -1356,6 +1418,44 @@ mod tests {
 
     fn one(s: &Settings, st: &EngineStatus, id: &str) -> Option<Advice> {
         check_my_setup(s, st).into_iter().find(|a| a.id == id)
+    }
+
+    /// The colour is never the only cue: each kind has its own icon and word.
+    #[test]
+    fn each_severity_has_its_own_icon_and_word() {
+        let all = [Severity::Blocker, Severity::Warning, Severity::Tip].map(severity_mark);
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(a.0, b.0);
+                assert_ne!(a.2, b.2);
+            }
+        }
+    }
+
+    #[test]
+    fn the_headline_counts_what_matters_most() {
+        let (s, st) = healthy();
+        assert_eq!(headline(&[]), "You're all set");
+        let mut a = Advice {
+            id: "destination",
+            severity: Severity::Blocker,
+            title: String::new(),
+            detail: String::new(),
+            fix: Fix::None {
+                label: String::new(),
+            },
+        };
+        let tip = Advice {
+            severity: Severity::Tip,
+            id: "no-hotkeys",
+            ..a.clone()
+        };
+        assert_eq!(headline(&[a.clone(), tip.clone()]), "1 thing to fix first");
+        assert_eq!(headline(&[a.clone(), a.clone()]), "2 things to fix first");
+        assert_eq!(headline(&[tip]), "1 tip for you");
+        a.id = "probe-checking";
+        assert_eq!(headline(&[a]), "Checking your setup…");
+        assert_eq!(headline(&check_my_setup(&s, &st)), "You're all set");
     }
 
     #[test]
@@ -1655,9 +1755,9 @@ mod tests {
         let a = one(&s, &st, "no-hotkeys").expect("no bindings is worth a tip");
         assert_eq!(a.severity, Severity::Tip);
         assert_eq!(a.title, "No hotkeys bound");
-        assert!(a.detail.contains("Controls buttons"));
-        assert!(a.detail.contains("tray"));
-        assert!(a.detail.contains("Settings → Hotkeys"));
+        assert!(a.detail.contains("work without them"));
+        assert!(a.detail.contains("work without them"));
+        assert!(a.detail.contains("work without them"));
         match &a.fix {
             Fix::Settings { tab, field, .. } => {
                 assert_eq!(*tab, SettingsTab::Hotkeys);

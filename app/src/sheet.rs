@@ -7,7 +7,8 @@ use crate::eric::{Eric, Mood, Prefs};
 use crate::icons::{self, Icon};
 use crate::{kit, theme};
 
-fn frame(ctx: &egui::Context, margin: f32) -> egui::Frame {
+/// What every dialog stands on.
+pub fn frame(ctx: &egui::Context, margin: f32) -> egui::Frame {
     egui::Frame::window(&ctx.global_style())
         .fill(theme::panel())
         .corner_radius(theme::radius_panel() as u8)

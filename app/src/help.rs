@@ -3,6 +3,8 @@
 
 use eframe::egui::{self, Align2, RichText};
 
+use crate::eric::{Eric, Mood, Prefs};
+use crate::icons::Icon;
 use crate::theme;
 
 /// What the tour can tell about the user's progress, so each step can show a tick.
@@ -19,13 +21,14 @@ pub enum TourEvent {
 }
 
 const STEPS: [(&str, &str); 3] = [
-    ("1  Add something to show", "Pick what to put on screen with the tiles in Sources (left): your screen, a game, a window or a camera. It appears in the big preview straight away."),
-    ("2  Check your sound", "Say something. The bar for your microphone in the Audio Mixer (right) should jump. Drag a fader to change a volume, or click the speaker to mute it."),
-    ("3  Record or go live", "Press Start Recording to save a video (Recordings opens the folder). Going live asks for your stream key once. Lost? Press Ctrl+K and type what you want."),
+    ("Add something to show", "Press + in Sources and pick your screen, a game, a window or a camera. It appears in the preview straight away."),
+    ("Check your sound", "Say something. The Mic/Aux bar in the Audio Mixer should jump. Drag a fader to change how loud it is, or click its speaker to mute it."),
+    ("Record or go live", "Start Recording saves a video. Start Streaming asks for your stream key once. Lost? Press Ctrl+K and type what you want."),
 ];
 
 /// The tour card, floating at the bottom of the window. `step` is the page.
-pub fn tour(ctx: &egui::Context, step: &mut usize, progress: Progress) -> TourEvent {
+pub fn tour(ctx: &egui::Context, step: &mut usize, progress: Progress, prefs: Prefs) -> TourEvent {
+    const FACE: f32 = 76.0;
     let mut event = TourEvent::Stay;
     *step = (*step).min(STEPS.len() - 1);
     egui::Window::new("tour")
@@ -33,48 +36,80 @@ pub fn tour(ctx: &egui::Context, step: &mut usize, progress: Progress) -> TourEv
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_BOTTOM, [0.0, -48.0])
-        .fixed_size([440.0, 0.0])
-        .frame(
-            egui::Frame::window(&ctx.global_style())
-                .stroke(egui::Stroke::new(2.0, theme::accent())),
-        )
+        .frame(crate::sheet::frame(ctx, theme::SPACE_L))
         .show(ctx, |ui| {
-            let (title, body) = STEPS[*step];
+            ui.set_width(500.0);
+            ui.spacing_mut().item_spacing.y = theme::SPACE_S;
+            let shown = *step;
+            let (title, body) = STEPS[shown];
             let done = match *step {
                 0 => progress.has_source,
                 2 => progress.recording,
                 _ => false,
             };
             ui.horizontal(|ui| {
-                ui.label(RichText::new(title).strong().size(16.0));
-                if done {
-                    ui.label(RichText::new("✔ done").color(theme::ok()));
-                }
-            });
-            ui.label(body);
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                for i in 0..STEPS.len() {
-                    ui.label(
-                        RichText::new(if i == *step { "●" } else { "○" }).color(theme::accent()),
-                    );
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if *step + 1 == STEPS.len() {
-                        if ui.button(RichText::new("Got it").strong()).clicked() {
-                            event = TourEvent::Done;
+                ui.spacing_mut().item_spacing.x = 14.0;
+                let words = ui.available_width() - FACE - 14.0;
+                let (face, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(FACE), egui::Sense::hover());
+                let mood = if done { Mood::Celebrate } else { Mood::Idle };
+                Eric::stand(ui, face, prefs, mood, None, None);
+                ui.vertical(|ui| {
+                    ui.set_width(words);
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(title)
+                                .font(theme::font_display(theme::TYPE_DIALOG))
+                                .color(theme::text()),
+                        );
+                        if done {
+                            ui.label(
+                                RichText::new(format!("{} Done", Icon::Check.glyph()))
+                                    .color(theme::ok()),
+                            );
                         }
-                    } else if ui.button(RichText::new("Next ▶").strong()).clicked() {
-                        *step += 1;
-                    }
-                    if *step > 0 && ui.button("◀ Back").clicked() {
-                        *step -= 1;
-                    }
-                    if ui.button("Skip tour").clicked() {
-                        event = TourEvent::Done;
-                    }
+                    });
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(body)
+                                .size(theme::TYPE_BODY)
+                                .color(theme::muted()),
+                        )
+                        .wrap(),
+                    );
                 });
             });
+            ui.add_space(4.0);
+            let row = egui::vec2(ui.available_width(), 40.0);
+            ui.allocate_ui_with_layout(
+                row,
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    let last = shown + 1 == STEPS.len();
+                    if crate::sheet::act(ui, if last { "Got it" } else { "Next" }, true, true) {
+                        if last {
+                            event = TourEvent::Done;
+                        } else {
+                            *step += 1;
+                        }
+                    }
+                    if shown > 0 {
+                        if crate::sheet::act(ui, "Back", false, true) {
+                            *step = shown - 1;
+                        }
+                    } else if crate::sheet::act(ui, "Skip", false, true) {
+                        event = TourEvent::Done;
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{} of {}", shown + 1, STEPS.len()))
+                                .size(13.0)
+                                .color(theme::muted()),
+                        );
+                    });
+                },
+            );
         });
     event
 }

@@ -8,26 +8,6 @@ pub fn fmt_duration(d: std::time::Duration) -> String {
     format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
 }
 
-/// A small status chip ("● LIVE 00:42", "REC 00:03:12"). One geometry for every chip in the shell:
-/// the micro face, the control radius and the 8 × 4 inset of `docs/archive/UI-POLISH.md` §6.2.
-pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
-    egui::Frame::new()
-        .fill(color.linear_multiply(0.16))
-        .stroke(egui::Stroke::new(1.0, color.linear_multiply(0.85)))
-        .corner_radius(CornerRadius::same(theme::radius_control() as u8))
-        .inner_margin(egui::Margin::symmetric(
-            theme::SPACE_S as i8,
-            theme::SPACE_XS as i8,
-        ))
-        .show(ui, |ui| {
-            ui.label(
-                egui::RichText::new(text)
-                    .font(theme::font_ui(theme::TYPE_MICRO))
-                    .color(color),
-            );
-        });
-}
-
 /// A card's title; omitted inside a dock, whose tab already names it.
 pub fn dock_title(ui: &mut egui::Ui, text: &str) {
     if !theme::is_in_dock() {

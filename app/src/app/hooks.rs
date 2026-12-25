@@ -67,9 +67,10 @@ impl FerrousApp {
                 has_source: self.scenes.scenes.iter().any(|s| !s.items.is_empty()),
                 recording: self.engine.is_recording(),
             };
-            if let crate::help::TourEvent::Done =
-                crate::help::tour(ctx, &mut self.tour_step, progress)
-            {
+            if let crate::help::TourEvent::Done = {
+                let prefs = crate::eric::Prefs::from_settings(&self.settings);
+                crate::help::tour(ctx, &mut self.tour_step, progress, prefs)
+            } {
                 self.settings.ui.tour_done = true;
                 let _ = self
                     .library

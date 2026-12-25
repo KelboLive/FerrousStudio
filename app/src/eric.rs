@@ -1,39 +1,27 @@
-//! Eric, the pre-stream helper's body: the **Box**.
+//! Eric, the helper: a small streaming robot with a headset and a glowing face.
 //!
-//! One character, drawn from egui primitives only — rounded rectangles, circles, lines, one
-//! ellipse and one gradient mesh. No texture, no image, no blur, no font glyph. The geometry is
-//! authored in a 150×150 design space (body 116×92, radius 22) and scaled to 48 px in the panel,
-//! where the fine chassis detail is dropped and the silhouette, face, antenna and mouth carry.
+//! Drawn from egui shapes only, in a 150 x 150 design space scaled to wherever he stands, so he is
+//! sharp at every size and takes the theme's accent. [`face_for`] decides what a mood looks like and
+//! is what the tests read; [`paint`] draws it.
 //!
-//! The parts are produced as a testable display list ([`Part`]) in design coordinates and painted
-//! through one transform, so a tilt/sway rotates the whole figure without rotating any
-//! individual rectangle. [`parts_for`] is pure; the tests assert the mood → shape mapping, not
-//! pixels.
+//! Life: a slow sway and bob, a blink every 2 to 5 s, a small twitch every 6 to 14 s, a breathing
+//! light, and eyes that ease toward the pointer. The schedule comes from a tiny generator held in
+//! [`Eric`]. The host calls [`Eric::show`] only while he is on screen, and he asks for his own next
+//! frame at 30 a second; frozen, he asks for none.
 //!
-//! Life: a 0.5 Hz sway (±1.5°) with a counter-phase 1 px bob, a blink every 2–5 s (90 ms close +
-//! 60 ms open), a 120 ms twitch every 6–14 s (2° jolt + antenna wobble), a bulb breathing
-//! 0.35–0.7 at ~1 Hz, and pupils that ease toward the pointer over 60 ms. The schedule comes
-//! from a tiny LCG held in [`Eric`] — never `rand`, never a per-frame random call.
-//!
-//! Budget: ~30 primitives per frame when detailed (22 at 48 px), no textures, one small gradient
-//! mesh; per-frame work is a handful of floats, the blink/twitch schedule and one pupil lerp.
-//! The host calls [`Eric::show`] only while the panel is on screen and it asks for its own next
-//! repaint: 16 ms while moving, 33 ms with reduce-motion (blink only), none when frozen. Closing
-//! the panel stops the loop because nothing reschedules.
-//!
-//! Accessibility: the figure is allocated with [`egui::Sense::hover`] and given no widget info,
-//! so it never enters the accessibility tree. Quips are ordinary labels and carry the words.
+//! Accessibility: the figure is allocated with [`egui::Sense::hover`] and given no widget info, so it
+//! never enters the accessibility tree. His words are ordinary labels.
 
 #![allow(dead_code)] // the app.rs lane wires Prefs::from_settings (see docs/archive/APP-ERIC.md)
 
 use std::time::Duration;
 
-use eframe::egui::{self, pos2, vec2, Color32, Mesh, Pos2, Rect, RichText, Shape, Stroke, Vec2};
+use eframe::egui::{self, pos2, vec2, Color32, Mesh, Pos2, Rect, Shape, Stroke, Vec2};
 
 use crate::theme;
 
 const DESIGN: f32 = 150.0;
-/// Below this rect height the chassis detail (vents, rivets, badge, cheeks, sheen) is skipped.
+/// Below this rect height the finest detail (the glass' reflection, the cheeks) is skipped.
 const DETAIL_MIN_PX: f32 = 96.0;
 /// Blink: 90 ms close + 60 ms open.
 const BLINK_SECS: f64 = 0.15;
@@ -111,121 +99,45 @@ impl Mood {
     }
 }
 
+/// The shape his eyes make.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BrowStyle {
-    Flat,
-    Angry,
-    OneUp,
+pub enum Eyes {
+    Open,
+    /// Two arches: pleased.
     Happy,
+    /// Open, the outer corners sloping down: concerned, not cross.
+    Worried,
+    /// One narrower than the other.
+    Curious,
+    /// Two lines.
+    Resting,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MouthKind {
+pub enum Mouth {
     Smile,
-    Flat,
-    Open,
     Grin,
+    /// Speaking.
+    Open,
+    Unsure,
     Small,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BulbColor {
+pub enum Light {
     Ok,
     Warn,
     Dim,
 }
 
-/// One drawable piece, in design coordinates (0,0 = body centre, 150×150 box). The painter
-/// applies sway/tilt; tests read this list.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Part {
-    Shadow {
-        center: Pos2,
-        radius: Vec2,
-    },
-    Foot {
-        rect: Rect,
-        top: Rect,
-    },
-    Arm {
-        side: i8,
-        shoulder: Pos2,
-        elbow: Pos2,
-        hand: Pos2,
-        spec: Pos2,
-        raised: bool,
-    },
-    SideCap {
-        rect: Rect,
-    },
-    Body {
-        rect: Rect,
-        radius: f32,
-    },
-    Seam {
-        a: Pos2,
-        b: Pos2,
-    },
-    Vent {
-        a: Pos2,
-        b: Pos2,
-    },
-    Rivet {
-        center: Pos2,
-    },
-    Badge {
-        rect: Rect,
-        play: [Pos2; 3],
-    },
-    FacePlate {
-        rect: Rect,
-    },
-    Screen {
-        rect: Rect,
-        sheen: Option<[Pos2; 4]>,
-    },
-    Eye {
-        rect: Rect,
-        open: f32,
-        pupil: Pos2,
-        spec: Pos2,
-    },
-    Eyelid {
-        rect: Rect,
-    },
-    Brow {
-        style: BrowStyle,
-        points: Vec<Pos2>,
-    },
-    Mouth {
-        kind: MouthKind,
-        rect: Rect,
-        tongue: Option<Rect>,
-    },
-    Cheek {
-        center: Pos2,
-        radius: f32,
-    },
-    AntennaJoint {
-        center: Pos2,
-        radius: f32,
-    },
-    AntennaStem {
-        a: Pos2,
-        b: Pos2,
-    },
-    BulbRing {
-        center: Pos2,
-        radius: f32,
-        alpha: f32,
-    },
-    Bulb {
-        center: Pos2,
-        radius: f32,
-        glow: f32,
-        color: BulbColor,
-        spec: Pos2,
-    },
+/// What a pose looks like.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Face {
+    pub eyes: Eyes,
+    pub mouth: Mouth,
+    pub light: Light,
+    /// Where his hands float, left then right, in design units.
+    pub hands: [Pos2; 2],
 }
 
 /// One frame of the character. `mood` is the effective pose; the floats are the continuous life
@@ -493,9 +405,24 @@ impl Eric {
         self.last_seen = now;
     }
 
-    /// Draws the Box into `rect` (about 56×56 points). `mood` is the base pose; the character
-    /// may switch to Talking, Think, Look, Sleepy or Blink itself from the pointer and the clock.
-    /// `pointing` is the hovered advice row's centre relative to the robot's, in screen points.
+    /// [`Self::show`] for a card that keeps no Eric of its own.
+    pub fn stand(
+        ui: &mut egui::Ui,
+        rect: Rect,
+        prefs: Prefs,
+        mood: Mood,
+        pointing: Option<f32>,
+        voice: Option<&'static str>,
+    ) {
+        let id = egui::Id::new("eric-character");
+        let mut eric: Self = ui.data(|d| d.get_temp(id)).unwrap_or_else(Self::seeded_now);
+        eric.show(ui, rect, prefs, mood, pointing, voice);
+        ui.data_mut(|d| d.insert_temp(id, eric));
+    }
+
+    /// Draws him into `rect`. `mood` is the base pose; he may switch to talking, thinking, looking,
+    /// resting or blinking himself, from the pointer and the clock. `pointing` is the middle of the
+    /// row to point at, relative to his own, in screen points.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -510,11 +437,9 @@ impl Eric {
         let pointer = ui.input(|i| i.pointer.hover_pos());
         let pose = self.tick(now, prefs, pointer, rect, mood);
         let point = pointing.map(|dy| dy / (rect.height() / DESIGN).max(0.001));
-        let parts = parts_for(&pose, shows_detail(rect), point);
-        paint(ui, rect, &pose, &parts);
+        paint(ui, rect, &pose, &face_for(&pose, point), shows_detail(rect));
         if prefs.animated {
-            let ms = if prefs.motion() { 16 } else { 33 };
-            ui.ctx().request_repaint_after(Duration::from_millis(ms));
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
         }
     }
 }
@@ -538,259 +463,44 @@ fn blink_active(now: f64, start: Option<f64>) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Mood → parts
+// Mood → face
 
-fn brow_style(mood: Mood) -> BrowStyle {
-    match mood {
-        Mood::Warning => BrowStyle::Angry,
-        Mood::Celebrate => BrowStyle::Happy,
-        Mood::Think => BrowStyle::OneUp,
-        _ => BrowStyle::Flat,
-    }
-}
-
-fn bulb_color(mood: Mood) -> BulbColor {
-    match mood {
-        Mood::Warning => BulbColor::Warn,
-        Mood::Think | Mood::Sleepy => BulbColor::Dim,
-        _ => BulbColor::Ok,
-    }
-}
-
-fn bulb_rgb(color: BulbColor) -> Color32 {
-    match color {
-        BulbColor::Ok => theme::meter_good(),
-        BulbColor::Warn => theme::meter_warn(),
-        BulbColor::Dim => theme::accent().linear_multiply(0.5),
-    }
-}
-
-fn mouth_kind(mood: Mood, open: bool) -> MouthKind {
-    if open && !matches!(mood, Mood::Think | Mood::Sleepy) {
-        return MouthKind::Open;
-    }
-    match mood {
-        Mood::Warning => MouthKind::Flat,
-        Mood::Celebrate => MouthKind::Grin,
-        Mood::Talking => MouthKind::Open,
-        Mood::Think | Mood::Sleepy => MouthKind::Small,
-        _ => MouthKind::Smile,
-    }
-}
-
-fn mouth_rect(kind: MouthKind) -> Rect {
-    let size = match kind {
-        MouthKind::Smile => vec2(18.0, 8.0),
-        MouthKind::Flat => vec2(14.0, 4.0),
-        MouthKind::Open => vec2(18.0, 12.0),
-        MouthKind::Grin => vec2(28.0, 11.0),
-        MouthKind::Small => vec2(5.0, 4.0),
-    };
-    Rect::from_center_size(pos2(0.0, 9.0), size)
-}
-
-fn brow_points(mood: Mood) -> (Vec<Pos2>, Vec<Pos2>) {
-    let flat_l = vec![pos2(-32.0, -24.0), pos2(-14.0, -24.0)];
-    let flat_r = vec![pos2(14.0, -24.0), pos2(32.0, -24.0)];
-    match mood {
-        Mood::Warning => (
-            vec![pos2(-32.0, -27.0), pos2(-14.0, -21.0)],
-            vec![pos2(32.0, -27.0), pos2(14.0, -21.0)],
-        ),
-        Mood::Celebrate => (
-            vec![pos2(-32.0, -23.0), pos2(-23.0, -27.0), pos2(-14.0, -23.0)],
-            vec![pos2(14.0, -23.0), pos2(23.0, -27.0), pos2(32.0, -23.0)],
-        ),
-        Mood::Think => (flat_l, vec![pos2(14.0, -28.0), pos2(32.0, -28.0)]),
-        _ => (flat_l, flat_r),
-    }
-}
-
-/// (shoulder, elbow, hand) for one arm, in design units.
-fn arm_points(side: i8, mood: Mood, point: Option<f32>) -> (Pos2, Pos2, Pos2) {
-    let x = side as f32;
-    let shoulder = pos2(59.0 * x, 16.0);
-    let idle = (shoulder, pos2(70.0 * x, 24.0), pos2(64.0 * x, 34.0));
-    match mood {
-        Mood::Warning | Mood::Talking | Mood::Think if side > 0 => {
-            let (hx, hy) = match mood {
-                Mood::Warning => (76.0, point.unwrap_or(-26.0)),
-                Mood::Talking => (78.0, point.unwrap_or(4.0)),
-                _ => (74.0, 6.0),
-            };
-            let hy = hy.clamp(-42.0, 30.0);
-            let ey = 16.0 + (hy - 16.0) * 0.3;
-            (shoulder, pos2(72.0, ey), pos2(hx, hy))
-        }
-        Mood::Celebrate => (shoulder, pos2(72.0 * x, -8.0), pos2(64.0 * x, -34.0)),
-        Mood::Sleepy => (shoulder, pos2(70.0 * x, 26.0), pos2(64.0 * x, 36.0)),
-        _ => idle,
-    }
-}
-
-/// The pure display list for a pose. `detail` adds the chassis parts (vents, rivets, badge,
-/// cheeks, screen sheen); `point` is the hovered row's height in design units, for the pointing
-/// arm.
-pub fn parts_for(pose: &Pose, detail: bool, point: Option<f32>) -> Vec<Part> {
+/// What `pose` looks like; `point` is the height to point at, in design units.
+pub fn face_for(pose: &Pose, point: Option<f32>) -> Face {
     let mood = pose.mood;
-    let mut v = Vec::with_capacity(if detail { 38 } else { 24 });
-
-    // 1. ground shadow
-    v.push(Part::Shadow {
-        center: pos2(0.0, 66.0),
-        radius: vec2(46.0, 7.0),
-    });
-
-    // 2. feet
-    for side in [-1.0f32, 1.0] {
-        let rect = Rect::from_center_size(pos2(side * 24.0, 52.0), vec2(22.0, 14.0));
-        let top = Rect::from_min_max(rect.left_top(), pos2(rect.right(), rect.top() + 4.0));
-        v.push(Part::Foot { rect, top });
-    }
-
-    // 3. arms
-    for side in [-1i8, 1] {
-        let (shoulder, elbow, hand) = arm_points(side, mood, point);
-        v.push(Part::Arm {
-            side,
-            shoulder,
-            elbow,
-            hand,
-            spec: hand + vec2(-1.2, -1.2),
-            raised: hand.y < shoulder.y - 2.0,
-        });
-    }
-
-    // 4. side caps (ear blocks)
-    for side in [-1.0f32, 1.0] {
-        v.push(Part::SideCap {
-            rect: Rect::from_center_size(pos2(side * 63.0, 0.0), vec2(12.0, 26.0)),
-        });
-    }
-
-    // 5. body
-    v.push(Part::Body {
-        rect: Rect::from_center_size(Pos2::ZERO, vec2(116.0, 92.0)),
-        radius: 22.0,
-    });
-    v.push(Part::Seam {
-        a: pos2(-54.0, 30.0),
-        b: pos2(54.0, 30.0),
-    });
-    if detail {
-        for side in [-1.0f32, 1.0] {
-            for y in [24.0, 30.0, 36.0] {
-                v.push(Part::Vent {
-                    a: pos2(side * 34.0, y),
-                    b: pos2(side * 46.0, y),
-                });
-            }
-        }
-        for (x, y) in [(-50.0, -36.0), (50.0, -36.0), (-50.0, 38.0), (50.0, 38.0)] {
-            v.push(Part::Rivet { center: pos2(x, y) });
-        }
-        let badge = Rect::from_center_size(pos2(0.0, 32.0), vec2(30.0, 12.0));
-        v.push(Part::Badge {
-            rect: badge,
-            play: [pos2(-4.0, 29.0), pos2(6.0, 32.0), pos2(-4.0, 35.0)],
-        });
-    }
-
-    // 6. face plate, screen, sheen
-    v.push(Part::FacePlate {
-        rect: Rect::from_center_size(pos2(0.0, -8.0), vec2(94.0, 50.0)),
-    });
-    v.push(Part::Screen {
-        rect: Rect::from_center_size(pos2(0.0, -8.0), vec2(86.0, 42.0)),
-        sheen: detail.then_some([
-            pos2(-40.0, -28.0),
-            pos2(6.0, -28.0),
-            pos2(36.0, -2.0),
-            pos2(-12.0, -2.0),
-        ]),
-    });
-
-    // 7. eyes and eyelids
-    for side in [-1.0f32, 1.0] {
-        let eye = Rect::from_center_size(pos2(side * 22.0, -9.0), vec2(22.0, 24.0));
-        let open = pose.eye_open.clamp(0.0, 1.0);
-        v.push(Part::Eye {
-            rect: eye,
-            open,
-            pupil: eye.center() + pose.pupil,
-            spec: pos2(eye.center().x - 5.5, eye.center().y - 6.5),
-        });
-        if open < 0.995 {
-            v.push(Part::Eyelid {
-                rect: Rect::from_min_max(
-                    eye.left_top(),
-                    pos2(eye.right(), eye.top() + eye.height() * (1.0 - open)),
-                ),
-            });
-        }
-    }
-
-    // 8. brows
-    let style = brow_style(mood);
-    let left_style = if mood == Mood::Think {
-        BrowStyle::Flat
-    } else {
-        style
+    let eyes = match mood {
+        Mood::Celebrate => Eyes::Happy,
+        Mood::Warning => Eyes::Worried,
+        Mood::Think => Eyes::Curious,
+        Mood::Sleepy => Eyes::Resting,
+        _ => Eyes::Open,
     };
-    let (left, right) = brow_points(mood);
-    v.push(Part::Brow {
-        style: left_style,
-        points: left,
-    });
-    v.push(Part::Brow {
-        style,
-        points: right,
-    });
-
-    // 9. mouth
-    let kind = mouth_kind(mood, pose.mouth_open);
-    let rect = mouth_rect(kind);
-    let tongue = (kind == MouthKind::Open).then(|| {
-        Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 3.0), vec2(7.0, 4.0))
-    });
-    v.push(Part::Mouth { kind, rect, tongue });
-
-    // 10. cheeks (warning only, and only where they read)
-    if detail && mood == Mood::Warning {
-        for side in [-1.0f32, 1.0] {
-            v.push(Part::Cheek {
-                center: pos2(side * 40.0, 4.0),
-                radius: 5.0,
-            });
-        }
+    let mouth = match mood {
+        Mood::Think | Mood::Sleepy => Mouth::Small,
+        _ if pose.mouth_open => Mouth::Open,
+        Mood::Warning => Mouth::Unsure,
+        Mood::Celebrate => Mouth::Grin,
+        _ => Mouth::Smile,
+    };
+    let light = match mood {
+        Mood::Warning => Light::Warn,
+        Mood::Think | Mood::Sleepy => Light::Dim,
+        _ => Light::Ok,
+    };
+    let (mut left, mut right) = (pos2(-55.0, 50.0), pos2(55.0, 50.0));
+    match mood {
+        Mood::Celebrate => (left, right) = (pos2(-69.0, -40.0), pos2(69.0, -40.0)),
+        Mood::Warning => right = pos2(72.0, point.unwrap_or(18.0).clamp(-40.0, 52.0)),
+        Mood::Talking => right = pos2(70.0, point.unwrap_or(28.0).clamp(-40.0, 52.0)),
+        Mood::Think => right = pos2(30.0, 38.0),
+        _ => {}
     }
-
-    // 11. antenna — drawn last so it sits over the body's top edge.
-    v.push(Part::AntennaJoint {
-        center: pos2(0.0, -46.0),
-        radius: 4.0,
-    });
-    v.push(Part::AntennaStem {
-        a: pos2(0.0, -46.0),
-        b: pos2(pose.antenna, -64.0),
-    });
-    let bulb_at = pos2(pose.antenna, -70.0);
-    for (radius, base) in [(10.0, 0.90), (13.0, 0.55), (16.0, 0.30)] {
-        v.push(Part::BulbRing {
-            center: bulb_at,
-            radius,
-            alpha: base * pose.bulb,
-        });
+    Face {
+        eyes,
+        mouth,
+        light,
+        hands: [left, right],
     }
-    v.push(Part::Bulb {
-        center: bulb_at,
-        radius: 6.5,
-        glow: pose.bulb,
-        color: bulb_color(mood),
-        spec: bulb_at + vec2(-2.0, -2.0),
-    });
-
-    v
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -811,9 +521,13 @@ impl Xf {
     }
 }
 
-fn paint(ui: &egui::Ui, rect: Rect, pose: &Pose, parts: &[Part]) {
+/// The glass is dark in every theme: his face is a light behind it.
+const GLASS_TOP: Color32 = Color32::from_rgb(34, 37, 58);
+const GLASS_BOTTOM: Color32 = Color32::from_rgb(13, 14, 24);
+
+fn paint(ui: &egui::Ui, rect: Rect, pose: &Pose, face: &Face, detail: bool) {
     let s = (rect.height() / DESIGN).max(0.001);
-    let o = rect.center() + vec2(0.0, (9.0 + pose.bob) * s);
+    let o = rect.center() + vec2(0.0, (7.0 + pose.bob * 1.6) * s);
     let xf = Xf {
         o,
         s,
@@ -822,311 +536,249 @@ fn paint(ui: &egui::Ui, rect: Rect, pose: &Pose, parts: &[Part]) {
     };
     let p = ui.painter();
     let accent = theme::accent();
-    let body_top = accent.lerp_to_gamma(Color32::WHITE, 0.16);
-    let body_bottom = accent.linear_multiply(0.42);
-    let dark_blue = accent.linear_multiply(0.38);
-    let arm_blue = accent.linear_multiply(0.55);
-    let joint = accent.linear_multiply(0.34);
-    let rim = Color32::from_white_alpha(140);
-    let plate = theme::surface();
-    let bezel = theme::border().lerp_to_gamma(accent, 0.35);
-    let screen = theme::bg();
-    let bulb = bulb_rgb(bulb_color(pose.mood));
+    let shell_top = Color32::from_rgb(250, 251, 255).lerp_to_gamma(accent, 0.04);
+    let shell_bottom = Color32::from_rgb(178, 184, 214).lerp_to_gamma(accent, 0.24);
+    let deep = accent.lerp_to_gamma(Color32::from_rgb(18, 18, 38), 0.42);
+    let glow = match face.light {
+        Light::Warn => theme::meter_warn(),
+        _ => accent.lerp_to_gamma(Color32::from_rgb(150, 240, 255), 0.55),
+    };
+    let ink = glow.lerp_to_gamma(Color32::WHITE, 0.45);
 
-    for part in parts {
-        match part {
-            Part::Shadow { center, radius } => {
-                let c = o + center.to_vec2() * s;
-                p.add(Shape::ellipse_filled(
-                    c,
-                    vec2(radius.x * s, radius.y * s),
-                    Color32::from_black_alpha(90),
-                ));
-            }
-            Part::Foot { rect, top } => {
-                fill_rounded(p, &xf, *rect, 4.0, dark_blue);
-                fill_rounded(p, &xf, *top, 2.0, accent.linear_multiply(0.62));
-            }
-            Part::Arm {
-                shoulder,
-                elbow,
-                hand,
-                spec,
-                ..
-            } => {
-                let w = 6.0 * s;
-                p.circle_filled(xf.p(*shoulder), 4.0 * s, joint);
-                p.add(Shape::line_segment(
-                    [xf.p(*shoulder), xf.p(*elbow)],
-                    Stroke::new(w, arm_blue),
-                ));
-                p.circle_filled(xf.p(*elbow), 3.4 * s, joint);
-                p.add(Shape::line_segment(
-                    [xf.p(*elbow), xf.p(*hand)],
-                    Stroke::new(w, arm_blue),
-                ));
-                p.circle_filled(xf.p(*hand), 5.0 * s, accent);
-                p.circle_filled(xf.p(*spec), 1.1 * s, Color32::from_white_alpha(220));
-            }
-            Part::SideCap { rect } => {
-                fill_rounded(p, &xf, *rect, 5.0, dark_blue);
-            }
-            Part::Body { rect, radius } => {
-                let pts = rounded_world(&xf, *rect, *radius);
-                gradient_polygon(p, &pts, body_top, body_bottom);
-                p.add(Shape::closed_line(pts, Stroke::new(3.2 * s, rim)));
-            }
-            Part::Seam { a, b } => {
-                p.add(Shape::line_segment(
-                    [xf.p(*a), xf.p(*b)],
-                    Stroke::new(2.2 * s, theme::border()),
-                ));
-            }
-            Part::Vent { a, b } => {
-                p.add(Shape::line_segment(
-                    [xf.p(*a), xf.p(*b)],
-                    Stroke::new(2.6 * s, accent.linear_multiply(0.26)),
-                ));
-            }
-            Part::Rivet { center } => {
-                p.circle_filled(xf.p(*center), 1.7 * s, theme::muted());
-            }
-            Part::Badge { rect, play } => {
-                fill_rounded(p, &xf, *rect, 4.0, theme::bg());
-                let pts = play.iter().map(|q| xf.p(*q)).collect();
-                p.add(Shape::convex_polygon(pts, theme::accent2(), Stroke::NONE));
-            }
-            Part::FacePlate { rect } => {
-                fill_rounded_stroked(p, &xf, *rect, 14.0, plate, Stroke::new(3.6 * s, bezel));
-            }
-            Part::Screen { rect, sheen } => {
-                fill_rounded(p, &xf, *rect, 10.0, screen);
-                if let Some(poly) = sheen {
-                    let pts = poly.iter().map(|q| xf.p(*q)).collect();
-                    p.add(Shape::convex_polygon(
-                        pts,
-                        Color32::from_white_alpha(9),
-                        Stroke::NONE,
-                    ));
-                }
-            }
-            Part::Eye {
-                rect,
-                open,
-                pupil,
-                spec,
-            } => {
-                let open = open.clamp(0.0, 1.0);
-                if open > 0.02 {
-                    let visible_h = (rect.height() * open).max(1.5);
-                    let vis = Rect::from_min_max(
-                        pos2(rect.left(), rect.bottom() - visible_h),
-                        rect.right_bottom(),
-                    );
-                    fill_rounded(p, &xf, vis, 7.0, theme::text());
-                    if open > 0.35 {
-                        p.circle_filled(xf.p(*pupil), 4.2 * s, screen);
-                        p.circle_filled(xf.p(*spec), 2.1 * s, Color32::from_white_alpha(220));
+    // The shadow stays on the ground while he bobs.
+    let ground = rect.center() + vec2(0.0, 73.0 * s);
+    for (r, a) in [(38.0, 22), (30.0, 30), (21.0, 38)] {
+        p.add(Shape::ellipse_filled(
+            ground,
+            vec2(r, r * 0.13) * s,
+            Color32::from_black_alpha(a),
+        ));
+    }
+
+    // Body: a small pod under the head, with a light in it.
+    solid(
+        p,
+        &xf,
+        Rect::from_center_size(pos2(0.0, 47.0), vec2(54.0, 34.0)),
+        15.0,
+        // Darkest under the chin, where the head's shadow falls.
+        shell_bottom.lerp_to_gamma(deep, 0.55),
+        shell_bottom.lerp_to_gamma(Color32::WHITE, 0.10),
+    );
+    let lamp = match face.light {
+        Light::Ok => theme::meter_good(),
+        Light::Warn => theme::meter_warn(),
+        Light::Dim => accent.linear_multiply(0.7),
+    };
+    let at = xf.p(pos2(0.0, 53.0));
+    let around = Rect::from_center_size(pos2(0.0, 53.0), Vec2::splat(2.0));
+    halo(p, &xf, around, lamp.gamma_multiply(2.0 * pose.bulb));
+    p.circle_filled(at, 3.4 * s, lamp);
+
+    // The headset's band goes over the head, its cups sit on the sides.
+    let band = curve(
+        &xf,
+        pos2(-57.0, -14.0),
+        pos2(0.0, -101.0),
+        pos2(57.0, -14.0),
+    );
+    p.add(Shape::line(band.clone(), Stroke::new(8.5 * s, deep)));
+    p.add(Shape::line(
+        band,
+        Stroke::new(3.0 * s, accent.lerp_to_gamma(Color32::WHITE, 0.12)),
+    ));
+
+    // Head.
+    solid(
+        p,
+        &xf,
+        Rect::from_center_size(pos2(0.0, -6.0), vec2(108.0, 82.0)),
+        34.0,
+        shell_top,
+        shell_bottom,
+    );
+
+    for side in [-1.0f32, 1.0] {
+        let cup = Rect::from_center_size(pos2(side * 57.0, -5.0), vec2(17.0, 38.0));
+        solid(
+            p,
+            &xf,
+            cup,
+            8.0,
+            accent.lerp_to_gamma(Color32::WHITE, 0.16),
+            deep,
+        );
+    }
+
+    // Face.
+    let glass = Rect::from_center_size(pos2(0.0, -5.0), vec2(88.0, 56.0));
+    solid(p, &xf, glass, 23.0, GLASS_TOP, GLASS_BOTTOM);
+    if detail {
+        let shine = curve(
+            &xf,
+            pos2(-34.0, -14.0),
+            pos2(-33.0, -28.0),
+            pos2(-14.0, -28.0),
+        );
+        p.add(Shape::line(
+            shine,
+            Stroke::new(2.6 * s, Color32::from_white_alpha(30)),
+        ));
+    }
+
+    // He looks by moving his whole face behind the glass, as a face on a ball would turn.
+    let look = pose.pupil * 0.62;
+    // A line of light, round at its ends, in a soft halo.
+    let light = |c: Pos2, half: Vec2, up: bool, w: f32| {
+        halo(p, &xf, Rect::from_center_size(c, half * 2.0), glow);
+        let points = arch(&xf, c, half, up);
+        for end in [points[0], points[points.len() - 1]] {
+            p.circle_filled(end, w * 0.5 * s, ink);
+        }
+        p.add(Shape::line(points, Stroke::new(w * s, ink)));
+    };
+    for side in [-1.0f32, 1.0] {
+        let c = pos2(side * 20.0, -9.0) + look;
+        match face.eyes {
+            Eyes::Happy => light(c, vec2(8.5, 4.5), true, 5.5),
+            Eyes::Resting => light(c + vec2(0.0, 3.0), vec2(8.0, 2.5), false, 4.4),
+            _ => {
+                let narrow = face.eyes == Eyes::Curious && side < 0.0;
+                let tall = if narrow { 11.0 } else { 21.0 };
+                let h = (tall * pose.eye_open.clamp(0.0, 1.0)).max(4.0);
+                let eye = Rect::from_center_size(c, vec2(13.5, h));
+                halo(p, &xf, eye, glow);
+                let mut points = rounded(eye, 6.75);
+                if face.eyes == Eyes::Worried {
+                    // The top slopes down to the outside.
+                    for q in &mut points {
+                        let out = (q.x - c.x) * side / 6.75;
+                        q.y = q.y.max(eye.top() + (2.8 + 3.0 * out).min(h - 4.0));
                     }
                 }
-            }
-            Part::Eyelid { rect } => {
-                fill_rounded(p, &xf, *rect, 7.0, plate);
-                let bottom = pos2(rect.left(), rect.bottom());
-                p.add(Shape::line_segment(
-                    [xf.p(bottom), xf.p(pos2(rect.right(), rect.bottom()))],
-                    Stroke::new(1.6 * s, accent.linear_multiply(0.5)),
-                ));
-            }
-            Part::Brow { points, .. } => {
-                let pts: Vec<Pos2> = points.iter().map(|q| xf.p(*q)).collect();
-                p.add(Shape::line(pts, Stroke::new(5.0 * s, theme::text())));
-            }
-            Part::Mouth { kind, rect, tongue } => {
-                let green = theme::meter_good();
-                match kind {
-                    MouthKind::Smile | MouthKind::Grin => {
-                        let l = pos2(rect.left(), rect.top() + 2.0);
-                        let c = pos2(rect.center().x, rect.bottom() + 6.0);
-                        let r = pos2(rect.right(), rect.top() + 2.0);
-                        p.add(Shape::line(
-                            arc_world(&xf, l, c, r),
-                            Stroke::new(6.0 * s, green),
-                        ));
-                        if *kind == MouthKind::Grin {
-                            p.add(Shape::line_segment(
-                                [
-                                    xf.p(pos2(rect.center().x - 7.0, rect.bottom() + 2.0)),
-                                    xf.p(pos2(rect.center().x + 7.0, rect.bottom() + 2.0)),
-                                ],
-                                Stroke::new(3.0 * s, green),
-                            ));
-                        }
-                    }
-                    MouthKind::Flat => {
-                        p.add(Shape::line_segment(
-                            [xf.p(rect.left_center()), xf.p(rect.right_center())],
-                            Stroke::new(5.0 * s, theme::meter_warn()),
-                        ));
-                    }
-                    MouthKind::Open => {
-                        fill_rounded_stroked(
-                            p,
-                            &xf,
-                            *rect,
-                            4.0,
-                            screen,
-                            Stroke::new(4.0 * s, green),
-                        );
-                        if let Some(t) = tongue {
-                            fill_rounded(p, &xf, *t, 2.0, theme::meter_bad().linear_multiply(0.8));
-                        }
-                    }
-                    MouthKind::Small => {
-                        fill_rounded(p, &xf, *rect, 2.0, accent);
-                    }
-                }
-            }
-            Part::Cheek { center, radius } => {
-                p.circle_filled(
-                    xf.p(*center),
-                    radius * s,
-                    with_alpha(theme::meter_warn(), 128),
-                );
-            }
-            Part::AntennaJoint { center, radius } => {
-                p.circle_filled(xf.p(*center), radius * s, joint);
-                p.add(Shape::circle_stroke(
-                    xf.p(*center),
-                    radius * s,
-                    Stroke::new(1.4 * s, bezel),
-                ));
-            }
-            Part::AntennaStem { a, b } => {
-                p.add(Shape::line_segment(
-                    [xf.p(*a), xf.p(*b)],
-                    Stroke::new(5.0 * s, accent.linear_multiply(0.6)),
-                ));
-            }
-            Part::BulbRing {
-                center,
-                radius,
-                alpha,
-            } => {
-                p.add(Shape::circle_stroke(
-                    xf.p(*center),
-                    radius * s,
-                    Stroke::new(
-                        2.4 * s,
-                        with_alpha(bulb, (alpha.clamp(0.0, 1.0) * 255.0) as u8),
-                    ),
-                ));
-            }
-            Part::Bulb {
-                center,
-                radius,
-                spec,
-                color,
-                ..
-            } => {
-                p.circle_filled(xf.p(*center), radius * s, bulb_rgb(*color));
-                p.circle_filled(xf.p(*spec), 2.0 * s, Color32::from_white_alpha(230));
+                let points = points.into_iter().map(|q| xf.p(q)).collect();
+                p.add(Shape::convex_polygon(points, ink, Stroke::NONE));
             }
         }
+        if detail && face.eyes == Eyes::Happy {
+            let cheek = Rect::from_center_size(c + vec2(side * 10.0, 14.0), vec2(5.0, 3.0));
+            halo(p, &xf, cheek, theme::hue::pink());
+            halo(p, &xf, cheek, theme::hue::pink());
+        }
+    }
+    let m = pos2(0.0, 11.0) + look * 0.8;
+    match face.mouth {
+        Mouth::Smile => light(m, vec2(6.5, 2.6), false, 3.6),
+        Mouth::Grin => light(m + vec2(0.0, 0.5), vec2(9.0, 5.0), false, 4.2),
+        Mouth::Unsure => light(m + vec2(0.0, 1.0), vec2(5.5, 1.9), true, 3.6),
+        Mouth::Open => {
+            let r = Rect::from_center_size(m + vec2(0.0, 1.0), vec2(11.0, 8.5));
+            halo(p, &xf, r, glow);
+            solid(p, &xf, r, 4.2, ink, ink);
+        }
+        Mouth::Small => {
+            p.circle_filled(xf.p(m), 2.6 * s, ink);
+        }
+    }
+
+    // The microphone, on its arm from the left cup.
+    let arm = curve(&xf, pos2(-57.0, 14.0), pos2(-55.0, 37.0), pos2(-29.0, 31.0));
+    p.add(Shape::line(arm, Stroke::new(4.0 * s, deep)));
+    let mic = xf.p(pos2(-27.0, 30.0));
+    p.circle_filled(mic, 5.6 * s, deep);
+    p.circle_filled(mic, 3.0 * s, accent.lerp_to_gamma(Color32::WHITE, 0.2));
+
+    for hand in face.hands {
+        let r = Rect::from_center_size(hand, Vec2::splat(18.0));
+        solid(p, &xf, r, 9.0, shell_top, shell_bottom);
     }
 }
 
-fn with_alpha(c: Color32, a: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
-}
-
-/// Rounded rectangle as a design-space point ring, so one transform rotates it.
-fn rounded_points(rect: Rect, radius: f32) -> Vec<Pos2> {
-    let r = radius
-        .min(rect.width() / 2.0)
-        .min(rect.height() / 2.0)
-        .max(0.0);
+/// A rounded rectangle as a ring of points. Every rectangle gives the same number, so two can be
+/// joined.
+fn rounded(rect: Rect, radius: f32) -> Vec<Pos2> {
+    use std::f32::consts::FRAC_PI_2;
+    let r = radius.min(rect.width() / 2.0).min(rect.height() / 2.0);
+    let inner = rect.shrink(r);
     let corners = [
-        (pos2(rect.left() + r, rect.top() + r), std::f32::consts::PI),
-        (
-            pos2(rect.right() - r, rect.top() + r),
-            std::f32::consts::PI * 1.5,
-        ),
-        (pos2(rect.right() - r, rect.bottom() - r), 0.0),
-        (
-            pos2(rect.left() + r, rect.bottom() - r),
-            std::f32::consts::PI * 0.5,
-        ),
+        (inner.left_top(), 2.0),
+        (inner.right_top(), 3.0),
+        (inner.right_bottom(), 0.0),
+        (inner.left_bottom(), 1.0),
     ];
-    let mut out = Vec::with_capacity(20);
-    for (centre, start) in corners {
-        for i in 0..=4 {
-            let a = start + (std::f32::consts::PI * 0.5) * (i as f32 / 4.0);
+    let mut out = Vec::with_capacity(4 * 9);
+    for (centre, quarter) in corners {
+        for i in 0..=8 {
+            let a = FRAC_PI_2 * (quarter + i as f32 / 8.0);
             out.push(centre + vec2(a.cos(), a.sin()) * r);
         }
     }
     out
 }
 
-fn rounded_world(xf: &Xf, rect: Rect, radius: f32) -> Vec<Pos2> {
-    rounded_points(rect, radius)
-        .into_iter()
-        .map(|q| xf.p(q))
+/// A rounded rectangle lit from above, its edge fading out over one screen pixel.
+fn solid(p: &egui::Painter, xf: &Xf, rect: Rect, radius: f32, top: Color32, bottom: Color32) {
+    let half = 0.5 / (xf.s * p.pixels_per_point());
+    faded(p, xf, (rect.shrink(half), radius), half * 2.0, |y| {
+        top.lerp_to_gamma(bottom, y)
+    });
+}
+
+/// Light falling off around `rect`.
+fn halo(p: &egui::Painter, xf: &Xf, rect: Rect, color: Color32) {
+    faded(p, xf, (rect, 7.0), 11.0, |_| color.gamma_multiply(0.30));
+}
+
+/// A rounded rectangle coloured by its height (0 at the top, 1 at the bottom), then nothing `fade`
+/// further out.
+fn faded(
+    p: &egui::Painter,
+    xf: &Xf,
+    (rect, radius): (Rect, f32),
+    fade: f32,
+    color: impl Fn(f32) -> Color32,
+) {
+    let inner = rounded(rect, radius);
+    let outer = rounded(rect.expand(fade), radius + fade);
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(xf.p(rect.center()), color(0.5));
+    for (a, b) in inner.iter().zip(&outer) {
+        let y = ((a.y - rect.top()) / rect.height().max(0.01)).clamp(0.0, 1.0);
+        mesh.colored_vertex(xf.p(*a), color(y));
+        mesh.colored_vertex(xf.p(*b), Color32::TRANSPARENT);
+    }
+    let n = inner.len() as u32;
+    for i in 0..n {
+        let (a, b) = (1 + 2 * i, 1 + 2 * ((i + 1) % n));
+        mesh.add_triangle(0, a, b);
+        mesh.add_triangle(a, a + 1, b);
+        mesh.add_triangle(b, a + 1, b + 1);
+    }
+    p.add(Shape::mesh(mesh));
+}
+
+/// Half an ellipse around `c`: over it, or under it.
+fn arch(xf: &Xf, c: Pos2, half: Vec2, up: bool) -> Vec<Pos2> {
+    let dir = if up { -1.0 } else { 1.0 };
+    (0..=16)
+        .map(|i| {
+            let a = std::f32::consts::PI * (1.0 - i as f32 / 16.0);
+            let y = (a.sin() * 2.0 - 1.0) * half.y * dir;
+            xf.p(c + vec2(a.cos() * half.x, y))
+        })
         .collect()
 }
 
-fn fill_rounded(p: &egui::Painter, xf: &Xf, rect: Rect, radius: f32, fill: Color32) {
-    let pts = rounded_world(xf, rect, radius);
-    p.add(Shape::convex_polygon(pts, fill, Stroke::NONE));
-}
-
-fn fill_rounded_stroked(
-    p: &egui::Painter,
-    xf: &Xf,
-    rect: Rect,
-    radius: f32,
-    fill: Color32,
-    stroke: Stroke,
-) {
-    let pts = rounded_world(xf, rect, radius);
-    p.add(Shape::convex_polygon(pts, fill, stroke));
-}
-
-fn arc_world(xf: &Xf, l: Pos2, c: Pos2, r: Pos2) -> Vec<Pos2> {
-    let mut out = Vec::with_capacity(7);
-    for i in 0..=6 {
-        let t = i as f32 / 6.0;
-        let u = 1.0 - t;
-        let p = l.to_vec2() * (u * u) + c.to_vec2() * (2.0 * u * t) + r.to_vec2() * (t * t);
-        out.push(xf.p(p.to_pos2()));
-    }
-    out
-}
-
-/// One gradient mesh through a (possibly rotated) rounded polygon.
-fn gradient_polygon(p: &egui::Painter, pts: &[Pos2], top: Color32, bottom: Color32) {
-    if pts.len() < 3 {
-        return;
-    }
-    let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
-    for q in pts {
-        min_y = min_y.min(q.y);
-        max_y = max_y.max(q.y);
-    }
-    let span = (max_y - min_y).max(1.0);
-    let colour = |y: f32| top.lerp_to_gamma(bottom, ((y - min_y) / span).clamp(0.0, 1.0));
-    let centroid = pts.iter().fold(Vec2::ZERO, |a, q| a + q.to_vec2()) / pts.len() as f32;
-    let centre = centroid.to_pos2();
-    let mut mesh = Mesh::default();
-    mesh.colored_vertex(centre, colour(centre.y));
-    for q in pts {
-        mesh.colored_vertex(*q, colour(q.y));
-    }
-    let n = pts.len() as u32;
-    for i in 1..=n {
-        mesh.add_triangle(0, i, if i == n { 1 } else { i + 1 });
-    }
-    p.add(Shape::mesh(mesh));
+fn curve(xf: &Xf, from: Pos2, bend: Pos2, to: Pos2) -> Vec<Pos2> {
+    (0..=14)
+        .map(|i| {
+            let t = i as f32 / 14.0;
+            let u = 1.0 - t;
+            let q =
+                from.to_vec2() * (u * u) + bend.to_vec2() * (2.0 * u * t) + to.to_vec2() * (t * t);
+            xf.p(q.to_pos2())
+        })
+        .collect()
 }
 
 /// Eric's voice. One rule id, two or three lines; the line is chosen by a stable hash of the
@@ -1292,17 +944,6 @@ pub fn quip(id: &str) -> Option<&'static str> {
     Some(lines[(stable_hash(id) as usize) % lines.len()])
 }
 
-/// Draws a short quip as an ordinary label (screen readers get the same text). Nothing when
-/// the person asked for the plain explanations only.
-pub fn quip_label(ui: &mut egui::Ui, id: &str, prefs: Prefs) {
-    if !prefs.quips {
-        return;
-    }
-    if let Some(q) = quip(id) {
-        ui.label(RichText::new(q).italics().color(theme::accent()));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1337,180 +978,29 @@ mod tests {
         p
     }
 
-    fn count(parts: &[Part], f: impl Fn(&Part) -> bool) -> usize {
-        parts.iter().filter(|p| f(p)).count()
-    }
-
-    fn index(parts: &[Part], f: impl Fn(&Part) -> bool) -> usize {
-        parts.iter().position(f).unwrap_or(usize::MAX)
-    }
-
     #[test]
-    fn parts_are_back_to_front() {
-        let parts = parts_for(&posed(Mood::Warning), true, None);
-        let order = [
-            index(&parts, |p| matches!(p, Part::Shadow { .. })),
-            index(&parts, |p| matches!(p, Part::Foot { .. })),
-            index(&parts, |p| matches!(p, Part::Arm { .. })),
-            index(&parts, |p| matches!(p, Part::SideCap { .. })),
-            index(&parts, |p| matches!(p, Part::Body { .. })),
-            index(&parts, |p| matches!(p, Part::FacePlate { .. })),
-            index(&parts, |p| matches!(p, Part::Screen { .. })),
-            index(&parts, |p| matches!(p, Part::Eye { .. })),
-            index(&parts, |p| matches!(p, Part::Brow { .. })),
-            index(&parts, |p| matches!(p, Part::Mouth { .. })),
-            index(&parts, |p| matches!(p, Part::Cheek { .. })),
-            index(&parts, |p| matches!(p, Part::Bulb { .. })),
-        ];
-        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
-    }
-
-    #[test]
-    fn each_mood_maps_to_its_face() {
-        let idle = parts_for(&posed(Mood::Idle), true, None);
-        assert_eq!(count(&idle, |p| matches!(p, Part::Eye { .. })), 2);
-        assert_eq!(count(&idle, |p| matches!(p, Part::Arm { .. })), 2);
-        assert!(matches!(
-            idle.iter().find(|p| matches!(p, Part::Mouth { .. })),
-            Some(Part::Mouth {
-                kind: MouthKind::Smile,
-                ..
-            })
-        ));
-        assert!(matches!(
-            idle.iter().find(|p| matches!(p, Part::Bulb { .. })),
-            Some(Part::Bulb {
-                color: BulbColor::Ok,
-                ..
-            })
-        ));
-
-        let warning = parts_for(&posed(Mood::Warning), true, None);
-        assert_eq!(count(&warning, |p| matches!(p, Part::Cheek { .. })), 2);
-        assert!(warning.iter().any(|p| matches!(
-            p,
-            Part::Brow {
-                style: BrowStyle::Angry,
-                ..
-            }
-        )));
-        assert!(warning.iter().any(|p| matches!(
-            p,
-            Part::Mouth {
-                kind: MouthKind::Flat,
-                ..
-            }
-        )));
-        assert!(warning.iter().any(|p| matches!(
-            p,
-            Part::Bulb {
-                color: BulbColor::Warn,
-                ..
-            }
-        )));
-        let right = warning.iter().find_map(|p| match p {
-            Part::Arm {
-                side: 1, raised, ..
-            } => Some(*raised),
-            _ => None,
-        });
-        assert_eq!(right, Some(true));
-
-        let celebrate = parts_for(&posed(Mood::Celebrate), true, None);
-        let raised = celebrate
-            .iter()
-            .filter(|p| matches!(p, Part::Arm { raised: true, .. }))
-            .count();
-        assert_eq!(raised, 2);
-        assert!(celebrate.iter().any(|p| matches!(
-            p,
-            Part::Brow {
-                style: BrowStyle::Happy,
-                ..
-            }
-        )));
-        assert!(celebrate.iter().any(|p| matches!(
-            p,
-            Part::Mouth {
-                kind: MouthKind::Grin,
-                ..
-            }
-        )));
-
-        let think = parts_for(&posed(Mood::Think), true, None);
+    fn each_mood_has_its_face() {
+        let of = |mood| {
+            let f = face_for(&posed(mood), None);
+            (f.eyes, f.mouth, f.light)
+        };
+        assert_eq!(of(Mood::Idle), (Eyes::Open, Mouth::Smile, Light::Ok));
+        assert_eq!(of(Mood::Look), (Eyes::Open, Mouth::Smile, Light::Ok));
         assert_eq!(
-            count(&think, |p| matches!(
-                p,
-                Part::Brow {
-                    style: BrowStyle::OneUp,
-                    ..
-                }
-            )),
-            1
+            of(Mood::Warning),
+            (Eyes::Worried, Mouth::Unsure, Light::Warn)
         );
-        assert!(think.iter().any(|p| matches!(
-            p,
-            Part::Mouth {
-                kind: MouthKind::Small,
-                ..
-            }
-        )));
-        assert!(think.iter().any(|p| matches!(
-            p,
-            Part::Bulb {
-                color: BulbColor::Dim,
-                ..
-            }
-        )));
-
-        let talking = parts_for(&posed(Mood::Talking), true, None);
-        assert!(talking.iter().any(|p| matches!(
-            p,
-            Part::Mouth {
-                kind: MouthKind::Open,
-                ..
-            }
-        )));
-
-        let sleepy = parts_for(&posed(Mood::Sleepy), true, None);
-        assert_eq!(count(&sleepy, |p| matches!(p, Part::Eyelid { .. })), 2);
-        assert!(sleepy.iter().any(|p| matches!(
-            p,
-            Part::Mouth {
-                kind: MouthKind::Small,
-                ..
-            }
-        )));
-
-        let blink = parts_for(&posed(Mood::Blink), true, None);
-        assert_eq!(count(&blink, |p| matches!(p, Part::Eyelid { .. })), 2);
-        assert!(blink
-            .iter()
-            .all(|p| { !matches!(p, Part::Eye { open, .. } if *open > 0.01) }));
-
-        assert_eq!(Mood::Look.tilt(), 1.5);
-        assert_eq!(Mood::Warning.tilt(), -6.0);
-        assert_eq!(Mood::Think.tilt(), 7.0);
-    }
-
-    #[test]
-    fn small_render_drops_chassis_detail() {
-        let small = parts_for(&Pose::rest(Mood::Idle), false, None);
-        assert!(!shows_detail(Rect::from_center_size(
-            Pos2::ZERO,
-            vec2(48.0, 48.0)
-        )));
-        assert!(shows_detail(rect()));
-        assert_eq!(count(&small, |p| matches!(p, Part::Vent { .. })), 0);
-        assert_eq!(count(&small, |p| matches!(p, Part::Rivet { .. })), 0);
-        assert_eq!(count(&small, |p| matches!(p, Part::Badge { .. })), 0);
-        assert_eq!(count(&small, |p| matches!(p, Part::Cheek { .. })), 0);
-        assert_eq!(count(&small, |p| matches!(p, Part::Eye { .. })), 2);
-        assert!(small.iter().any(|p| matches!(p, Part::Mouth { .. })));
-        assert!(small.iter().any(|p| matches!(p, Part::Bulb { .. })));
-        assert!(small.len() <= 26, "{} parts at 48 px", small.len());
-        let full = parts_for(&Pose::rest(Mood::Idle), true, None);
-        assert!(full.len() >= 32, "{} parts detailed", full.len());
+        assert_eq!(of(Mood::Celebrate), (Eyes::Happy, Mouth::Grin, Light::Ok));
+        assert_eq!(of(Mood::Think), (Eyes::Curious, Mouth::Small, Light::Dim));
+        assert_eq!(of(Mood::Sleepy), (Eyes::Resting, Mouth::Small, Light::Dim));
+        // Any awake mood can speak.
+        for mood in [Mood::Idle, Mood::Talking, Mood::Warning, Mood::Celebrate] {
+            let mut pose = posed(mood);
+            pose.mouth_open = true;
+            assert_eq!(face_for(&pose, None).mouth, Mouth::Open, "{mood:?}");
+        }
+        let cheer = face_for(&posed(Mood::Celebrate), None);
+        assert!(cheer.hands.iter().all(|h| h.y < 0.0), "both hands are up");
     }
 
     #[test]
@@ -1534,9 +1024,9 @@ mod tests {
             ] {
                 let pose = posed(mood);
                 let big = Rect::from_center_size(pos2(120.0, 120.0), vec2(150.0, 150.0));
-                paint(ui, big, &pose, &parts_for(&pose, true, Some(12.0)));
+                paint(ui, big, &pose, &face_for(&pose, Some(12.0)), true);
                 let small = Rect::from_center_size(pos2(300.0, 120.0), vec2(48.0, 48.0));
-                paint(ui, small, &pose, &parts_for(&pose, false, None));
+                paint(ui, small, &pose, &face_for(&pose, None), false);
             }
         });
         out.textures_delta.clear();
@@ -1545,17 +1035,11 @@ mod tests {
 
     #[test]
     fn pointing_moves_the_right_hand() {
-        let start = parts_for(&Pose::rest(Mood::Warning), true, None);
-        let up = parts_for(&Pose::rest(Mood::Warning), true, Some(-40.0));
-        let down = parts_for(&Pose::rest(Mood::Warning), true, Some(10.0));
-        let hand = |parts: &[Part]| {
-            parts.iter().find_map(|p| match p {
-                Part::Arm { side: 1, hand, .. } => Some(*hand),
-                _ => None,
-            })
-        };
-        assert!(hand(&up).unwrap().y < hand(&start).unwrap().y);
-        assert!(hand(&down).unwrap().y > hand(&up).unwrap().y);
+        let hand = |point| face_for(&Pose::rest(Mood::Warning), point).hands[1].y;
+        assert!(hand(Some(-40.0)) < hand(None));
+        assert!(hand(Some(40.0)) > hand(Some(-40.0)));
+        // However far down the list is, his hand stays by him.
+        assert_eq!(hand(Some(900.0)), 52.0);
     }
 
     #[test]

@@ -1108,12 +1108,20 @@ impl FerrousApp {
             }
             Some(crate::helper::Reply::Dismiss) => {
                 self.settings.ui.eric_dismissed = true;
+                self.eric_probe = None;
                 self.eric_advice = None;
                 self.eric_gate = false;
                 self.eric_sleepy = false;
                 let _ = self
                     .library
                     .save_profile(&self.active.profile, &self.settings);
+            }
+            Some(crate::helper::Reply::Close) => {
+                // A check still running would bring the card back.
+                self.eric_probe = None;
+                self.eric_advice = None;
+                self.eric_gate = false;
+                self.eric_sleepy = false;
             }
             Some(crate::helper::Reply::CheckNow) => self.start_eric_probes(),
             Some(crate::helper::Reply::Continue) => {
@@ -1127,16 +1135,6 @@ impl FerrousApp {
     }
 }
 
-/// The preflight row's cue: the visible glyph and the word its accessible name carries. The glyph is
-/// the visible, non-colour cue; the word is what a screen reader hears, so the red/amber ink is
-/// never the only signal.
-fn preflight_cue(severity: crate::preflight::Severity) -> (&'static str, &'static str) {
-    match severity {
-        crate::preflight::Severity::Error => ("⛔", "error"),
-        crate::preflight::Severity::Warn => ("⚠", "warning"),
-    }
-}
-
 impl FerrousApp {
     pub(super) fn preflight_window(&mut self, ctx: &egui::Context) {
         use crate::preflight::{Kind, Severity};
@@ -1147,69 +1145,51 @@ impl FerrousApp {
         let checks = checks.clone();
         let (mut go, mut cancel, mut fix) = (false, false, None);
         let blocked = checks.iter().any(|c| c.severity == Severity::Error);
-        egui::Window::new(if kind == Kind::Stream {
+        let title = if kind == Kind::Stream {
             "Before you go live"
         } else {
             "Before you record"
-        })
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .fixed_size([460.0, 0.0])
-        .show(ctx, |ui| {
-            ui.label(
-                RichText::new(if blocked {
-                    "Something needs fixing first:"
-                } else {
-                    "Worth a look before you start:"
-                })
-                .strong(),
-            );
-            ui.add_space(4.0);
-            for c in &checks {
-                let (glyph, word) = preflight_cue(c.severity);
-                let color = if c.severity == Severity::Error {
-                    theme::live()
-                } else {
-                    theme::warn()
-                };
-                ui.horizontal_top(|ui| {
-                    let icon = ui.label(RichText::new(glyph).color(color).size(18.0));
-                    // The glyph is the visible cue; the word is what is announced.
-                    icon.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, word));
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(&c.title).strong());
-                        ui.label(RichText::new(&c.detail).small().color(theme::muted()));
-                        if let Some(f) = &c.fix {
-                            if ui.button(f.label()).clicked() {
-                                fix = Some(f.clone());
-                            }
-                        }
+        };
+        egui::Window::new(title)
+            .id(egui::Id::new("preflight"))
+            .title_bar(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(crate::sheet::frame(ctx, theme::SPACE_L))
+            .show(ctx, |ui| {
+                ui.set_width(480.0);
+                cancel = crate::sheet::title_row(ui, title);
+                ui.spacing_mut().item_spacing.y = theme::SPACE_S;
+                crate::kit::note(
+                    ui,
+                    if blocked {
+                        "Something needs fixing first."
+                    } else {
+                        "Worth a look before you start."
+                    },
+                );
+                for c in &checks {
+                    let mark = crate::helper::severity_mark(match c.severity {
+                        Severity::Error => crate::helper::Severity::Blocker,
+                        Severity::Warn => crate::helper::Severity::Warning,
                     });
-                });
-                ui.add_space(6.0);
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("Cancel").clicked() {
-                    cancel = true;
+                    let action = c.fix.as_ref().map(|f| (f.label(), f.label()));
+                    if crate::helper::finding(ui, mark, &c.title, &c.detail, action).1 {
+                        fix = c.fix.clone();
+                    }
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(4.0);
+                let row = Vec2::new(ui.available_width(), 40.0);
+                ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
                     let label = if kind == Kind::Stream {
                         "Go live anyway"
                     } else {
                         "Record anyway"
                     };
-                    if ui
-                        .add_enabled(!blocked, egui::Button::new(label))
-                        .on_disabled_hover_text("Fix the ⛔ items first.")
-                        .clicked()
-                    {
-                        go = true;
-                    }
+                    go = crate::sheet::act(ui, label, true, !blocked);
+                    cancel |= crate::sheet::act(ui, "Cancel", false, true);
                 });
             });
-        });
         if cancel {
             self.preflight = None;
         } else if go {
@@ -1254,18 +1234,4 @@ fn source_name(item: &ferrous_core::SceneItem) -> String {
         _ => None,
     }
     .unwrap_or_else(|| item.name.clone())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::preflight::Severity;
-
-    /// The preflight row's glyph and the word it announces: the red/amber ink is never the only cue,
-    /// and a screen reader hears a word instead of a punctuation glyph.
-    #[test]
-    fn preflight_cues_carry_a_word() {
-        assert_eq!(preflight_cue(Severity::Error), ("⛔", "error"));
-        assert_eq!(preflight_cue(Severity::Warn), ("⚠", "warning"));
-    }
 }
