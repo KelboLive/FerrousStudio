@@ -10174,6 +10174,17 @@ mod tests {
     /// be, overwritten would show as a wrong picture here.
     #[test]
     fn sharing_never_changes_a_pixel() {
+        for seed in 0..4 {
+            if let Err(e) = share_random_scenes(seed, true) {
+                // Tells a fault in sending changed rows from one that was there without it.
+                let whole = share_random_scenes(seed, false);
+                panic!("sequence {seed}: {e}\nwith whole pictures: {whole:?}");
+            }
+        }
+    }
+
+    /// `said`: the sharing canvases are told which rows changed.
+    fn share_random_scenes(seed: u64, said: bool) -> Result<(), String> {
         use rand_like::Rng;
         mod rand_like {
             /// xorshift: a fixed sequence, so a failure repeats.
@@ -10187,13 +10198,15 @@ mod tests {
                 }
             }
         }
-        let Some(mut main) = gpu(96, 64) else { return };
+        let Some(mut main) = gpu(96, 64) else {
+            return Ok(());
+        };
         let mut vertical = main.new_sharing(48, 80).expect("the same device");
         let mut plain_main = main.new_sharing(96, 64).expect("the same device");
         let mut plain_vertical = main.new_sharing(48, 80).expect("the same device");
         plain_main.share_sources = false;
         plain_vertical.share_sources = false;
-        let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut r = Rng(0x9e37_79b9_7f4a_7c15 ^ seed.wrapping_mul(0x1234_5678_9abc_def1));
         let picture = |r: &mut Rng, size: (u32, u32)| {
             let c = [r.below(256), r.below(256), r.below(256)].map(|v| v as u8);
             let mut d = Vec::with_capacity((size.0 * size.1 * 4) as usize);
@@ -10228,7 +10241,9 @@ mod tests {
                             data[y * line..][..line].fill(r.below(256) as u8);
                         }
                         let mut f = VideoFrame::new(sizes[i].0, sizes[i].1, data);
-                        f.compare_with(&sources[i]);
+                        if said {
+                            f.compare_with(&sources[i]);
+                        }
                         f
                     } else {
                         picture(&mut r, sizes[i])
@@ -10265,9 +10280,9 @@ mod tests {
                     filters: &chains[filters[i]],
                 })
                 .collect();
-            for (a, b) in [
-                (&mut main, &mut plain_main),
-                (&mut vertical, &mut plain_vertical),
+            for (name, a, b) in [
+                ("main", &mut main, &mut plain_main),
+                ("vertical", &mut vertical, &mut plain_vertical),
             ] {
                 if r.below(5) == 0 {
                     continue;
@@ -10278,19 +10293,51 @@ mod tests {
                     l.frame = &unsaid[i];
                 }
                 let want = b.compose_into(&layers, Vec::new(), false);
+                if got.data != want.data {
+                    // A canvas that has drawn nothing yet settles which of the two is wrong.
+                    let mut new = b
+                        .new_sharing(got.width, got.height)
+                        .expect("the same device");
+                    new.share_sources = false;
+                    let truth = new.compose_into(&layers, Vec::new(), false);
+                    let off = |f: &VideoFrame| {
+                        let line = f.width as usize * 4;
+                        let wrong: Vec<(usize, u8, u8)> = f
+                            .data
+                            .iter()
+                            .zip(truth.data.iter())
+                            .enumerate()
+                            .filter(|(_, (a, b))| a != b)
+                            .map(|(i, (a, b))| (i, *a, *b))
+                            .collect();
+                        let worst = wrong.iter().map(|w| w.1.abs_diff(w.2)).max();
+                        let some: Vec<_> = wrong
+                            .iter()
+                            .step_by(wrong.len() / 6 + 1)
+                            .map(|w| (w.0 % line / 4, w.0 / line, w.0 % 4, w.1, w.2))
+                            .collect();
+                        format!("{} bytes off, worst {worst:?}: {some:?}", wrong.len())
+                    };
+                    let placed: Vec<_> = layers
+                        .iter()
+                        .map(|l| (l.transform.x, l.transform.y))
+                        .collect();
+                    return Err(format!(
+                        "frame {frame}, {name}: {order:?} at {placed:?}, filters {filters:?}\n\
+                         sharing: {}\nplain: {}",
+                        off(&got),
+                        off(&want)
+                    ));
+                }
                 for (l, &i) in layers.iter_mut().zip(&order) {
                     l.frame = &sources[i];
                 }
-                assert!(
-                    got.data == want.data,
-                    "frame {frame}: {order:?} {filters:?}"
-                );
             }
         }
         assert!(main.uploads + vertical.uploads < plain_main.uploads + plain_vertical.uploads);
         let rows = |a: &GpuCompositor| a.uploaded_rows as f64 / a.uploads as f64;
         assert!(
-            rows(&main) < 0.8 * rows(&plain_main),
+            !said || rows(&main) < 0.8 * rows(&plain_main),
             "only what changed is sent: {} rows a picture against {}",
             rows(&main),
             rows(&plain_main)
@@ -10298,6 +10345,7 @@ mod tests {
         let passes =
             |a: &GpuCompositor, b: &GpuCompositor| a.pipe.filter_passes + b.pipe.filter_passes;
         assert!(passes(&main, &vertical) < passes(&plain_main, &plain_vertical));
+        Ok(())
     }
 
     /// NV12 output and its quality checks need a real adapter; a software rasteriser can return no
