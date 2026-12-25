@@ -184,7 +184,7 @@ pub(super) fn gift_picture(
 ) {
     let large = side * p.ctx().pixels_per_point() > PICTURE_PX as f32 * 1.1;
     if let Some(t) = pictures.show(&gift.image_url, large) {
-        let size = t.size_vec2();
+        let size = t.resolution_vec2();
         let fit = size * (side / size.x.max(size.y).max(1.0));
         texture(p, Rect::from_center_size(centre, fit), 0.0, &t);
         return;

@@ -50,6 +50,7 @@ mod sources;
 mod status;
 mod transform_win;
 mod transitions;
+mod wgpu_bridge;
 
 mod audio_devices;
 mod canvas_edit;
@@ -1274,7 +1275,7 @@ impl FerrousApp {
                 size.x,
                 size.y,
                 ctx.pixels_per_point(),
-                ctx.fonts(|f| f.font_image_size())
+                ctx.fonts(|f| f.font_image_resolution())
             );
             if perf {
                 // The S1 evidence: with the preview on the GPU this must stay at 0 uploads/s.
@@ -1699,8 +1700,8 @@ impl eframe::App for FerrousApp {
                     .map(|d| d.as_millis())
                     .unwrap_or(0);
                 let path = dir.join(format!("Ferrous Studio {stamp}.png"));
-                let [w, h] = img.size;
-                let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+                let [w, h] = img.size();
+                let rgba: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_array()).collect();
                 let msg = match image::RgbaImage::from_raw(w as u32, h as u32, rgba)
                     .map(|i| i.save(&path))
                 {

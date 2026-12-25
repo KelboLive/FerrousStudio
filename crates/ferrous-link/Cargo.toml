@@ -24,7 +24,7 @@ rand_core.workspace = true
 pakery-core.workspace = true
 pakery-crypto.workspace = true
 pakery-spake2.workspace = true
-if-addrs = "0.15.0"
+if-addrs = "0.16.0"
 socket2 = "0.6.5"
 turbojpeg = { version = "1.5", default-features = false, features = ["cmake", "require-simd"] }
 

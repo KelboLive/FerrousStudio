@@ -346,7 +346,7 @@ pub(super) fn share_window_device(
         return;
     };
     let backend = rs.adapter.get_info().backend;
-    if cfg!(windows) && backend != ferrous_render::wgpu::Backend::Dx12 {
+    if cfg!(windows) && backend != eframe::wgpu::Backend::Dx12 {
         log::info!(
             "GPU preview: the window draws with {backend:?}, not DX12; keeping the usual preview"
         );
@@ -358,7 +358,7 @@ pub(super) fn share_window_device(
     // (the surface is reconfigured on a later frame) but wgpu's default handler panics on every
     // error, so this one is only logged; any other error still stops as before.
     rs.device
-        .on_uncaptured_error(std::sync::Arc::new(|e: ferrous_render::wgpu::Error| {
+        .on_uncaptured_error(std::sync::Arc::new(|e: eframe::wgpu::Error| {
             let text = e.to_string();
             if text.contains("come idle") {
                 log::debug!("window resize raced the compositor; retrying on a later frame");
@@ -366,11 +366,28 @@ pub(super) fn share_window_device(
             }
             panic!("wgpu error: {text}");
         }));
-    ferrous_render::share_window_device(Some((
-        rs.adapter.clone(),
-        rs.device.clone(),
-        rs.queue.clone(),
-    )));
+    // The window's device is wgpu 30 (eframe's pinned backend); the compositor uses wgpu 31. Bridge
+    // the raw D3D12 handles across the version boundary so the compositor draws on the window's
+    // device (the S1 invariant: the preview stays a zero-upload loan). On any failure the
+    // compositor keeps its own device, which is the pre-migration behaviour.
+    #[cfg(windows)]
+    let shared = {
+        // SAFETY: the window's device is from the DX12 backend (checked above), so `as_hal` returns
+        // its hal-30 device/queue; the raw handles are cloned (AddRef) and handed to the bridge.
+        let raw = unsafe {
+            rs.device
+                .as_hal::<eframe::wgpu::hal::api::Dx12>()
+                .and_then(|device| {
+                    rs.queue
+                        .as_hal::<eframe::wgpu::hal::api::Dx12>()
+                        .map(|queue| (device.raw_device().clone(), queue.as_raw().clone()))
+                })
+        };
+        raw.and_then(|(device, queue)| super::wgpu_bridge::window_device_as_render(device, queue))
+    };
+    #[cfg(not(windows))]
+    let shared = None;
+    ferrous_render::share_window_device(shared);
     // Evidence for the S1 measurement (`docs/wip/perf/AUDIT-PREVIEW.md`): a launch that logs this
     // line must show `0` preview uploads and no preview read-back in the pipeline counters.
     //
@@ -422,21 +439,30 @@ pub(super) fn register_window_preview(
     if slot.is_some_and(|(g, _)| g == wp.generation) {
         return;
     }
-    let view = wp.texture.create_view(&Default::default());
+    // The compositor's texture is wgpu 31; egui's renderer is wgpu 30. Bridge the raw
+    // ID3D12Resource across the version boundary so the window samples the compositor's own
+    // texture instead of an uploaded copy. On any failure the pane falls back to the uploaded
+    // CPU frame, which is the pre-migration behaviour.
+    #[cfg(windows)]
+    let view = super::wgpu_bridge::preview_texture_as_egui(&rs.device, &wp.texture);
+    #[cfg(not(windows))]
+    // Only DX12 lends the window's device, so there is never such a texture here.
+    let view: Option<eframe::wgpu::TextureView> = None;
+    let Some(view) = view else {
+        return;
+    };
     let mut r = rs.renderer.write();
     let id = match *slot {
         Some((_, id)) => {
             r.update_egui_texture_from_wgpu_texture(
                 &rs.device,
                 &view,
-                ferrous_render::wgpu::FilterMode::Linear,
+                eframe::wgpu::FilterMode::Linear,
                 id,
             );
             id
         }
-        None => {
-            r.register_native_texture(&rs.device, &view, ferrous_render::wgpu::FilterMode::Linear)
-        }
+        None => r.register_native_texture(&rs.device, &view, eframe::wgpu::FilterMode::Linear),
     };
     *slot = Some((wp.generation, id));
 }

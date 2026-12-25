@@ -308,6 +308,7 @@ impl Fx {
                     format,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 },
                 wgpu::util::TextureDataOrder::LayerMajor,
                 data,
@@ -423,6 +424,7 @@ impl Fx {
             format: wgpu::TextureFormat::Bgra8Unorm,
             usage: target_usage(),
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let v = t.create_view(&Default::default());
         self.used.push((size, t.clone(), v.clone()));
@@ -459,6 +461,7 @@ impl Fx {
                 format: wgpu::TextureFormat::Rgba32Float,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             wgpu::util::TextureDataOrder::LayerMajor,
             bytemuck::cast_slice(&texels),
@@ -495,6 +498,7 @@ impl Fx {
                 format: wgpu::TextureFormat::R32Float,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             wgpu::util::TextureDataOrder::LayerMajor,
             bytemuck::cast_slice(&mask.cells),
@@ -652,6 +656,7 @@ impl Fx {
                 format: wgpu::TextureFormat::Bgra8Unorm,
                 usage: target_usage(),
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default())
     }

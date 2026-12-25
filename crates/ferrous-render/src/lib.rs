@@ -3480,7 +3480,7 @@ mod tests {
         // Every pixel its own colour, so any slip shows.
         let mut f = VideoFrame::solid(12, 8, [0, 0, 0, 255]);
         let data = std::sync::Arc::make_mut(&mut f.data);
-        for (i, p) in data.chunks_exact_mut(4).enumerate() {
+        for (i, p) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             p[0] = (i % 12 * 20) as u8;
             p[1] = (i / 12 * 30) as u8;
         }
