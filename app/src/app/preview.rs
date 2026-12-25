@@ -1060,16 +1060,18 @@ impl FerrousApp {
         }
     }
 
-    /// The window is not on screen: minimised, or fully occluded by another window.
+    /// The window is not on screen: minimised, or fully behind another window (see
+    /// [`crate::covered`]).
     ///
     /// Frames drawn in either state are pixels nobody can see, and every timer the shell keeps
-    /// running costs a present out of the game's GPU time. `occluded` comes from `ViewportInfo`; the
-    /// vendored `egui-winit` does not fill it in yet (see `docs/POLISH-LEDGER.md` §3), so today this
-    /// is the minimised test plus the reading that will start arriving with that patch.
+    /// running costs a present out of the game's GPU time.
     pub(super) fn window_hidden(ctx: &egui::Context) -> bool {
         ctx.input(|i| {
             let v = i.viewport();
-            v.minimized == Some(true) || v.occluded == Some(true)
+            v.minimized == Some(true)
+                || v.occluded == Some(true)
+                // The Multiview and projector windows are drawn along with this one.
+                || (crate::covered::covered() && i.raw.viewports.len() <= 1)
         })
     }
 
@@ -1322,7 +1324,9 @@ impl FerrousApp {
                 .map(|(_, id)| id)
                 .or_else(|| self.vertical_tex.as_ref().map(|t| t.id()))
         } else if self.studio_mode {
-            self.studio_tex.as_ref().map(|t| t.id())
+            self.window_studio
+                .map(|(_, id)| id)
+                .or_else(|| self.studio_tex.as_ref().map(|t| t.id()))
         } else {
             self.program_texture()
         };

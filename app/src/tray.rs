@@ -809,6 +809,7 @@ impl ShellApp {
             .is_some_and(|raw| parse_close_to_tray(Some(&raw)));
         let tray = match hwnd_of(cc) {
             Some(hwnd) => {
+                crate::covered::watch(hwnd, cc.egui_ctx.clone());
                 let icon = crate::brand::window_icon();
                 match Tray::new(
                     hwnd,

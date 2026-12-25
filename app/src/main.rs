@@ -9,6 +9,7 @@ mod brand;
 mod canvas_drag;
 mod canvas_handles;
 mod clipboard_image;
+mod covered;
 mod crash;
 mod diagnostics;
 mod docks;

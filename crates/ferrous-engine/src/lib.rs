@@ -21,13 +21,13 @@ use ferrous_audio::soundboard::SoundboardEngine;
 use ferrous_audio::{AudioEngine, Mixer};
 use ferrous_capture::Source;
 pub use ferrous_core::{GpuVendor, HardwareFacts, OutputMode};
-use ferrous_core::{SceneCollection, Settings, SourceConfig, VideoFrame};
+use ferrous_core::{GroupMap, SceneCollection, Settings, SourceConfig, VideoFrame};
 pub use ferrous_link::{LinkQuality, SenderStats};
 pub use ferrous_output::{
     gap_note_for, OutputPhase, ReplayBuffer, StopOutcome, StopReport, StopStatus, STOP_BOUND,
 };
 use ferrous_output::{Output, OutputConfig, Target};
-use ferrous_render::{Layer, PipelineCounters, Renderer, SEGMENTS};
+use ferrous_render::{AsideKind, AsideSize, Layer, PipelineCounters, Renderer, SEGMENTS};
 use parking_lot::Mutex;
 
 pub use ferrous_output::OutputStats;
@@ -1224,6 +1224,39 @@ impl PreviewSerial {
     pub fn get(&self) -> u64 {
         combined_preview_serial(&self.0)
     }
+
+    /// Changes when showing the newest pictures takes more than painting the window again: a
+    /// texture was replaced, or a picture came as pixels that have to be uploaded. Stays the same
+    /// while pictures are drawn into the textures the window already has.
+    pub fn textures(&self) -> u64 {
+        let s = &self.0;
+        let mut h = 0u64;
+        let mut mix = |v: Option<u64>| {
+            h = h
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(v.map_or(1, |v| v.wrapping_add(2)));
+        };
+        for slot in [
+            &s.window_preview,
+            &s.window_vertical_preview,
+            &s.window_studio_preview,
+            &s.window_multiview_sheet,
+        ] {
+            mix(slot.lock().as_ref().map(|p| p.generation));
+        }
+        for slot in [
+            &s.preview,
+            &s.vertical_preview,
+            &s.studio_preview,
+            &s.source_view,
+        ] {
+            mix(slot.lock().as_ref().map(|p| p.serial));
+        }
+        for thumb in s.multiview_thumbs.lock().iter() {
+            mix(thumb.as_ref().map(|p| p.serial));
+        }
+        h
+    }
 }
 
 fn combined_preview_serial(shared: &Shared) -> u64 {
@@ -1244,6 +1277,9 @@ fn combined_preview_serial(shared: &Shared) -> u64 {
         mix(p.serial);
     }
     if let Some(p) = shared.studio_preview.lock().as_ref() {
+        mix(p.serial);
+    }
+    if let Some(p) = shared.window_studio_preview.lock().as_ref() {
         mix(p.serial);
     }
     if let Some(p) = shared.window_multiview_sheet.lock().as_ref() {
@@ -2464,6 +2500,8 @@ struct Shared {
     window_preview: Mutex<Option<WindowPreview>>,
     /// The same for the vertical canvas.
     window_vertical_preview: Mutex<Option<WindowPreview>>,
+    /// The same for Studio Mode's pane.
+    window_studio_preview: Mutex<Option<WindowPreview>>,
     source_info: Mutex<HashMap<u64, SourceInfo>>,
     outputs: Mutex<Outputs>,
     status: Mutex<EngineStatus>,
@@ -2612,6 +2650,7 @@ impl Shared {
     fn clear_window_previews(&self) {
         *self.window_preview.lock() = None;
         *self.window_vertical_preview.lock() = None;
+        *self.window_studio_preview.lock() = None;
         *self.window_multiview_sheet.lock() = None;
     }
 
@@ -3443,6 +3482,7 @@ impl Engine {
             preview: Mutex::new(None),
             window_preview: Mutex::new(None),
             window_vertical_preview: Mutex::new(None),
+            window_studio_preview: Mutex::new(None),
             source_info: Mutex::new(HashMap::new()),
             outputs: Mutex::new(Outputs::default()),
             status: Mutex::new(EngineStatus::default()),
@@ -4226,6 +4266,11 @@ impl Engine {
     /// [`Engine::window_preview`] for the vertical canvas.
     pub fn window_vertical_preview(&self) -> Option<WindowPreview> {
         self.shared.window_vertical_preview.lock().clone()
+    }
+
+    /// [`Engine::window_preview`] for Studio Mode's pane.
+    pub fn window_studio_preview(&self) -> Option<WindowPreview> {
+        self.shared.window_studio_preview.lock().clone()
     }
 
     /// The newest preview publication across every slot the window can draw, as one number.
@@ -7204,8 +7249,8 @@ fn render_loop(
     // (not timing them) keeps the gaps even: a ">= 33 ms" timer against a
     // 33.3 ms frame period skipped whole frames whenever one came in early.
     let mut frame_no: u64 = 0;
-    // Rendered frames only: `frame_no` also jumps by missed deadlines (the output timeline), but
-    // transition progress is a count of drawn frames (`DESIGN-TRANSITIONS.md` §4, AC-3).
+    // The transition clock: `frame_no` jumps by every missed deadline (the output timeline), this
+    // one by a little at a time (see where frames are found missing).
     let mut render_frame: u64 = 0;
     let mut last_supervise = Instant::now();
     // C8/L9: consumers that poll Link pictures as pixels, and the re-asserts that follow.
@@ -7284,6 +7329,8 @@ fn render_loop(
     // The last composed picture with CPU pixels: the virtual camera re-publishes it on frames where
     // no BGRA read-back was made (it takes whole frames at 30 fps, not every composed frame).
     let mut vcam_last: Option<VideoFrame> = None;
+    // Since when the vertical canvas could be composed smaller.
+    let mut v_shrink: Option<u64> = None;
     // The last vertical picture: when the shared vertical ring is the only consumer, the canvas
     // composes on the ring's due frames (the dock draws at 30 fps), and the frames in between reuse
     // this picture for the source-lifecycle accounting.
@@ -7503,6 +7550,10 @@ fn render_loop(
             let missed = ((now - next).as_secs_f64() / period.as_secs_f64()) as u64;
             lagged += missed;
             frame_no += missed;
+            // A transition keeps to its length when frames are being dropped, as in OBS: one that
+            // took longer would hold two scenes' work for longer, just when there is no time for
+            // it. One long hitch still only skips a tenth of a second of it.
+            render_frame += missed.min(u64::from(fps / 10));
             next = now;
         }
         next += period;
@@ -7540,7 +7591,11 @@ fn render_loop(
                     // forcing the full base: the encoder's `input` is the encoded size, so this is
                     // what makes the copy 1:1 and the slots that size (P0-6 for the encoder). The
                     // vertical canvas is its own size and is never shrunk.
-                    let want = if r.vertical { t.size() } else { r.config.input };
+                    let want = if r.vertical {
+                        t.base_size()
+                    } else {
+                        r.config.input
+                    };
                     let sized = if t.size() == want {
                         Ok(())
                     } else {
@@ -7781,8 +7836,9 @@ fn render_loop(
         // CPU compositor, an adapter that refused one, or a shell that never enabled it) needs the
         // program picture itself. Read once, so the whole frame sees one value.
         let studio_on = shared.studio_scene.lock().is_some();
+        // Drawn beside the program on the GPU, the pane costs the program picture nothing.
         let studio_cpu_preview = studio_costs_program_readback(
-            studio_on,
+            studio_on && !compositor.draws_asides(),
             preview_ring_serves_pane(
                 applied_shared[CanvasTarget::Preview.index()].is_some(),
                 shared.shared_preview_support.lock().supported,
@@ -7809,6 +7865,9 @@ fn render_loop(
         // E10: what needed an NV12 surface this frame, filled in by the GPU block below and reported
         // after `encoding` (the in-process encoder's conversion) is known.
         let (mut video_nv12, mut jfif) = (false, false);
+        // Whether something on the CPU needs a transition's mixed picture. In-process encoders, the
+        // window and the preview rings take theirs on the GPU.
+        let mut mix_bgra = true;
         if on_gpu {
             // What the program picture has to come back as, this frame:
             // - video NV12 (BT.709) for outputs that take the GPU's NV12, and Hardware links fed
@@ -7939,6 +7998,15 @@ fn render_loop(
             debug_assert_eq!(compositor.nv12_size(), nv12_size, "JFIF/size pair");
             compositor.set_nv12_filter(output_scale_filter(&video));
             let links_bgra = hardware_bgra || lossless_bgra || chosen.unserved_jpeg > 0;
+            mix_bgra = transition.is_some()
+                && ({
+                    let o = shared.outputs.lock();
+                    // The mix makes no NV12, so an output that takes it gets the whole picture.
+                    o.vcam.is_some() || program_outputs(&o).iter().any(|x| x.needs_bgra_at((0, 0)))
+                } || shared.links.lock().iter().any(|l| {
+                    matches!(l.cfg.target, ferrous_core::LinkSourceTarget::Program)
+                        && l.sender.has_clients()
+                }));
             // The preview is drawn at its own size on the GPU and read back on its own (a quarter of
             // the bytes or less, no CPU downscale), so it doesn't need the full picture.
             compositor.set_preview_width(preview_soon.then_some(pcfg.width));
@@ -8041,7 +8109,8 @@ fn render_loop(
                 streaming_on_main: o.stream.is_some() && !o.stream_primary_vertical,
                 replay: o.replay.is_some(),
                 vcam: o.vcam.is_some(),
-                studio: studio_on,
+                // Drawn beside the program, Studio Mode's pane does not need the program picture.
+                studio: studio_on && !compositor.draws_asides(),
                 link: composing_links_on,
                 transition: in_transition,
                 encoding,
@@ -8054,7 +8123,8 @@ fn render_loop(
             let in_use = main_reasons(MainDemand {
                 preview: (pcfg.enabled && pcfg.main)
                     || shared.source_watch.lock().is_some()
-                    || shared.multiview.load(Ordering::Relaxed),
+                    || shared.multiview.load(Ordering::Relaxed)
+                    || studio_on,
                 ..demand(false)
             });
             (reasons, in_use)
@@ -8067,9 +8137,10 @@ fn render_loop(
             program_last = None;
         }
         // P0-6: compose no larger than the largest current consumer needs. Base-size consumers
-        // (shared ring, studio, transition, vcam, source projector, multiview, an in-process
-        // encoder, nested scenes, Links, and outputs FFmpeg still scales from base) keep the old
-        // path. Otherwise the preview read-back and the FFmpeg outputs' encoder sizes compete.
+        // (shared ring, vcam, source projector, multiview, Links, and outputs FFmpeg still scales
+        // from base) keep the old path. A transition, a nested scene and Studio Mode's pane are
+        // made at whatever size that comes to, so none of them resizes the canvas under a running
+        // picture. Otherwise the preview read-back and the FFmpeg outputs' encoder sizes compete.
         let (output_sizes, outputs_need_base, vcam_on) = {
             let o = shared.outputs.lock();
             let mut sizes = Vec::new();
@@ -8088,20 +8159,13 @@ fn render_loop(
             }
             (sizes, need_base, o.vcam.is_some())
         };
-        let nested = scenes.scenes.get(program).is_some_and(|s| {
-            s.items
-                .iter()
-                .any(|i| matches!(i.source, SourceConfig::Scene { .. }))
-        });
         let force_base = any_shared_wanted
-            || studio_on
-            || in_transition
+            || (studio_on && !compositor.draws_asides())
             || any_link_on
             || shared.multiview.load(Ordering::Relaxed)
             || shared.source_watch.lock().is_some()
             || vcam_on
-            || outputs_need_base
-            || nested;
+            || outputs_need_base;
         // The preview's pane, not *this frame's* publication: a capped preview is due on one frame
         // in N, and a target that flips back to base in between makes the canvas churn. It also
         // meant that at 15 fps — where one preview frame is never followed by another — the
@@ -8395,18 +8459,18 @@ fn render_loop(
         compositor.set_nv12(false);
         compositor.set_nv12_jfif(false);
         compositor.set_preview_width(None);
-        let gpu_preview = compositor.take_preview();
+        let mut gpu_preview = compositor.take_preview();
         compositor.set_pipelined(false);
         // Capture the program's preview now: Link Scene compositions below reuse the same compositor
         // and would clear its "preview drawn" state before it is published.
         let program_fresh = !compositor.last_was_memoized();
         program_static_last = !program_fresh || static_scene;
-        let program_window_preview = if main_due && !in_transition && program_fresh && !static_scene
-        {
-            compositor.window_preview()
-        } else {
-            None
-        };
+        let mut program_window_preview =
+            if main_due && !in_transition && program_fresh && !static_scene {
+                compositor.window_preview()
+            } else {
+                None
+            };
         let mut gpu_mix_used = false;
         let canvas = match &mut transition {
             Some(t) => {
@@ -8459,6 +8523,10 @@ fn render_loop(
                         if encoding {
                             compositor.set_encode_pts(Some(frame_no));
                         }
+                        // Read back only what somebody on the CPU looks at; the window's picture is
+                        // drawn small, from the mix itself, as on any other frame.
+                        compositor.set_bgra(mix_bgra);
+                        compositor.set_preview_width(main_due.then_some(pcfg.width));
                         let out = match &t.cfg.kind {
                             ferrous_core::TransitionKind::Luma { wipe, image, .. } => {
                                 // R3: the map's process-unique version is its identity, so the pass
@@ -8583,6 +8651,12 @@ fn render_loop(
                         if encoding {
                             compositor.set_encode_pts(None);
                         }
+                        if out.is_some() && main_due {
+                            program_window_preview = compositor.window_preview();
+                            gpu_preview = compositor.take_preview();
+                        }
+                        compositor.set_preview_width(None);
+                        compositor.set_bgra(true);
                         out
                     } else {
                         None
@@ -8736,6 +8810,28 @@ fn render_loop(
                 vertical_last = None;
             }
         }
+        // Only the preview pane looks at it: compose what the pane shows, not the whole canvas, like
+        // the wide one. Going back up is immediate; going down waits until it has settled.
+        if let Some((size, vr)) = vertical.as_mut().filter(|_| v_needed) {
+            let whole = v_outputs || v_shared_wanted || vr.gpu_encoder_count() > 0;
+            let pane = preview_compose_width(pcfg.vertical_width, size.0);
+            let target = compose_size(*size, whole || force_compose_base, Some(pane), &[]);
+            if target == vr.size() {
+                v_shrink = None;
+            } else {
+                let since = *v_shrink.get_or_insert(frame_no);
+                if target == *size || frame_no.saturating_sub(since) >= u64::from(fps / 4) {
+                    v_shrink = None;
+                    if let Err(e) = vr.set_canvas_size(target.0, target.1) {
+                        log::warn!(
+                            "vertical canvas at {}x{} not possible: {e:#}",
+                            target.0,
+                            target.1
+                        );
+                    }
+                }
+            }
+        }
         let vcanvas = vertical.as_mut().filter(|_| v_needed).map(|(size, vr)| {
             // The "vertical" shared target is this renderer's program ring: a compose below draws
             // straight into its next slot (no second pass, no read-back), but only while its rate
@@ -8789,6 +8885,91 @@ fn render_loop(
             let v_encoding = on_gpu && vr.gpu_encoder_count() > 0;
             if v_encoding && transition.is_none() {
                 vr.set_encode_pts(Some(frame_no));
+            }
+            // A mixed transition is one GPU pass over both layouts, as on the wide canvas: the
+            // encoder, the ring and the window take it from there and nothing is read back for it.
+            let mixed = transition
+                .as_ref()
+                .filter(|t| {
+                    on_gpu
+                        && !matches!(
+                            t.cfg.kind,
+                            ferrous_core::TransitionKind::Stinger { .. }
+                                | ferrous_core::TransitionKind::Matte { .. }
+                        )
+                })
+                .and_then(|t| {
+                    let p = crate::transition::progress(
+                        render_frame.saturating_sub(t.start_frame),
+                        t.duration_frames,
+                    )
+                    .min(1.0);
+                    let base = (video.base_width, video.base_height);
+                    let mut gather = |scene| {
+                        vertical_layers(
+                            scene,
+                            &scenes,
+                            &mut cache,
+                            vr,
+                            *size,
+                            base,
+                            &mut nest_warnings,
+                            &overrides,
+                        )
+                    };
+                    let from = gather(&t.from);
+                    let to = gather(&scenes.scenes[program]);
+                    vr.set_pipelined(false);
+                    vr.set_nv12(false);
+                    vr.set_bgra(v_bgra);
+                    vr.set_preview_width(
+                        (pcfg.enabled && preview_due).then_some(pcfg.vertical_width),
+                    );
+                    vr.set_shared_target_live(v_ring_due.then_some(CanvasTarget::Vertical));
+                    vr.set_encode_pts(v_encoding.then_some(frame_no));
+                    let (from, to) = (from.layers(), to.layers());
+                    let map = match &t.cfg.kind {
+                        ferrous_core::TransitionKind::Luma { wipe, image, .. } => {
+                            let (cw, ch) = vr.size();
+                            Some((
+                                cw,
+                                ch,
+                                ferrous_render::transitions::luma_map_versioned(
+                                    wipe,
+                                    image.as_deref(),
+                                    cw,
+                                    ch,
+                                ),
+                            ))
+                        }
+                        _ => None,
+                    };
+                    let mask = map
+                        .as_ref()
+                        .map(|(w, h, (m, id))| (*w, *h, *id, m.as_slice()));
+                    let out = vr.compose_transition(&from, &to, &t.cfg.kind, p, mask, &[]);
+                    vr.set_encode_pts(None);
+                    if out.is_some() {
+                        v_window_preview = vr.window_preview();
+                        v_gpu_preview = vr.take_preview();
+                    } else {
+                        vr.set_shared_target_live(None);
+                    }
+                    vr.set_preview_width(None);
+                    vr.set_bgra(true);
+                    out
+                });
+            if let Some(out) = mixed {
+                if v_ring_due {
+                    if let Some(preview) = vr.shared_target(CanvasTarget::Vertical) {
+                        publish_shared_preview(&shared, CanvasTarget::Vertical, preview);
+                    }
+                }
+                vr.set_shared_target_live(None);
+                if v_encoding {
+                    vr.encoders_tick(frame_no);
+                }
+                return out;
             }
             let to = compose_vertical(
                 &scenes.scenes[program],
@@ -9053,7 +9234,9 @@ fn render_loop(
             if let Some(f) = shared.frame_notify.lock().clone() {
                 f();
             }
-        } else if let (true, Some((w, h, rgba)), false) = (main_due, gpu_preview, in_transition) {
+        } else if let (true, Some((w, h, rgba)), true) =
+            (main_due, gpu_preview, !in_transition || gpu_mix_used)
+        {
             serial += 1;
             *shared.preview.lock() = Some(Arc::new(PreviewFrame {
                 width: w,
@@ -9069,6 +9252,38 @@ fn render_loop(
             preview_src = Some(canvas.data.clone());
             serial += 1;
             previews.submit(PreviewKind::Program, &canvas, pcfg.width, serial);
+        }
+
+        // Side pictures drawn in an earlier frame whose pixels have arrived.
+        let watched = *shared.source_watch.lock();
+        for p in compositor.take_asides() {
+            serial += 1;
+            let frame = Arc::new(PreviewFrame {
+                width: p.width,
+                height: p.height,
+                rgba: p.rgba,
+                serial,
+            });
+            match p.kind {
+                AsideKind::Studio => {
+                    if shared.studio_scene.lock().is_some() {
+                        *shared.studio_preview.lock() = Some(frame);
+                    }
+                }
+                AsideKind::Thumb(n) => {
+                    if let Some(slot) = shared.multiview_thumbs.lock().get_mut(n as usize) {
+                        *slot = Some(frame);
+                    }
+                }
+                AsideKind::Watch => {
+                    if watched == Some(p.tag) {
+                        *shared.source_view.lock() = Some(frame);
+                    }
+                }
+            }
+            if let Some(f) = shared.frame_notify.lock().clone() {
+                f();
+            }
         }
 
         // Studio mode: the preview scene goes to its own ring when that target is live, and to
@@ -9129,6 +9344,38 @@ fn render_loop(
                 studio_src = None;
                 *shared.studio_preview.lock() = None;
             }
+            Some(idx) if !preview_ring_ready && preview_due && compositor.draws_asides() => {
+                let gathered = scene_layers(
+                    &scenes.scenes[idx],
+                    Some(&scenes),
+                    &mut cache,
+                    &mut compositor,
+                    0,
+                    &mut Vec::new(),
+                    &mut nest_warnings,
+                    None,
+                    &overrides,
+                );
+                let drawn = compositor.compose_aside(
+                    AsideKind::Studio,
+                    idx as u64,
+                    &gathered.layers(),
+                    &gathered.sprites(),
+                    AsideSize::Width(pcfg.width),
+                );
+                if let Some((texture, generation)) = drawn {
+                    serial += 1;
+                    *shared.studio_preview.lock() = None;
+                    *shared.window_studio_preview.lock() = Some(WindowPreview {
+                        texture,
+                        generation,
+                        serial,
+                    });
+                    if let Some(f) = shared.frame_notify.lock().clone() {
+                        f();
+                    }
+                }
+            }
             Some(idx) if !preview_ring_ready && preview_due => {
                 let f = compose_nested(
                     &scenes.scenes[idx],
@@ -9151,6 +9398,23 @@ fn render_loop(
                 *shared.studio_preview.lock() = None;
             }
             _ => {}
+        }
+
+        if studio_shown.is_none() {
+            *shared.window_studio_preview.lock() = None;
+            *shared.studio_preview.lock() = None;
+        }
+        {
+            let tiles = if shared.multiview.load(Ordering::Relaxed) {
+                scenes.scenes.len()
+            } else {
+                0
+            };
+            compositor.keep_asides(|k| match k {
+                AsideKind::Studio => studio_shown.is_some() && !preview_ring_ready,
+                AsideKind::Thumb(n) => (n as usize) < tiles,
+                AsideKind::Watch => watched.is_some(),
+            });
         }
 
         // FILTERS-AB: the same target, one item alone, only when studio mode's pane does not own it
@@ -9357,34 +9621,59 @@ fn render_loop(
 
         // Multiview: one scene at a time, so the cost stays at a few small renders a second.
         if shared.multiview.load(Ordering::Relaxed) {
-            if last_multiview.elapsed() >= Duration::from_millis(100) && !scenes.scenes.is_empty() {
+            // On the GPU a tile is one small draw, and none at all while its scene stands still.
+            let every = if compositor.draws_asides() { 50 } else { 100 };
+            if last_multiview.elapsed() >= Duration::from_millis(every) && !scenes.scenes.is_empty()
+            {
                 last_multiview = Instant::now();
                 let (n, idx) = (scenes.scenes.len(), multiview_next % scenes.scenes.len());
                 multiview_next += 1;
-                let f = compose_nested(
-                    &scenes.scenes[idx],
-                    Some(&scenes),
-                    &mut cache,
-                    &mut compositor,
-                    0,
-                    &mut Vec::new(),
-                    &mut nest_warnings,
-                    &no_overrides,
-                );
-                let (w, h, rgba) = ferrous_render::preview_rgba(&f, 360);
-                serial += 1;
-                {
-                    let mut t = shared.multiview_thumbs.lock();
-                    t.resize(n, None);
-                    t[idx] = Some(Arc::new(PreviewFrame {
-                        width: w,
-                        height: h,
-                        rgba,
-                        serial,
-                    }));
-                }
-                if let Some(f) = shared.frame_notify.lock().clone() {
-                    f();
+                if compositor.draws_asides() {
+                    shared.multiview_thumbs.lock().resize(n, None);
+                    let gathered = scene_layers(
+                        &scenes.scenes[idx],
+                        Some(&scenes),
+                        &mut cache,
+                        &mut compositor,
+                        0,
+                        &mut Vec::new(),
+                        &mut nest_warnings,
+                        None,
+                        &no_overrides,
+                    );
+                    compositor.compose_aside(
+                        AsideKind::Thumb(idx as u32),
+                        0,
+                        &gathered.layers(),
+                        &gathered.sprites(),
+                        AsideSize::Width(360),
+                    );
+                } else {
+                    let f = compose_nested(
+                        &scenes.scenes[idx],
+                        Some(&scenes),
+                        &mut cache,
+                        &mut compositor,
+                        0,
+                        &mut Vec::new(),
+                        &mut nest_warnings,
+                        &no_overrides,
+                    );
+                    let (w, h, rgba) = ferrous_render::preview_rgba(&f, 360);
+                    serial += 1;
+                    {
+                        let mut t = shared.multiview_thumbs.lock();
+                        t.resize(n, None);
+                        t[idx] = Some(Arc::new(PreviewFrame {
+                            width: w,
+                            height: h,
+                            rgba,
+                            serial,
+                        }));
+                    }
+                    if let Some(f) = shared.frame_notify.lock().clone() {
+                        f();
+                    }
                 }
             }
         } else if !shared.multiview_thumbs.lock().is_empty() {
@@ -9428,8 +9717,8 @@ fn render_loop(
                         vertical: Vec::new(),
                         transition: None,
                     };
-                    let f = {
-                        compose_nested(
+                    if compositor.draws_asides() {
+                        let gathered = scene_layers(
                             &scene,
                             Some(&scenes),
                             &mut cache,
@@ -9437,30 +9726,61 @@ fn render_loop(
                             0,
                             &mut Vec::new(),
                             &mut nest_warnings,
+                            None,
                             &no_overrides,
-                        )
-                    };
-                    let (w, h) = (
-                        ((sw as f32 * fit).round() as u32).min(f.width),
-                        ((sh as f32 * fit).round() as u32).min(f.height),
-                    );
-                    if known && !f.data.is_empty() && w > 0 && h > 0 {
-                        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-                        for y in 0..h as usize {
-                            let row = &f.data[y * f.width as usize * 4..][..w as usize * 4];
-                            for px in row.as_chunks::<4>().0.iter() {
-                                rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
-                            }
+                        );
+                        if known {
+                            // The canvas may be drawn smaller than it is laid out.
+                            let drawn = compositor.size();
+                            let cut = |v: u32, to: u32, base: u32| {
+                                ((v as f32 * fit * to as f32 / base as f32).round() as u32).max(1)
+                            };
+                            compositor.compose_aside(
+                                AsideKind::Watch,
+                                id,
+                                &gathered.layers(),
+                                &gathered.sprites(),
+                                AsideSize::Corner(
+                                    cut(sw, drawn.0, canvas.0),
+                                    cut(sh, drawn.1, canvas.1),
+                                ),
+                            );
                         }
-                        serial += 1;
-                        *shared.source_view.lock() = Some(Arc::new(PreviewFrame {
-                            width: w,
-                            height: h,
-                            rgba,
-                            serial,
-                        }));
-                        if let Some(f) = shared.frame_notify.lock().clone() {
-                            f();
+                    } else {
+                        let f = {
+                            compose_nested(
+                                &scene,
+                                Some(&scenes),
+                                &mut cache,
+                                &mut compositor,
+                                0,
+                                &mut Vec::new(),
+                                &mut nest_warnings,
+                                &no_overrides,
+                            )
+                        };
+                        let (w, h) = (
+                            ((sw as f32 * fit).round() as u32).min(f.width),
+                            ((sh as f32 * fit).round() as u32).min(f.height),
+                        );
+                        if known && !f.data.is_empty() && w > 0 && h > 0 {
+                            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+                            for y in 0..h as usize {
+                                let row = &f.data[y * f.width as usize * 4..][..w as usize * 4];
+                                for px in row.as_chunks::<4>().0.iter() {
+                                    rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                                }
+                            }
+                            serial += 1;
+                            *shared.source_view.lock() = Some(Arc::new(PreviewFrame {
+                                width: w,
+                                height: h,
+                                rgba,
+                                serial,
+                            }));
+                            if let Some(f) = shared.frame_notify.lock().clone() {
+                                f();
+                            }
                         }
                     }
                 }
@@ -10740,7 +11060,126 @@ struct SceneLayers {
     sprites: Vec<Vec<ferrous_render::Sprite>>,
 }
 
+/// The transform that puts `drawn`, a picture of the whole `canvas` made at another size, where `t`
+/// puts one made at the canvas's own size.
+fn whole_canvas(
+    mut t: ferrous_core::Transform,
+    canvas: (u32, u32),
+    drawn: (u32, u32),
+) -> ferrous_core::Transform {
+    if drawn == canvas || drawn.0 == 0 || drawn.1 == 0 {
+        return t;
+    }
+    let (x, y) = (
+        canvas.0 as f32 / drawn.0 as f32,
+        canvas.1 as f32 / drawn.1 as f32,
+    );
+    t.scale_x *= x;
+    t.scale_y *= y;
+    let [l, top, right, bottom] = t.crop;
+    let cut = |v: u32, by: f32| (v as f32 / by).round() as u32;
+    t.crop = [cut(l, x), cut(top, y), cut(right, x), cut(bottom, y)];
+    t
+}
+
+/// Whether a nested scene can be drawn in place: its sources go straight onto the outer canvas and
+/// the picture comes out the same as composing the inner scene on its own first.
+///
+/// That holds when the outer item only moves and scales it evenly (no crop, turn, flip, filter,
+/// opacity or blending mode of its own), every inner source blends normally (blending into a
+/// transparent picture first is only the same for "over"), and nothing shows that the inner scene's
+/// edge would have cut off. The last is always so for a scene that fills the canvas, which is how
+/// they are mostly used. `inner_canvas` is the inner scene's own space, `outer` the canvas `placed`
+/// is in.
+#[allow(clippy::too_many_arguments)]
+fn draws_in_place(
+    inner: &ferrous_core::Scene,
+    all: &SceneCollection,
+    cache: &HashMap<u64, CachedSource>,
+    item: &ferrous_core::SceneItem,
+    placed: &ferrous_core::Transform,
+    inner_canvas: (u32, u32),
+    outer: (u32, u32),
+    depth: usize,
+) -> bool {
+    let plain = placed.crop == [0; 4]
+        && placed.opacity >= 1.0
+        && !placed.is_rotated()
+        && !placed.flip_x
+        && !placed.flip_y
+        && placed.blend == ferrous_core::BlendMode::default()
+        && placed.scale_x > 0.0
+        && (placed.scale_x - placed.scale_y).abs() < 1e-5
+        && !item.video_filters.iter().any(|f| f.enabled);
+    if !plain || depth >= MAX_NESTING {
+        return false;
+    }
+    let (iw, ih) = (inner_canvas.0 as f32, inner_canvas.1 as f32);
+    // Half a pixel of rounding hides nothing anybody can see.
+    let slack = 0.5;
+    let fills = placed.x <= slack
+        && placed.y <= slack
+        && placed.x + iw * placed.scale_x >= outer.0 as f32 - slack
+        && placed.y + ih * placed.scale_y >= outer.1 as f32 - slack;
+    inner.walk().all(|(i, group)| {
+        let hidden = !i.visible
+            && cache
+                .get(&i.id)
+                .is_none_or(|c| i.hide_transition.is_none() || c.shown.is_none());
+        if hidden {
+            return true;
+        }
+        if i.transform.blend != ferrous_core::BlendMode::default() {
+            return false;
+        }
+        let t = if group.grouped {
+            group.map.apply(&i.transform)
+        } else {
+            i.transform
+        };
+        if let SourceConfig::Scene { name } = &i.source {
+            // Its own picture would be made on the CPU: no gain, and a second edge to respect.
+            let Some(next) = all.scenes.iter().find(|s| s.name == *name) else {
+                return true;
+            };
+            return *name != inner.name
+                && i.show_transition.is_none()
+                && i.hide_transition.is_none()
+                && draws_in_place(
+                    next,
+                    all,
+                    cache,
+                    i,
+                    &t,
+                    inner_canvas,
+                    inner_canvas,
+                    depth + 1,
+                );
+        }
+        if fills {
+            return true;
+        }
+        // The size is known from the last picture; before the first one, take the safe way. A
+        // show or hide animation may move it over the edge.
+        let Some((w, h)) = cache.get(&i.id).map(|c| c.size).filter(|s| s.0 > 0) else {
+            return false;
+        };
+        if i.show_transition.is_some() || i.hide_transition.is_some() {
+            return false;
+        }
+        let (l, top, right, bottom) = t.bounds(w, h);
+        l >= -slack && top >= -slack && right <= iw + slack && bottom <= ih + slack
+    })
+}
+
 impl SceneLayers {
+    /// The layers were gathered on their own and now follow `by` others.
+    fn shift_sprites(&mut self, by: usize) {
+        for s in self.sprites.iter_mut().flatten() {
+            s.after += by;
+        }
+    }
+
     fn layers(&self) -> Vec<Layer<'_>> {
         self.slots
             .iter()
@@ -10814,8 +11253,28 @@ fn scene_layers<'a>(
     depth: usize,
     path: &mut Vec<&'a str>,
     warnings: &mut NestWarnings,
+    preview: Option<&mut PreviewOverride<'_>>,
+    overrides: &ferrous_render::TransformOverrides,
+) -> SceneLayers {
+    scene_layers_at(
+        scene, all, cache, compositor, depth, path, warnings, preview, overrides, None,
+    )
+}
+
+/// [`scene_layers`] for a scene drawn in place inside another one: `place` maps this scene's space
+/// to the outer canvas (see [`draws_in_place`]).
+#[allow(clippy::too_many_arguments)]
+fn scene_layers_at<'a>(
+    scene: &'a ferrous_core::Scene,
+    all: Option<&'a SceneCollection>,
+    cache: &mut HashMap<u64, CachedSource>,
+    compositor: &mut Renderer,
+    depth: usize,
+    path: &mut Vec<&'a str>,
+    warnings: &mut NestWarnings,
     mut preview: Option<&mut PreviewOverride<'_>>,
     overrides: &ferrous_render::TransformOverrides,
+    place: Option<GroupMap>,
 ) -> SceneLayers {
     path.push(scene.name.as_str());
     // One slot per drawn item, in order; filtered frames are dropped into
@@ -10846,6 +11305,9 @@ fn scene_layers<'a>(
         } else {
             transform
         };
+        // Inside another scene: where that one puts it.
+        let transform = place.map_or(transform, |p| p.apply(&transform));
+        let placed = transform;
         // Item layouts are authored on the base canvas. When P0-6 composes below base, move the
         // placement into the smaller space; crop/rotation/opacity/blend stay untouched.
         let transform = compositor.scale_transform(transform);
@@ -10859,6 +11321,42 @@ fn scene_layers<'a>(
         if let (SourceConfig::Scene { name }, Some(all)) = (&item.source, all) {
             let inner = all.scenes.iter().find(|s| s.name == *name);
             if let Some(inner) = inner.filter(|_| depth < MAX_NESTING && *name != scene.name) {
+                // This scene's own space, which an inner scene shares.
+                let canvas = compositor.nested_size();
+                // Within a scene that is itself drawn in place, the whole chain was checked already.
+                if staged.is_none()
+                    && (place.is_some()
+                        || draws_in_place(inner, all, cache, item, &placed, canvas, canvas, depth))
+                {
+                    // As OBS does it: the inner scene's sources are drawn right here, on the GPU,
+                    // with no picture of their own in between.
+                    let map = GroupMap {
+                        x: placed.x,
+                        y: placed.y,
+                        scale: placed.scale_x,
+                    };
+                    let mut gathered = scene_layers_at(
+                        inner,
+                        Some(all),
+                        cache,
+                        compositor,
+                        depth + 1,
+                        path,
+                        warnings,
+                        None,
+                        overrides,
+                        Some(map),
+                    );
+                    if let Some(c) = cache.get_mut(&item.id) {
+                        c.size = canvas;
+                        c.filter_error = None;
+                    }
+                    gathered.shift_sprites(slots.len());
+                    slots.append(&mut gathered.slots);
+                    sprite_sets.append(&mut gathered.sprites);
+                    ids.append(&mut gathered.ids);
+                    continue;
+                }
                 let f = compose_nested(
                     inner,
                     Some(all),
@@ -10869,8 +11367,11 @@ fn scene_layers<'a>(
                     warnings,
                     overrides,
                 );
+                // Drawn at the size this canvas is composed at, which can be below the size the
+                // scene is laid out on: it still fills the same place.
+                let transform = whole_canvas(transform, canvas, (f.width, f.height));
                 if let Some(c) = cache.get_mut(&item.id) {
-                    c.size = (f.width, f.height);
+                    c.size = canvas;
                 }
                 // A nested scene is composed on the CPU (see `compose_transparent`), so its own
                 // filter chain runs here, exactly like a normal layer on the CPU compositor. It
@@ -10896,8 +11397,9 @@ fn scene_layers<'a>(
             continue;
         }
         let t = Instant::now();
-        // Nested scenes compose on the CPU, so only the top level may take GPU-resident frames.
-        let gpu = depth == 0
+        // A nested scene that cannot be drawn in place composes on the CPU, so only the top level
+        // and what is drawn straight into it may take GPU-resident frames.
+        let gpu = (depth == 0 || place.is_some())
             && (compositor.takes_gpu_frames() || compositor.takes_nv12_frames())
             && gpu_resident_ok(filters);
         let mut latest = item_frame_with(cache, item, gpu);
@@ -11693,6 +12195,28 @@ fn compose_vertical<'a>(
     warnings: &mut NestWarnings,
     overrides: &ferrous_render::TransformOverrides,
 ) -> VideoFrame {
+    let gathered = vertical_layers(
+        scene, all, cache, compositor, canvas, main, warnings, overrides,
+    );
+    let out = compositor.compose_timed_sprites(&gathered.layers(), &gathered.sprites());
+    attribute(cache, &gathered.ids, &out);
+    out.frame
+}
+
+/// The layers of a scene's vertical layout, without composing them (a transition mixes two sets).
+#[allow(clippy::too_many_arguments)]
+fn vertical_layers<'a>(
+    scene: &'a ferrous_core::Scene,
+    all: &'a SceneCollection,
+    cache: &mut HashMap<u64, CachedSource>,
+    compositor: &mut Renderer,
+    canvas: (u32, u32),
+    main: (u32, u32),
+    warnings: &mut NestWarnings,
+    overrides: &ferrous_render::TransformOverrides,
+) -> SceneLayers {
+    // An inner scene is the wide picture it is everywhere else, not one cut to this canvas.
+    compositor.set_nested_size(main);
     // The vertical scene is a scene the user sees as the top level, so it starts the nesting path.
     let mut path = vec![scene.name.as_str()];
     let mut slots: Vec<(
@@ -11705,6 +12229,46 @@ fn compose_vertical<'a>(
     let mut jobs: Vec<FilterJob<'_>> = Vec::new();
     for (item, group) in scene.walk() {
         let nested = matches!(item.source, SourceConfig::Scene { .. });
+        if let SourceConfig::Scene { name } = &item.source {
+            let (t, visible) = scene.vertical_layout_in(item, &group, canvas, main);
+            let t = overrides
+                .get(ferrous_render::CanvasTarget::Vertical, item.id)
+                .unwrap_or(t);
+            let inner = all
+                .scenes
+                .iter()
+                .find(|s| s.name == *name && s.name != scene.name);
+            if let Some(inner) = inner.filter(|inner| {
+                visible && draws_in_place(inner, all, cache, item, &t, main, canvas, 0)
+            }) {
+                let map = GroupMap {
+                    x: t.x,
+                    y: t.y,
+                    scale: t.scale_x,
+                };
+                let mut gathered = scene_layers_at(
+                    inner,
+                    Some(all),
+                    cache,
+                    compositor,
+                    1,
+                    &mut path,
+                    warnings,
+                    None,
+                    &ferrous_render::TransformOverrides::new(),
+                    Some(map),
+                );
+                if let Some(c) = cache.get_mut(&item.id) {
+                    c.size = main;
+                    c.filter_error = None;
+                }
+                gathered.shift_sprites(slots.len());
+                slots.append(&mut gathered.slots);
+                sprite_sets.append(&mut gathered.sprites);
+                ids.append(&mut gathered.ids);
+                continue;
+            }
+        }
         let frame = if let SourceConfig::Scene { name } = &item.source {
             all.scenes
                 .iter()
@@ -11738,7 +12302,11 @@ fn compose_vertical<'a>(
         // Auto-sized browser frames are smaller than the page, so report the page's size.
         let native = auto_browser_native(item, Some(all));
         if let Some(c) = cache.get_mut(&item.id) {
-            c.size = native.unwrap_or((f.width, f.height));
+            c.size = if nested {
+                main
+            } else {
+                native.unwrap_or((f.width, f.height))
+            };
         }
         let (t, visible) = scene.vertical_layout_in(item, &group, canvas, main);
         if visible {
@@ -11748,6 +12316,13 @@ fn compose_vertical<'a>(
             let t = overrides
                 .get(ferrous_render::CanvasTarget::Vertical, item.id)
                 .unwrap_or(t);
+            // The canvas may be composed smaller than it is laid out.
+            let t = compositor.scale_transform(t);
+            let t = if nested {
+                whole_canvas(t, main, (f.width, f.height))
+            } else {
+                t
+            };
             let mut plan = Vec::new();
             if item.video_filters.iter().any(|f| f.enabled) {
                 // A nested scene's frame was composed on the CPU and is filtered on the CPU too,
@@ -11791,19 +12366,11 @@ fn compose_vertical<'a>(
     for (slot, out) in run_filters(cache, jobs) {
         slots[slot].0 = out;
     }
-    let frames = slots;
-    let layers: Vec<Layer<'_>> = frames
-        .iter()
-        .map(|(frame, transform, plan)| Layer {
-            frame,
-            transform: *transform,
-            filters: plan,
-        })
-        .collect();
-    let sprites: Vec<ferrous_render::Sprite> = sprite_sets.iter().flatten().cloned().collect();
-    let out = compositor.compose_timed_sprites(&layers, &sprites);
-    attribute(cache, &ids, &out);
-    out.frame
+    SceneLayers {
+        slots,
+        ids,
+        sprites: sprite_sets,
+    }
 }
 
 /// Turns a source's own notice into an engine event. The channel is bounded and `try_send` never
@@ -14993,6 +15560,172 @@ mod idle_tests {
             item_frame(&mut cache, &item(me)).is_none(),
             "a self-clone shows nothing"
         );
+    }
+
+    /// The vertical canvas composed small for its pane shows the same layout as the whole one, with a
+    /// nested scene that has to be drawn on its own included.
+    #[test]
+    fn a_small_vertical_canvas_shows_the_same_layout() {
+        let mut c = SceneCollection::default();
+        c.scenes = vec![ferrous_core::Scene::new("A"), ferrous_core::Scene::new("B")];
+        let colour = |bgra, width, height| SourceConfig::Color {
+            bgra,
+            width,
+            height,
+        };
+        c.add_item_to(0, "back", colour([200, 40, 10, 255], 160, 80));
+        c.add_item_to(1, "one", colour([30, 90, 210, 255], 80, 80));
+        c.add_item_to(0, "B", SourceConfig::Scene { name: "B".into() });
+        // See-through, so it goes through a picture of its own.
+        c.scenes[0].items[1].transform.opacity = 0.5;
+        let env = test_env();
+        let mut cache = HashMap::new();
+        sync_sources(&mut cache, &c, &env, &shown_items(&c, 0, None, None, &[]));
+        for i in c.scenes.iter().flat_map(|s| &s.items) {
+            for _ in 0..100 {
+                if matches!(i.source, SourceConfig::Scene { .. })
+                    || item_frame(&mut cache, i).is_some()
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let (canvas, main) = ((80, 160), (160, 80));
+        let mut r = Renderer::new(canvas.0, canvas.1, false).0;
+        let mut draw = |r: &mut Renderer| {
+            compose_vertical(
+                &c.scenes[0],
+                &c,
+                &mut cache,
+                r,
+                canvas,
+                main,
+                &mut NestWarnings::default(),
+                &ferrous_render::TransformOverrides::new(),
+            )
+        };
+        let whole = draw(&mut r);
+        r.set_canvas_size(40, 80).unwrap();
+        let small = draw(&mut r);
+        assert_eq!((small.width, small.height), (40, 80));
+        // Away from the edges, every pixel is the one twice as far along in the whole picture.
+        let at = |f: &VideoFrame, x: u32, y: u32| {
+            let i = ((y * f.width + x) * 4) as usize;
+            [f.data[i], f.data[i + 1], f.data[i + 2]]
+        };
+        for (x, y) in [(5, 5), (10, 38), (30, 38), (18, 40), (24, 40), (20, 75)] {
+            let (a, b) = (at(&small, x, y), at(&whole, x * 2, y * 2));
+            let worst = a.iter().zip(b).map(|(a, b)| a.abs_diff(b)).max();
+            assert!(worst <= Some(3), "at {x},{y}: {a:?} against {b:?}");
+        }
+        assert_ne!(
+            at(&small, 10, 40),
+            at(&small, 30, 40),
+            "the inner scene shows"
+        );
+    }
+
+    /// A nested scene drawn in place gives the picture composing it on its own first gives, and
+    /// anything that would differ goes the old way.
+    #[test]
+    fn a_nested_scene_drawn_in_place_is_the_same_picture() {
+        let mut c = SceneCollection::default();
+        c.scenes = vec![ferrous_core::Scene::new("A"), ferrous_core::Scene::new("B")];
+        let colour = |bgra, width, height| SourceConfig::Color {
+            bgra,
+            width,
+            height,
+        };
+        c.add_item_to(0, "back", colour([200, 40, 10, 255], 64, 64));
+        c.add_item_to(1, "one", colour([30, 90, 210, 255], 40, 32));
+        c.add_item_to(1, "two", colour([10, 220, 60, 128], 16, 16));
+        c.scenes[1].items[1].transform.x = 32.0;
+        c.scenes[1].items[1].transform.y = 24.0;
+        c.add_item_to(0, "B", SourceConfig::Scene { name: "B".into() });
+        let env = test_env();
+        let mut cache = HashMap::new();
+        sync_sources(&mut cache, &c, &env, &shown_items(&c, 0, None, None, &[]));
+        for i in c.scenes.iter().flat_map(|s| &s.items) {
+            for _ in 0..100 {
+                if matches!(i.source, SourceConfig::Scene { .. })
+                    || item_frame(&mut cache, i).is_some()
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let none = ferrous_render::TransformOverrides::new();
+        let mut renderer = Renderer::new(64, 64, false).0;
+        let mut check = |c: &SceneCollection, in_place: bool| {
+            let whole = compose_nested(
+                &c.scenes[0],
+                Some(c),
+                &mut cache,
+                &mut renderer,
+                0,
+                &mut Vec::new(),
+                &mut NestWarnings::default(),
+                &none,
+            );
+            let outer = &c.scenes[0].items[1];
+            assert_eq!(
+                draws_in_place(
+                    &c.scenes[1],
+                    c,
+                    &cache,
+                    outer,
+                    &outer.transform,
+                    (64, 64),
+                    (64, 64),
+                    0
+                ),
+                in_place
+            );
+            let inner = compose_nested(
+                &c.scenes[1],
+                Some(c),
+                &mut cache,
+                &mut renderer,
+                1,
+                &mut Vec::new(),
+                &mut NestWarnings::default(),
+                &none,
+            );
+            let back = item_frame(&mut cache, &c.scenes[0].items[0]).unwrap();
+            let expected = renderer.compose(&[
+                Layer {
+                    frame: &back,
+                    transform: c.scenes[0].items[0].transform,
+                    filters: &[],
+                },
+                Layer {
+                    frame: &inner,
+                    transform: outer.transform,
+                    filters: &[],
+                },
+            ]);
+            let worst = whole
+                .data
+                .iter()
+                .zip(expected.data.iter())
+                .map(|(a, b)| a.abs_diff(*b))
+                .max();
+            assert!(worst <= Some(2), "differs by {worst:?}");
+        };
+        check(&c, true);
+        // Moved and halved, everything still inside.
+        let t = &mut c.scenes[0].items[1].transform;
+        (t.x, t.y, t.scale_x, t.scale_y) = (8.0, 4.0, 0.5, 0.5);
+        check(&c, true);
+        // Half see-through: overlapping sources would show through each other.
+        c.scenes[0].items[1].transform.opacity = 0.5;
+        check(&c, false);
+        c.scenes[0].items[1].transform.opacity = 1.0;
+        // A source over the inner scene's edge is cut there.
+        c.scenes[1].items[0].transform.x = 40.0;
+        check(&c, false);
     }
 
     /// A nested-scene item's filter chain is the item's own chain, like any other layer: it draws

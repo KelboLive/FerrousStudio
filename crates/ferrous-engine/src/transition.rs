@@ -5,8 +5,8 @@
 //!
 //! * a cut is no transition: the old, single-compose path;
 //! * a zero, missing or absurd duration is a cut too — never a mix;
-//! * the length is a whole number of rendered frames, `round(ms * fps / 1000).max(1)`, so a stall
-//!   cannot shorten or extend the blend (DESIGN-TRANSITIONS §4, rule 1).
+//! * the length is a whole number of frames, `round(ms * fps / 1000).max(1)`. Dropped frames count,
+//!   so it lasts as long as it was set to; a single stall skips at most a tenth of a second of it.
 //!
 //! Nothing here touches a GPU, an audio channel or a lock: the render loop calls it once when it
 //! commits to a transition and once per frame for the progress.

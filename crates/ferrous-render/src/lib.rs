@@ -23,9 +23,9 @@ pub use ferrous_core::frame::FramePool;
 pub use ferrous_nvenc;
 pub use gpu::{
     canvas_texture_size, device_creations, prune_retired_shared_rings, rebuild_experiments,
-    retired_shared_rings, share_window_device, CanvasTarget, DeviceHandoff, DeviceTeardown,
-    EncoderAttachment, EncoderGroupKey, EncoderGroupOptions, EncoderSlotFormat, GpuCompositor,
-    MultiviewTile, PipelineCounters, RetiredRingInfo, SEGMENTS,
+    retired_shared_rings, share_window_device, AsideKind, AsidePixels, AsideSize, CanvasTarget,
+    DeviceHandoff, DeviceTeardown, EncoderAttachment, EncoderGroupKey, EncoderGroupOptions,
+    EncoderSlotFormat, GpuCompositor, MultiviewTile, PipelineCounters, RetiredRingInfo, SEGMENTS,
 };
 pub use health::{
     classify_uncaptured, is_device_removal, DeviceHealth, DeviceOps, ErrorAction, ForceLoss,
@@ -62,6 +62,8 @@ pub struct Renderer {
     /// Logical (base) canvas size. Item transforms are authored in this space; see
     /// [`Renderer::scale_transform`].
     base: (u32, u32),
+    /// See [`Renderer::set_nested_size`].
+    nested: Option<(u32, u32)>,
     memo: Memo,
     pool: FramePool,
     /// Which source pictures are proved fully opaque, for the occlusion half of the cull (see
@@ -482,6 +484,7 @@ impl Renderer {
         Self {
             backend,
             base: (width, height),
+            nested: None,
             memo: Memo::default(),
             pool: FramePool::default(),
             opaque: OpaqueMemo::default(),
@@ -1031,6 +1034,41 @@ impl Renderer {
         }
     }
 
+    /// Whether side pictures ([`Self::compose_aside`]) can be drawn.
+    pub fn draws_asides(&self) -> bool {
+        matches!(self.backend, Backend::Gpu(_))
+    }
+
+    /// Draws a picture beside the program without touching it; see [`GpuCompositor::compose_aside`].
+    pub fn compose_aside(
+        &mut self,
+        kind: AsideKind,
+        tag: u64,
+        layers: &[Layer<'_>],
+        sprites: &[Sprite],
+        size: AsideSize,
+    ) -> Option<(wgpu::Texture, u64)> {
+        match &mut self.backend {
+            Backend::Gpu(g) => g.compose_aside(kind, tag, layers, sprites, size),
+            Backend::Cpu(_) => None,
+        }
+    }
+
+    /// See [`GpuCompositor::take_asides`].
+    pub fn take_asides(&mut self) -> Vec<AsidePixels> {
+        match &mut self.backend {
+            Backend::Gpu(g) => g.take_asides(),
+            Backend::Cpu(_) => Vec::new(),
+        }
+    }
+
+    /// See [`GpuCompositor::keep_asides`].
+    pub fn keep_asides(&mut self, keep: impl Fn(AsideKind) -> bool) {
+        if let Backend::Gpu(g) = &mut self.backend {
+            g.keep_asides(keep);
+        }
+    }
+
     /// GPU time of the most recent preview side render, when timestamps are collected (program and
     /// preview passes are measured separately so the pane's cost is not folded into the picture's).
     pub fn last_side_gpu_ms(&self) -> Option<f32> {
@@ -1347,13 +1385,34 @@ impl Renderer {
         out
     }
 
+    /// The canvas a nested scene is laid out on, when it is not this renderer's own: a scene inside
+    /// the vertical canvas is still the wide picture.
+    pub fn set_nested_size(&mut self, size: (u32, u32)) {
+        if self.nested != Some(size) {
+            self.nested = Some(size);
+            self.memo = Memo::default();
+        }
+    }
+
+    /// See [`Self::set_nested_size`]; the base canvas by default.
+    pub fn nested_size(&self) -> (u32, u32) {
+        self.nested.unwrap_or(self.base)
+    }
+
     /// Composes onto a transparent canvas (for nested scenes, which must
     /// let what's beneath show through). Always on the CPU path.
     pub fn compose_transparent(&mut self, layers: &[Layer<'_>]) -> VideoFrame {
         // Same cull as `compose_timed_sprites`: nothing that cannot paint a pixel on this canvas, or
         // that a provably opaque layer above covers, reaches the compositor, and the memo is keyed
         // on exactly the layers that are drawn.
-        let (w, h) = self.size();
+        // Scaled as this canvas is, since the layers were (see `scale_transform`).
+        let (size, base) = (self.size(), self.base);
+        let (w, h) = self.nested.map_or(size, |(w, h)| {
+            let by = |v: u32, to: u32, of: u32| {
+                (u64::from(v) * u64::from(to) / u64::from(of.max(1))).max(2) as u32
+            };
+            (by(w, size.0, base.0), by(h, size.1, base.1))
+        });
         let culled = (layer_cull_enabled() && anything_culled(layers, (w, h), &mut self.opaque))
             .then(|| cull_layers(layers, (w, h), &mut self.opaque));
         let layers = culled

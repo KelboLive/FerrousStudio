@@ -5,6 +5,9 @@
 //! used interchangeably. Source textures are cached by frame identity, so
 //! static sources (images, colors) are uploaded once, not every frame.
 
+mod aside;
+pub use aside::{AsideKind, AsidePixels, AsideSize};
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -4148,6 +4151,10 @@ pub struct GpuCompositor {
     /// `held` slots so a pane that composes while the program is idle cannot pin frames or release
     /// the program's early.
     side_held: Vec<Arc<ferrous_core::SharedFrame>>,
+    /// Studio Mode's pane, Multiview tiles and the watched source (see [`aside`]).
+    asides: aside::Asides,
+    /// The last submission nobody read back (see [`Self::pace_unread`]).
+    unread: Option<wgpu::SubmissionIndex>,
     /// Set while a side render uploads its layers (see `texture_for`).
     side_preparing: bool,
     /// Set while the multiview sheet's tiles upload. Kept apart from the preview's set: the pane and
@@ -4709,6 +4716,8 @@ impl GpuCompositor {
             uploads: 0,
             side_used: Vec::new(),
             side_held: Vec::new(),
+            asides: Default::default(),
+            unread: None,
             side_preparing: false,
             sheet_preparing: false,
             sheet_held: Vec::new(),
@@ -5335,6 +5344,7 @@ impl GpuCompositor {
         self.spare_yuv.clear();
         self.side_used.clear();
         self.side_held.clear();
+        self.asides = Default::default();
         self.shared_last = [None, None, None];
         #[cfg(windows)]
         {
@@ -5459,6 +5469,7 @@ impl GpuCompositor {
         self.transition_held.clear();
         self.side_used.clear();
         self.side_held.clear();
+        self.asides = Default::default();
         self.held = [Vec::new(), Vec::new()];
         self.shared_last = [None, None, None];
         #[cfg(windows)]
@@ -6143,6 +6154,7 @@ impl GpuCompositor {
         let (groups, draw_prefix) = self.prepare_with_sprites(layers, sprites);
         self.record(&groups, slot, nv12, draw_prefix);
         self.scratch.groups = groups;
+        self.pace_unread(slot);
         self.collect(slot, buf)
     }
 
@@ -6628,6 +6640,7 @@ impl GpuCompositor {
                 self.cache
                     .keys()
                     .filter(|k| !keys.contains(&Some(**k)) && !sprite_keys.iter().any(|s| s == *k))
+                    .filter(|k| !self.asides.uses(**k))
                     .copied(),
             );
             evict(&mut self.cache, &mut self.spare, &mut self.spare_yuv, &gone);
@@ -8234,7 +8247,19 @@ impl GpuCompositor {
         // trusted after a transition.
         self.canvas_fresh = false;
         self.last_layers.clear();
+        self.pace_unread(0);
         Some(self.collect(0, buf))
+    }
+
+    /// A picture nobody reads back needs no waiting for. Waiting for the one before it instead
+    /// keeps the GPU at most a frame behind, without standing still for this frame's drawing.
+    fn pace_unread(&mut self, slot: usize) {
+        if self.slots[slot].expect == 0 {
+            let current = self.slots[slot].sub.take();
+            self.slots[slot].sub = std::mem::replace(&mut self.unread, current);
+        } else {
+            self.unread = None;
+        }
     }
 
     /// Draws `groups` into a transition scratch texture (clear, every group, own submit). One
@@ -8862,7 +8887,10 @@ impl GpuCompositor {
                                 let to = if k + 1 < SEGMENTS { mark(k + 1) } else { b };
                                 *slot = to_ms(from, to).unwrap_or(0.0);
                             }
-                            if std::env::var_os("FERROUS_SEG_DEBUG").is_some() {
+                            static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                            if *DEBUG
+                                .get_or_init(|| std::env::var_os("FERROUS_SEG_DEBUG").is_some())
+                            {
                                 let marks: Vec<u64> = (0..SEGMENTS).map(mark).collect();
                                 log::info!(
                                     "seg raw: a={a} b={b} marks={marks:?} period={period} segs={segs:?}"

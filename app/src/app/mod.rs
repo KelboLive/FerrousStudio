@@ -153,6 +153,8 @@ pub struct FerrousApp {
     ui_gpu: crate::gpu_probe::UiGpuProbe,
     /// The compositor's preview texture registered with egui: (generation, id).
     window_preview: Option<(u64, egui::TextureId)>,
+    /// The same for Studio Mode's pane.
+    window_studio: Option<(u64, egui::TextureId)>,
     /// The same for the vertical canvas.
     window_vertical: Option<(u64, egui::TextureId)>,
     /// The same for the Multiview tile sheet (BGRA8; the dock samples it with a uv per cell).
@@ -464,7 +466,7 @@ impl FerrousApp {
                     pace.drawn_preview()
                 };
                 if needs_preview_repaint(pace.drawn_preview(), current, false, false) {
-                    pace.wake(&ctx);
+                    pace.picture(&ctx, preview_serial.textures());
                 }
             }));
         }
@@ -529,6 +531,7 @@ impl FerrousApp {
             render_state: cc.wgpu_render_state.clone(),
             ui_gpu: crate::gpu_probe::UiGpuProbe::new(),
             window_preview: None,
+            window_studio: None,
             window_vertical: None,
             window_multiview: None,
             multiview_dock: crate::docks::multiview::MultiviewDock::new(Vec::new()),
@@ -1007,6 +1010,11 @@ impl FerrousApp {
             );
             register_window_preview(
                 rs,
+                self.engine.window_studio_preview(),
+                &mut self.window_studio,
+            );
+            register_window_preview(
+                rs,
                 self.engine.window_multiview_sheet(),
                 &mut self.window_multiview,
             );
@@ -1056,7 +1064,10 @@ impl FerrousApp {
         // What this frame made available to egui (window textures + CPU uploads) is the drawn
         // preview; the notify callback compares the engine's current serial against it before
         // waking the window, so a still picture stops driving repaints.
-        self.pace.mark_preview_drawn(self.engine.preview_serial());
+        self.pace.mark_preview_drawn(
+            self.engine.preview_serial(),
+            self.engine.preview_serial_handle().textures(),
+        );
         self.engine
             .set_studio_scene(self.studio_mode.then(|| self.edit_index()));
         // The carousel composes one scene and reads it back (RGBA, CPU) every 100 ms and wakes the

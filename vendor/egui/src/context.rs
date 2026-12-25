@@ -115,6 +115,9 @@ impl ContextImpl {
         } else {
             viewport.repaint.repaint_delay = Duration::ZERO;
             viewport.repaint.outstanding -= 1;
+            if viewport_id == ViewportId::ROOT {
+                self.picture.ui_wants(Duration::ZERO);
+            }
             if let Some(callback) = &self.request_repaint_callback {
                 (callback)(RequestRepaintInfo {
                     viewport_id,
@@ -135,6 +138,9 @@ impl ContextImpl {
         viewport_id: ViewportId,
         cause: RepaintCause,
     ) {
+        if viewport_id == ViewportId::ROOT {
+            self.picture.ui_wants(delay);
+        }
         let viewport = self.viewports.entry(viewport_id).or_default();
 
         if delay == Duration::ZERO {
@@ -449,6 +455,9 @@ struct ContextImpl {
 
     request_repaint_callback: Option<Box<dyn Fn(RequestRepaintInfo) + Send + Sync>>,
     repaint_observer: Option<Box<dyn Fn(RequestRepaintInfo) + Send + Sync>>,
+
+    /// Ferrous patch: see [`crate::picture_repaint`].
+    picture: crate::picture_repaint::PictureRepaint,
 
     viewport_parents: ViewportIdMap<ViewportId>,
     viewports: ViewportIdMap<ViewportState>,
@@ -1108,6 +1117,10 @@ impl Context {
     fn run_dyn(&self, mut new_input: RawInput, run_ui: &mut dyn FnMut(&Self)) -> FullOutput {
         profiling::function_scope!();
         let viewport_id = new_input.viewport_id;
+        // Ferrous patch: only a picture changed.
+        if let Some(output) = self.repeat_last_pass(&new_input) {
+            return output;
+        }
         let max_passes = self.write(|ctx| ctx.memory.options.max_passes.get());
 
         let mut output = FullOutput::default();
@@ -1168,9 +1181,60 @@ impl Context {
                 viewport.num_multipass_in_row = 0;
             }
             viewport.repaint.cumulative_frame_nr += 1;
+            if viewport_id == ViewportId::ROOT {
+                ctx.picture.end(&output);
+            }
         });
 
         output
+    }
+
+    /// Ferrous patch: [`crate::picture_repaint`].
+    fn repeat_last_pass(&self, new_input: &RawInput) -> Option<FullOutput> {
+        self.write(|ctx| {
+            if new_input.viewport_id != ViewportId::ROOT {
+                return None;
+            }
+            // Deferred windows and a pending zoom are the ui's business.
+            let plain = ctx.viewports.len() <= 1 && ctx.new_zoom_factor.is_none();
+            let Some((output, ui_in)) = plain.then(|| ctx.picture.repeat(new_input)).flatten()
+            else {
+                ctx.picture.begin(new_input);
+                return None;
+            };
+            // The integration remembers one wake per window, and this frame used it up.
+            if let (Some(delay), Some(callback)) = (ui_in, &ctx.request_repaint_callback) {
+                let nr = ctx
+                    .viewports
+                    .get(&ViewportId::ROOT)
+                    .map_or(0, |v| v.repaint.cumulative_pass_nr);
+                (callback)(RequestRepaintInfo {
+                    viewport_id: ViewportId::ROOT,
+                    delay,
+                    current_cumulative_pass_nr: nr,
+                });
+            }
+            Some(output)
+        })
+    }
+
+    /// Ferrous patch: a texture the ui shows has new contents. Paints the window again after
+    /// `delay` without running the ui, unless something else needs it to run.
+    pub fn request_picture_repaint(&self, delay: Duration) {
+        self.write(|ctx| {
+            ctx.picture.want();
+            let nr = ctx
+                .viewports
+                .get(&ViewportId::ROOT)
+                .map_or(0, |v| v.repaint.cumulative_pass_nr);
+            if let Some(callback) = &ctx.request_repaint_callback {
+                (callback)(RequestRepaintInfo {
+                    viewport_id: ViewportId::ROOT,
+                    delay,
+                    current_cumulative_pass_nr: nr,
+                });
+            }
+        });
     }
 
     /// Run app logic without showing any ui.
@@ -3403,6 +3467,10 @@ impl Context {
         // it takes to tessellate them, so it is not a worth optimization.
 
         self.write(|ctx| {
+            let outermost = ctx.viewport_stack.is_empty();
+            if outermost && let Some(painted) = ctx.picture.painted() {
+                return painted;
+            }
             let tessellation_options = ctx.memory.options.tessellation_options;
             let texture_atlas = if let Some(fonts) = ctx.fonts.as_ref() {
                 fonts.texture_atlas()
@@ -3427,6 +3495,9 @@ impl Context {
                 .tessellate_shapes(shapes)
             };
             ctx.paint_stats = paint_stats.with_clipped_primitives(&clipped_primitives);
+            if outermost {
+                ctx.picture.keep(&clipped_primitives);
+            }
             clipped_primitives
         })
     }

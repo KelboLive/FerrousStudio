@@ -415,6 +415,7 @@ mod layout;
 pub mod load;
 mod memory;
 pub mod os;
+mod picture_repaint;
 mod painter;
 pub mod pass_state;
 pub(crate) mod placer;

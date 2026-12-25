@@ -1028,8 +1028,10 @@ impl Converter {
         // whole hand-off (publish, signals, NVENC submit). The recording repeats stale pictures, which
         // is fine for attribution - it isolates what the D3D11 video processor itself costs the 3D
         // engine. Never set in normal use.
-        let skip_vp =
-            std::env::var("FERROUS_SKIP_VP_BLIT").is_ok_and(|v| !v.is_empty() && v != "0");
+        static SKIP_VP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let skip_vp = *SKIP_VP.get_or_init(|| {
+            std::env::var("FERROUS_SKIP_VP_BLIT").is_ok_and(|v| !v.is_empty() && v != "0")
+        });
         if !skip_vp {
             // SAFETY: the stream struct's view is released right after the call.
             let result = unsafe {

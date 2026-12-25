@@ -18,6 +18,8 @@ pub(super) struct FramePace {
     max_fps: AtomicU32,
     /// The preview publication serial the last drawn frame made available to egui.
     drawn_preview: AtomicU64,
+    /// Which textures the last drawn frame shows them in (see `PreviewSerial::textures`).
+    drawn_textures: AtomicU64,
     /// Whether the picture the preview shows can change on its own (a capture, media, browser,
     /// test pattern…). A still scene publishes new (identical) rings at the preview rate, so its
     /// serial alone is not a change signal; it is compared only while this is true.
@@ -126,6 +128,7 @@ impl FramePace {
             frame_gap: AtomicU64::new(0),
             max_fps: AtomicU32::new(0),
             drawn_preview: AtomicU64::new(0),
+            drawn_textures: AtomicU64::new(0),
             preview_live: AtomicBool::new(false),
             pointer_last: AtomicU64::new(0),
             pointer_down: AtomicBool::new(false),
@@ -179,7 +182,8 @@ impl FramePace {
         self.drawn_preview.load(Ordering::Relaxed)
     }
 
-    pub(super) fn mark_preview_drawn(&self, serial: u64) {
+    pub(super) fn mark_preview_drawn(&self, serial: u64, textures: u64) {
+        self.drawn_textures.store(textures, Ordering::Relaxed);
         self.drawn_preview.store(serial, Ordering::Relaxed);
     }
 
@@ -210,6 +214,16 @@ impl FramePace {
     /// Wakes the UI as soon as the cap allows (preview frames arrive through this).
     pub(super) fn wake(&self, ctx: &egui::Context) {
         self.wake_in(ctx, self.frame_interval());
+    }
+
+    /// A preview picture arrived. When it is in a texture the window already shows, painting the
+    /// window again is enough; the interface around it is neither laid out nor drawn anew.
+    pub(super) fn picture(&self, ctx: &egui::Context, textures: u64) {
+        if textures == self.drawn_textures.load(Ordering::Relaxed) {
+            ctx.request_picture_repaint(self.frame_interval().max(MIN_WAKE));
+        } else {
+            self.wake(ctx);
+        }
     }
 
     /// One pointer move: schedule a frame only when the next frame would not otherwise sample the
