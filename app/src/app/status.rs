@@ -263,13 +263,18 @@ impl FerrousApp {
                 self.settings.effective_record_encoder().encoder.clone()
             };
             right.push(Reading::new(
-                Icon::Gpu,
+                if on_the_card(&encoder) {
+                    Icon::Gpu
+                } else {
+                    Icon::Cpu
+                },
                 encoder_words(&encoder),
                 6,
-                format!(
-                    "The encoder this session uses ({encoder}), on {}. Hardware encoders barely touch the CPU.",
-                    st.renderer.strip_prefix("GPU: ").unwrap_or(&st.renderer)
-                ),
+                if on_the_card(&encoder) {
+                    format!("Your graphics card makes the video ({encoder}). That barely touches the processor.")
+                } else {
+                    format!("Your processor makes the video ({encoder}). That takes work a game may want.")
+                },
             ));
             right.push(Reading::new(
                 Icon::Display,
@@ -339,6 +344,11 @@ impl FerrousApp {
     }
 }
 
+/// Whether the graphics card does the encoding, and not the processor.
+fn on_the_card(id: &str) -> bool {
+    ferrous_encode::catalog::find(id).is_some_and(|e| e.vendor.is_hardware())
+}
+
 /// An encoder's name in words.
 fn encoder_words(id: &str) -> String {
     let codec = if id.contains("av1") {
@@ -354,6 +364,8 @@ fn encoder_words(id: &str) -> String {
         "AMD"
     } else if id.contains("qsv") {
         "Intel"
+    } else if on_the_card(id) {
+        "GPU"
     } else {
         "CPU"
     };
@@ -417,5 +429,11 @@ mod tests {
         assert_eq!(encoder_words("h264_nvenc"), "NVIDIA H.264");
         assert_eq!(encoder_words("av1_amf"), "AMD AV1");
         assert_eq!(encoder_words("libx264"), "CPU H.264");
+        // The icon next to the name agrees with it.
+        for e in ferrous_encode::catalog::ENCODERS {
+            let cpu = encoder_words(e.name).starts_with("CPU ");
+            assert_eq!(cpu, !on_the_card(e.name), "{}", e.name);
+        }
+        assert!(on_the_card("hevc_nvenc") && !on_the_card("libx264"));
     }
 }

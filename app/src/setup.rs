@@ -609,9 +609,14 @@ impl Setup {
                         } else {
                             ("Good", fine)
                         };
+                        let icon = if e.encoder.vendor.is_hardware() {
+                            Icon::Gpu
+                        } else {
+                            Icon::Cpu
+                        };
                         sheet::fact(
                             ui,
-                            Icon::Gpu,
+                            icon,
                             hue::green(),
                             &format!("{} {}", e.encoder.vendor.label(), e.encoder.codec.label()),
                             &text,
