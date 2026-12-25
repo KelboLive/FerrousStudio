@@ -122,7 +122,7 @@ impl SettingsWindow {
                     ui,
                     "ui.eric_animated",
                     "Eric moves",
-                    "Sways, blinks and twitches",
+                    "Sways, blinks, waves and fidgets",
                     focus,
                     &mut self.draft.ui.eric_animated,
                 );
@@ -130,7 +130,7 @@ impl SettingsWindow {
                     ui,
                     "ui.eric_quips",
                     "Eric jokes",
-                    "A short quip before each plain explanation",
+                    "A joke on his cards, and an answer when you click him",
                     focus,
                     &mut self.draft.ui.eric_quips,
                 );

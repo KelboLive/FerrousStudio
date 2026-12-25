@@ -1293,7 +1293,11 @@ pub fn probe_advice(probes: &[Probe]) -> Vec<EricAdvice> {
 
 fn advice_for(probe: &Probe, severity: EricSeverity, detail: String) -> EricAdvice {
     EricAdvice {
-        id: probe.name,
+        // Not the settings rule of the same name, which is about a missing key.
+        id: match probe.name {
+            "destination" => "server",
+            name => name,
+        },
         severity,
         title: probe.title().to_string(),
         detail,
@@ -1649,7 +1653,7 @@ mod probe_tests {
         assert!(text.contains("127.0.0.1:1935"), "{text}");
         assert!(text.contains("refused"), "{text}");
         let advice = probe_advice(&probes);
-        let row = advice.iter().find(|a| a.id == "destination").unwrap();
+        let row = advice.iter().find(|a| a.id == "server").unwrap();
         assert_eq!(row.severity, EricSeverity::Blocker);
     }
 

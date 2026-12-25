@@ -23,7 +23,7 @@ use std::time::Duration;
 use eframe::egui::{self, Align, Layout, RichText};
 use ferrous_core::{Canvas, EncoderSettings, RateControl, Settings};
 
-use crate::eric::{self, Eric, Mood, Prefs};
+use crate::eric::{Eric, Mood, Prefs};
 use crate::icons::{self, Icon};
 use crate::{kit, theme};
 
@@ -1197,7 +1197,7 @@ pub fn eric_panel_with(
 ) -> Option<Reply> {
     const FACE: f32 = 76.0;
     let mood = mood.unwrap_or_else(|| mood_for(advice));
-    let voice = advice.first().map(|a| a.id).filter(|_| prefs.quips);
+    let voice = prefs.quips.then(|| topic(advice));
     let mut reply = None;
     crate::sheet::frame(ui.ctx(), theme::SPACE_L).show(ui, |ui| {
         ui.set_width(480.0);
@@ -1225,7 +1225,9 @@ pub fn eric_panel_with(
                     )
                     .wrap(),
                 );
-                let line = voice.and_then(eric::quip).unwrap_or_else(|| plain(advice));
+                let line = voice
+                    .and_then(|t| Eric::remark(ui, t))
+                    .unwrap_or_else(|| plain(advice));
                 ui.add(
                     egui::Label::new(
                         RichText::new(line)
@@ -1359,6 +1361,17 @@ fn headline(advice: &[Advice]) -> String {
         many(n, "tip for you", "tips for you")
     } else {
         "You're all set".into()
+    }
+}
+
+/// What his line is about: the first thing on the list, or how it all went.
+fn topic(advice: &[Advice]) -> &'static str {
+    if advice.iter().any(|a| a.id == "probe-checking") {
+        return "checking";
+    }
+    match advice.first().map(|a| a.id) {
+        None | Some("probe-pass") => "all-clear",
+        Some(id) => id,
     }
 }
 
@@ -1806,14 +1819,6 @@ mod tests {
     }
 
     #[test]
-    fn no_hotkeys_quip_is_stable_and_short() {
-        let q = crate::eric::quip("no-hotkeys").expect("the rule has a quip");
-        assert_eq!(Some(q), crate::eric::quip("no-hotkeys"));
-        assert_eq!(Some(q), crate::eric::quip("no-hotkeys"));
-        assert!(q.chars().count() <= 90, "{} chars: {q}", q.chars().count());
-    }
-
-    #[test]
     fn advice_is_ordered_blocker_warning_tip() {
         let (mut s, mut st) = healthy();
         s.stream.key.clear(); // blocker
@@ -1940,7 +1945,7 @@ mod tests {
     #[test]
     fn every_rule_has_a_quip_and_a_tab() {
         for id in RULE_IDS {
-            assert!(crate::eric::quip(id).is_some(), "no quip for rule {id}");
+            assert!(crate::quips::line(id, 0).is_some(), "no quip for rule {id}");
         }
         let (s, st) = healthy();
         assert!(check_my_setup(&s, &st).is_empty());

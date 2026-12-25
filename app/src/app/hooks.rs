@@ -62,6 +62,8 @@ impl FerrousApp {
             && first_run_over
             && self.setup.is_none()
             && self.wizard.is_none()
+            // One Eric at a time: the tour waits while his card is up.
+            && self.eric_advice.is_none()
         {
             let progress = crate::help::Progress {
                 has_source: self.scenes.scenes.iter().any(|s| !s.items.is_empty()),

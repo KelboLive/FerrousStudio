@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use eframe::egui::{self, pos2, vec2, Color32, Mesh, Pos2, Rect, Shape, Stroke, Vec2};
 
-use crate::theme;
+use crate::{quips, theme};
 
 const DESIGN: f32 = 150.0;
 /// Below this rect height the finest detail (the glass' reflection, the cheeks) is skipped.
@@ -111,6 +111,10 @@ pub enum Eyes {
     Curious,
     /// Two lines.
     Resting,
+    /// One open, one arched.
+    Wink,
+    /// Shut tight, like > and <.
+    Squeezed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +133,44 @@ pub enum Light {
     Warn,
     Dim,
 }
+
+/// What being clicked, or a moment of boredom, does to his face for a while.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum React {
+    Giggle,
+    Wink,
+    Dizzy,
+}
+
+/// The small things he does by himself every 6 to 14 seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Antic {
+    Twitch,
+    Wink,
+    /// Looks to one side, then the other.
+    Glance,
+    Hop,
+}
+
+impl Antic {
+    fn secs(self) -> f64 {
+        match self {
+            Self::Twitch => TWITCH_SECS,
+            Self::Wink => 0.45,
+            Self::Glance => 1.8,
+            Self::Hop => 0.5,
+        }
+    }
+}
+
+/// How long he waves when he appears.
+const WAVE_SECS: f64 = 1.7;
+/// How long a reaction to a click lasts.
+const REACT_SECS: f64 = 1.6;
+/// How long a line stays over his head.
+const BUBBLE_SECS: f64 = 3.6;
+/// This many clicks in a row make him dizzy.
+const DIZZY_AFTER: u32 = 4;
 
 /// What a pose looks like.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -161,6 +203,11 @@ pub struct Pose {
     pub mouth_open: bool,
     /// Bulb glow, 0.35–0.7.
     pub bulb: f32,
+    pub react: Option<React>,
+    /// Where his waving hand is in its swing, -1 to 1, while he waves.
+    pub wave: Option<f32>,
+    /// Seconds he has been here, for what drifts by; 0 when he does not move.
+    pub clock: f32,
 }
 
 impl Pose {
@@ -175,6 +222,9 @@ impl Pose {
             pupil: Vec2::ZERO,
             mouth_open: false,
             bulb: 0.5,
+            react: None,
+            wave: None,
+            clock: 0.0,
         }
     }
 }
@@ -195,10 +245,26 @@ pub struct Eric {
     speaking_until: f64,
     last_voice: Option<&'static str>,
     last_seen: f64,
+    last_frame: u64,
     last_tick: f64,
     last_input: f64,
     last_pointer: Option<Pos2>,
     pupil: Vec2,
+    /// When he last came into view.
+    appeared: f64,
+    antic: Antic,
+    react: Option<(React, f64)>,
+    pokes: u32,
+    last_poke: Option<f64>,
+    dozing: bool,
+    /// Where he starts in each topic's lines, so he does not open with the same one every day.
+    start: u32,
+    /// How often he has talked about each topic.
+    said: Vec<(&'static str, u32)>,
+    /// His line on the card he stands on.
+    card_line: Option<&'static str>,
+    /// What he is saying over his head, and until when.
+    bubble: Option<(&'static str, f64)>,
 }
 
 impl Default for Eric {
@@ -219,11 +285,22 @@ impl Eric {
             twitch_start: None,
             speaking_until: -1.0,
             last_voice: None,
+            last_frame: 0,
             last_seen: -1.0,
             last_tick: 0.0,
             last_input: 0.0,
             last_pointer: None,
             pupil: Vec2::ZERO,
+            appeared: f64::NEG_INFINITY,
+            antic: Antic::Twitch,
+            react: None,
+            pokes: 0,
+            last_poke: None,
+            dozing: false,
+            start: (seed ^ (seed >> 17)) as u32 % 1000,
+            said: Vec::new(),
+            card_line: None,
+            bubble: None,
         }
     }
 
@@ -292,6 +369,12 @@ impl Eric {
         }
         if prefs.motion() && now >= self.next_twitch {
             self.twitch_start = Some(now);
+            self.antic = match self.next_u32() % 5 {
+                0 => Antic::Wink,
+                1 | 2 => Antic::Glance,
+                3 => Antic::Hop,
+                _ => Antic::Twitch,
+            };
             self.next_twitch = now + self.range(6.0, 14.0);
         }
 
@@ -303,16 +386,46 @@ impl Eric {
             0.0
         };
         let mut jolt = 0.0;
+        let mut hop = 0.0;
+        let mut glance = None;
+        let mut react = self.react.filter(|r| now < r.1).map(|r| r.0);
         if motion {
+            if let Some(poked) = self.last_poke.filter(|_| react.is_some()) {
+                let p = (now - poked) as f32;
+                let size = if react == Some(React::Dizzy) {
+                    9.0
+                } else {
+                    5.0
+                };
+                jolt = size * (p * 22.0).sin() * (1.0 - p / 0.9).max(0.0);
+            }
             if let Some(start) = self.twitch_start {
-                let p = ((now - start) / TWITCH_SECS) as f32;
+                let p = ((now - start) / self.antic.secs()) as f32;
                 if (0.0..1.0).contains(&p) {
                     let env = (std::f32::consts::PI * p).sin();
-                    jolt = 2.0 * env;
-                    antenna += 3.0 * env;
+                    match self.antic {
+                        Antic::Twitch => {
+                            jolt += 2.0 * env;
+                            antenna += 3.0 * env;
+                        }
+                        Antic::Hop => hop = -7.0 * env,
+                        // Only at ease: a wink next to a problem reads as a joke about it.
+                        Antic::Wink => {
+                            if !matches!(mood, Mood::Warning | Mood::Sleepy) {
+                                react = react.or(Some(React::Wink));
+                            }
+                        }
+                        Antic::Glance => {
+                            let side = if p < 0.5 { -1.0 } else { 1.0 };
+                            glance = Some(vec2(side * PUPIL_MAX, 0.0));
+                        }
+                    }
                 }
             }
         }
+        let since = now - self.appeared;
+        let wave = (motion && mood != Mood::Warning && (0.0..WAVE_SECS).contains(&since))
+            .then(|| (since as f32 * 11.0).sin());
         let bulb = if motion {
             // 1 Hz, alpha 0.35–0.7.
             0.525 + 0.175 * (std::f32::consts::TAU * t).sin()
@@ -332,6 +445,7 @@ impl Eric {
                     v
                 }
             })
+            .or(glance)
             .unwrap_or(Vec2::ZERO);
         let dt = (now - self.last_tick).clamp(0.0, 0.1);
         self.last_tick = now;
@@ -362,6 +476,7 @@ impl Eric {
         } else {
             mood
         };
+        self.dozing = effective == Mood::Sleepy;
         // Two mouth frames per ~250 ms while a quip is being delivered.
         let mouth_open = self.speaking(now) && ((now * 8.0) as i64) % 2 == 0;
 
@@ -373,7 +488,7 @@ impl Eric {
                 0.0
             },
             bob: if motion {
-                -(std::f32::consts::PI * t).sin() * 1.0
+                -(std::f32::consts::PI * t).sin() * 1.0 + hop
             } else {
                 0.0
             },
@@ -383,6 +498,9 @@ impl Eric {
             pupil: self.pupil,
             mouth_open,
             bulb,
+            react,
+            wave,
+            clock: if motion { t } else { 0.0 },
         };
         if effective == Mood::Blink {
             pose.eye_open = 0.0;
@@ -396,13 +514,126 @@ impl Eric {
     /// greets the person again.
     pub fn say(&mut self, now: f64, voice: Option<&'static str>) {
         let reopened = now - self.last_seen > 0.75;
+        if reopened {
+            self.appeared = now;
+        }
         if voice != self.last_voice || (voice.is_some() && reopened) {
             self.last_voice = voice;
+            self.card_line = voice.and_then(|topic| self.next_line(topic));
             if voice.is_some() {
                 self.speaking_until = now + 2.4;
             }
         }
         self.last_seen = now;
+    }
+
+    /// Notes that he is on screen in this frame. A slow frame is not a card that was closed, so the
+    /// time between two frames in a row does not count.
+    fn seen(&mut self, ui: &egui::Ui, now: f64) {
+        let frame = ui.ctx().cumulative_frame_nr();
+        if frame.saturating_sub(self.last_frame) <= 2 {
+            self.last_seen = now;
+        }
+        self.last_frame = frame;
+    }
+
+    /// The next thing he has to say about `topic`: all of it once before any of it again.
+    fn next_line(&mut self, topic: &'static str) -> Option<&'static str> {
+        let at = match self.said.iter().position(|(t, _)| *t == topic) {
+            Some(at) => at,
+            None => {
+                self.said.push((topic, 0));
+                self.said.len() - 1
+            }
+        };
+        let turn = self.start + self.said[at].1;
+        self.said[at].1 += 1;
+        quips::line(topic, turn)
+    }
+
+    /// Somebody clicked him.
+    pub fn poke(&mut self, now: f64) {
+        self.pokes = match self.last_poke {
+            Some(last) if now - last < 2.5 => self.pokes + 1,
+            _ => 1,
+        };
+        let first = self.last_poke.is_none();
+        self.last_poke = Some(now);
+        self.last_input = now;
+        let (topic, react) = if self.dozing {
+            ("woken", React::Giggle)
+        } else if self.pokes >= DIZZY_AFTER {
+            ("poked-a-lot", React::Dizzy)
+        } else if first {
+            ("hello", React::Wink)
+        } else {
+            ("poke", React::Giggle)
+        };
+        self.react = Some((react, now + REACT_SECS));
+        self.bubble = self.next_line(topic).map(|l| (l, now + BUBBLE_SECS));
+    }
+
+    /// What he has to say about `topic` on the card he stands on: one line for as long as the card is
+    /// up, another the next time.
+    pub fn remark(ui: &egui::Ui, topic: &'static str) -> Option<&'static str> {
+        let mut eric = Self::shared(ui);
+        let now = ui.input(|i| i.time);
+        eric.seen(ui, now);
+        eric.say(now, Some(topic));
+        let line = eric.card_line;
+        ui.data_mut(|d| d.insert_temp(Self::id(), eric));
+        line
+    }
+
+    fn id() -> egui::Id {
+        egui::Id::new("eric-character")
+    }
+
+    fn shared(ui: &egui::Ui) -> Self {
+        ui.data(|d| d.get_temp(Self::id()))
+            .unwrap_or_else(Self::seeded_now)
+    }
+
+    /// The line over his head, after a click.
+    fn speak_up(&mut self, ui: &egui::Ui, rect: Rect, now: f64) {
+        let Some((line, until)) = self.bubble else {
+            return;
+        };
+        if now >= until {
+            self.bubble = None;
+            return;
+        }
+        let shown = ((now - (until - BUBBLE_SECS)) / 0.12).min((until - now) / 0.25);
+        let fill = theme::accent();
+        egui::Area::new(Self::id().with("bubble"))
+            .order(egui::Order::Tooltip)
+            .interactable(false)
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(pos2(rect.left() + rect.width() * 0.30, rect.top() - 5.0))
+            .show(ui.ctx(), |ui| {
+                ui.set_opacity(shown.clamp(0.0, 1.0) as f32);
+                let r = egui::Frame::new()
+                    .fill(fill)
+                    .corner_radius(12)
+                    .inner_margin(egui::Margin::symmetric(13, 9))
+                    .show(ui, |ui| {
+                        ui.set_max_width(290.0);
+                        let words = egui::RichText::new(line)
+                            .font(theme::font_display(theme::TYPE_BODY))
+                            .color(theme::on_accent());
+                        ui.add(egui::Label::new(words).wrap());
+                    })
+                    .response
+                    .rect;
+                let x = r.left() + 20.0;
+                let tail = vec![
+                    pos2(x, r.bottom() - 1.0),
+                    pos2(x + 13.0, r.bottom() - 1.0),
+                    pos2(x + 2.0, r.bottom() + 8.0),
+                ];
+                ui.painter()
+                    .add(Shape::convex_polygon(tail, fill, Stroke::NONE));
+            });
     }
 
     /// [`Self::show`] for a card that keeps no Eric of its own.
@@ -414,10 +645,9 @@ impl Eric {
         pointing: Option<f32>,
         voice: Option<&'static str>,
     ) {
-        let id = egui::Id::new("eric-character");
-        let mut eric: Self = ui.data(|d| d.get_temp(id)).unwrap_or_else(Self::seeded_now);
+        let mut eric = Self::shared(ui);
         eric.show(ui, rect, prefs, mood, pointing, voice);
-        ui.data_mut(|d| d.insert_temp(id, eric));
+        ui.data_mut(|d| d.insert_temp(Self::id(), eric));
     }
 
     /// Draws him into `rect`. `mood` is the base pose; he may switch to talking, thinking, looking,
@@ -433,7 +663,16 @@ impl Eric {
         voice: Option<&'static str>,
     ) {
         let now = ui.input(|i| i.time);
+        self.seen(ui, now);
         self.say(now, voice);
+        // Clicks only: a drag still moves the card he is on, and Tab passes him by.
+        let r = ui.interact(rect, ui.id().with("eric"), egui::Sense::CLICK);
+        if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            self.poke(now);
+        }
+        if prefs.quips {
+            self.speak_up(ui, rect, now);
+        }
         let pointer = ui.input(|i| i.pointer.hover_pos());
         let pose = self.tick(now, prefs, pointer, rect, mood);
         let point = pointing.map(|dy| dy / (rect.height() / DESIGN).max(0.001));
@@ -482,6 +721,12 @@ pub fn face_for(pose: &Pose, point: Option<f32>) -> Face {
         Mood::Celebrate => Mouth::Grin,
         _ => Mouth::Smile,
     };
+    let (eyes, mouth) = match pose.react {
+        Some(React::Giggle) => (Eyes::Happy, Mouth::Grin),
+        Some(React::Wink) => (Eyes::Wink, Mouth::Grin),
+        Some(React::Dizzy) => (Eyes::Squeezed, Mouth::Unsure),
+        None => (eyes, mouth),
+    };
     let light = match mood {
         Mood::Warning => Light::Warn,
         Mood::Think | Mood::Sleepy => Light::Dim,
@@ -494,6 +739,9 @@ pub fn face_for(pose: &Pose, point: Option<f32>) -> Face {
         Mood::Talking => right = pos2(70.0, point.unwrap_or(28.0).clamp(-40.0, 52.0)),
         Mood::Think => right = pos2(30.0, 38.0),
         _ => {}
+    }
+    if let Some(swing) = pose.wave {
+        right = pos2(71.0 + 7.0 * swing, -34.0 - 3.0 * swing.abs());
     }
     Face {
         eyes,
@@ -640,6 +888,20 @@ fn paint(ui: &egui::Ui, rect: Rect, pose: &Pose, face: &Face, detail: bool) {
     for side in [-1.0f32, 1.0] {
         let c = pos2(side * 20.0, -9.0) + look;
         match face.eyes {
+            Eyes::Wink if side > 0.0 => light(c, vec2(8.5, 4.0), true, 5.0),
+            Eyes::Squeezed => {
+                halo(p, &xf, Rect::from_center_size(c, Vec2::splat(13.0)), glow);
+                let tip = c - vec2(side * 6.0, 0.0);
+                for y in [-6.5, 6.5] {
+                    let end = c + vec2(side * 6.0, y);
+                    p.add(Shape::line_segment(
+                        [xf.p(tip), xf.p(end)],
+                        Stroke::new(4.6 * s, ink),
+                    ));
+                    p.circle_filled(xf.p(end), 2.3 * s, ink);
+                }
+                p.circle_filled(xf.p(tip), 2.3 * s, ink);
+            }
             Eyes::Happy => light(c, vec2(8.5, 4.5), true, 5.5),
             Eyes::Resting => light(c + vec2(0.0, 3.0), vec2(8.0, 2.5), false, 4.4),
             _ => {
@@ -687,6 +949,19 @@ fn paint(ui: &egui::Ui, rect: Rect, pose: &Pose, face: &Face, detail: bool) {
     let mic = xf.p(pos2(-27.0, 30.0));
     p.circle_filled(mic, 5.6 * s, deep);
     p.circle_filled(mic, 3.0 * s, accent.lerp_to_gamma(Color32::WHITE, 0.2));
+
+    if pose.mood == Mood::Sleepy && pose.react.is_none() {
+        for i in 0..3 {
+            let up = (pose.clock * 0.35 + i as f32 / 3.0).fract();
+            p.text(
+                xf.p(pos2(52.0 + 16.0 * up, -44.0 - 26.0 * up)),
+                egui::Align2::CENTER_CENTER,
+                "z",
+                theme::font_display((10.0 + 12.0 * up) * s),
+                accent.gamma_multiply((up * 5.0).min(1.0) * (1.0 - up)),
+            );
+        }
+    }
 
     for hand in face.hands {
         let r = Rect::from_center_size(hand, Vec2::splat(18.0));
@@ -779,169 +1054,6 @@ fn curve(xf: &Xf, from: Pos2, bend: Pos2, to: Pos2) -> Vec<Pos2> {
             xf.p(q.to_pos2())
         })
         .collect()
-}
-
-/// Eric's voice. One rule id, two or three lines; the line is chosen by a stable hash of the
-/// id, so it never changes from frame to frame or between runs. Each line is short on purpose
-/// and the plain [`crate::helper::Advice::detail`] always follows it.
-pub const QUIPS: &[(&str, &[&str])] = &[
-    (
-        "destination",
-        &[
-            "No key, no stream. Even I cannot improvise a destination.",
-            "The internet is big, but it still needs an address, chief.",
-        ],
-    ),
-    (
-        "key-space",
-        &[
-            "That key has spaces in it. It is a key, not a poem.",
-            "Stream keys do not breathe. Trim the whitespace, please.",
-        ],
-    ),
-    (
-        "scene-empty",
-        &[
-            "A blank canvas is art. A blank stream is a help ticket.",
-            "Nothing in this scene. The viewers will love the wallpaper.",
-        ],
-    ),
-    (
-        "scene-hidden",
-        &[
-            "Everything is hidden. Bold strategy. Nobody will see it.",
-            "The eye icons are all crossed out. That is one way to go dark.",
-        ],
-    ),
-    (
-        "scene-unavailable",
-        &[
-            "Your display capture ghosted us. Check the monitor.",
-            "That capture is not answering. It might have moved to another screen.",
-        ],
-    ),
-    (
-        "ffmpeg",
-        &[
-            "No FFmpeg, no encode. I can wave, but I am not a codec.",
-            "The encoder binary is missing. That is the whole engine, chief.",
-        ],
-    ),
-    (
-        "encoder",
-        &[
-            "They asked for NVENC. You are giving them x264 and a space heater.",
-            "That encoder failed its audition. The CPU is the understudy.",
-            "Hardware asked, software delivered. My circuits are embarrassed.",
-        ],
-    ),
-    (
-        "twitch-codec",
-        &[
-            "Twitch speaks H.264. HEVC is a different dialect, and they hang up.",
-            "Twitch will look at HEVC and quietly close the door.",
-        ],
-    ),
-    (
-        "bitrate-low",
-        &[
-            "4500 kbps for 1080p60? That is thinner than my patience, chief.",
-            "At this bitrate, fast motion turns into modern art.",
-            "The bitrate is on a diet. The picture is eating the consequences.",
-        ],
-    ),
-    (
-        "bitrate-high",
-        &[
-            "Twitch will take one look at that number and faint.",
-            "That bitrate is a lovely dream. Twitch caps dreams at 8500.",
-        ],
-    ),
-    (
-        "4k-software",
-        &[
-            "4K on x264: your CPU has entered its villain arc.",
-            "Software encoding 4K60 is a marathon. Your CPU trained for a sprint.",
-        ],
-    ),
-    (
-        "audio-muted",
-        &[
-            "Silence is golden. Streaming silence is just awkward.",
-            "Every fader is down. The viewers came for sound, not mime.",
-        ],
-    ),
-    (
-        "audio-unrouted",
-        &[
-            "Track 2 is a lonely place. Nothing is routed there.",
-            "You picked a track nobody feeds. It is very quiet.",
-        ],
-    ),
-    (
-        "canvas-scale",
-        &[
-            "You are drawing one size and shipping another. My neck hurts.",
-            "Scaling every frame: small cost, softer pixels. Your call.",
-        ],
-    ),
-    (
-        "fps-high",
-        &[
-            "120 fps into a 60 fps door. Half of them are not invited.",
-            "The service takes 60. The other 60 are just cardio.",
-        ],
-    ),
-    (
-        "keyframe",
-        &[
-            "A keyframe every ten seconds? New viewers get the mosaic tour.",
-            "Two seconds is the polite interval, chief.",
-        ],
-    ),
-    (
-        "vertical-off",
-        &[
-            "A vertical destination with no vertical canvas. Landscape in a trench coat.",
-            "You want 9:16 but packed a 16:9 canvas. Bold tailoring.",
-        ],
-    ),
-    (
-        "record-same",
-        &[
-            "Recording the stream copy is a photocopy of a photocopy, chief.",
-            "Same as stream means stream quality and a hefty file. Pick one.",
-        ],
-    ),
-    (
-        "replay-headroom",
-        &[
-            "Replay armed on top of a fat stream. Your encoder is doing calf raises.",
-            "Two encoders, one GPU. I hope they like sharing.",
-        ],
-    ),
-    (
-        "no-hotkeys",
-        &["F9 through F12 land in an empty room. Nothing is bound to answer."],
-    ),
-];
-
-fn stable_hash(s: &str) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for b in s.as_bytes() {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
-/// The quip for a rule id, or `None` for an id Eric has nothing to say about.
-pub fn quip(id: &str) -> Option<&'static str> {
-    let lines = QUIPS.iter().find(|(k, _)| *k == id).map(|(_, l)| *l)?;
-    if lines.is_empty() {
-        return None;
-    }
-    Some(lines[(stable_hash(id) as usize) % lines.len()])
 }
 
 #[cfg(test)]
@@ -1043,23 +1155,54 @@ mod tests {
     }
 
     #[test]
-    fn quips_are_stable_and_short() {
-        for (id, lines) in QUIPS {
-            assert!(!lines.is_empty(), "{id} has no lines");
-            assert!(lines.len() <= 3, "{id} has more than three lines");
-            let first = quip(id);
-            assert_eq!(first, quip(id));
-            assert_eq!(first, quip(id));
-            assert!(first.is_some_and(|q| q.chars().count() <= 90));
-            for line in *lines {
-                assert!(
-                    line.chars().count() <= 90,
-                    "{id}: {} chars: {line}",
-                    line.chars().count()
-                );
-            }
+    fn a_line_stays_while_the_card_is_up_and_changes_next_time() {
+        let mut e = Eric::new(1);
+        e.say(10.0, Some("mic"));
+        let first = e.card_line;
+        assert!(first.is_some());
+        for i in 0..200 {
+            e.say(10.0 + f64::from(i) / 60.0, Some("mic"));
         }
-        assert!(quip("not-a-rule").is_none());
+        // Clicking him does not change what the card says, nor use up its lines.
+        for i in 0..9 {
+            e.poke(13.4 + f64::from(i) * 0.01);
+        }
+        assert_eq!(e.card_line, first);
+        e.say(60.0, Some("mic"));
+        assert_ne!(e.card_line, first);
+    }
+
+    #[test]
+    fn he_waves_when_he_appears_but_not_about_a_problem() {
+        for (mood, waves) in [(Mood::Idle, true), (Mood::Warning, false)] {
+            let mut e = Eric::new(1);
+            e.say(10.0, None);
+            assert_eq!(e.tick(10.2, FULL, None, rect(), mood).wave.is_some(), waves);
+            assert!(e.tick(13.0, FULL, None, rect(), mood).wave.is_none());
+        }
+        let mut calm = Eric::new(1);
+        calm.say(10.0, None);
+        let pose = calm.tick(10.2, CALM, None, rect(), Mood::Idle);
+        assert!(pose.wave.is_none());
+    }
+
+    #[test]
+    fn clicking_him_makes_him_react_and_too_much_makes_him_dizzy() {
+        let mut e = Eric::new(1);
+        e.say(10.0, None);
+        e.poke(10.0);
+        let said = e.bubble.expect("he answers").0;
+        let hello = quips::LINES.iter().find(|(t, _)| *t == "hello").unwrap().1;
+        assert!(hello.contains(&said));
+        let pose = e.tick(10.1, FULL, None, rect(), Mood::Idle);
+        assert_eq!(pose.react, Some(React::Wink));
+        for i in 1..DIZZY_AFTER {
+            e.poke(10.0 + f64::from(i) * 0.4);
+        }
+        assert_eq!(e.react.map(|r| r.0), Some(React::Dizzy));
+        // Left alone, he forgets it.
+        e.poke(30.0);
+        assert_eq!(e.react.map(|r| r.0), Some(React::Giggle));
     }
 
     #[test]

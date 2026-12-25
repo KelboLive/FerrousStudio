@@ -36,6 +36,7 @@ mod palette;
 mod preflight;
 mod presets;
 mod presets_ui;
+mod quips;
 mod remote;
 mod report;
 mod settings_diff;
