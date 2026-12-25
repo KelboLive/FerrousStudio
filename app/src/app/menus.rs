@@ -22,30 +22,30 @@ impl FerrousApp {
         }
         let simple = self.settings.ui.simple_mode;
         ui.horizontal_centered(|ui| {
-            let (logo, logo_resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-            theme::gradient_rect(
-                ui.painter(),
-                logo,
-                theme::accent(),
-                theme::accent2(),
-                theme::radius_control(),
+            let logo = ui.add(
+                egui::Image::new(&self.logo)
+                    .fit_to_exact_size(Vec2::splat(26.0))
+                    .alt_text("Ferrous Studio")
+                    .sense(Sense::hover()),
             );
-            ui.painter().text(
-                logo.center(),
-                Align2::CENTER_CENTER,
-                "F",
-                theme::font_display(theme::TYPE_TITLE),
-                if theme::high_contrast() {
-                    theme::on_accent()
-                } else {
-                    Color32::WHITE
-                },
-            );
-            logo_resp.on_hover_ui(|ui| {
-                ui.add(egui::Image::new(&self.logo).fit_to_exact_size(Vec2::splat(40.0)));
-                ui.label(
-                    RichText::new(format!("Ferrous Studio {}", crate::update::CURRENT)).small(),
-                );
+            logo.on_hover_ui(|ui| {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Image::new(&self.logo).fit_to_exact_size(Vec2::splat(40.0)));
+                    ui.add_space(theme::SPACE_XS);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(
+                            RichText::new("Ferrous Studio")
+                                .font(theme::font_display(theme::TYPE_TITLE))
+                                .color(theme::text()),
+                        );
+                        ui.label(
+                            RichText::new(format!("Version {}", crate::update::CURRENT))
+                                .font(theme::font_ui(theme::TYPE_BODY))
+                                .color(theme::muted()),
+                        );
+                    });
+                });
             });
             ui.add_space(theme::SPACE_XS);
             let menu = |text: &str| {
