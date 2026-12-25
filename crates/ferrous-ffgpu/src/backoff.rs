@@ -1,4 +1,4 @@
-//! The helper-crash restart policy (`docs/wip/ffmpeg-gpu/DESIGN.md`'s "Helper crash" row): the exact
+//! The helper-crash restart policy (`docs/archive/wip/ffmpeg-gpu/DESIGN.md`'s "Helper crash" row): the exact
 //! same 0.5/1/2/4/8 s bounded backoff, 5-attempt budget, 30 s healthy-reset policy already measured
 //! for the OBS plugin host (`docs/PLUGIN-ISOLATION.md`'s M1), reused rather than reinvented so a
 //! second, slightly-different restart policy doesn't need its own separate review and measurement.
@@ -27,7 +27,7 @@ pub enum Action {
     /// Wait this long, then start the helper again.
     RestartAfter(Duration),
     /// The attempt budget is spent: fall back to the existing `ffsource.rs` CPU path for this source
-    /// (`docs/wip/ffmpeg-gpu/DESIGN.md`'s explicit choice — unlike a plugin host with no CPU
+    /// (`docs/archive/wip/ffmpeg-gpu/DESIGN.md`'s explicit choice — unlike a plugin host with no CPU
     /// equivalent, this source always has one, so it is not left in a `Failed` dead end the way M1's
     /// OBS host is).
     FallBackToCpu,

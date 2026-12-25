@@ -17,14 +17,15 @@ The abandoned Qt shell, its C ABI payload and its spikes were removed on 2026-12
 
 ## Read order
 
-1. `docs/REBUILD-PROGRESS.md` — where we are, what is in flight, next queue.
-2. `docs/PIPELINE-REBUILD-BRIEF.md` — **the plan of record** for the pipeline; §6 metrics and
-   §7 invariants are binding.
-3. `docs/BEYOND-OBS.md` — the designs beyond OBS (B1–B12), with the status log.
-4. `docs/GPU-BUDGET.md` — **binding**: no change may raise app GPU usage; measure before/after.
-5. `docs/STARTUP-UI-BUDGET.md` — launch/idle targets.
-6. `docs/PLUGIN-ISOLATION.md` for plugin-host/device-loss work.
-7. `docs/ARCHITECTURE.md`, `docs/RUN-HANDOFF.md`, `docs/BENCHMARKS.md` for background.
+1. `docs/README.md` — the index of current documents.
+2. `docs/ARCHITECTURE.md` and `docs/CODE-MAP.md` — how the app is put together and where things are.
+3. `docs/GPU-BUDGET.md` — no change may raise app GPU usage; measure before and after.
+4. `docs/PLUGIN-ISOLATION.md` for plugin-host and device-loss work.
+
+`docs/archive/` is history: older plans, audits and measurements. The code cites some of it, and
+`docs/archive/PIPELINE-REBUILD-BRIEF.md` §7 lists the pipeline invariants the ground rules below refer
+to. Check the code before relying on any conclusion in there. Raw output of the measuring scripts goes
+to `docs/wip/`, which is not committed.
 
 ## Ownership map
 
@@ -69,7 +70,7 @@ pwsh -File tools/package-app.ps1                  # classic app payload + zip
   approval. A change touching `app/` must name its exception in the commit message.
 - Commit messages explain the measured change. Update the task log/result line in the brief.
 
-## Current queue (the live list is `docs/AUDIT-SUMMARY.md` §6; this is the short version)
+## Current queue (the live list is `docs/archive/AUDIT-SUMMARY.md` §6; this is the short version)
 
 **Landed 2026-12-09/10:** #16 (the test pattern's clone; WGC was already zero-copy), #14 (Link sender
 JPEG scratch, **−218 / −388 MB**), #25 (`Slot.bgra` is now an `Option<Buffer>` the first copying frame

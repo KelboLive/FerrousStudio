@@ -1,7 +1,7 @@
 //! Resolving a saved display identity to a live monitor.
 //!
 //! The resolution order is `id -> legacy index -> refuse` (design
-//! `docs/DESIGN-STABLE-SOURCE-IDS.md` §2.2). The identity is matched by [`crate::resolve`] against
+//! `docs/archive/DESIGN-STABLE-SOURCE-IDS.md` §2.2). The identity is matched by [`crate::resolve`] against
 //! one snapshot of the current outputs, and the same snapshot entry is the monitor that gets
 //! opened: there is no second enumeration between pick and open.
 //!

@@ -1,6 +1,6 @@
 //! Sources dock, source actions, the source menu and source creation.
 //!
-//! Split out of `app` (see `docs/APP-SPLIT-PLAN.md`); the bodies are unchanged.
+//! Split out of `app` (see `docs/archive/APP-SPLIT-PLAN.md`); the bodies are unchanged.
 
 // Child modules share the parent's imports and private helpers.
 use super::scenes::Rename;

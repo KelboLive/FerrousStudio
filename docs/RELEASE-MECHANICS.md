@@ -52,7 +52,7 @@ A distributed binary needs the **Corresponding Source** for the exact build. Tha
 
 | What | Why (licence text / where) | State in the tree | Action for the drop |
 |---|---|---|---|
-| Ferrous source at the exact tag and commit | GPLv3 §6: the object code must be accompanied by, or offered with, the Corresponding Source | `docs/DOGFOOD-BUILD.md` shows the pin practice; no release tag exists | Tag the frozen commit, attach GitHub's source archives (or `git archive` tarball) to the release |
+| Ferrous source at the exact tag and commit | GPLv3 §6: the object code must be accompanied by, or offered with, the Corresponding Source | `docs/archive/DOGFOOD-BUILD.md` shows the pin practice; no release tag exists | Tag the frozen commit, attach GitHub's source archives (or `git archive` tarball) to the release |
 | `Cargo.lock` and `.cargo/` config | Build input; the lock is what makes the tree reproducible | committed | Include automatically in the tag |
 | `vendor/egui/` and `vendor/egui-winit/` | Locally modified copies; MIT/Apache-2.0 (`THIRD-PARTY-NOTICES.md:30-56`), and the patches are part of *our* source | committed, with `FERROUS-PATCH.md` in each | Include in the tag; the notices already describe the patches |
 | `plugins/vst3-test-gain/` | MIT OR Apache-2.0 (`plugins/vst3-test-gain/Cargo.toml`) | committed | Include in the tag (it is also shipped as a binary, see §2.3) |
@@ -271,7 +271,7 @@ publishes nothing (`docs/QT-CI.md:264-279`); its artifacts expire after 7 days.
    `ffmpeg.exe` (format: `RELEASE-CHECKLIST.md` §7.3)
 4. `ferrous-codesign.cer` — so a tester can opt into the publisher name (`SIGNING.md`)
 5. Source: the tag's GitHub source archives (or a `-src.tar.gz` next to the binaries)
-6. The release note (`docs/RELEASE-NOTES-1.2.0-beta.1.md`)
+6. The release note (`docs/archive/RELEASE-NOTES-1.2.0-beta.1.md`)
 7. Later, the signed update pair: `update.json` + `update.json.sig` (beta channel), after §3.4 step 9
 
 Do **not** upload: the staged folder itself, `vc_redist.x64.exe` outside the Setup, any `.pfx`, the
@@ -408,7 +408,7 @@ A bare section number ("§7.3", "Phase 4") is in [`RELEASE-CHECKLIST.md`](RELEAS
 19. **Advertise only now:** and only with the owner's written approval of the file list (D2); the
     two-machine Link (D11) and real-service ingest (D12) still gate a public *claim*.
 20. **Pin the build:** copy folder/zip/hashes to `D:\FerrousStudio-Pins\`, update
-    `docs/DOGFOOD-BUILD.md` — §3.1.
+    `docs/archive/DOGFOOD-BUILD.md` — §3.1.
 
 ---
 
@@ -419,8 +419,8 @@ A bare section number ("§7.3", "Phase 4") is in [`RELEASE-CHECKLIST.md`](RELEAS
 `installer/licenses/FFmpeg-SOURCE.txt`, `installer/licenses/WebView2-*`,
 `installer/payload.manifest.json`, `installer/FerrousQt.iss`, `installer/FerrousStudio.iss`,
 `tools/package-qt.ps1`, `tools/check-payload.ps1`, `docs/FFMPEG_SOURCE.md`, `docs/QT-LICENSING.md`,
-`docs/QT-CI.md`, `docs/RELEASING.md`, `docs/REBUILD-PROGRESS.md`, `docs/KNOWN-ISSUES.md`,
-`docs/BETA-NOTES.md`, `docs/QT-INSTALLER.md`, `crates/ferrous-migrate-ffi/README.md`,
+`docs/QT-CI.md`, `docs/RELEASING.md`, `docs/archive/REBUILD-PROGRESS.md`, `docs/KNOWN-ISSUES.md`,
+`docs/archive/BETA-NOTES.md`, `docs/QT-INSTALLER.md`, `crates/ferrous-migrate-ffi/README.md`,
 `crates/ferrous-tiktok/src/{api.rs,lib.rs,README.md}`, `plugins/vst3-test-gain/Cargo.toml`,
 `ui-qt/AboutDialog.qml`, `ui-qt/Theme.qml`, `app/src/starter_sounds.rs`, `assets/sounds/*.wav`,
 `vendor/*/LICENSE-*`, `vendor/*/FERROUS-PATCH.md`, `qt-webview-spike/.gitignore`,

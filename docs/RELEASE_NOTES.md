@@ -142,7 +142,7 @@ gh attestation verify .\FerrousStudio-1.1.5-Setup.exe --repo KelboLive/FerrousSt
   RTX 2070 SUPER): GPU compositing, game capture, zero-copy NVENC recording, the replay buffer, the
   vertical canvas and Ferrous Link.
 - Hardware-dependent paths still need real testing: 4K Links, AMD and Intel Links, GoXLR and TikTok
-  hardware, and VST3 plugin editors. The detailed work log is in `docs/PROGRESS.md`.
+  hardware, and VST3 plugin editors. The detailed work log is in `docs/archive/PROGRESS.md`.
 
 Ferrous Studio is licensed under GPL-3.0-or-later. The TikTok LIVE dock is derived from the GPL-3.0
 StreamLabsTikTokStreamKeyGenerator; the bundled FFmpeg GPL build is GPL-licensed; its exact source is

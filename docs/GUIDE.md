@@ -220,7 +220,7 @@ log:
 For a repeatable sample outside the app, `tools/gpu-watch.ps1` samples Ferrous's own engines and
 writes `%TEMP%\ferrous-gpu-watch-<pid>.csv` with a per-engine summary; run it with
 `pwsh -File tools/gpu-watch.ps1 -ProcessName "Ferrous Studio" -Seconds 180`. See
-[Watch GPU usage](PERFORMANCE.md#watch-gpu-usage) for how to read the four engines.
+[Watch GPU usage](archive/PERFORMANCE.md#watch-gpu-usage) for how to read the four engines.
 
 For a written trace, set these environment variables before starting Ferrous Studio:
 
@@ -380,4 +380,4 @@ tell a network problem from an encoder problem.
 
 For the security model of Ferrous Link, see [`LINK_THREAT_MODEL.md`](LINK_THREAT_MODEL.md) and
 [`LINK_PROTOCOL_V4.md`](LINK_PROTOCOL_V4.md). For the measured performance and profiling procedure,
-see [`PERFORMANCE.md`](PERFORMANCE.md).
+see [`PERFORMANCE.md`](archive/PERFORMANCE.md).

@@ -2,7 +2,7 @@
 
 **Status:** active gate for D8 / P2-4.
 **Written:** 2026-12-03. **All six scenes measured:** 2026-12-04.
-**Companion to:** [`PIPELINE-REBUILD-BRIEF.md`](PIPELINE-REBUILD-BRIEF.md) (P2-4) and
+**Companion to:** [`PIPELINE-REBUILD-BRIEF.md`](archive/PIPELINE-REBUILD-BRIEF.md) (P2-4) and
 [`GPU-BUDGET.md`](GPU-BUDGET.md).
 
 `tools/pipeline-budget.ps1` runs the existing `render_bench` on the GPU, parses the per-frame
@@ -69,7 +69,7 @@ passes, copies and read-backs must not move (one generation-publish frame is all
 `projector1/2/3` report `modeled`/`unavailable`: `scene:{name}` targets do not exist yet, so only the
 first distinct-scene projector can be modelled (via the preview target) and the rest are reported as
 unavailable rather than faked. `multiview` reports `unavailable`. Read
-[`MEASURE-PROJECTORS.md`](MEASURE-PROJECTORS.md) for what each number means and the stop condition.
+[`MEASURE-PROJECTORS.md`](archive/MEASURE-PROJECTORS.md) for what each number means and the stop condition.
 
 The default command is `cargo run --release -p ferrous-engine --example render_bench -- 10 gpu
 <scene>` for each scene. `-Exe` only changes how the binary is started; it does not bypass the

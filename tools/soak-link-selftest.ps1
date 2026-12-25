@@ -72,7 +72,7 @@ function New-FakeRate([int[]]$FramesPerWindow) {
         Windows = @($windows)
     }
 }
-# The documented target is one real encode/s (docs/wip/link-soak/REPORT.md:80/:170); a window may
+# The documented target is one real encode/s (docs/archive/wip/link-soak/REPORT.md:80/:170); a window may
 # add one boundary frame and the run may add one. The 2/s value is only the hard ceiling.
 Assert-That 'static exactly at target passes' `
     (Get-StaticRateVerdict (New-FakeRate @(1, 1, 1, 1, 1, 1, 1, 1, 1, 1)) 1.0 2.0).Ok $true

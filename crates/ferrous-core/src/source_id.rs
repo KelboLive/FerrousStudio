@@ -4,7 +4,7 @@
 //! index) or by a display/window/device *name*, so a reordered monitor, a retitled window or a
 //! renamed camera could silently point a source at a different device. These types are the
 //! additive, optional identity stored beside the legacy field; see
-//! `docs/DESIGN-STABLE-SOURCE-IDS.md` (KI-27).
+//! `docs/archive/DESIGN-STABLE-SOURCE-IDS.md` (KI-27).
 //!
 //! They are plain serde data with no Windows types: `ferrous-capture` builds them from its
 //! enumerations and resolves them, `ferrous-core` only stores them. Every field is optional and

@@ -6,7 +6,7 @@
 //! **name**, so it survives the edits that shift indices (remove, move, rename, a whole-collection
 //! replace through `apply_settings`) and so the engine, not the shell, is the source of the events.
 //!
-//! ## Rules (documented in `docs/PLAN-STUDIO-RENDER.md` §0)
+//! ## Rules (documented in `docs/archive/PLAN-STUDIO-RENDER.md` §0)
 //!
 //! * **Off by default.** `enabled == false`, no preview scene.
 //! * **Enable** sets the preview to the program scene (OBS: studio mode starts with preview ==
@@ -28,7 +28,7 @@
 use ferrous_core::SceneCollection;
 
 /// Whether this build contains the render half of studio mode: the target-aware ring and the
-/// preview compose ([`docs/PLAN-STUDIO-RENDER.md`]).
+/// preview compose ([`docs/archive/PLAN-STUDIO-RENDER.md`]).
 ///
 /// Availability is not a build fact any more: the engine reports the preview target as available
 /// once its renderer can host a shared ring (`Shared::studio_preview_ring`), which a CPU fallback

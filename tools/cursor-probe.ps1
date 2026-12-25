@@ -1,4 +1,4 @@
-# Cursor-overlay probe for the classic app (docs/wip/perf/CURSOR-OVERLAY.md).
+# Cursor-overlay probe for the classic app (docs/archive/wip/perf/CURSOR-OVERLAY.md).
 #
 # Answers one question on a live desktop: with the pointer moving over a *static* desktop, does the
 # DXGI source keep publishing nothing while the cursor still moves in the picture?

@@ -293,7 +293,7 @@ trust a certificate whose thumbprint does not match this document.
 ## Update checks: Authenticode does not authenticate the feed
 
 The About dialog's **Check for updates** is the unsigned GitHub releases check
-(`docs/wip/ui-parity/UPDATE-CHECK.md`): it reads
+(`docs/archive/wip/ui-parity/UPDATE-CHECK.md`): it reads
 `api.github.com/repos/KelboLive/FerrousStudio/releases/latest`, compares the tag
 numerically, and opens the release page. It downloads and installs nothing.
 

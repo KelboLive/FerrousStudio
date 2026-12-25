@@ -1,5 +1,5 @@
 # Ferrous Link idle/overload check: the C4/C5 evidence the perf audit asks for
-# (docs/wip/perf/AUDIT-LINK.md, C4 "sustained encode overload" and C5 "an un-drawn source").
+# (docs/archive/wip/perf/AUDIT-LINK.md, C4 "sustained encode overload" and C5 "an un-drawn source").
 #
 # Two modes, one tool, no build:
 #

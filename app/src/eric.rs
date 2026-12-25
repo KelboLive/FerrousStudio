@@ -24,7 +24,7 @@
 //! Accessibility: the figure is allocated with [`egui::Sense::hover`] and given no widget info,
 //! so it never enters the accessibility tree. Quips are ordinary labels and carry the words.
 
-#![allow(dead_code)] // the app.rs lane wires Prefs::from_settings (see docs/APP-ERIC.md)
+#![allow(dead_code)] // the app.rs lane wires Prefs::from_settings (see docs/archive/APP-ERIC.md)
 
 use std::time::Duration;
 

@@ -1,6 +1,6 @@
 # Ferrous Studio classic app -- idle proof and the price of a moving mouse.
 #
-# One run answers two questions the polish ledger (docs/POLISH-LEDGER.md section 3) asks:
+# One run answers two questions the polish ledger (docs/archive/POLISH-LEDGER.md section 3) asks:
 #   1. is the app idle when nothing happens? (idle-closed, expected 0.0 % GPU)
 #   2. what does a moving mouse cost? (idle-open -> mouse-sweep)
 #
@@ -373,7 +373,7 @@ function Get-ParkPoint($Rect) {
 # instance set re-enumerated on every sample, and every sample validated (provider rejection, short
 # delta window, value outside 0..100) and counted as invalid when discarded. The old summed
 # `Get-Counter '\GPU Engine(*)'` reading is gone: when its instances churned it returned 88 % for a
-# second and 99 % for 4 % of work (docs/wip/perf/IDLE-PROBE.md, "Counter validity").
+# second and 99 % for 4 % of work (docs/archive/wip/perf/IDLE-PROBE.md, "Counter validity").
 # A whole-GPU nvidia-smi series runs beside it (Start-WholeGpuSeries).
 
 function New-GpuCounterSet([int]$ProcessId, [string]$Label) {
@@ -1364,7 +1364,7 @@ try {
             totalSeconds   = $totalSeconds
             exe            = $ExePath
             configSource   = $ConfigDir
-            previewSwitch  = "ui.preview_enabled (no CLI flag exists; see docs/wip/perf/IDLE-PROBE.md)"
+            previewSwitch  = "ui.preview_enabled (no CLI flag exists; see docs/archive/wip/perf/IDLE-PROBE.md)"
             pointerHz      = "SetCursorPos on a ~1 ms cadence"
             perfLog        = $true
         }

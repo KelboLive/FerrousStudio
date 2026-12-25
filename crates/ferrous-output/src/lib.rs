@@ -157,7 +157,7 @@ pub fn recording_path(folder: &Path, filename_format: &str, format: RecordingFor
 /// The vertical companion file next to a recording: `base` with `-vertical` appended to the file
 /// stem, before the extension — e.g. `2026-01-02 03-04-05.mkv` becomes
 /// `2026-01-02 03-04-05-vertical.mkv` (`RecordSettings::vertical_too`, see
-/// `docs/wip/vertical-record/REPORT.md` for why this convention and not a subfolder or a different
+/// `docs/archive/wip/vertical-record/REPORT.md` for why this convention and not a subfolder or a different
 /// separator).
 ///
 /// `base` already went through [`recording_path`]'s own existence check, so this does not repeat
@@ -787,7 +787,7 @@ const STOP_GRACE: Duration = Duration::from_millis(1500);
 /// take before FFmpeg fails it (`-rw_timeout`, microseconds). On this build it is an AVIO option
 /// that applies to the output protocol too — verified against the bundled FFmpeg with a local TCP
 /// listener that accepts and stops reading: the process exits after ~3.15 s with FFmpeg's I/O error
-/// and no kill (see E7 in `docs/wip/perf/AUDIT-ENCODE-OUTPUT.md`).
+/// and no kill (see E7 in `docs/archive/wip/perf/AUDIT-ENCODE-OUTPUT.md`).
 ///
 /// 3 s is chosen to sit **below** the writer's [`STALL_BOUND`] (5 s), so a hung FFmpeg is normally
 /// named by FFmpeg itself ("error writing trailer", the network status) instead of by our watchdog,
@@ -3413,7 +3413,7 @@ mod tests {
     /// The timeline comes from *when* the video arrived, never from how many frames did: the raw
     /// video input is wall-clock timestamped (`-use_wallclock_as_timestamps 1`) and the frame-sync
     /// mode follows the target (vfr for files so a hole stays a hole, cfr for live so a hole is
-    /// held at the frame rate — see `docs/wip/perf/AUDIT-STREAM-RECORD-REPLAY.md` R-1). Audio is
+    /// held at the frame rate — see `docs/archive/wip/perf/AUDIT-STREAM-RECORD-REPLAY.md` R-1). Audio is
     /// *not* wall-clock timestamped: a raw demuxer has no start time, so FFmpeg leaves it on an
     /// absolute clock that does not line up with the video's shifted one; the writer instead keeps
     /// the audio timeline by writing silence for the chunks the mixer had to drop, and

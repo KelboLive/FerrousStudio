@@ -7,7 +7,7 @@ differ from the plan below:
   survives. The plan was the raw video callback, which loses alpha.
 - UI-only plugins are skipped automatically.
 
-Plugin *filters* (step 3) are not built yet. See `docs/PROGRESS.md`.
+Plugin *filters* (step 3) are not built yet. See `docs/archive/PROGRESS.md`.
 
 ## The problem
 

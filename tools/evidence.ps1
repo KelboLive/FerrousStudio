@@ -852,7 +852,7 @@ function Invoke-ProbeStage {
         @{
             Name = 'encode'; Script = (Join-Path $script:RepoRoot 'tools\encode-probe.ps1')
             Args = @('-Exe', $script:ClassicFull, '-BenchExe', $script:BenchFull, '-OutDir', (Join-Path $dir 'encode'), '-Keep')
-            Gate = 'encode-probe.ps1: its own gates (record/report facts, 4K row, encode speed); docs/wip/perf/AUDIT-ENCODE-OUTPUT.md'
+            Gate = 'encode-probe.ps1: its own gates (record/report facts, 4K row, encode speed); docs/archive/wip/perf/AUDIT-ENCODE-OUTPUT.md'
             Codes = @{ 0 = 'PASS'; default = 'FAIL' }
         }
     )
@@ -1090,7 +1090,7 @@ function Invoke-LinkStage {
         $left = @(Stop-NewLinkSoaks -Before $before)
     }
     $report = Join-Path $soakOut 'report.json'
-    Add-Command $stage $run 'soak-link.ps1 own gates (docs/wip/link-soak/REPORT.md); this stage reads report.json and re-implements none of them' $report
+    Add-Command $stage $run 'soak-link.ps1 own gates (docs/archive/wip/link-soak/REPORT.md); this stage reads report.json and re-implements none of them' $report
     $v = Get-SoakLinkVerdict -Exit $run.Exit -Output $run.Output -ReportPath $report
     if ($left.Count -gt 0) {
         # The harness leaked a child; that is a failure of the run even when every gate passed.
@@ -1133,7 +1133,7 @@ function Invoke-SoakStage {
         '-Exe', $script:ClassicFull, '-Minutes', "$SoakMinutes", '-OutDir', $appOut, '-Keep'
     ) (Join-Path $dir 'app.txt')
     $appReport = Join-Path $appOut 'soak.json'
-    Add-Command $stage $app 'soak-app.ps1 own gates (docs/wip/perf/SOAK-APP.md)' $appReport
+    Add-Command $stage $app 'soak-app.ps1 own gates (docs/archive/wip/perf/SOAK-APP.md)' $appReport
     $appVerdict = Get-SoakAppVerdict -Exit $app.Exit -ReportPath $appReport
     Add-Row $stage @('soak-app (classic)', "$SoakMinutes", $appVerdict.Status, ("{0}; {1}" -f $appVerdict.Detail, $appReport))
     if ($appVerdict.Status -ne 'PASS') { $stage.Note = "soak-app: $($appVerdict.Detail)" }
@@ -1165,7 +1165,7 @@ function Invoke-SoakStage {
         '-Exe', $script:LinkSoakFull, '-Minutes', "$SoakMinutes", '-Output', $linkOut, '-Keep'
     ) (Join-Path $dir 'link.txt') $linkBudget
     $linkReport = Join-Path $linkOut 'report.json'
-    Add-Command $stage $link 'soak-link.ps1 own gates (docs/wip/link-soak/REPORT.md)' $linkReport
+    Add-Command $stage $link 'soak-link.ps1 own gates (docs/archive/wip/link-soak/REPORT.md)' $linkReport
     # The verdict is the tool's report (PASS/FAIL); the exit code alone is not enough because
     # soak-link.ps1 exits 1 for both a failed check and a setup refusal.
     $linkVerdict = Get-SoakLinkVerdict -Exit $link.Exit -Output $link.Output -ReportPath $linkReport
@@ -1605,7 +1605,7 @@ function Show-Plan {
             }
             'link' {
                 $lines.Add("[$n] link")
-                $lines.Add('    gate source: soak-link.ps1 own gates (docs/wip/link-soak/REPORT.md); the stage reads its report.json')
+                $lines.Add('    gate source: soak-link.ps1 own gates (docs/archive/wip/link-soak/REPORT.md); the stage reads its report.json')
                 $lines.Add("    cmd: cargo build -p ferrous-link --example link_soak   (dev profile: optimized + debuginfo)")
                 $lines.Add("    artefact: $(Join-Path $OutDir 'link\build.txt')")
                 $lines.Add(("    cmd: pwsh -NoProfile -File tools\soak-link.ps1 -Exe {0} -Minutes {1} -Codec jpeg85 -Output {2} -Keep" -f $script:LinkSmokeFull, $LinkMinutes, (Join-Path $OutDir 'link\soak')))

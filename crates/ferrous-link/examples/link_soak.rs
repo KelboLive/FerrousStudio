@@ -1,7 +1,7 @@
 //! Ferrous Link loopback soak: a real [`LinkSender`] and a real [`LinkReceiver`] on one machine.
 //!
-//! This is the harness `docs/wip/link-protocol/AUDIT.md` and
-//! `docs/wip/link-reliability/AUDIT.md` ask for: the normal send path (JPEG workers / lossless /
+//! This is the harness `docs/archive/wip/link-protocol/AUDIT.md` and
+//! `docs/archive/wip/link-reliability/AUDIT.md` ask for: the normal send path (JPEG workers / lossless /
 //! FFmpeg), the normal receive path (socket thread, decode workers, presenter, `Timeline`), no mock
 //! and no direct access to private state. Two roles, run as two processes by
 //! `tools/soak-link.ps1`:
@@ -36,7 +36,7 @@
 //!   side's sender→local mapping is private. This example reports the pacer's hold
 //!   (`last_frame_due_us - last_frame_received_us`) as an explicitly labelled **proxy** of the video
 //!   half of the skew, in milliseconds; the orchestrator prints the A/V criterion as `unmeasured`
-//!   and never passes it on the proxy. `docs/wip/link-soak/REPORT.md` says what a real measurement
+//!   and never passes it on the proxy. `docs/archive/wip/link-soak/REPORT.md` says what a real measurement
 //!   would need.
 //! * **Send-queue depth** comes from `SenderStats`' 1 Hz sample of the per-client queues
 //!   (`queue_bytes`, its per-client max, the video-deque depth and the budget-cut count). The

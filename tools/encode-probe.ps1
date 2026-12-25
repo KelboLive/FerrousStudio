@@ -2,7 +2,7 @@
 #
 # One short zero-copy NVENC *recording* through the real app, then the file, the muxer's report
 # and the encoder's own counters are compared. This is the hardware proof the audit owes:
-#   docs/wip/perf/AUDIT-ENCODE-OUTPUT.md  §E1 (packet timestamps), §E3 (the tail on stop), §E2 (4K
+#   docs/archive/wip/perf/AUDIT-ENCODE-OUTPUT.md  §E1 (packet timestamps), §E3 (the tail on stop), §E2 (4K
 #   canvas), §5 (dropped work).
 #
 # What it asserts, and why each threshold is what it is:
@@ -870,7 +870,7 @@ function Write-Reports([string]$Verdict, [int]$ExitCode) {
         notTested = @(
             "A real RTMP/CDN ingest (the recording is local; streams are out of scope here)",
             "Two-machine Link and hardware other than this box (docs/VALIDATION.md)",
-            "Long-run drift (this is -Seconds, not a soak; docs/wip/perf/SOAK-APP.md owns that)"
+            "Long-run drift (this is -Seconds, not a soak; docs/archive/wip/perf/SOAK-APP.md owns that)"
         )
     }
     $jsonPath = Join-Path $script:OutDir "encode.json"
@@ -1103,7 +1103,7 @@ if ($DryRun) {
     Write-Host ("  4K row           {0}" -f $(if ($Skip4k) { "skipped (-Skip4k)" } else {
                 "render_bench -- {0} gpu encode4k (--json $script:BenchJson)" -f $BenchSeconds }))
     Write-Host ""
-    Write-Host "gates (thresholds from docs/wip/perf/AUDIT-ENCODE-OUTPUT.md):"
+    Write-Host "gates (thresholds from docs/archive/wip/perf/AUDIT-ENCODE-OUTPUT.md):"
     $plan = @(
         @("E1 first video pts", "0 (exact)", "§E1: the ES is exact; FFmpeg re-bases it to 0"),
         @("E1 first audio pts", "0 +-21.33 ms (one AAC frame)", "§E1: AAC priming, measured -0.021 s"),

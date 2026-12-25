@@ -132,7 +132,7 @@ fn query_hdr(only_device: Option<&str>) -> Option<f32> {
 /// The active display outputs as Windows' display configuration describes them: the monitor's own
 /// device-interface path, the adapter LUID + target id of the output ("which port") and the GDI
 /// device name. This is the stable identity a saved display source stores (design
-/// `docs/DESIGN-STABLE-SOURCE-IDS.md` §2.1); it reuses the same `QueryDisplayConfig` walk as the
+/// `docs/archive/DESIGN-STABLE-SOURCE-IDS.md` §2.1); it reuses the same `QueryDisplayConfig` walk as the
 /// HDR probe above instead of opening a second one.
 ///
 /// `monitorDevicePath` can be empty for virtual/RDP/indirect displays; the LUID + target id and

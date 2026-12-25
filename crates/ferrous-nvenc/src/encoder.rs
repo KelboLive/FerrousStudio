@@ -1539,7 +1539,7 @@ impl Worker {
 /// `collect` collects one picture and returns how many are still outstanding. It is never asked
 /// whether the sink refused a packet (`ended`), and the loop has no such early exit: a session must
 /// empty its bitstreams before it is destroyed, whether or not its output is still listening (E3,
-/// `docs/wip/perf/AUDIT-ENCODE-OUTPUT.md`). Returns what is left and, when the loop could not finish
+/// `docs/archive/wip/perf/AUDIT-ENCODE-OUTPUT.md`). Returns what is left and, when the loop could not finish
 /// it, why — the caller logs both.
 fn flush_pending(
     mut outstanding: u64,

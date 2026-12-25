@@ -1,6 +1,6 @@
 //! Preview pane, preview textures, canvas layout and canvas interaction.
 //!
-//! Split out of `app` (see `docs/APP-SPLIT-PLAN.md`); the bodies are unchanged.
+//! Split out of `app` (see `docs/archive/APP-SPLIT-PLAN.md`); the bodies are unchanged.
 
 // Child modules share the parent's imports and private helpers.
 use super::sources::source_menu;
@@ -388,7 +388,7 @@ pub(super) fn share_window_device(
     #[cfg(not(windows))]
     let shared = None;
     ferrous_render::share_window_device(shared);
-    // Evidence for the S1 measurement (`docs/wip/perf/AUDIT-PREVIEW.md`): a launch that logs this
+    // Evidence for the S1 measurement (`docs/archive/wip/perf/AUDIT-PREVIEW.md`): a launch that logs this
     // line must show `0` preview uploads and no preview read-back in the pipeline counters.
     //
     // This is a **loan, not a result**: the compositor is built later (`Engine::start`) and may

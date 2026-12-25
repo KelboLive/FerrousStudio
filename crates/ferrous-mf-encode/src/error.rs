@@ -18,7 +18,7 @@ pub enum ErrorClass {
     /// No hardware MFT exists for the requested codec, or it refused the requested parameters
     /// (profile/level/rate-control combination not supported).
     Encoder,
-    /// Not yet implemented in this crate (see `docs/wip/mf-encode/PLAN.md`): distinct from
+    /// Not yet implemented in this crate (see `docs/archive/wip/mf-encode/PLAN.md`): distinct from
     /// `Encoder` so a caller never mistakes "we haven't written this part yet" for "the hardware
     /// can't do it".
     Unimplemented,
@@ -50,9 +50,9 @@ pub enum Error {
     #[error("{0}")]
     Encoder(String),
     /// A function this crate has not implemented yet, because it cannot be written correctly
-    /// without hardware to check it against (see `docs/wip/mf-encode/PLAN.md`). Never a best-guess
+    /// without hardware to check it against (see `docs/archive/wip/mf-encode/PLAN.md`). Never a best-guess
     /// implementation standing in for this variant.
-    #[error("not yet implemented: {0} (see docs/wip/mf-encode/PLAN.md)")]
+    #[error("not yet implemented: {0} (see docs/archive/wip/mf-encode/PLAN.md)")]
     Unimplemented(String),
     /// A capability this crate has decided not to support (e.g. no Windows build target), as
     /// opposed to "not written yet".

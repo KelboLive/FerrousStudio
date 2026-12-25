@@ -22,7 +22,7 @@ listed under "Remaining work before auto-download".
 The egui app reads the GitHub releases API; it authenticates nothing and is not the Qt channel. It is
 kept here because its comparison rules and UI vocabulary are the baseline the Qt bridge moved from.
 The Qt behaviour is documented with evidence cases in
-[`docs/wip/ui-parity/UPDATE-CHECK.md`](wip/ui-parity/UPDATE-CHECK.md).
+[`docs/archive/wip/ui-parity/UPDATE-CHECK.md`](archive/wip/ui-parity/UPDATE-CHECK.md).
 
 | Property | Value |
 |---|---|
@@ -266,7 +266,7 @@ numerically (`beta.2 < beta.10`), a shorter prerelease list is lower (`beta < be
 identifier is lower than an alphanumeric one, and build metadata is ignored. Genuinely malformed
 input (`1.2.0-`, `1.2.0-beta..1`, `1.2.0-beta.01`, `1.2`, `dev`) stays "cannot be compared" and is
 never guessed. The exact table, and the same rule in the verifier, are in
-[`docs/wip/ui-parity/UPDATE-CHECK.md`](wip/ui-parity/UPDATE-CHECK.md).
+[`docs/archive/wip/ui-parity/UPDATE-CHECK.md`](archive/wip/ui-parity/UPDATE-CHECK.md).
 
 The egui app (`app/src/update.rs`) still uses the old three-part numeric parse; it is in soft
 maintenance and not this channel. Second consequence, already noted above: a beta published as a

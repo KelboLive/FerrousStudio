@@ -40,7 +40,7 @@ stream, and NVENC does not make a 4K canvas free.
 |---|---|---|
 | `Rtx4070TiSuper` | the name contains `4070 Ti SUPER` | the machine every timing in `tools/pipeline-budget-baseline.json` was captured on |
 | `Rtx2070Super` | the name contains `2070 SUPER` | `docs/HARDWARE.md`'s streaming PC: validated at 1080p60, no pipeline-budget row of its own |
-| `Software` | Microsoft/WARP/llvmpipe/CPU | the CPU compositor (its 1080p60 row is measured, `docs/PERFORMANCE.md`) |
+| `Software` | Microsoft/WARP/llvmpipe/CPU | the CPU compositor (its 1080p60 row is measured, `docs/archive/PERFORMANCE.md`) |
 | `Generic` | anything else | **not measured** — never `Ok` |
 
 **Encoder class**, from the FFmpeg encoder name: `nvenc` → `Nvenc`; `amf`/`qsv`/`d3d12va`/`vulkan`/
@@ -51,11 +51,11 @@ stream, and NVENC does not make a 4K canvas free.
 
 | Tier | Work per frame used | Source | Measured? |
 |---|---|---|---|
-| `Sd` | **2.49 ms** (GPU), **2.01 ms** (CPU compositor) | `tools/pipeline-budget-baseline.json` scene `light` (2026-12-04, RTX 4070 Ti SUPER) `workMs.mean 2.49`; `docs/PERFORMANCE.md` "render_bench, CPU, 1080p60 light 2.01 ms work/frame" | yes |
+| `Sd` | **2.49 ms** (GPU), **2.01 ms** (CPU compositor) | `tools/pipeline-budget-baseline.json` scene `light` (2026-12-04, RTX 4070 Ti SUPER) `workMs.mean 2.49`; `docs/archive/PERFORMANCE.md` "render_bench, CPU, 1080p60 light 2.01 ms work/frame" | yes |
 | `Medium` | **3.80 ms** | interpolated between the 1080p60 (2.49) and 4K60 (7.53) rows by pixel count | **estimate** |
 | `High`/`Extreme` | **7.53 ms** | `tools/pipeline-budget-baseline.json` scene `4k` (2026-12-04) `workMs.mean 7.53`, 17 lagged frames in 10 s | yes |
 
-The frame budget is 16.67 ms at 60 fps (`docs/PERFORMANCE.md`). A tier is `Marginal` when its work
+The frame budget is 16.67 ms at 60 fps (`docs/archive/PERFORMANCE.md`). A tier is `Marginal` when its work
 is over **half** the budget (the rest is the game, the UI, capture and the encoder), which is the
 rule that makes the 4K row a warning rather than an `Ok`.
 
@@ -104,17 +104,17 @@ that adds an uncited number, or marks a rule an estimate without saying so, fail
 | id | Value | Source |
 |---|---|---|
 | `work-1080p60-gpu` | 2.49 ms/frame | `tools/pipeline-budget-baseline.json`, scene `light`, captured 2026-12-04 on the RTX 4070 Ti SUPER: `workMs.mean 2.49` |
-| `work-1080p60-cpu` | 2.01 ms/frame | `docs/PERFORMANCE.md`: "render_bench, CPU, 1080p60 light 2.01 ms work/frame" |
+| `work-1080p60-cpu` | 2.01 ms/frame | `docs/archive/PERFORMANCE.md`: "render_bench, CPU, 1080p60 light 2.01 ms work/frame" |
 | `work-4k60-gpu` | 7.53 ms/frame | `tools/pipeline-budget-baseline.json`, scene `4k`, captured 2026-12-04: `workMs.mean 7.53`, 17 lagged frames in 10 s |
 | `work-1440p60-gpu` | 3.80 ms/frame (**estimate**) | interpolation between the two rows above by pixel count — no 1440p row exists |
-| `frame-budget-60` | 16.67 ms | `docs/PERFORMANCE.md`: "at 60 fps a frame is 16.7 ms" |
-| `canvas-4k-shared-ring` | 94.95 MiB | `docs/ENC-PROBE.md`, gate `4K vram encoder`: 94.95 MiB at 4K (3 × 3840 × 2160 × 4) |
+| `frame-budget-60` | 16.67 ms | `docs/archive/PERFORMANCE.md`: "at 60 fps a frame is 16.7 ms" |
+| `canvas-4k-shared-ring` | 94.95 MiB | `docs/archive/ENC-PROBE.md`, gate `4K vram encoder`: 94.95 MiB at 4K (3 × 3840 × 2160 × 4) |
 | `canvas-4k-baseline-vram` | 33 MiB | `tools/pipeline-budget-baseline.json`, scene `4k`: `pipe.vramMB 33` |
 | `rule-4k60-output-untested` | 4K60 end to end | `docs/SUPPORTED-CONFIGURATIONS.md`: "Output \| 4K60 recording/stream end to end \| Untested (no 4K panel to validate against)" |
-| `rule-software-4k-live` | software at 4K above 30 fps (**estimate**) | `docs/APP-ERIC.md` warning `4k-software`: "Most CPUs cannot encode 4K60 live; frames arrive late." |
+| `rule-software-4k-live` | software at 4K above 30 fps (**estimate**) | `docs/archive/APP-ERIC.md` warning `4k-software`: "Most CPUs cannot encode 4K60 live; frames arrive late." |
 | `rule-two-machines-validated` | 2 adapters | `docs/HARDWARE.md`: the GPU compositor and zero-copy NVENC are tested on the RTX 4070 Ti SUPER and the RTX 2070 SUPER only |
 | `rule-amf-qsv-not-zero-copy` | 2 rows "Not implemented" | `docs/SUPPORTED-CONFIGURATIONS.md` hardware matrix |
-| `rule-pipe-bytes` | 4 vs 1.5 bytes/pixel | `docs/PROGRESS.md` (BGRA over the pipe vs 1.5 bytes/pixel on the NV12 path); `docs/wip/perf/AUDIT-ENCODE.md` A2 (−62 % pipe bytes with NV12) |
+| `rule-pipe-bytes` | 4 vs 1.5 bytes/pixel | `docs/archive/PROGRESS.md` (BGRA over the pipe vs 1.5 bytes/pixel on the NV12 path); `docs/archive/wip/perf/AUDIT-ENCODE.md` A2 (−62 % pipe bytes with NV12) |
 
 ## 4. The estimates, and the experiments that would settle them
 
@@ -149,5 +149,5 @@ a 4090 is a small annoyance, an `Ok` on a machine that drops frames is a broken 
 * It does not claim an unmeasured adapter is fine, however well known the model is. `Generic` is
   `Marginal` at every size until the adapter is measured on this project's bench.
 * It says nothing about **capture** cost (a WGC/DXGI copy is measured separately,
-  `docs/CAPTURE-GPU-MATRIX.md`) or about the game sharing the GPU: the "half the frame" rule is the
+  `docs/archive/CAPTURE-GPU-MATRIX.md`) or about the game sharing the GPU: the "half the frame" rule is the
   reserve those costs live in.

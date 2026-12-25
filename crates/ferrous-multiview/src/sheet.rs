@@ -1,6 +1,6 @@
 //! The tile-sized picture a live grid draws, and what it costs.
 //!
-//! **Tier (a) of `docs/wip/perf/MULTIVIEW-DESIGN.md`.** The engine composes one picture of the
+//! **Tier (a) of `docs/archive/wip/perf/MULTIVIEW-DESIGN.md`.** The engine composes one picture of the
 //! programme scene at a *tile* size (320x180 by default) and the grid draws that one picture into
 //! every tile with the geometry's `dest_rect`/`uv`. This module is the contract between the engine
 //! (which makes the picture), the shell (which places it) and the budget review (which needs the
@@ -415,7 +415,7 @@ mod tests {
 
     #[test]
     fn the_cost_matches_the_design_document_numbers() {
-        // docs/wip/perf/MULTIVIEW-DESIGN.md 3 and 7: 320x180 on a 1280x720 sheet.
+        // docs/archive/wip/perf/MULTIVIEW-DESIGN.md 3 and 7: 320x180 on a 1280x720 sheet.
         let cfg = grid_with(9, "contain", true);
         let s = plan(&cfg, 1280, 720, 320).unwrap();
         let c = s.cost();

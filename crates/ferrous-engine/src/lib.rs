@@ -494,7 +494,7 @@ pub struct MultiviewTileRequest {
 /// The sheet is `columns * tile_width` by `rows * tile_height` and is **not** a canvas target: it is
 /// allocated at that size, filled only by the tile composes, and it never takes part in
 /// `force_base`, so opening the dock cannot put the programme compose back at the base size (the
-/// trap `docs/wip/perf/MULTIVIEW-DESIGN.md` 1.2 records for the thumbnail carousel).
+/// trap `docs/archive/wip/perf/MULTIVIEW-DESIGN.md` 1.2 records for the thumbnail carousel).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MultiviewGrid {
     /// Tile picture width in pixels. The engine composes each cell at this size; the design's rule
@@ -758,7 +758,7 @@ fn compose_size(
 /// Below ~640 the compose costs *more*, not less: the full-size source is minified so hard that
 /// each output pixel strides across source cache lines. Measured on a 1080p source: 320 -> 0.10 ms,
 /// 480 -> 0.062-0.070, 640 -> 0.03, 960 -> 0.03, 1280 -> 0.02, 1920 -> 0.03
-/// (`docs/PREVIEW-GPU-COST.md` §2, branch `perf/preview-cost`).
+/// (`docs/archive/PREVIEW-GPU-COST.md` §2, branch `perf/preview-cost`).
 const PREVIEW_COMPOSE_MIN_WIDTH: u32 = 640;
 
 /// The canvas width to compose at when a preview pane is a consumer (P0-6).
@@ -2127,7 +2127,7 @@ struct Outputs {
     /// The vertical companion file (`RecordSettings::vertical_too`), when the main recording has
     /// one. Started and stopped alongside `record`/`record_path`, but has no M3 bounded-restart of
     /// its own: a failure here is dropped and warned about, never retried, and never takes `record`
-    /// down with it (see `docs/wip/vertical-record/REPORT.md`).
+    /// down with it (see `docs/archive/wip/vertical-record/REPORT.md`).
     record_vertical: Option<Output>,
     record_vertical_path: Option<PathBuf>,
     stream: Option<Output>,
@@ -2676,7 +2676,7 @@ impl Shared {
     /// Each lease's drain thread flushes and drains on its next poll, then sets its flag; the caller
     /// waits on the flags (bounded) *before* stopping the output, so the pictures the encoder still
     /// held reach the muxer instead of being refused (E3 in
-    /// `docs/wip/perf/AUDIT-ENCODE-OUTPUT.md`). Cheap and non-blocking: dropping a lease only sets an
+    /// `docs/archive/wip/perf/AUDIT-ENCODE-OUTPUT.md`). Cheap and non-blocking: dropping a lease only sets an
     /// atomic flag, so the UI thread can do it.
     fn release_encoder_leases(&self, kind: EncoderKind) -> Vec<Arc<AtomicBool>> {
         let mut released = Vec::new();
@@ -4208,7 +4208,7 @@ impl Engine {
     /// FILTERS-AB: shows one item alone in the **preview** target instead of studio mode's staging
     /// scene, through the request's (staged) chain or without one, until set to `None`.
     ///
-    /// Route A of `docs/wip/ui-parity/FILTERS-AB.md`: the same `preview` shared ring studio mode
+    /// Route A of `docs/archive/wip/ui-parity/FILTERS-AB.md`: the same `preview` shared ring studio mode
     /// uses, composed by the same side render (no read-back, no fourth target). The requested item is
     /// held on screen (its source keeps running) while the request is live. Studio mode's pane wins
     /// when both ask for the target: [`Self::filter_preview_status`] then reports why the picture is
@@ -6732,7 +6732,7 @@ fn timings_wanted(dock: bool, forced: bool) -> bool {
     dock || forced
 }
 
-/// What a video-settings change needs (R7 of `docs/wip/perf/AUDIT-RENDER-PIPELINE.md`).
+/// What a video-settings change needs (R7 of `docs/archive/wip/perf/AUDIT-RENDER-PIPELINE.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VideoChange {
     /// No video field changed: no restart.
@@ -11847,7 +11847,7 @@ fn compose_multiview_grid(
 /// (no chain) or "after" (the staged chain) picture — and reports whether that picture really is the
 /// requested chain's result.
 ///
-/// Route A of `docs/wip/ui-parity/FILTERS-AB.md`: one item, forced visible, scaled to fit the canvas
+/// Route A of `docs/archive/wip/ui-parity/FILTERS-AB.md`: one item, forced visible, scaled to fit the canvas
 /// from the top-left (the source-projector shape), into the existing preview ring through the side
 /// render. No read-back, no fourth target, nothing on the program's path. The pane scales the ring
 /// to fit, so both sides are the same picture at the same scale and position.
@@ -14028,7 +14028,7 @@ mod preview_target_gate_tests {
     }
 }
 
-/// R1 of `docs/wip/perf/AUDIT-RENDER-PIPELINE.md`: the program ring's rate gate must gate the
+/// R1 of `docs/archive/wip/perf/AUDIT-RENDER-PIPELINE.md`: the program ring's rate gate must gate the
 /// *composition* when the ring is the program picture's only consumer, and must never gate it away
 /// from any other consumer. The counters it feeds are R11's honest `composes skipped` / `published`
 /// / `gated` triple.
@@ -14353,7 +14353,7 @@ mod output_mode_tests {
     }
 }
 
-/// R7 of `docs/wip/perf/AUDIT-RENDER-PIPELINE.md`: which video settings need a new GPU device, and
+/// R7 of `docs/archive/wip/perf/AUDIT-RENDER-PIPELINE.md`: which video settings need a new GPU device, and
 /// which only need new textures on the device the old render loop hands over.
 #[cfg(test)]
 mod settings_change_tests {

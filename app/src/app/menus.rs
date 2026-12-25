@@ -4,7 +4,7 @@ use super::*;
 
 impl FerrousApp {
     pub(super) fn top_bar(&mut self, ui: &mut egui::Ui) {
-        // One 28 pt chrome row (docs/UI-POLISH.md §6.2): equal menu padding, the
+        // One 28 pt chrome row (docs/archive/UI-POLISH.md §6.2): equal menu padding, the
         // shared 8 pt inline gap, and the 12 pt body baseline under the 13 pt title.
         ui.spacing_mut().interact_size.y = theme::control_height();
         ui.spacing_mut().button_padding = Vec2::new(theme::SPACE_M, 0.0);

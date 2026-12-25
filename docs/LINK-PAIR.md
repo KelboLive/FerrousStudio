@@ -1,7 +1,7 @@
 # Two-machine Ferrous Link validation (`tools/link-pair.ps1`)
 
 This is the `[2PC]` gate the Link audit keeps asking for: the nine configurations from
-`docs/wip/perf/AUDIT-LINK-FULL.md` §11, run on the real sender/receiver pair through the existing
+`docs/archive/wip/perf/AUDIT-LINK-FULL.md` §11, run on the real sender/receiver pair through the existing
 `link_soak` harness, with both sides' JSONL collected and one verdict per configuration.
 
 It does not reimplement the protocol. Each role is a `link_soak` process, exactly the binary
@@ -110,7 +110,7 @@ Get-Command .\tools\link-pair.ps1 -Syntax
 
 ## 3. The nine configurations and what each decides
 
-`docs/wip/perf/AUDIT-LINK-FULL.md` §11, in its order. Every row runs the normal `link_soak` sender
+`docs/archive/wip/perf/AUDIT-LINK-FULL.md` §11, in its order. Every row runs the normal `link_soak` sender
 and receiver; `--width/--height/--fps` are passed, so the scaled row really is 720p.
 
 | # | configuration | harness command shape | decides |
@@ -123,7 +123,7 @@ and receiver; `--width/--height/--fps` are passed, so the scaled row really is 7
 | 6 | 1 GbE, `jpeg85`, 1080p60, `--pin 1234` | row 1 + `--pin 1234` on both | L2's AEAD cost at the real rate |
 | 7 | 1 GbE, `jpeg85`, 1080p60, kill sender at 300 s | row 1 + a hard kill and restart after 2 s | C10's 250 ms reconnect step and the state timeline |
 | 8 | 1 GbE, `jpeg85`, 1080p60, 2 h | row 1, 7200 s | L8: memory slope, then a plateau |
-| 9 | recorded clip, both PCs, soundboard/lip-sync | **manual** | the only real A/V offset check (`docs/wip/link-soak/CHECKLIST.md`) |
+| 9 | recorded clip, both PCs, soundboard/lip-sync | **manual** | the only real A/V offset check (`docs/archive/wip/link-soak/CHECKLIST.md`) |
 
 Row 4's stall is induced with `NtSuspendProcess` (the same mechanism `soak-link.ps1 -SuspendSec`
 uses): every sender thread stops, the socket stays open, no FIN/RST/PING is sent. That is the Wi-Fi

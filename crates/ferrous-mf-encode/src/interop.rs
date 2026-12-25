@@ -4,7 +4,7 @@
 //! Every function here is a stub returning [`Error::Unimplemented`] (or, for `#[cfg(not(windows))]`,
 //! [`Error::Unsupported`]): per the brief, nothing in this module may guess at the IMFTransform
 //! negotiation sequence, the DXGI device-manager handshake, or the timestamp/rate-control mapping
-//! without a machine to check it against. Filling these in is `docs/wip/mf-encode/PLAN.md` steps
+//! without a machine to check it against. Filling these in is `docs/archive/wip/mf-encode/PLAN.md` steps
 //! 2-5, done by whoever has `cargo test -p ferrous-mf-encode` to run.
 //!
 //! Each stub names the call sequence it will need, so filling it in is "verify and wire up", not

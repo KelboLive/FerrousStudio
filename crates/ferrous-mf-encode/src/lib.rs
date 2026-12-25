@@ -3,8 +3,8 @@
 //! A Media Foundation hardware-encoder backend: H.264/HEVC on whatever non-NVENC hardware MFT this
 //! machine has (Intel Quick Sync, AMD VCN) — or NVENC's own alternate engine, if MF exposes one —
 //! so a single-PC streamer can record or stream without the encode load landing on the gaming GPU's
-//! 3D engine. Background: `docs/wip/gpu/ATTRIBUTION.md` measured NVENC's own submission hand-off at
-//! ~10-12 % of the 3D engine, independent of this app's pipeline; `docs/wip/gpu/PIPELINE-OPTIONS.md`
+//! 3D engine. Background: `docs/archive/wip/gpu/ATTRIBUTION.md` measured NVENC's own submission hand-off at
+//! ~10-12 % of the 3D engine, independent of this app's pipeline; `docs/archive/wip/gpu/PIPELINE-OPTIONS.md`
 //! §3 calls encoding on another engine entirely "the only option that removes the ~6pp rather than
 //! halving it." This crate is that option.
 //!
@@ -12,7 +12,7 @@
 //!
 //! **Scaffold only, not yet implemented.** This crate was written without access to a Windows build
 //! (no `cargo`/MSVC/Media Foundation runtime in the environment that authored it — see
-//! `docs/wip/mf-encode/PLAN.md` for why). What exists:
+//! `docs/archive/wip/mf-encode/PLAN.md` for why). What exists:
 //!
 //! * The public API below (`Config`, `Codec`, `Rate`, `Sink`, `Packet`) is settled: it mirrors
 //!   `ferrous_nvenc`'s shapes closely enough that wiring this backend into the engine later should
@@ -25,7 +25,7 @@
 //!   brief, a function that cannot be written correctly without hardware to check it against must
 //!   say so, not guess.
 //!
-//! Read `docs/wip/mf-encode/PLAN.md` for the ordered steps to take this from scaffold to working,
+//! Read `docs/archive/wip/mf-encode/PLAN.md` for the ordered steps to take this from scaffold to working,
 //! and the questions (zero-copy support, which adapter actually gets used, quality parity) that can
 //! only be answered by running it.
 //!

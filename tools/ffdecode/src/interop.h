@@ -4,7 +4,7 @@
 // spirit as crates/ferrous-mf-encode/src/interop.rs's scaffold earlier in this project.
 //
 // No FFmpeg or D3D11 header is included here (this agent has neither available to check a real
-// signature against — no Windows shell, see docs/wip/ffmpeg-gpu/REPORT.md). Every type below is a
+// signature against — no Windows shell, see docs/archive/wip/ffmpeg-gpu/REPORT.md). Every type below is a
 // stand-in (an opaque handle or a plain integer) so this file is at least internally consistent and
 // reviewable without compiling; the real implementation replaces these with the actual
 // AVFormatContext*/AVCodecContext*/ID3D11Device* etc. once someone can build and test against them.

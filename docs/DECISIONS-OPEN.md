@@ -125,7 +125,7 @@ text/HUD it is a large chroma win. The audit's older "+3.57 dB / +32 %" is **not
 
 **Decision.** Whether the Link's uncompressed PCM audio (1.54 Mbps) is replaced by Opus.
 
-**Evidence** (`AUDIT-LINK-FULL.md` C13, `docs/wip/link-protocol/AUDIT.md` §13): **1.54 Mbps
+**Evidence** (`AUDIT-LINK-FULL.md` C13, `docs/archive/wip/link-protocol/AUDIT.md` §13): **1.54 Mbps
 constant** (192,000 B/s, 48 kHz stereo 16-bit), whether or not the track is silent. On a static
 1080p JPEG link that is *more than the video* (one JPEG/s, ~1 Mbps) and about half the total the
 Link panel reports. Opus at 96–128 kbps would remove ~1.4 Mbps. It needs **protocol 5** (a wire
@@ -345,6 +345,6 @@ branch, or delete. Keeping costs two workspace members in CI; deleting loses the
   two-machine plan, real-service proof).
 - Mechanical cleanups the owner does not need to arbitrate: the dead items in routed files, the
   remaining `#[allow(dead_code)]` sites, the engine's always-true `STUDIO_PREVIEW_PUBLISHED` — all
-  listed in [`HUNT-DEAD-CODE.md`](HUNT-DEAD-CODE.md) §9 and owned by their lanes.
+  listed in [`HUNT-DEAD-CODE.md`](archive/HUNT-DEAD-CODE.md) §9 and owned by their lanes.
 - Measurement gates that already have a pass/fail rule (the two-machine Link matrix, the 30 min
   soak, the GPU budget) — they are runs, not decisions.

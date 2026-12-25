@@ -33,7 +33,7 @@ pub struct GpuCounters {
 /// [`read_array`] used to build a fresh `Vec` of one `String` per counter instance for each of the
 /// three counters, and the aggregation tables keyed on owned strings: on a machine with a few
 /// hundred GPU queues that was **~2.7k allocations per sample**, once a second, for numbers that
-/// change once a second (`docs/AUDIT-CPU.md` §2 finding 2). The instance names are stable, so the
+/// change once a second (`docs/archive/AUDIT-CPU.md` §2 finding 2). The instance names are stable, so the
 /// strings keep their capacity and are rewritten in place.
 #[derive(Default)]
 struct Scratch {

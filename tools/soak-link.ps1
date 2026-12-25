@@ -2,7 +2,7 @@
 #
 # Runs the real Link sender and the real Link receiver as two processes on this machine and
 # enforces the reliability/cost criteria the two Link audits ask for
-# (docs/wip/link-protocol/AUDIT.md, docs/wip/link-reliability/AUDIT.md):
+# (docs/archive/wip/link-protocol/AUDIT.md, docs/archive/wip/link-reliability/AUDIT.md):
 #
 #   - the receiver connects, and a forced sender exit clears `connected` within 5 s
 #   - the restarted sender is reconnected within 3 s of it listening, and a new picture arrives
@@ -26,7 +26,7 @@
 # second (plus one per connection transition) to a state file; this script reads those files and
 # never parses stdout.
 #
-# Not measured, by construction (see docs/wip/link-soak/REPORT.md):
+# Not measured, by construction (see docs/archive/wip/link-soak/REPORT.md):
 #   - the true A/V offset: the receiver's audio sink gets PCM with no timestamp and no presentation
 #     instant, so the example reports only the pacer hold as a labelled proxy (now in ms) and this
 #     script prints the criterion as UNMEASURED instead of passing it;
@@ -232,8 +232,8 @@ function Test-RateAtLeast([double]$Value, [double]$Limit) {
     return ($Value -ge ($Limit - $RateEpsilon))
 }
 
-# The documented static-scene target is **one real encode per second** (docs/wip/link-soak/
-# REPORT.md:80 and :170; docs/wip/link-soak/CHECKLIST.md:75; docs/wip/perf/AUDIT-LINK.md:522).
+# The documented static-scene target is **one real encode per second** (docs/archive/wip/link-soak/
+# REPORT.md:80 and :170; docs/archive/wip/link-soak/CHECKLIST.md:75; docs/archive/wip/perf/AUDIT-LINK.md:522).
 # `-MaxStaticEncodesPerSec` (default 2/s) is the hard ceiling, not the target: it catches the
 # "encoder busy every frame" regression (CHECKLIST.md:75) while the target says what a still
 # picture should cost. A window may contain the whole frames its span should produce plus one

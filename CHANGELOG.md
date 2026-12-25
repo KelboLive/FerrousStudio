@@ -1,7 +1,7 @@
 # Changelog
 
 Newest first. Each entry lists what changed for users; the detail and test evidence live in
-[`docs/PROGRESS.md`](docs/PROGRESS.md).
+[`docs/archive/PROGRESS.md`](docs/archive/PROGRESS.md).
 
 ## v1.1.6 - 2026-12-02 - game-friendly Ferrous Link and interface polish
 

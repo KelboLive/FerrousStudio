@@ -2,7 +2,7 @@
 //!
 //! `cargo run --release -p ferrous-engine --example multiview_tile_bench -- [secs] [cpu|gpu] [off|tile]`
 //!
-//! This is the engine half of tier (a) in `docs/wip/perf/MULTIVIEW-DESIGN.md`: one picture of the
+//! This is the engine half of tier (a) in `docs/archive/wip/perf/MULTIVIEW-DESIGN.md`: one picture of the
 //! programme scene at tile size, per due frame, on top of the normal program composition. The
 //! engine has no grid pass yet (the design says why), but it already has exactly that shape: the
 //! preview pass. `PreviewConfig { width: 320, max_fps: 30 }` draws the composed canvas into a

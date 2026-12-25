@@ -1080,7 +1080,7 @@ impl Renderer {
 
     /// Enables the multiview grid's tile sheet at `size`: **one** ring at the tile-grid size, in
     /// which every tile is composed into its own cell (tier (b) of
-    /// `docs/wip/perf/MULTIVIEW-DESIGN.md` §10).
+    /// `docs/archive/wip/perf/MULTIVIEW-DESIGN.md` §10).
     ///
     /// It is not a [`CanvasTarget`]: nothing requests it through `shared_preview_cfg`, so it cannot
     /// put the programme compose back at the base size (`force_base`), and it never publishes into
@@ -2322,7 +2322,7 @@ pub fn preview_rgba(frame: &VideoFrame, max_width: u32) -> (u32, u32, Vec<u8>) {
 
 #[cfg(test)]
 mod tests {
-    /// R7 of `docs/wip/perf/AUDIT-RENDER-PIPELINE.md`: a settings re-init that only needs new
+    /// R7 of `docs/archive/wip/perf/AUDIT-RENDER-PIPELINE.md`: a settings re-init that only needs new
     /// textures keeps the GPU device (same serial, new size); a change that wants a different
     /// device — here a fresh start, which is what an adapter-level change does — creates one.
     #[test]

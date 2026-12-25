@@ -1,7 +1,7 @@
 //! Pure slot/seq bookkeeping for the shared GPU ring, independent of any D3D11/Windows type.
 //!
 //! The real ring (`ferrous-link::gpu_ring::Ring`, reused unchanged per
-//! `docs/wip/ffmpeg-gpu/DESIGN.md`) owns the actual shared textures and fence; this module tracks
+//! `docs/archive/wip/ffmpeg-gpu/DESIGN.md`) owns the actual shared textures and fence; this module tracks
 //! only which slot is free, filled, or held by a consumer, so the "which slot does the next decoded
 //! frame go into, and may it overwrite what's there" question has one tested answer shared between
 //! `ffdecode`'s own bookkeeping (mirrored in C++, not generated from this) and anything on the Rust

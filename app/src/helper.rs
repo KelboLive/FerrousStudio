@@ -12,10 +12,10 @@
 //! explanation. Both switches (`eric_animated`, `eric_quips`) and the "Don't show this again"
 //! flag (`eric_dismissed`) are persisted in `settings.ui`.
 //!
-//! Wiring into `app/src/app.rs` is in `docs/APP-ERIC.md`; this module deliberately has no
+//! Wiring into `app/src/app.rs` is in `docs/archive/APP-ERIC.md`; this module deliberately has no
 //! dependency on the app shell apart from `theme`/`widgets`, so it can be checked on its own.
 
-#![allow(dead_code)] // the app.rs lane adds the hooks (see docs/APP-ERIC.md)
+#![allow(dead_code)] // the app.rs lane adds the hooks (see docs/archive/APP-ERIC.md)
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -179,7 +179,7 @@ pub struct Advice {
 ///
 /// This is not [`ferrous_engine::EngineStatus`] — that snapshot has no scene contents and no
 /// probe verdict, which is exactly what these rules need. The shell builds this once when the
-/// panel is opened (see `docs/APP-ERIC.md`), never per frame.
+/// panel is opened (see `docs/archive/APP-ERIC.md`), never per frame.
 #[derive(Clone, Debug, Default)]
 pub struct EngineStatus {
     /// The scene that will go live.

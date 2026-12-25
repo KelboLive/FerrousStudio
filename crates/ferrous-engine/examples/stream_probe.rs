@@ -12,7 +12,7 @@
 //! cargo run --release -p ferrous-engine --example stream_probe -- --url rtmp://127.0.0.1:1935/live/test
 //! ```
 //!
-//! See `docs/wip/perf/STREAM-PROBE.md` for what PASS looks like, how to point it at a real service
+//! See `docs/archive/wip/perf/STREAM-PROBE.md` for what PASS looks like, how to point it at a real service
 //! key, and what a loopback listener does not prove.
 //!
 //! The probe builds an isolated engine (no user settings are read or written), puts a test pattern

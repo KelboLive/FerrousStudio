@@ -9,7 +9,7 @@
 //! — a `DuplicateHandle`/named-`CreateSharedHandle` value, not a byte pipe — so this module carries no
 //! Windows types and no `unsafe`; turning the integer back into a real `HANDLE` and opening it with
 //! `OpenSharedResource1`/`OpenSharedFence` is `tools/ffdecode/`'s and the Rust client's job, named but
-//! not implemented here (see `docs/wip/ffmpeg-gpu/DESIGN.md`'s IPC section).
+//! not implemented here (see `docs/archive/wip/ffmpeg-gpu/DESIGN.md`'s IPC section).
 
 use serde::{Deserialize, Serialize};
 
@@ -54,7 +54,7 @@ pub enum Reply {
         width: u32,
         height: u32,
         /// The adapter the ring's textures live on; the parent must open them on a device with the
-        /// same LUID (`docs/wip/ffmpeg-gpu/DESIGN.md`'s "LUID mismatch" row) or refuse the ring.
+        /// same LUID (`docs/archive/wip/ffmpeg-gpu/DESIGN.md`'s "LUID mismatch" row) or refuse the ring.
         luid: i64,
         /// `CreateSharedHandle`'s value, duplicated into Ferrous's process (or a name the parent opens
         /// by; the exact mechanism is an implementation choice for `tools/ffdecode/`, not fixed here).
@@ -76,7 +76,7 @@ pub enum Reply {
         fence_value: u64,
     },
     /// Any failure after `Opened` that ends playback for this `epoch`: device loss, an unsupported
-    /// stream (10-bit/HDR, see `docs/wip/ffmpeg-gpu/DESIGN.md`), decode error, or the file ending
+    /// stream (10-bit/HDR, see `docs/archive/wip/ffmpeg-gpu/DESIGN.md`), decode error, or the file ending
     /// (`looping: false`) with [`Error::class`] `"end_of_stream"` so the parent doesn't treat normal
     /// completion as a crash to restart.
     Error {
@@ -126,7 +126,7 @@ mod tests {
 
     /// A reply tagged for an older epoch is exactly how the parent tells a slow/stale helper reply
     /// apart from the one it is currently listening to — the field round-trips, telling them apart is
-    /// the caller's job (see `docs/wip/ffmpeg-gpu/DESIGN.md`'s helper-crash row).
+    /// the caller's job (see `docs/archive/wip/ffmpeg-gpu/DESIGN.md`'s helper-crash row).
     #[test]
     fn a_stale_epoch_is_still_well_formed_and_distinguishable() {
         let a = Reply::Opened {

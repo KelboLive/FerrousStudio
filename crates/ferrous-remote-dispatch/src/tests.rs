@@ -620,7 +620,7 @@ fn preview_requests_need_studio_mode_before_anything_else_is_checked() {
 /// `SetStudioModeEnabled(true)` reaches the host, which refuses it with 205. The comment has to
 /// tell a remote client what to do (wait for studio mode), not just name the state.
 ///
-/// This test is meant to fail when studio mode lands (`docs/DESIGN-STUDIO-MODE.md` §7): the 506s
+/// This test is meant to fail when studio mode lands (`docs/archive/DESIGN-STUDIO-MODE.md` §7): the 506s
 /// become 100s and `SetStudioModeEnabled(true)` must stop being refused. Update it deliberately.
 #[test]
 fn studio_request_mapping_is_pinned_until_studio_mode_exists() {

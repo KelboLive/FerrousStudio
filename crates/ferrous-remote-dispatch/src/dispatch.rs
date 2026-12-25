@@ -72,7 +72,7 @@ const MAX_COMMENT_CHARS: usize = 1024;
 /// The 506 answer for the three preview/transition requests. It names the state *and* what to do
 /// about it: a client cannot reach a preview scene until studio mode is on, so the only correct
 /// reaction is to wait for `StudioModeStateChanged` and retry. When studio mode lands
-/// (`docs/DESIGN-STUDIO-MODE.md`) these become 100s and the tests that pin this text change with
+/// (`docs/archive/DESIGN-STUDIO-MODE.md`) these become 100s and the tests that pin this text change with
 /// them, deliberately.
 pub(crate) const STUDIO_OFF: &str = "studio mode is off: there is no preview scene yet; enable \
      studio mode and wait for StudioModeStateChanged, then retry";

@@ -54,8 +54,8 @@ $claims = @(
     # Other docs that make a landed claim
     @{ Doc = 'docs/DEVICE-OWNERSHIP.md'; Symbol = 'publish_device_loss'; Where = 'crates/ferrous-engine/src' }
     @{ Doc = 'docs/PLUGIN-ISOLATION.md'; Symbol = 'Backoff';             Where = 'crates/ferrous-capture/src/obs.rs' }
-    @{ Doc = 'docs/DESIGN-STABLE-SOURCE-IDS.md'; Symbol = 'DisplayId';   Where = 'crates/ferrous-core/src' }
-    @{ Doc = 'docs/DESIGN-STABLE-SOURCE-IDS.md'; Symbol = 'WindowId';    Where = 'crates/ferrous-core/src' }
+    @{ Doc = 'docs/archive/DESIGN-STABLE-SOURCE-IDS.md'; Symbol = 'DisplayId';   Where = 'crates/ferrous-core/src' }
+    @{ Doc = 'docs/archive/DESIGN-STABLE-SOURCE-IDS.md'; Symbol = 'WindowId';    Where = 'crates/ferrous-core/src' }
     @{ Doc = 'docs/GPU-BUDGET.md'; Symbol = 'SEG_TS_INDEX';              Where = 'crates/ferrous-render/src/gpu.rs' }
 )
 

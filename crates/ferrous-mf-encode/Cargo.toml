@@ -3,7 +3,7 @@ name = "ferrous-mf-encode"
 version = "0.1.0"
 edition = "2021"
 license.workspace = true
-description = "Media Foundation hardware-encoder backend (Intel QSV / AMD VCN / other non-NVENC MFTs), for encoding off the compositor's GPU. See src/lib.rs for the adapter/quality trade and docs/wip/mf-encode/PLAN.md for implementation status."
+description = "Media Foundation hardware-encoder backend (Intel QSV / AMD VCN / other non-NVENC MFTs), for encoding off the compositor's GPU. See src/lib.rs for the adapter/quality trade and docs/archive/wip/mf-encode/PLAN.md for implementation status."
 
 [dependencies]
 log.workspace = true

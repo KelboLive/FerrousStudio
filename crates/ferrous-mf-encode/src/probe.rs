@@ -2,7 +2,7 @@
 //!
 //! This module is the one part of the crate implemented against the real Windows APIs rather than
 //! stubbed, because enumeration is read-only and well-documented, unlike the encode path (see
-//! `crate::interop`). Still unverified by a compile: see `docs/wip/mf-encode/PLAN.md` item 1.
+//! `crate::interop`). Still unverified by a compile: see `docs/archive/wip/mf-encode/PLAN.md` item 1.
 //!
 //! Two separate lists, deliberately not merged:
 //!
@@ -350,7 +350,7 @@ mod tests {
 
     /// Hardware test: run with `cargo test -p ferrous-mf-encode -- --ignored --nocapture` on the
     /// target rig. Prints the adapters and hardware encoder MFTs this machine actually has; record
-    /// the output in `docs/wip/mf-encode/REPORT.md` (PLAN.md step 1).
+    /// the output in `docs/archive/wip/mf-encode/REPORT.md` (PLAN.md step 1).
     #[test]
     #[ignore = "needs real DXGI/Media Foundation on the host; run explicitly"]
     fn prints_what_this_machine_has() {

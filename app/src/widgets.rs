@@ -9,7 +9,7 @@ pub fn fmt_duration(d: std::time::Duration) -> String {
 }
 
 /// A small status chip ("● LIVE 00:42", "REC 00:03:12"). One geometry for every chip in the shell:
-/// the micro face, the control radius and the 8 × 4 inset of `docs/UI-POLISH.md` §6.2.
+/// the micro face, the control radius and the 8 × 4 inset of `docs/archive/UI-POLISH.md` §6.2.
 pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
     egui::Frame::new()
         .fill(color.linear_multiply(0.16))

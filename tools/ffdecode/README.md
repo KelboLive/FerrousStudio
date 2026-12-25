@@ -1,6 +1,6 @@
 # ffdecode (skeleton — not built, not wired into anything)
 
-Phase 2 scaffold for `docs/wip/ffmpeg-gpu/DESIGN.md` (B7, second half). This is a **source
+Phase 2 scaffold for `docs/archive/wip/ffmpeg-gpu/DESIGN.md` (B7, second half). This is a **source
 skeleton**, not a buildable target: there is no real `CMakeLists.txt` here, only the sketch inside
 `DESIGN.md`, per the task brief's own instruction ("do not invent a build system beyond a documented
 CMake sketch in DESIGN.md... It must compile in CI only after the build plan is agreed").
@@ -9,7 +9,7 @@ Nothing in this folder links against real FFmpeg or D3D11 headers. Every call in
 isolated in `src/interop.cpp`/`src/interop.h` and is a stub that returns `Unsupported` with a
 `TODO(verify)` comment naming the exact function and a Microsoft Learn/FFmpeg doc URL — never a
 best-guess implementation of a signature this agent could not check against a compiler (no Windows
-shell, no FFmpeg dev headers available here; see `docs/wip/ffmpeg-gpu/REPORT.md`).
+shell, no FFmpeg dev headers available here; see `docs/archive/wip/ffmpeg-gpu/REPORT.md`).
 
 What's here:
 

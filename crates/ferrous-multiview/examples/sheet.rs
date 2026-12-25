@@ -6,7 +6,7 @@
 //! the grid is laid out in; on the Qt dock that is the 16:9 preview card, not the program canvas
 //! (`ui-qt/MultiviewPanel.qml`, `previewCanvas`).
 //!
-//! The numbers are the ones `docs/wip/perf/MULTIVIEW-DESIGN.md` 3 quotes and
+//! The numbers are the ones `docs/archive/wip/perf/MULTIVIEW-DESIGN.md` 3 quotes and
 //! `GPU-BUDGET.md` wants before a picture is added: one compose at tile size, the scaled copies
 //! (the tiles partition the sheet, so they cost at most one sheet's fill), the read-back bytes and
 //! a 3-slot ring at the tile size. Nothing here touches a GPU or the engine.

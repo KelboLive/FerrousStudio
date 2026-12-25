@@ -899,7 +899,7 @@ mod tests {
 // Spike: can a *second* wgpu D3D12 device in this process open a published
 // slot's NT handle, wrap it with `create_texture_from_hal`, wait on the slot's
 // shared fence and sample it? This is the shape the egui shell would need to
-// show the preview without a read-back (see docs/wip/perf/AUDIT-PREVIEW.md S1).
+// show the preview without a read-back (see docs/archive/wip/perf/AUDIT-PREVIEW.md S1).
 // It is the go/no-go for that switch, and the only part wgpu cannot tell us
 // from its types.
 // ---------------------------------------------------------------------------

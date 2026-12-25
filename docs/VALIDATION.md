@@ -594,7 +594,7 @@ One session at the PC; none of this can be automated. Run it against the **packa
 
 `pwsh -File tools/gpu-probe.ps1 -Launch`, then leave the shell idle with the preview on.
 
-- Startup marks inside `docs/STARTUP-UI-BUDGET.md`; no `ERROR` in the log.
+- Startup marks inside `docs/archive/STARTUP-UI-BUDGET.md`; no `ERROR` in the log.
 - Idle redraws and GPU use inside the budget; the Stats dock, when open, shows a live sample.
 - Pass: budgets met; idle returns after the pointer stops.
 

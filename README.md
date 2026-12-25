@@ -37,7 +37,7 @@ your hardware can produce.** In practice that means:
 > **Status: 1.1.6.** Used daily on a two-PC setup (gaming PC with an RTX 4070 Ti SUPER sending over Ferrous Link to
 > a streaming PC with an RTX 2070 SUPER): GPU compositing, game capture, zero-copy NVENC recording, the replay
 > buffer, the vertical canvas and Ferrous Link are tested there. Not yet run on real hardware: VST3 editors,
-> the D3D12/Vulkan Video encoders and AMD/Intel zero-copy encoding. Details and test evidence: [`docs/PROGRESS.md`](docs/PROGRESS.md).
+> the D3D12/Vulkan Video encoders and AMD/Intel zero-copy encoding. Details and test evidence: [`docs/archive/PROGRESS.md`](docs/archive/PROGRESS.md).
 ## What's new in 1.1.6
 
 1.1.6 is the result of a whole-app audit - eighteen scopes, every finding measured before it was
@@ -67,7 +67,7 @@ changed. The numbers below are the before/after from that work, not estimates.
   and an adaptive ring keep the worst case bounded.
 
 The engineering record - every finding, its measurement, and what was deliberately not changed - is in
-[`docs/AUDIT-SUMMARY.md`](docs/AUDIT-SUMMARY.md).
+[`docs/archive/AUDIT-SUMMARY.md`](docs/archive/AUDIT-SUMMARY.md).
 
 ## Highlights
 
@@ -198,7 +198,7 @@ Profiles and scene collections are saved to `%APPDATA%\Ferrous Studio`, and plug
 
 ## What's next
 
-The previous to-do list is done (see "README to-do list" in `docs/PROGRESS.md`). What remains:
+The previous to-do list is done (see "README to-do list" in `docs/archive/PROGRESS.md`). What remains:
 
 - **Run the Windows-only parts on real hardware.** The virtual camera source, VST3 editor windows,
   the D3D12/Vulkan encoders and the OBS host on `obs.dll` all compile for Windows, but haven't run

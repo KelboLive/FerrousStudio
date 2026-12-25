@@ -15,12 +15,12 @@
 #   - the harness owns the app's lifetime. It never exits while the app is alive, and an app that
 #     has to be killed is a FAIL, not a silent success.
 #
-# The failure this exists to prevent (docs/wip/ui-parity/HANDOFF.md, 2026-12-07): a wrapper exited 1
+# The failure this exists to prevent (docs/archive/wip/ui-parity/HANDOFF.md, 2026-12-07): a wrapper exited 1
 # while the app kept recording for 25.7 minutes and only the app's hotkey finalised the file. Here
 # the process is stopped in a finally block, graceful close is a gate, and an orphan shell at the
 # end is a FAIL.
 #
-# What the app can be driven with (read `docs/wip/perf/SOAK-APP.md` before adding a step):
+# What the app can be driven with (read `docs/archive/wip/perf/SOAK-APP.md` before adding a step):
 #   obs-websocket (scenes, sources, stats) + global hotkeys (record, replay, save, stream).
 #
 # Output:

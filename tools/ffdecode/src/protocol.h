@@ -50,7 +50,7 @@ struct Reply {
 
 // TODO(verify): pick and wire in a JSON library (nlohmann::json header-only is the natural fit for a
 // small C++ helper with no other C++ dependency in this repo yet, but that is a build-plan decision
-// for the owner, not made here — see docs/wip/ffmpeg-gpu/DESIGN.md's build/licensing section).
+// for the owner, not made here — see docs/archive/wip/ffmpeg-gpu/DESIGN.md's build/licensing section).
 // Returns false (and leaves `out` unspecified) on anything that doesn't parse as a recognised
 // Command; never guesses at a partially-understood line.
 bool parse_command(const std::string& line, Command& out);

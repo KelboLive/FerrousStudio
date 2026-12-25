@@ -43,7 +43,7 @@
 //! eframe does not run `ui` for a hidden/minimized/occluded window (it runs `logic` only). The same
 //! is already true of a minimized window; moving that drain into `App::logic` is an app.rs change
 //! for its owner, not something this shared-file lane can make. It is called out in
-//! `docs/APP-TRAY.md`.
+//! `docs/archive/APP-TRAY.md`.
 //!
 //! ## Setting
 //!

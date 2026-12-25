@@ -601,7 +601,7 @@ below is absent and returns 204 (unless noted), so a client should probe with `G
 - **No transition control, but not a hard cut.** `SetCurrentProgramScene` writes the current scene and
   the engine plays the collection transition (Fade, 300 ms by default), exactly as the shell's own UI
   does. A remote client cannot choose or override it, and the Qt picker/per-scene override is missing
-  (`docs/DESIGN-TRANSITIONS.md`). A pixel-level test of the default fade is still outstanding; do not
+  (`docs/archive/DESIGN-TRANSITIONS.md`). A pixel-level test of the default fade is still outstanding; do not
   rely on the wording here as a latency estimate.
 - **No scene-item ordering or creation.** The list is read-only except `sceneItemEnabled`.
 - **No filters, transforms, crop, scale, rotation, opacity** in any response.

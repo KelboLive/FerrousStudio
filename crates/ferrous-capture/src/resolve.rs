@@ -1,6 +1,6 @@
 //! Pure resolution of a saved source identity against a snapshot of the current devices.
 //!
-//! The rule, from `docs/DESIGN-STABLE-SOURCE-IDS.md` §2.2: **a stable id is resolved by the id
+//! The rule, from `docs/archive/DESIGN-STABLE-SOURCE-IDS.md` §2.2: **a stable id is resolved by the id
 //! only; a present id that misses is `Missing`, never a reason to match the legacy field.** The
 //! legacy field is exactly the value that is wrong after a reorder, so falling through to it is
 //! the silent retarget this exists to prevent.

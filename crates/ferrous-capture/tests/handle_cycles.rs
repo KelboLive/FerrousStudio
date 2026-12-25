@@ -232,7 +232,7 @@ fn measure(label: &str, config: SourceConfig, wait_frames: bool, allow_per_cycle
 
 #[test]
 #[ignore = "AUDIT-HANDLES R1 residual, runner-specific, and attributed 2026-12-10 \
-            (docs/wip/wgc-leak/REPORT.md): +4.85 handles/cycle with no frame, +10.00 with one, \
+            (docs/archive/wip/wgc-leak/REPORT.md): +4.85 handles/cycle with no frame, +10.00 with one, \
             split into an open-path creation residual and a frame-path teardown shortfall \
             (~+5.15/cycle). The runner's display adapter is Microsoft Hyper-V Video (virtual), \
             so the open-path component is very likely an environment property of that driver \

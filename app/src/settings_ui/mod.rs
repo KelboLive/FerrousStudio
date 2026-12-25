@@ -60,7 +60,7 @@ const HIGHLIGHT_FOR: Duration = Duration::from_millis(1500);
 
 // ---------------------------------------------------------------- Settings' own metrics
 //
-// The language, its tokens and the state shapes live in `docs/UI-POLISH.md` and `theme.rs`; this
+// The language, its tokens and the state shapes live in `docs/archive/UI-POLISH.md` and `theme.rs`; this
 // lane uses `theme::SPACE_*`, `theme::radius_control()/radius_panel()`, `theme::TYPE_*`,
 // `theme::control_height()`, `theme::icon_column()` and the state functions directly. The form
 // label column and the reserved micro line are tokens too (`theme::LABEL_W`,
@@ -198,7 +198,7 @@ pub struct SettingsWindow {
     hotkey_capture_error: Option<String>,
     /// Which hotkey actions the app registered with Windows, set by app.rs. Empty = not reported
     /// (the tab says "unknown" rather than implying the chord works). See
-    /// docs/SETTINGS-HOTKEYS.md §5 for the one-line hook.
+    /// docs/archive/SETTINGS-HOTKEYS.md §5 for the one-line hook.
     pub hotkey_status: Vec<(ferrous_core::HotkeyAction, bool)>,
     /// What the engine detected about this PC (adapter and whether NVIDIA's encoder is there), for
     /// the "reset to recommended" action and the canvas capability warning. `HardwareFacts::unknown`
@@ -285,7 +285,7 @@ impl SettingsWindow {
 
     /// Re-captures the baseline from the current draft. `app.rs` calls this after the engine has
     /// accepted an Apply (the one hook this lane needs); opening the dialog does the same thing.
-    #[allow(dead_code)] // the app.rs lane's Apply handler calls this (docs/SETTINGS-DIFF.md §6)
+    #[allow(dead_code)] // the app.rs lane's Apply handler calls this (docs/archive/SETTINGS-DIFF.md §6)
     pub fn rebase_baseline(&mut self) {
         self.baseline = Some(settings_diff::Baseline::capture(&self.draft));
         self.show_diff = false;
@@ -333,7 +333,7 @@ impl SettingsWindow {
 
     /// [`open_at`](Self::open_at) with the search box primed with a setting's name, so Eric's
     /// "Fix it" lands on the exact control (the index's first hit) instead of only its tab.
-    #[allow(dead_code)] // the app.rs lane's Eric hook calls this (docs/APP-ERIC.md §6.5)
+    #[allow(dead_code)] // the app.rs lane's Eric hook calls this (docs/archive/APP-ERIC.md §6.5)
     pub fn open_at_setting(
         &mut self,
         current: &Settings,

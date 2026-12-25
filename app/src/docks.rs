@@ -20,7 +20,7 @@ use crate::theme;
 
 // ------------------------------------------------------------------ dock metrics
 //
-// Every geometry and type value here is a token from `docs/UI-POLISH.md` (exported by
+// Every geometry and type value here is a token from `docs/archive/UI-POLISH.md` (exported by
 // `theme.rs`). The only number that stays local is the readout row: a readout is a compact
 // control, so it asks the theme for that height.
 
@@ -946,7 +946,7 @@ const ENCODER_PATH_HINT: &str = "Who compresses the video. \"Ferrous, on the GPU
 
 // ---------------------------------------------------------------- Ferrous Link
 
-/// The advisory hand-off target and the hard bound from `docs/wip/perf/RESULTS-PERF-BATCH.md`:
+/// The advisory hand-off target and the hard bound from `docs/archive/wip/perf/RESULTS-PERF-BATCH.md`:
 /// p95 under 150 ms is the target, and 250 ms is the point the soak treats as a parked picture.
 const LINK_HANDOFF_TARGET_MS: f32 = 150.0;
 const LINK_HANDOFF_HARD_MS: f32 = 250.0;
@@ -2537,7 +2537,7 @@ pub fn perf_dock(
 /// **Wiring (owed: `app.rs` is outside this change).** The classic shell has no Multiview *dock*:
 /// its only multiview UI is the separate viewport window in `app.rs` (`multiview_window`). The body
 /// is ready for `App::dock_contents` once a `Dock::Multiview` variant exists; the exact diff is in
-/// `docs/wip/perf/MULTIVIEW-DESIGN.md` 10.7 ("The app-side diff"). Until it is wired:
+/// `docs/archive/wip/perf/MULTIVIEW-DESIGN.md` 10.7 ("The app-side diff"). Until it is wired:
 /// `present_sheet` is false, no grid is requested (a sheet nobody presents would compose once and
 /// start the off-air tile sources for no picture), and every tile honestly draws the programme the
 /// shell already has. With it wired, a live sheet is drawn with **one** texture and a per-cell uv,

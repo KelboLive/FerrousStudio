@@ -289,7 +289,7 @@ impl FerrousApp {
         let mut style = crate::layout::style(ui.style().as_ref());
         // The dock tile's left edge shares the chrome's 12 pt gutter, so the
         // status bar's first token lines up with the dock above it
-        // (docs/UI-POLISH.md §6.4). `layout::style` defaults the area to a tighter
+        // (docs/archive/UI-POLISH.md §6.4). `layout::style` defaults the area to a tighter
         // 4; the docks lane owns that default, the call site is here.
         style.dock_area_padding = Some(egui::Margin::ZERO);
         let locked = self.settings.ui.lock_layout || self.settings.ui.simple_mode;
@@ -331,7 +331,7 @@ impl FerrousApp {
             .style(style)
             // The tab strip is chrome, not the crate's default: 12 pt title inset, the close
             // action in a 20 pt column, a 2 pt accent underline under the active tab
-            // (docs/UI-POLISH.md §6.6; the painter lives in `layout.rs`).
+            // (docs/archive/UI-POLISH.md §6.6; the painter lives in `layout.rs`).
             .painter(&painter)
             .hidable_tab_bars(true)
             .tab_context_menus(false)

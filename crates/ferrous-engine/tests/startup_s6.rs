@@ -1,4 +1,4 @@
-//! S6 (docs/STARTUP-UI-BUDGET.md): plugin discovery is off the launch path.
+//! S6 (docs/archive/STARTUP-UI-BUDGET.md): plugin discovery is off the launch path.
 //!
 //! The engine starts with an empty plugin registry and a scan on a worker. A scene item that uses
 //! a plugin is *pending* until the scan publishes it — not broken — and a plugin that really isn't

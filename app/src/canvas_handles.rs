@@ -11,7 +11,7 @@
 //! unit-testable. `app.rs::canvas_pane` draws the hits, hit-tests the press,
 //! feeds pointer movement to a [`HandleDrag`], draws [`HandleDrag::guides`]
 //! and [`HandleDrag::label`], and applies [`HandleDrag::commit`] once when the
-//! button comes up. `docs/CANVAS-HANDLES.md` has the model and the hook.
+//! button comes up. `docs/archive/CANVAS-HANDLES.md` has the model and the hook.
 //!
 //! All positions are canvas pixels (`Transform` space); the caller converts
 //! screen pixels with the pane's view scale before calling in.

@@ -5,7 +5,7 @@ edition = "2021"
 publish = false
 
 # Detached from the Ferrous workspace: a measurement-only crate, built on demand by the method in
-# `docs/PERF-3D-ENGINE.md`. It adds nothing to the app's dependency graph.
+# `docs/archive/PERF-3D-ENGINE.md`. It adds nothing to the app's dependency graph.
 [workspace]
 
 [dependencies]

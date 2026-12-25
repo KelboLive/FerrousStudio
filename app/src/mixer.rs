@@ -14,7 +14,7 @@
 //! - geometry, type and the four control states come from the shell's tokens
 //!   (`theme::SPACE_*`, `theme::radius_control`/`radius_card`, `theme::TYPE_*`,
 //!   `theme::hover_fill`/`pressed_fill`/`focus_ring`/`disabled` - see
-//!   `docs/UI-POLISH.md`);
+//!   `docs/archive/UI-POLISH.md`);
 //! - [`strip`] draws the design's vertical channel card on one fixed grid: a
 //!   one-line name row (whole name at body, then at micro, before any ellipsis),
 //!   one 20 pt mute/monitor row, a fixed-width fader column, a fixed dB scale
@@ -1091,7 +1091,7 @@ pub fn fmt_db(gain: f32) -> String {
 // ------------------------------------------------------------------ loudness
 //
 // The master strip speaks about loudness in plain words first and numbers
-// second, the same semantics as the Qt shell's mixer (docs/wip/ui-parity/
+// second, the same semantics as the Qt shell's mixer (docs/archive/wip/ui-parity/
 // AUDIO-MASTER-LIMITER.md §5): the verdict is derived from the engine's
 // integrated reading, an absent or stale reading is `no reading yet` and never
 // a fabricated "on target", and INT/TP/LRA keep their engine names only inside

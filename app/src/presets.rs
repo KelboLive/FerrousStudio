@@ -17,7 +17,7 @@ pub struct Preset {
     pub name: &'static str,
     /// One line, shown under the chooser: the numbers and the reason.
     pub summary: &'static str,
-    /// Where the numbers come from, shown on hover and in `docs/SETTINGS-PRESETS.md`.
+    /// Where the numbers come from, shown on hover and in `docs/archive/SETTINGS-PRESETS.md`.
     pub source: &'static str,
     /// Every leaf this preset writes. Tests diff a pre-preset baseline against the applied result
     /// and require exactly this set, nothing more.
@@ -446,7 +446,7 @@ mod tests {
     }
 
     /// The exact pending-panel rows for Twitch 1080p60 from the reference baseline (pasted into
-    /// docs/SETTINGS-PRESETS.md).
+    /// docs/archive/SETTINGS-PRESETS.md).
     #[test]
     fn twitch_1080p60_reference_rows() {
         let mut before = baseline();

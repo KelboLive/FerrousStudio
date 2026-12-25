@@ -1,4 +1,4 @@
-//! Phase 0 of `docs/wip/ffmpeg-gpu/DESIGN.md` (B7, second half): *which* source configurations
+//! Phase 0 of `docs/archive/wip/ffmpeg-gpu/DESIGN.md` (B7, second half): *which* source configurations
 //! actually take `ffsource.rs` (the CPU path) rather than `mfmedia.rs` (the GPU-resident path), and
 //! why — proof before design, per the task brief.
 //!
@@ -44,7 +44,7 @@ enum ContainerSupport {
 }
 
 /// The reference table: `(extension, support, why)`. Transcribed from `mfmedia.rs`'s module doc
-/// comment, not measured on this machine (no Windows shell here — see `docs/wip/ffmpeg-gpu/REPORT.md`
+/// comment, not measured on this machine (no Windows shell here — see `docs/archive/wip/ffmpeg-gpu/REPORT.md`
 /// for what that means for this table's confidence).
 const CONTAINERS: &[(&str, ContainerSupport, &str)] = &[
     ("mp4", ContainerSupport::MfCapable, "named by mfmedia.rs"),
@@ -104,7 +104,7 @@ fn container_dispatch_matches_documented_support() {
 
     // Exactly two of the app's six output formats are FFmpeg-only by container (Mkv, Flv); the
     // other four (Mp4, FragmentedMp4 shares "mp4", Mov, MpegTs) are MF-capable containers, though
-    // codec support inside them is a separate, per-machine fact (see `docs/wip/ffmpeg-gpu/REPORT.md`).
+    // codec support inside them is a separate, per-machine fact (see `docs/archive/wip/ffmpeg-gpu/REPORT.md`).
     let ffmpeg_only_formats = RecordingFormat::ALL
         .iter()
         .filter(|f| support_for(f.extension()) == Some(ContainerSupport::FfmpegOnly))

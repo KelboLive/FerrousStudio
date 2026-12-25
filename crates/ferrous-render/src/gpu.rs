@@ -156,7 +156,7 @@ struct SideMemo {
 
 /// One tile of the multiview sheet: the picture for one cell of the grid, in sheet pixels.
 ///
-/// Tier (b) of `docs/wip/perf/MULTIVIEW-DESIGN.md` 4.3. The sheet is a single ring at the tile-grid
+/// Tier (b) of `docs/archive/wip/perf/MULTIVIEW-DESIGN.md` 4.3. The sheet is a single ring at the tile-grid
 /// size (`columns * tile_w` by `rows * tile_h`); every tile's picture is drawn into its own cell, so
 /// the grid can show a different source per tile while the programme compose is untouched. It is
 /// deliberately **not** a [`CanvasTarget`]: it is allocated at a size the compositor does not own,
@@ -3980,7 +3980,7 @@ pub struct DeviceTeardown {
 /// most video changes only need new *textures*, not a new D3D12 device: canvas size, fps, the
 /// vertical size, the encoder sizes, the capture flags. [`GpuCompositor::device_handoff`] offers the
 /// adapter/device/queue so the next renderer runs on the same device (R7 of
-/// `docs/wip/perf/AUDIT-RENDER-PIPELINE.md`); the ones that change *which* device is wanted (the
+/// `docs/archive/wip/perf/AUDIT-RENDER-PIPELINE.md`); the ones that change *which* device is wanted (the
 /// renderer mode, or whether the compositor borrows the window's device) discard it and rebuild.
 pub struct DeviceHandoff {
     pub adapter: wgpu::Adapter,
@@ -10390,7 +10390,7 @@ mod tests {
         }
     }
 
-    /// D5 of `docs/AUDIT-CPU.md` §6: a moving CPU source is a new `Arc` every frame, but the
+    /// D5 of `docs/archive/AUDIT-CPU.md` §6: a moving CPU source is a new `Arc` every frame, but the
     /// compositor's spare pool hands the same texture (and view) back, so the layer's bind group is
     /// reused instead of being recreated per frame. Before the live-view retain this grew by one per
     /// layer per frame.
@@ -10599,7 +10599,7 @@ mod tests {
         );
     }
 
-    /// R5 of `docs/wip/perf/AUDIT-RENDER-PIPELINE.md`: a prefix rebuilt at the same size re-renders
+    /// R5 of `docs/archive/wip/perf/AUDIT-RENDER-PIPELINE.md`: a prefix rebuilt at the same size re-renders
     /// into the texture it already has. Only the first build and the first build after a canvas
     /// resize allocate one.
     #[test]
@@ -10681,7 +10681,7 @@ mod tests {
         );
     }
 
-    /// R6 of `docs/wip/perf/AUDIT-RENDER-PIPELINE.md`: the preview pipeline depends on the shader,
+    /// R6 of `docs/archive/wip/perf/AUDIT-RENDER-PIPELINE.md`: the preview pipeline depends on the shader,
     /// the bindings and the target format — not on the pass's size — so resizing the preview
     /// compiles **one** pipeline and allocates only a texture per size.
     #[test]
@@ -10704,7 +10704,7 @@ mod tests {
         );
     }
 
-    /// R8 of `docs/wip/perf/AUDIT-RENDER-PIPELINE.md`: the per-frame temporaries live in the
+    /// R8 of `docs/archive/wip/perf/AUDIT-RENDER-PIPELINE.md`: the per-frame temporaries live in the
     /// compositor's scratch and are cleared, not reallocated, so a steady frame grows none of them.
     #[test]
     fn a_steady_frame_grows_no_scratch() {
@@ -10773,7 +10773,7 @@ mod tests {
         );
     }
 
-    /// R3 of `docs/wip/perf/AUDIT-RENDER-PIPELINE.md`: a transition mask is uploaded when its
+    /// R3 of `docs/archive/wip/perf/AUDIT-RENDER-PIPELINE.md`: a transition mask is uploaded when its
     /// identity changes, not every frame. `id` is the luma map's process-unique version (the engine
     /// passes it), and 0 means "rebuilt every frame" (a matte video), which uploads every time.
     #[test]
@@ -11364,7 +11364,7 @@ mod tests {
         );
     }
 
-    /// R10 of `docs/wip/perf/AUDIT-RENDER-PIPELINE.md`: the NV12 encode's two passes write every
+    /// R10 of `docs/archive/wip/perf/AUDIT-RENDER-PIPELINE.md`: the NV12 encode's two passes write every
     /// texel of their targets, so their `LoadOp::Clear` was dead fill (3.11 MB per converted frame at
     /// 1080p). The fill-and-check proof: encode pure **blue**, then encode pure **red** over it, and
     /// require the red output to be byte-identical to a red encode over a cleared target. The two
@@ -13050,7 +13050,7 @@ mod tests {
         assert_eq!(sync.data, piped.data);
     }
 
-    /// R13 of `docs/wip/perf/AUDIT-RENDER-PIPELINE.md`: **the behaviour before 2026-12-07**, kept as
+    /// R13 of `docs/archive/wip/perf/AUDIT-RENDER-PIPELINE.md`: **the behaviour before 2026-12-07**, kept as
     /// the evidence of what the fix removed. One canvas, `compose_into` hard-coded read-back slot 0
     /// and discarded the in-flight frame, so the next pipelined call **re-primed**: two records for
     /// one picture instead of the steady state's one.
@@ -14279,7 +14279,7 @@ mod tests {
         }
     }
 
-    /// R4 of `docs/wip/perf/AUDIT-RENDER-PIPELINE.md`: the filter parameters of a frame live in one
+    /// R4 of `docs/archive/wip/perf/AUDIT-RENDER-PIPELINE.md`: the filter parameters of a frame live in one
     /// shared buffer (a dynamic offset per group), and a bind group is created only for a texture
     /// set the cache has not seen. A steady frame therefore creates **nothing** and writes
     /// **nothing**; changing one group's parameter reuses both and rewrites the buffer once.

@@ -99,7 +99,7 @@ pub struct OutputStats {
     pub audio_chunks_dropped: AtomicU64,
     /// Compressed packets the zero-copy encoder produced for this output but the output's packet
     /// consumer dropped because the muxer could not keep up (E4 in
-    /// `docs/wip/perf/AUDIT-ENCODE-OUTPUT.md`). For a file that is the disk (a slow volume, an
+    /// `docs/archive/wip/perf/AUDIT-ENCODE-OUTPUT.md`). For a file that is the disk (a slow volume, an
     /// antivirus scan); for a live stream it is the link. Unlike the audio counter the missing
     /// packets are **not** replaced: a file with a non-zero count is valid but has a gap. 0 for an
     /// FFmpeg-encoded output (FFmpeg owns its queue) and for a clean run. Written by the engine's

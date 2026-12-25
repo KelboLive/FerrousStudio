@@ -21,9 +21,10 @@
 *.pvk
 *.cer
 
-# WebView2 user-data written by the probes' throwaway profiles (cookies, storage) - never commit
-docs/wip/perf/**/webview/
-docs/wip/perf/**/crash-*.txt
+# Raw output of the measuring scripts (samples, saved settings, screenshots): keep it out of the tree.
+# Write up what it showed instead.
+/docs/wip/
+*.bak
 
 # Python bytecode from tools/ (check_links.py, the release tool tests)
 __pycache__/

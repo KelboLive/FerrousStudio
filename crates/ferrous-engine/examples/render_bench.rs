@@ -69,7 +69,7 @@
 //! ring: the **program** ring (the target the shell's Preview dock consumes), at
 //!        `FERROUS_BENCH_RING_FPS` (default 30) on the 60 fps loop, one consumer held, the CPU
 //!        preview off — so the ring is the program picture's only consumer. This is the row for
-//!        R1/R2 of `docs/wip/perf/AUDIT-RENDER-PIPELINE.md`: the rate gate must gate the
+//!        R1/R2 of `docs/archive/wip/perf/AUDIT-RENDER-PIPELINE.md`: the rate gate must gate the
 //!        *compositions* (`compose passes` halves with the rate), and a publication must not pay a
 //!        full-canvas 3D blit (`canvas copies` stays at the publication rate, the copy is on the
 //!        copy engine). Run it at 60 and at 30 and compare the pipe line; the program layout is
@@ -82,7 +82,7 @@
 //!        `modeled=m unavailable=n` so a partial run is never read as the cost of N. Replace the
 //!        `Preview` target in the projector setup block when the projector FFI lands; the rows keep
 //!        their meaning (N distinct scene composes at the same rate).
-//! multiview: the live grid (tier (b) of `docs/wip/perf/MULTIVIEW-DESIGN.md`). Nine distinct scenes
+//! multiview: the live grid (tier (b) of `docs/archive/wip/perf/MULTIVIEW-DESIGN.md`). Nine distinct scenes
 //! as nine tiles, each composed **alone** at tile size (480 wide on a 1080p canvas) into one sheet
 //! ring at 30 fps, one consumer held for the whole run. The row prints `compose passes/frame`,
 //! the sheet's own compose GPU (and per tile), `read-backs/frame`, the preview's GPU time and the
@@ -93,7 +93,7 @@
 //!        `FERROUS_BENCH_PREVIEW_WIDTH` (default 480) and `FERROUS_BENCH_PREVIEW_FPS` (default 0 =
 //!        every frame). `preview-base` additionally requests the program ring, so the canvas stays
 //!        at the base size and the preview pass is a real downsample (the shape a ring/output
-//!        consumer forces). These are the rows for `docs/PREVIEW-GPU-COST.md`: they print the
+//!        consumer forces). These are the rows for `docs/archive/PREVIEW-GPU-COST.md`: they print the
 //!        compose size, passes, copies/read-backs and work, and the engine log's `GPU per pass`
 //!        line (with `FERROUS_PERF_LOG=1`) gives the main pass, the preview pass and `compose
 //!        total` separately.
@@ -908,7 +908,7 @@ fn main() {
     // 4K canvas -> 1080p output: the shape P0-6 changes, kept here so the pipeline counters can
     // show the compose pass and copy cost at both ends of that decision. `encode4k` is the same 4K
     // canvas with the *in-process* encoder on it, which is the shape that still forces the canvas
-    // back to base (E2 in `docs/wip/perf/AUDIT-ENCODE-OUTPUT.md`).
+    // back to base (E2 in `docs/archive/wip/perf/AUDIT-ENCODE-OUTPUT.md`).
     //
     // `encode4kfile` is `encode4k` with a **file** output instead of the UDP stream: same 4K canvas,
     // same 1080p60 in-process NVENC, same fixed rate. It exists so E2's picture can be compared
@@ -1474,7 +1474,7 @@ fn main() {
     if studio {
         // The preview scene: a second, independent scene with the same number of layers as the
         // program's, so the added compose is comparable (the prediction in
-        // `docs/PLAN-STUDIO-RENDER.md` §8.2 uses a scene of the same layer count).
+        // `docs/archive/PLAN-STUDIO-RENDER.md` §8.2 uses a scene of the same layer count).
         // `FERROUS_BENCH_STUDIO_SHARE=1` instead makes the preview scene two clones of the program's
         // sources: the same frames, no extra capture or upload — the "webcam in both scenes" case
         // that isolates the compose from the preview scene's own source work.

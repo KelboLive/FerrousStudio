@@ -4,7 +4,7 @@
     Two-machine Ferrous Link validation (the release's [2PC] gate).
 
 .DESCRIPTION
-    Runs the nine configurations from docs/wip/perf/AUDIT-LINK-FULL.md section 11 through the
+    Runs the nine configurations from docs/archive/wip/perf/AUDIT-LINK-FULL.md section 11 through the
     existing link_soak binary on two machines, collects both sides' JSONL, and writes
     link-pair.md + link-pair.json with one verdict per configuration.
 
@@ -285,7 +285,7 @@ function Get-HostFacts {
 }
 
 # ---------------------------------------------------------------------------------------------
-# Matrix: docs/wip/perf/AUDIT-LINK-FULL.md §11, nine configurations.
+# Matrix: docs/archive/wip/perf/AUDIT-LINK-FULL.md §11, nine configurations.
 # ---------------------------------------------------------------------------------------------
 function Get-ConfigFilter {
     $ids = @()
@@ -846,7 +846,7 @@ function Test-RunningMarker {
 
 
 # ---------------------------------------------------------------------------------------------
-# Aggregation and gates (docs/wip/perf/AUDIT-LINK-FULL.md section 11 and the criteria it quotes)
+# Aggregation and gates (docs/archive/wip/perf/AUDIT-LINK-FULL.md section 11 and the criteria it quotes)
 # ---------------------------------------------------------------------------------------------
 function Get-Median {
     param([object[]]$Values)
@@ -2015,7 +2015,7 @@ function Invoke-ReceiverRole {
 function Show-DryRun {
     $matrix = Get-Matrix
     Write-Log ''
-    Write-Log 'Ferrous Link two-machine matrix - docs/wip/perf/AUDIT-LINK-FULL.md section 11' 'Cyan'
+    Write-Log 'Ferrous Link two-machine matrix - docs/archive/wip/perf/AUDIT-LINK-FULL.md section 11' 'Cyan'
     Write-Log ''
     Write-Log '| # | configuration | codec | size | seconds | declares | decides |' 'Gray'
     Write-Log '|---|---|---|---|---|---|---|' 'Gray'

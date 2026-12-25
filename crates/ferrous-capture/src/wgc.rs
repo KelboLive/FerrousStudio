@@ -1075,7 +1075,7 @@ pub fn close_report() -> CloseReport {
 
 /// What `WgcSource::new`'s open path actually cost, summed over every session this process opened
 /// (AUDIT-HANDLES R1 follow-up: the runner's slope was traced to the open and/or frame path, not
-/// teardown — see `docs/AUDIT-HANDLES.md` and `wgc_handle_slope_probe`). Diagnostic only, in the
+/// teardown — see `docs/archive/AUDIT-HANDLES.md` and `wgc_handle_slope_probe`). Diagnostic only, in the
 /// same style as [`CloseReport`]: read by `wgc_open_stage_probe`, never asserted on in the shipping
 /// path, and cheap enough (seven relaxed loads, one `GetProcessHandleCount` per stage boundary) to
 /// leave compiled in rather than feature-gating it out.

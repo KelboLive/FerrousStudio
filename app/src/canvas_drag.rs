@@ -5,7 +5,7 @@
 //! [`SnapSet`] for the canvas it is drawing, feeds pointer movement to a
 //! [`DragState`] for the gesture, paints [`DragState::current_transform`] and
 //! the active [`Guide`]s, and applies [`DragState::commit`] once when the
-//! button comes up. `docs/CANVAS-DRAG.md` has the model and the exact hook.
+//! button comes up. `docs/archive/CANVAS-DRAG.md` has the model and the exact hook.
 //!
 //! All positions are canvas pixels (the `Transform` space); the caller
 //! converts screen pixels with the pane's view scale before calling in.

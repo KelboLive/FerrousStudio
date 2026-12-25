@@ -1,4 +1,4 @@
-//! Scene groups: flat containers (`docs/DESIGN-SCENE-GROUPS.md`).
+//! Scene groups: flat containers (`docs/archive/DESIGN-SCENE-GROUPS.md`).
 //!
 //! A group is an ordinary [`SceneItem`] whose source is [`SourceConfig::Group`]; its members are the
 //! items of the **same scene** whose `parent` is the group's id. `Scene::items` stays the flat list,

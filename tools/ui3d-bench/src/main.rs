@@ -17,7 +17,7 @@
 //! CPU side: the backdrop mesh build and `Context::run` + tessellate are timed and the vertex /
 //! index bytes are counted, because the upload is a copy-engine cost outside the `ui` probe.
 //!
-//! Run: `cargo run --release` (see `docs/PERF-3D-ENGINE.md` for the numbers it produced).
+//! Run: `cargo run --release` (see `docs/archive/PERF-3D-ENGINE.md` for the numbers it produced).
 
 use std::time::Instant;
 

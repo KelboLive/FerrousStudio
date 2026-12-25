@@ -13,7 +13,7 @@ const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
 }
 
 /// The three interface styles. Every dock shares one shell; only the palette and
-/// the header weight change (the geometry is one language, see `docs/UI-POLISH.md`).
+/// the header weight change (the geometry is one language, see `docs/archive/UI-POLISH.md`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Shell {
     /// Neutral greys, crisp hairlines, blue accent (default).
@@ -48,7 +48,7 @@ pub struct Palette {
     /// Glows drawn behind translucent panels (Glass only).
     pub blobs: &'static [Blob],
     /// Dock and control geometry, in points. One value in every shell: the radius
-    /// scale in `docs/UI-POLISH.md` §2 (card / control). Kept per-shell so the
+    /// scale in `docs/archive/UI-POLISH.md` §2 (card / control). Kept per-shell so the
     /// Settings style preview can draw a palette without a global lookup.
     pub radius: f32,
     pub radius_sm: f32,
@@ -298,7 +298,7 @@ fn shade(c: Color32, f: f32) -> Color32 {
 
 // ------------------------------------------------------------------ tokens
 //
-// The visual language of `docs/UI-POLISH.md`, in one place. Widgets and docks
+// The visual language of `docs/archive/UI-POLISH.md`, in one place. Widgets and docks
 // ask for these instead of hardcoding radii, gaps, sizes and state colours,
 // which is what keeps the three shells consistent. A literal hex colour or a
 // bare geometry number in a call site is a bug: come back here instead.
@@ -348,7 +348,7 @@ pub fn icon_column() -> f32 {
 /// The one form-label column every Settings field grid shares: 168 pt, left-aligned.
 ///
 /// Hoisted from `settings_ui.rs` (its `LABEL_W`) at the settings lane's request:
-/// `docs/UI-POLISH-SETTINGS.md` §1 calls it "the one form-label column on every page", and the
+/// `docs/archive/UI-POLISH-SETTINGS.md` §1 calls it "the one form-label column on every page", and the
 /// control column starts exactly one [`SPACE_L`] after it.
 pub const LABEL_W: f32 = 168.0;
 
@@ -356,7 +356,7 @@ pub const LABEL_W: f32 = 168.0;
 /// 11 pt [`TYPE_MICRO`] line occupies.
 ///
 /// Hoisted from `settings_ui.rs` (its `LINE_H`) at the settings lane's request; see
-/// `docs/UI-POLISH-SETTINGS.md` §1. A `const fn` so a caller's own `const` can alias it.
+/// `docs/archive/UI-POLISH-SETTINGS.md` §1. A `const fn` so a caller's own `const` can alias it.
 pub const fn line_height_micro() -> f32 {
     18.0
 }
@@ -788,7 +788,7 @@ pub fn apply(ctx: &egui::Context) {
     v.extreme_bg_color = glass_alpha(bg(), 0.7);
     v.faint_bg_color = glass_alpha(surface(), 0.6);
     v.override_text_color = Some(text());
-    // One separator per surface (docs/UI-POLISH.md §5): a floating surface has a
+    // One separator per surface (docs/archive/UI-POLISH.md §5): a floating surface has a
     // fill and the one shadow, never a border as well.
     v.window_stroke = Stroke::NONE;
     v.window_corner_radius = CornerRadius::same(radius_panel() as u8);
@@ -1183,7 +1183,7 @@ mod tests {
     }
 
     /// The spacing tokens are the documented scale, in order, and the two fixed
-    /// control metrics sit where `docs/UI-POLISH.md` says.
+    /// control metrics sit where `docs/archive/UI-POLISH.md` says.
     #[test]
     fn the_spacing_scale_is_the_documented_one() {
         assert_eq!(

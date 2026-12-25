@@ -1,4 +1,4 @@
-# The 3D-engine cost matrix behind docs/PERF-3D-ENGINE.md.
+# The 3D-engine cost matrix behind docs/archive/PERF-3D-ENGINE.md.
 #
 # Dev-profile `render_bench`, short rows (5 s measured after a 4 s warm-up), **sequential**: one
 # process at a time. A row is retried (up to 3 attempts) while its frame interval is unstable or the

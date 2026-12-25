@@ -3,7 +3,7 @@
 //! Every spawn site already cleans up after itself on the normal paths (the output drops its
 //! FFmpeg, the plugin host is stopped, the browser dock is released). A fast exit skips all of
 //! that: an encoder or an obs-host keeps running with a dead parent, holding the camera, the
-//! capture API and the output file — and `docs/wip/leak/ANALYSIS.md` §3 (candidate C3) recommends
+//! capture API and the output file — and `docs/archive/wip/leak/ANALYSIS.md` §3 (candidate C3) recommends
 //! exactly this fix. Putting *this* process in a job with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` covers every
 //! child at once: they inherit the job when they are created, and Windows ends them all when this
 //! process exits and its last handle to the job closes, including an exit through a crash or Task

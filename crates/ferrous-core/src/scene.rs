@@ -17,7 +17,7 @@ pub enum SourceConfig {
         monitor_index: usize,
         /// Stable identity of the display picked for this source. When present it is the only
         /// address used: a miss is an error, never a fall-through to `monitor_index` (see
-        /// `docs/DESIGN-STABLE-SOURCE-IDS.md`).
+        /// `docs/archive/DESIGN-STABLE-SOURCE-IDS.md`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         display_id: Option<DisplayId>,
         capture_cursor: bool,
@@ -688,7 +688,7 @@ pub struct SceneItem {
     pub audio_muted: bool,
     /// Stereo balance, -1.0 (left) .. 1.0 (right), 0.0 = centre. Applied by the mixer after the
     /// fader and before the meters/monitor/track sends; 0.0 is a true bypass. Never folded into
-    /// `audio_volume` (see `docs/DESIGN-AUDIO-PARITY.md`, slices 1-2).
+    /// `audio_volume` (see `docs/archive/DESIGN-AUDIO-PARITY.md`, slices 1-2).
     #[serde(default)]
     pub audio_balance: f32,
     /// Sync offset: holds the source's audio back this many milliseconds.

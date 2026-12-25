@@ -10,9 +10,9 @@ proven with a before/after measurement on the same scene.
 
 This applies to every task in:
 
-- [`PIPELINE-REBUILD-BRIEF.md`](PIPELINE-REBUILD-BRIEF.md) (P0–P3)
-- [`BEYOND-OBS.md`](BEYOND-OBS.md) (B1–B12)
-- [`STARTUP-UI-BUDGET.md`](STARTUP-UI-BUDGET.md) (S1–S12, U1–U14)
+- [`PIPELINE-REBUILD-BRIEF.md`](archive/PIPELINE-REBUILD-BRIEF.md) (P0–P3)
+- [`BEYOND-OBS.md`](archive/BEYOND-OBS.md) (B1–B12)
+- [`STARTUP-UI-BUDGET.md`](archive/STARTUP-UI-BUDGET.md) (S1–S12, U1–U14)
 
 ---
 
@@ -142,7 +142,7 @@ cost, and never turn on automatically.
 
 For projector work (N projectors, the multiview grid), the repeatable harness is
 `pwsh -File tools/pipeline-budget.ps1 -Projectors`; see
-[`MEASURE-PROJECTORS.md`](MEASURE-PROJECTORS.md) for the rows, the numbers and the stop condition. A
+[`MEASURE-PROJECTORS.md`](archive/MEASURE-PROJECTORS.md) for the rows, the numbers and the stop condition. A
 projector is a new consumer of pictures, so it is **needs proof**: the configured-but-unheld row
 (`projector-idle`) must stay flat against `light`, and any open projector's added cost is a product
 decision recorded with the table below.

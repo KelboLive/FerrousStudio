@@ -209,7 +209,7 @@ memory slope and latency. Its row uses the same report-based verdict as the `lin
 failed check is FAIL and only a run that could not start is SKIPPED.
 
 The **two-machine Link** row is `SKIPPED (needs a second PC)` and makes the summary
-INCOMPLETE unless `-TwoMachineLink <report>` attaches a `docs/wip/link-soak/CHECKLIST.md`
+INCOMPLETE unless `-TwoMachineLink <report>` attaches a `docs/archive/wip/link-soak/CHECKLIST.md`
 result that contains `RESULT=PASS` (or `"result": "PASS"`). The loopback soak cannot prove a
 network, a NIC queue or a second clock; the checklist is the only evidence for those.
 
@@ -282,11 +282,11 @@ passes/copies/read-backs as the strict check and work time with a tolerance.
 | Stage | Findings / numbers it closes |
 |---|---|
 | gate | the mechanical floor for every claim: format, lints, workspace tests (`CLAUDE.md` Commands); the §7 invariants that have unit tests |
-| bench | `docs/wip/perf/AUDIT-RENDER-PIPELINE.md` R1/R2 (`ring@60`/`ring@30`: compose passes halve with the rate, publication costs no copy/read-back), B3/B4 static/damage rows, `AUDIT-PREVIEW.md` preview cost rows, `AUDIT-ENCODE-OUTPUT.md` `encode`/`encode4k` shapes, `docs/BENCHMARKS.md` |
+| bench | `docs/archive/wip/perf/AUDIT-RENDER-PIPELINE.md` R1/R2 (`ring@60`/`ring@30`: compose passes halve with the rate, publication costs no copy/read-back), B3/B4 static/damage rows, `AUDIT-PREVIEW.md` preview cost rows, `AUDIT-ENCODE-OUTPUT.md` `encode`/`encode4k` shapes, `docs/BENCHMARKS.md` |
 | budget | `docs/PIPELINE-BUDGET.md` and `tools/pipeline-budget-baseline.json`: passes/copies/read-backs unchanged (zero tolerance) and work within the baseline's `workRelative`; `GPU-BUDGET.md`'s no-new-GPU-work rule; the brief §6 metrics and the structural part of §7 |
-| probe | `POLISH-LEDGER.md` §3 idle budget and F1/F2/F4 (idle/hover/mouse-sweep), `docs/wip/perf/IDLE-PROBE.md`, `docs/wip/perf/CURSOR-OVERLAY.md`, `docs/wip/perf/AUDIT-ENCODE-OUTPUT.md` and `AUDIT-STREAM-RECORD-REPLAY.md` for the encode path |
-| link | `docs/wip/link-soak/REPORT.md`'s gates at `LinkMinutes` (default 1): connect/reconnect, stale frames, hand-off p95/max, drops, queue depth, orderer, audio ratio, encode shed — the same gates the `soak` stage runs for longer. It does not touch the two-PC gap; that stays `-TwoMachineLink`. |
-| soak | `docs/wip/perf/SOAK-APP.md`, `docs/wip/link-soak/REPORT.md`, `docs/wip/link-protocol/AUDIT.md` and `docs/wip/link-reliability/AUDIT.md`; the lifecycle/queue/latency criteria those documents define; `docs/wip/link-soak/CHECKLIST.md` for the two-PC gap |
+| probe | `POLISH-LEDGER.md` §3 idle budget and F1/F2/F4 (idle/hover/mouse-sweep), `docs/archive/wip/perf/IDLE-PROBE.md`, `docs/archive/wip/perf/CURSOR-OVERLAY.md`, `docs/archive/wip/perf/AUDIT-ENCODE-OUTPUT.md` and `AUDIT-STREAM-RECORD-REPLAY.md` for the encode path |
+| link | `docs/archive/wip/link-soak/REPORT.md`'s gates at `LinkMinutes` (default 1): connect/reconnect, stale frames, hand-off p95/max, drops, queue depth, orderer, audio ratio, encode shed — the same gates the `soak` stage runs for longer. It does not touch the two-PC gap; that stays `-TwoMachineLink`. |
+| soak | `docs/archive/wip/perf/SOAK-APP.md`, `docs/archive/wip/link-soak/REPORT.md`, `docs/archive/wip/link-protocol/AUDIT.md` and `docs/archive/wip/link-reliability/AUDIT.md`; the lifecycle/queue/latency criteria those documents define; `docs/archive/wip/link-soak/CHECKLIST.md` for the two-PC gap |
 | summary | a traceable answer to “which run, which commit, which binary, which raw file”; it does not add a metric |
 
 The brief's §6 metrics are the table columns (work mean, fps, passes, copies, read-backs, soak
@@ -301,7 +301,7 @@ encoders by the bench/encode rows. An invariant with no instrument is listed as 
 - **Platform authentication and ingest health.** The destination probe's TCP accept is not an
   RTMP/WHIP handshake and cannot validate the key. No Twitch/YouTube API is used.
 - **A real network.** The Link soak is loopback; NIC queues, jitter, packet loss and a second clock
-  need the two-PC checklist (`docs/wip/link-soak/CHECKLIST.md`).
+  need the two-PC checklist (`docs/archive/wip/link-soak/CHECKLIST.md`).
 - **Other GPUs, drivers, CPUs and Windows builds.** This is one machine. `docs/HARDWARE.md` is the
   matrix; a result here does not generalise.
 - **Long-duration stability.** 10 or 30 minutes is a sample, not a multi-day leak test.

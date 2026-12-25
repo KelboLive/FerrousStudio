@@ -1572,7 +1572,7 @@ fn keywords_for(path: &str) -> Vec<String> {
 
 /// The value as one string: `4,500 kbps`, `1920 × 1080 (1080p)`, `CBR`, `On`, `Ctrl + F9`.
 /// Unknown numeric keys fall back to `key: value` rather than guessing a unit.
-#[allow(dead_code)] // the formatter table in docs/SETTINGS-DIFF.md and the tests call this directly
+#[allow(dead_code)] // the formatter table in docs/archive/SETTINGS-DIFF.md and the tests call this directly
 pub fn format_value(key_path: &str, value: &Value) -> String {
     value_parts(key_path, Some(value)).text
 }
@@ -3074,7 +3074,7 @@ mod tests {
 
     // -- render proof -------------------------------------------------------------------------
 
-    /// The exact strings the panel draws. `docs/SETTINGS-DIFF.md` pastes these; a screenshot is
+    /// The exact strings the panel draws. `docs/archive/SETTINGS-DIFF.md` pastes these; a screenshot is
     /// compared against them.
     #[test]
     fn the_reference_panel_strings() {

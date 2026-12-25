@@ -1,8 +1,8 @@
 name: WGC leak probe (diagnostic)
 
-# Diagnostic only, for docs/AUDIT-HANDLES.md R1's un-attributed runner-only WGC handle leak
+# Diagnostic only, for docs/archive/AUDIT-HANDLES.md R1's un-attributed runner-only WGC handle leak
 # (crates/ferrous-capture/tests/handle_cycles.rs's `fifty_wgc_source_cycles_have_a_zero_handle_and_thread_slope`
-# is #[ignore]d pending attribution; see that test's own ignore message and docs/wip/wgc-leak/REPORT.md).
+# is #[ignore]d pending attribution; see that test's own ignore message and docs/archive/wip/wgc-leak/REPORT.md).
 #
 # This workflow must NEVER gate the main "Windows build" (windows.yml): it runs only on
 # workflow_dispatch or a push to an audit/** branch, never on push to main/ui/modern-shell and never
@@ -23,7 +23,7 @@ permissions:
 
 env:
   # Same pin as windows.yml's `test` job, so these numbers sit on the same toolchain as the two CI
-  # runs already cited in docs/wip/wgc-leak/REPORT.md (48626879339, 48645247757).
+  # runs already cited in docs/archive/wip/wgc-leak/REPORT.md (48626879339, 48645247757).
   RUST_VERSION: 1.100.0
 
 jobs:

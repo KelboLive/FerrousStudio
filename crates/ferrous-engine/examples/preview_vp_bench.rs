@@ -1,6 +1,6 @@
 //! The preview downsample, measured on the **video engine** instead of the 3D engine.
 //!
-//! `docs/PREVIEW-GPU-COST.md` asks whether the preview pass (a 3D full-screen area-average
+//! `docs/archive/PREVIEW-GPU-COST.md` asks whether the preview pass (a 3D full-screen area-average
 //! downsample) can be a `VideoProcessorBlt` instead, and what that costs the picture. This is the
 //! measurement bench: a standalone D3D11 video processor scales a 1920x1080 BGRA test card to
 //! 480x270 (and 640/960/1280/1920 wide for the size curve).

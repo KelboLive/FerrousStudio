@@ -1998,7 +1998,7 @@ impl Drop for FerrousApp {
 
 // ------------------------------------------------------------ shell widgets
 //
-// The chrome's shared shapes (docs/UI-POLISH.md §6). They are plain shapes on
+// The chrome's shared shapes (docs/archive/UI-POLISH.md §6). They are plain shapes on
 // an allocated rect: no texture, no extra pass, the same cost class as the
 // widgets they replace.
 

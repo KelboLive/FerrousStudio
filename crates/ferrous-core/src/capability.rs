@@ -127,7 +127,7 @@ pub const EVIDENCE: &[Evidence] = &[
         what: "render work per frame, 1920x1080 at 60 fps, CPU compositor",
         value: 2.01,
         unit: "ms/frame",
-        source: "docs/PERFORMANCE.md: \"render_bench, CPU, 1080p60 light 2.01 ms work/frame\"",
+        source: "docs/archive/PERFORMANCE.md: \"render_bench, CPU, 1080p60 light 2.01 ms work/frame\"",
         estimate: false,
     },
     Evidence {
@@ -151,7 +151,7 @@ pub const EVIDENCE: &[Evidence] = &[
         what: "the time one frame has at 60 fps",
         value: 16.67,
         unit: "ms",
-        source: "docs/PERFORMANCE.md: \"at 60 fps a frame is 16.7 ms\"",
+        source: "docs/archive/PERFORMANCE.md: \"at 60 fps a frame is 16.7 ms\"",
         estimate: false,
     },
     Evidence {
@@ -159,7 +159,7 @@ pub const EVIDENCE: &[Evidence] = &[
         what: "VRAM for the 4K shared encoder ring (three BGRA slots)",
         value: 94.95,
         unit: "MiB",
-        source: "docs/ENC-PROBE.md gate \"4K vram encoder\": 94.95 MiB at 4K (3 x 3840 x 2160 x 4)",
+        source: "docs/archive/ENC-PROBE.md gate \"4K vram encoder\": 94.95 MiB at 4K (3 x 3840 x 2160 x 4)",
         estimate: false,
     },
     Evidence {
@@ -188,7 +188,7 @@ pub const RULES: &[Evidence] = &[
         what: "a software encoder at 4K above 30 fps",
         value: 0.0,
         unit: "rule",
-        source: "ESTIMATE (a rule of thumb, not a measurement; experiment: tools/gpu-encode-budget.ps1 -Rows x264): docs/APP-ERIC.md warning `4k-software`: \"4K or larger output, above 30 fps, software encoder. Most CPUs cannot encode 4K60 live; frames arrive late.\"",
+        source: "ESTIMATE (a rule of thumb, not a measurement; experiment: tools/gpu-encode-budget.ps1 -Rows x264): docs/archive/APP-ERIC.md warning `4k-software`: \"4K or larger output, above 30 fps, software encoder. Most CPUs cannot encode 4K60 live; frames arrive late.\"",
         estimate: true,
     },
     Evidence {
@@ -212,7 +212,7 @@ pub const RULES: &[Evidence] = &[
         what: "what a non-zero-copy hardware encoder costs per frame",
         value: 4.0,
         unit: "bytes/pixel (BGRA over the pipe, vs 1.5 for NV12)",
-        source: "docs/PROGRESS.md: the pipe carries 1.5 bytes per pixel on the NV12 path instead of 4 (BGRA); docs/wip/perf/AUDIT-ENCODE.md A2: -62 % pipe bytes with NV12",
+        source: "docs/archive/PROGRESS.md: the pipe carries 1.5 bytes per pixel on the NV12 path instead of 4 (BGRA); docs/archive/wip/perf/AUDIT-ENCODE.md A2: -62 % pipe bytes with NV12",
         estimate: false,
     },
 ];

@@ -1356,7 +1356,7 @@ mod tests {
 
 #[cfg(test)]
 mod ffmpeg_gpu_gap_probe {
-    //! Phase 0 of `docs/wip/ffmpeg-gpu/DESIGN.md` (B7, second half): the real, per-file probe for
+    //! Phase 0 of `docs/archive/wip/ffmpeg-gpu/DESIGN.md` (B7, second half): the real, per-file probe for
     //! "which path does this file take and why" — the deterministic container-support reference
     //! table lives instead in `crates/ferrous-capture/tests/ffmpeg_gpu_gap_probe.rs`, which needs no
     //! access to this module's private items. This one lives here, like the other hardware-only
@@ -1368,7 +1368,7 @@ mod ffmpeg_gpu_gap_probe {
     /// needs a Windows machine and real files — codec support inside an MF-capable container (HEVC,
     /// AV1-in-MP4 in particular) depends on which optional codec extensions are installed, which is
     /// a fact about this machine, not about the source code (see the module doc comment at the top
-    /// of this file and `docs/wip/ffmpeg-gpu/REPORT.md`).
+    /// of this file and `docs/archive/wip/ffmpeg-gpu/REPORT.md`).
     ///
     /// ```text
     /// set FERROUS_TEST_MEDIA_DIR=C:\Users\you\Videos

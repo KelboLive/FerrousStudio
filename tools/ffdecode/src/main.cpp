@@ -1,6 +1,6 @@
 // ffdecode's control loop skeleton. Reads one JSON command per line on stdin, writes one JSON reply
 // per line on stdout, matching crates/ferrous-ffgpu/src/protocol.rs. Not built, not run: see
-// ../README.md and docs/wip/ffmpeg-gpu/DESIGN.md for what this is and is not.
+// ../README.md and docs/archive/wip/ffmpeg-gpu/DESIGN.md for what this is and is not.
 //
 // Every real decision (open the file, build the ring, decode a frame, copy it) is a stub in
 // interop.cpp; this file's job is only the shape of the loop, so a reviewer can see the intended

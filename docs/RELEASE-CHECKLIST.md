@@ -11,10 +11,10 @@ does not replace the binding documents it cites:
 > **Status (2026-12-09): historical — the Qt shell is removed.** Frozen at
 > `qt-dogfood-2026-12-08-b2` (`df857c8`) and removed on `cleanup/remove-qt` (`baabbad`); several
 > documents linked below (`QT-*`, `BENCH-AUTOMATION.md`) are deleted there. Do not cut a Qt beta from
-> this list. The classic app's release path is [`BETA-NOTES.md`](BETA-NOTES.md) +
+> this list. The classic app's release path is [`BETA-NOTES.md`](archive/BETA-NOTES.md) +
 > [`PACKAGING.md`](PACKAGING.md) (`tools/package-app.ps1`).
 
-- [BETA-RELEASE.md](BETA-RELEASE.md) — process, beta scope (§1.1/§1.2), soft freeze (§1.3), signing
+- [BETA-RELEASE.md](archive/BETA-RELEASE.md) — process, beta scope (§1.1/§1.2), soft freeze (§1.3), signing
   decision (§4), go/no-go (§5.2).
 - [VALIDATION.md](VALIDATION.md) — validation day, soak, accessibility.
 - [KNOWN-ISSUES.md](KNOWN-ISSUES.md) — the tester-facing list.
@@ -43,9 +43,9 @@ is kept beside the release. Never copy a number from another build's log into th
 | Branch / HEAD | `ui/modern-shell` / `80d439b` (`2026-12-07 15:00:06 -0500`, *docs: record the cleaned workspace in the dogfood manifest*) |
 | Working tree | **dirty** — see `git status --porcelain`. At the time of writing: `installer/payload.files.iss` (a generated guard comment) and a code lane still landing under `crates/ferrous-render` / `crates/ferrous-output`, plus this document's own edits until committed. |
 | Last full `--verify` | `ui-qt\build\verify\verify-batch4.err.log` — `[verify] summary: kind=end \| smoke=false \| range=0..0 \| ticks=511 \| failures=0 \| seconds=643.2 \| RESULT=PASS`, 223 assertions, composition 176/226/186/182, a11y 140 stops / 0 unnamed. Run against the tree that became `c30bf9b` + `e104c9d` with the **build-tree** exe, not the packaged payload. |
-| Last packaged payload | Dogfood pin `qt-dogfood-2026-12-08` (`80d439b`): `target\qt-package\FerrousStudio-Qt\` (390.3 MB) + `FerrousStudio-Qt-1.1.6-win64.zip` (168.6 MB, SHA-256 `4162740D…7983D1`), exe SHA-256 `2B0D0049…0A8ABF`, audit log `ui-qt\build\verify\package-batch2b.log`; `docs/DOGFOOD-BUILD.md` and `D:\FerrousStudio-Pins\2026-12-08-dogfood\`. The 2026-12-07 pin (`f7effb6`, 165.5 MB, `B9B8A1EF…CFE7`) is kept beside it. |
+| Last packaged payload | Dogfood pin `qt-dogfood-2026-12-08` (`80d439b`): `target\qt-package\FerrousStudio-Qt\` (390.3 MB) + `FerrousStudio-Qt-1.1.6-win64.zip` (168.6 MB, SHA-256 `4162740D…7983D1`), exe SHA-256 `2B0D0049…0A8ABF`, audit log `ui-qt\build\verify\package-batch2b.log`; `docs/archive/DOGFOOD-BUILD.md` and `D:\FerrousStudio-Pins\2026-12-08-dogfood\`. The 2026-12-07 pin (`f7effb6`, 165.5 MB, `B9B8A1EF…CFE7`) is kept beside it. |
 | Setup in the tree | **`target\qt-package\FerrousStudio-Qt-1.1.6-Setup.exe`**, 124,273,163 bytes, SHA-256 `45A23CB3…2739B`, ISCC 6.7.4 `Successful compile` (43.3 s) against the 390.27 MB / 1,445-file payload; silent install / launch / uninstall exercised on this machine (elevated, so the vcam registered). Clean-VM and non-elevated runs are owed (`docs/QT-INSTALLER.md`). |
-| Last packaged 30-min soak | 2026-12-04 artifact only (`docs/VALIDATION.md`, exe SHA-256 `FB7C6C95…`). The 2026-12-07 packaged attempt's wrapper exited early and the app kept recording for 25.7 min (`docs/wip/ui-parity/HANDOFF.md`). Not a 30-minute gate. |
+| Last packaged 30-min soak | 2026-12-04 artifact only (`docs/VALIDATION.md`, exe SHA-256 `FB7C6C95…`). The 2026-12-07 packaged attempt's wrapper exited early and the app kept recording for 25.7 min (`docs/archive/wip/ui-parity/HANDOFF.md`). Not a 30-minute gate. |
 
 ---
 
@@ -75,7 +75,7 @@ and review docs), `93b5e27` + `9a2af5c` (stream_probe + loopback proof), `339bfb
 licences) and `227d0ee` (bench tools and `bench-all`). Its gates: full `--verify` 505 ticks /
 0 failures / 634.8 s (185 assertions, `verify-perf2.err.log`), `pipeline-budget` PASS in 6 scenes
 (281.1 s), a 2-minute Link soak PASS, and the render matrix in
-`docs/wip/perf/RESULTS-PERF-BATCH.md`.
+`docs/archive/wip/perf/RESULTS-PERF-BATCH.md`.
 
 The **second batch** is also committed, on top of `227d0ee`: `7fb1193` + `417039b` (bench/ingest docs,
 C3 preview corners), `51a4c73` (loudness verdict/target/peaks), `f8f6289` (status-bar stream health
@@ -88,7 +88,7 @@ problem, drop, clipboard) and `80d439b` (dogfood manifest). Its gate: full `--ve
 0 failures / 643.2 s, 223 assertions, RESULT=PASS** (`ui-qt\build\verify\verify-batch4.err.log`), on
 the build-tree exe.
 
-The **finish batch** is the post-beta feature lanes L1–L14 (`docs/wip/ui-parity/FINISH-QUEUE.md`):
+The **finish batch** is the post-beta feature lanes L1–L14 (`docs/archive/wip/ui-parity/FINISH-QUEUE.md`):
 Studio Mode, projector output (programme, source, concurrent consumers), the transitions GPU mix,
 direct canvas editing on both canvases, soundboard playback, the OBS plugin UI, the accessibility/DPI
 pass, Stats ENCODE, the master monitor/limiter, the GitHub update check, the snapshot/vertical PVW and
@@ -100,7 +100,7 @@ the freeze, record the commit that contains each lane — the worktree still car
 `BETA-SCOPE.md`.
 
 The preview C1/C2 experiment **is** part of the second batch (`c30bf9b`); the earlier attempts are
-kept with their measurements in `docs/wip/perf/PREVIEW-CADENCE-ATTEMPT.md` and must not be
+kept with their measurements in `docs/archive/wip/perf/PREVIEW-CADENCE-ATTEMPT.md` and must not be
 resurrected from those notes.
 
 Before the freeze, `git status --porcelain` must still print nothing. If any of these commits is
@@ -126,7 +126,7 @@ edit/replace a previous build's artifacts in place.
 
 ## 0.5 Scope freeze — the post-beta features must not gate
 
-`docs/BETA-SCOPE.md` is the scope authority for this cut. Read it before freezing and reconcile the
+`docs/archive/BETA-SCOPE.md` is the scope authority for this cut. Read it before freezing and reconcile the
 release note against it (§9.1–9.3).
 
 The owner's 2026-12-04 note (`BETA-RELEASE.md` §1.2) puts **projector output targets, the transitions
@@ -153,7 +153,7 @@ state; if it is absent, nothing in the note may promise it.
   this reconciliation needs").
 
 **Freeze evidence bundle:** run `pwsh -File tools/acceptance.ps1 -Mode Full` on the frozen commit and
-keep the bundle; see [`wip/perf/ACCEPTANCE.md`](wip/perf/ACCEPTANCE.md). It records the commit, the
+keep the bundle; see [`wip/perf/ACCEPTANCE.md`](archive/wip/perf/ACCEPTANCE.md). It records the commit, the
 stage logs, the artifact hashes, the full-verify / pipeline-budget / soak gates, and it keeps the
 two-machine and clean-VM items marked OWED rather than PASS.
 
@@ -311,9 +311,9 @@ pwsh -File tools/pipeline-budget.ps1
 - **Pass:** exit 0; every one of the six scenes (`light, heavy, 4k, static, filters, encode`) measured;
   exit 2 is a regression. `-DryRun` validates configuration without touching the GPU.
 - **Evidence:** terminal log, optional `-Csv` rows.
-- **Status: RECORDED** — `docs/wip/perf/RESULTS-PERF-BATCH.md` records *PASS: no regressions in 6
-  scene(s); ran in 281.1 s* on the pre-C1/C2 tree, `docs/DOGFOOD-BUILD.md` records a PASS on the
-  pinned `f7effb6` tree, and `docs/REBUILD-PROGRESS.md` records the 2026-12-04 baseline at `e01a384`,
+- **Status: RECORDED** — `docs/archive/wip/perf/RESULTS-PERF-BATCH.md` records *PASS: no regressions in 6
+  scene(s); ran in 281.1 s* on the pre-C1/C2 tree, `docs/archive/DOGFOOD-BUILD.md` records a PASS on the
+  pinned `f7effb6` tree, and `docs/archive/REBUILD-PROGRESS.md` records the 2026-12-04 baseline at `e01a384`,
   but no current log file exists in the tree. Re-run on the frozen commit and keep the log.
 
 ## 2.4 GPU attribution for the new modes
@@ -328,18 +328,18 @@ pwsh -File tools/gpu-probe.ps1 -ProcessId <pid> -ConfigDir <config> -MaxSeconds 
 
 - **Required series:**
   - Studio Mode **off** (must be counter-identical to the pre-studio baseline) vs **on** with the pane
-    visible. Expected from `docs/wip/ui-parity/STUDIO-MODE.md`: `compose_passes` 1.00 → 1.50,
+    visible. Expected from `docs/archive/wip/ui-parity/STUDIO-MODE.md`: `compose_passes` 1.00 → 1.50,
     `layer_draws` 3.00 → 4.50, 0 extra read-backs/copies, +25.3 MB VRAM, 3D 11.1 % → 17.5 % at 30 fps.
   - Projector: `projector-idle` / `-open` / `-paused` / `-closed`. One open program projector must show
     0 extra compose passes and 0 extra copies/read-backs; closed must return to `projector-idle`
-    (`docs/wip/ui-parity/PROJECTOR-OUTPUT.md` §5).
+    (`docs/archive/wip/ui-parity/PROJECTOR-OUTPUT.md` §5).
   - Transition frames: the GPU unit test pins `compose_passes` 3.00/frame against 2.00 before and
     `readbacks` 1.00/frame; the four-state live series is still owed
-    (`docs/wip/ui-parity/TRANSITIONS-GPU.md` §5; `GPU-BUDGET.md` classifies the pass as needs-proof).
+    (`docs/archive/wip/ui-parity/TRANSITIONS-GPU.md` §5; `GPU-BUDGET.md` classifies the pass as needs-proof).
   - Preview corners (C3/U14): offscreen layer + mask removed, `gpu-probe` preview phase before/after
     owed (`GPU-BUDGET.md` §2 U14, `STARTUP-UI-BUDGET.md` U14).
   - Multiview (if a tier ships): dock open/closed/minimised/covered series, `pipeline-budget` PASS and
-    `compose passes/frame +0.0` for a tile pass (`docs/wip/perf/MULTIVIEW-DESIGN.md` §5.3).
+    `compose passes/frame +0.0` for a tile pass (`docs/archive/wip/perf/MULTIVIEW-DESIGN.md` §5.3).
 - **Studio is partly measured, but not by this probe.** The A1/B4 row is an engine measurement:
   `render_bench 10 gpu studio` went from read-backs 2.00 (bgra 1.00) to 1.00 (bgra 0.00) and work
   mean 5.7-6.0 to 3.03 ms (`1016299`, `RESULTS-PERF-BATCH.md`). That is not the four-state app-level
@@ -366,13 +366,13 @@ pwsh -File tools/soak-link.ps1 -Minutes 30
   receiver memory `UNMEASURED`. The corrected 2-minute run reports p50 29 / p95 50 / max 50 ms and
   audio 0.999× (`RESULTS-PERF-BATCH.md`). C4/C5 now have their own checker evidence (idle PASS;
   stale-job drop PASS at 4K120 under load, p95 195 / max 274 ms, 327 frames skipped by the newest-wins
-  path — `docs/wip/perf/RESULTS-PERF-BATCH.md` §"Ferrous Link — C4/C5 evidence"), but that is a
+  path — `docs/archive/wip/perf/RESULTS-PERF-BATCH.md` §"Ferrous Link — C4/C5 evidence"), but that is a
   single-host loopback with deliberate CPU starvation, not two PCs. The 30-minute run is **OWED**.
 
 ## 2.6 Live ingest: `stream_probe` against a local listener, then a real service key
 
 This is the only evidence in the repository that a stream reaches a **receiver** with a real
-RTMP/RTMPS/SRT handshake (`docs/wip/perf/STREAM-PROBE.md`). The e2e tests push FLV/MPEG-TS at raw
+RTMP/RTMPS/SRT handshake (`docs/archive/wip/perf/STREAM-PROBE.md`). The e2e tests push FLV/MPEG-TS at raw
 `tcp://`/`udp://` and prove muxing/reconnect, not ingest.
 
 Prerequisites: an `ffmpeg.exe` beside the example binary (`target\release\examples\`) or on `PATH`; a
@@ -475,7 +475,7 @@ pwsh -File tools/package-qt.ps1
   `-OutputDir target\qt-package`.
 - **Status: PARTIAL** — `ui-qt\build\verify\package-dogfood.log` (2026-12-07 12:47) records the
   payload audit passing and a staged launch from a clean profile that stayed alive for the dogfood
-  pin: 383.6 MB staged folder, zip 165.5 MB, exe 14,922,752 bytes (`docs/DOGFOOD-BUILD.md`). The
+  pin: 383.6 MB staged folder, zip 165.5 MB, exe 14,922,752 bytes (`docs/archive/DOGFOOD-BUILD.md`). The
   earlier `package-after-canvas.log` (08:22) recorded 1443 files / 383.1 MB / 107 DLLs / 13 licences
   and a 165.3 MB zip. Neither is the frozen commit. (`BETA-RELEASE.md`'s 1439 / 377.5 MB / 105 DLLs /
   163.6 MB / 115.3 MB figures are from an older payload; quote a fresh packaging log.)
@@ -618,7 +618,7 @@ Run against the installed (or staged) payload, not the dev build.
    a banner with the reason and a Fix button). Restore autodetect afterwards.
 3. **Evidence:** screenshots of both states, the engine log lines, and the packaged `ffmpeg.exe` hash
    from 3.5. **Status: RECORDED** — the Start gate landed in `2ff262c` and `--verify` drives the bad-path
-   case (`docs/REBUILD-PROGRESS.md`), but no log/screenshot for the frozen payload is in the tree.
+   case (`docs/archive/REBUILD-PROGRESS.md`), but no log/screenshot for the frozen payload is in the tree.
    **OWED** for this cut.
 
 ## 5.2 Every FFI DLL and the KDDW runtime load from the staged folder
@@ -800,7 +800,7 @@ bound on latency, not the pair's result.
 | Refresh 144→240 Hz | **UNTESTED** | — | block 5 |
 | Windows 10 | **UNTESTED** | — | install, launch, vcam task hidden, VC++ path |
 | Remote control on LAN | **UNTESTED** (loopback only) | verify 194–203 | another machine, firewall, `ws://` only |
-| Ferrous Link two PCs | **UNTESTED** (loopback only) | 2-min loopback soak; C4/C5 checker (one host, `RESULTS-PERF-BATCH.md`) | two-machine checklist, `docs/wip/link-soak/CHECKLIST.md` |
+| Ferrous Link two PCs | **UNTESTED** (loopback only) | 2-min loopback soak; C4/C5 checker (one host, `RESULTS-PERF-BATCH.md`) | two-machine checklist, `docs/archive/wip/link-soak/CHECKLIST.md` |
 | Live RTMP/RTMPS service | **UNTESTED** | — | Phase 2.6 with a throwaway key |
 
 ---
@@ -853,7 +853,7 @@ Get-FileHash target\qt-package\FerrousStudio-Qt\ffmpeg.exe -Algorithm SHA256
   `B9B8A1EF9605CC73E731BBE1127B07CE36132E4DF9C1D35617DBFC8D0FC0CFE7` (also written to
   `FerrousStudio-Qt-1.1.6-win64.zip.sha256`) and exe
   `FD0B9E1271EC35EF9F0C65AACB8A2351F64ABFFB595869475BF21FDDAFAFB82A`
-  (`docs/DOGFOOD-BUILD.md`). They belong to `f7effb6`, not to a frozen release commit, and there is no
+  (`docs/archive/DOGFOOD-BUILD.md`). They belong to `f7effb6`, not to a frozen release commit, and there is no
   Setup hash. Recompute after Phase 4.
 
 ## 7.4 Self-signed build and SmartScreen (decision recorded)
@@ -942,14 +942,14 @@ must either update the scope tables or exclude the lanes; the notes must describ
 
 | Now in the tree | Binding doc still says | Action |
 |---|---|---|
-| Studio Mode implemented (`docs/wip/ui-parity/STUDIO-MODE.md`, `studio-mode-1440x725.png`) | §1.2: post-beta, `available:false` until a preview ring exists | owner: ship (lift §1.2) or exclude; notes follow |
+| Studio Mode implemented (`docs/archive/wip/ui-parity/STUDIO-MODE.md`, `studio-mode-1440x725.png`) | §1.2: post-beta, `available:false` until a preview ring exists | owner: ship (lift §1.2) or exclude; notes follow |
 | Program + source projector windows (`PROJECTOR-OUTPUT.md`, `SOURCE-PROJECTOR.md`) | §1.2: "no renderer or projector window" | owner decision; scene/multiview projectors still refuse |
 | Transition GPU mix pass (`TRANSITIONS-GPU.md`) | §1.2: "GPU mix pass would remove two read-backs" | owner decision; live 4-state GPU proof still owed |
 | Canvas direct editing on both canvases (`CANVAS-EDITING.md`) | KI-03 says "preview is output only" | update KI-03 and the notes |
 | Soundboard playback (`SOUNDBOARD-PLAYBACK.md`) | KI-14 says "plays no audio" | update KI-14; audible run still owed |
 | GitHub update check (`UPDATE-CHECK.md`) | notes say "no update check"; §1.2 says unsigned check shipped | update notes; signed-manifest path still unwired |
 | Studio/master monitor + limiter (`AUDIO-MASTER-LIMITER.md`) | KI-12 partially; D3 said "leave absent" | update notes and KI-12 |
-| System tray, Report a problem, drag files onto Sources, paste image (`docs/wip/ui-parity/PLATFORM-SHELL.md`, `e104c9d`) | §1.1 lists no tray or drop path; the tester notes say "report with View → Save diagnostics" | owner: confirm all four are in the beta scope (they add no GPU work); the notes then describe them |
+| System tray, Report a problem, drag files onto Sources, paste image (`docs/archive/wip/ui-parity/PLATFORM-SHELL.md`, `e104c9d`) | §1.1 lists no tray or drop path; the tester notes say "report with View → Save diagnostics" | owner: confirm all four are in the beta scope (they add no GPU work); the notes then describe them |
 | Loudness verdict/target + status-bar stream health row (`51a4c73`, `f8f6289`) | §1.1 says "loudness" for the Mixer without the target/verdict; no health row | describe both in the notes; the row reads existing bridges, it adds no sampling |
 
 `docs/KNOWN-ISSUES.md` rows KI-01 (projector), KI-03 (studio/transitions/canvas), KI-09 (update check),

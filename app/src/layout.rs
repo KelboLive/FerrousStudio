@@ -777,7 +777,7 @@ pub const BODY_TOP: f32 = 4.0;
 // ---------------------------------------------------------------- tab painter
 
 /// `egui_stack`'s default tab centres its title, paints its close button flush at the tab's edge
-/// and has no accent underline, so the dock header of `docs/UI-POLISH.md` §6.6 needs three
+/// and has no accent underline, so the dock header of `docs/archive/UI-POLISH.md` §6.6 needs three
 /// replacements. This overrides exactly the tab; the bar, body, drag ghosts, separators, sections
 /// and tool rows keep the crate's default painting.
 ///

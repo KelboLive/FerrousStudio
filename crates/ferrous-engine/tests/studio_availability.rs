@@ -1,6 +1,6 @@
 //! Studio availability is a runtime fact of the renderer, not a build constant.
 //!
-//! `docs/PLAN-STUDIO-RENDER.md` §6.4: the FFI reports `available:true` only when the active renderer
+//! `docs/archive/PLAN-STUDIO-RENDER.md` §6.4: the FFI reports `available:true` only when the active renderer
 //! can host the preview target's shared ring. A CPU compositor cannot, so studio mode must stay
 //! unavailable, `ferrous_studio_set_enabled(1)` must be refused (the FFI maps that to
 //! `FERROUS_E_UNSUPPORTED`), and the remote dispatcher keeps answering its three studio requests with

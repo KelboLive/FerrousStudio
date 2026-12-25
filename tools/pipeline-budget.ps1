@@ -1041,7 +1041,7 @@ Options:
 and the projector rows. Projector rows are never written by -Update: they are
 feature measurements. The only projector gate is projector-idle vs light:
 one generation-publish frame is allowed, anything else is a regression.
-See docs/MEASURE-PROJECTORS.md.
+See docs/archive/MEASURE-PROJECTORS.md.
 
 A baseline scene marked "pending": true has no measured row yet. The gate exits 1
 for a pending or absent requested scene and prints the exact -Update command that
@@ -1634,7 +1634,7 @@ try {
         $projectorRows = @($rows | Where-Object { $_.Scene -in $ProjectorKnownScenes })
         if ($projectorRows.Count -gt 0) {
             Write-Host ""
-            Write-Host "Projector rows (N distinct-scene projectors; docs/MEASURE-PROJECTORS.md)"
+            Write-Host "Projector rows (N distinct-scene projectors; docs/archive/MEASURE-PROJECTORS.md)"
             Write-Host ("  {0,-15} {1,3} {2,3} {3,4} {4,4} {5,9} {6,9} {7,9} {8,9} {9,10} {10,7} {11,6}" -f `
                 'row', 'req', 'mod', 'unav', 'idle', 'work mean', 'work p95', 'compose/f', 'prog GPU', 'preview GPU', 'ring MB', 'lagged')
             foreach ($row in $projectorRows) {

@@ -69,7 +69,7 @@
 
 .NOTES
     Dependency-free PowerShell 7. Reads only; no build, no app. The repo index used to resolve bare
-    file names skips lane snapshots under docs/wip/w3*/ and docs/wip/w4*/ and build outputs; a doc in
+    file names skips lane snapshots under docs/archive/wip/w3*/ and docs/archive/wip/w4*/ and build outputs; a doc in
     those trees still resolves its own copies through the doc-relative step.
 #>
 [CmdletBinding()]
@@ -197,7 +197,7 @@ function Build-RepoIndex {
             $rel = ([IO.Path]::GetRelativePath($Root, $entry) -replace '\\', '/')
             # Lane snapshots under docs/wip hold copies, not sources; a doc in that tree still
             # resolves its own copies through the doc-relative step.
-            if ($rel -like 'docs/wip/w3*' -or $rel -like 'docs/wip/w4*') { continue }
+            if ($rel -like 'docs/archive/wip/w3*' -or $rel -like 'docs/archive/wip/w4*') { continue }
             $leaf = [IO.Path]::GetFileName($rel)
             if (-not $script:FileName.ContainsKey($leaf)) {
                 $script:FileName[$leaf] = [System.Collections.Generic.List[string]]::new()

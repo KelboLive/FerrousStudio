@@ -2402,7 +2402,7 @@ fn mix_once(
 /// own, and it cannot fight the fader's 0…2 range. At `b == 0.0` both gains are exactly `1.0`,
 /// which the tick skips (bit-identical bypass) — OBS's own balance sliders are also
 /// attenuate-only; only the curve (linear vs sine/square) differs, and that choice is recorded in
-/// `docs/DESIGN-AUDIO-PARITY.md` §8.1.
+/// `docs/archive/DESIGN-AUDIO-PARITY.md` §8.1.
 fn balance_gains(balance: f32) -> (f32, f32) {
     let b = balance.clamp(-1.0, 1.0);
     if b > 0.0 {
@@ -4354,7 +4354,7 @@ mod reopen_tests {
     }
 }
 
-/// A counting allocator for the audio audit (`docs/AUDIT-AUDIO.md`).
+/// A counting allocator for the audio audit (`docs/archive/AUDIT-AUDIO.md`).
 ///
 /// The counter is **thread-local** and off by default, so the rest of the unit-test binary (and the
 /// test harness, running tests in parallel) cannot inflate a measurement. The allocator itself only

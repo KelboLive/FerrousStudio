@@ -71,6 +71,6 @@ the one overflowing stage were found.
 
 ## What has no mockup yet
 
-`docs/UI-REDESIGN-COVERAGE.md` is the checklist. Still **NONE**: the About / update / crash surface, the uninstaller page, the Studio Glass backdrop (a GPU decision) and
+`docs/archive/UI-REDESIGN-COVERAGE.md` is the checklist. Still **NONE**: the About / update / crash surface, the uninstaller page, the Studio Glass backdrop (a GPU decision) and
 the soundboard preview. And note what PASS means here: every page is an HTML mockup, not implemented QML - wave 1
 (tokens, icons, kit) is still the gate for all of it.

@@ -61,7 +61,7 @@ pub fn kind_name(kind: &TransitionKind) -> &'static str {
 /// Cheap to clone; the FFI serialises it as `ferrous_transition_state_json`. The reserved
 /// `FERROUS_EV_TRANSITION_STARTED`/`_FINISHED` event codes are not emitted: mapping them lives in
 /// `ferrous-ffi/src/events.rs`, which this lane does not own (see
-/// `docs/wip/ui-parity/TRANSITIONS-GPU.md`).
+/// `docs/archive/wip/ui-parity/TRANSITIONS-GPU.md`).
 #[derive(Clone, Debug, Default)]
 pub struct TransitionStatus {
     pub active: bool,

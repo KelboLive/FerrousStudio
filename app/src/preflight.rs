@@ -6,7 +6,7 @@
 //! says what is wrong in plain words and, where one click can fix it, offers
 //! that click. Raw engine errors get the same treatment in [`friendly`].
 
-#![allow(dead_code)] // the probe API is wired into app.rs by its owning lane (docs/APP-ERIC.md)
+#![allow(dead_code)] // the probe API is wired into app.rs by its owning lane (docs/archive/APP-ERIC.md)
 
 use std::collections::HashMap;
 use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
