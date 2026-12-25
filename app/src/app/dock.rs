@@ -294,30 +294,26 @@ impl FerrousApp {
         style.dock_area_padding = Some(egui::Margin::ZERO);
         let locked = self.settings.ui.lock_layout || self.settings.ui.simple_mode;
         let mates = self.layout.mates();
-        // The canvas header's centred mode switch reserves its width in the tab title, so a long
-        // title ellipsises before it rather than running under the control. One instance for this
-        // frame's dock tree (and its floating windows).
-        let switch_font = theme::font_ui(theme::TYPE_BODY);
-        let switch_w = crate::settings_ui::segmented_width(
-            ui,
-            &["Landscape", "Vertical", "Both"],
-            &switch_font,
-            theme::SPACE_L,
+        self.canvases_open = (
+            self.layout.is_open(crate::layout::Dock::Preview),
+            self.layout.is_open(crate::layout::Dock::Vertical),
         );
+        // The output switch sits at the right end of one canvas dock's header; the tab painter keeps
+        // that title out of its way.
         let painter = crate::layout::TabPainter {
-            // Studio mode's Preview is the Program view, not an editable canvas: no switch, no
-            // reserved gap.
-            center_reserve_w: if self.studio_mode { 0.0 } else { switch_w },
+            switch: self.has_output_switch().then(|| {
+                (
+                    self.canvases_open.0,
+                    super::canvas_switch::SwitchWidths::of(ui),
+                )
+            }),
         };
         let mut tree = std::mem::replace(
             &mut self.layout.tree,
             egui_stack::DockState::new(Vec::new()),
         );
-        // Every dock keeps its tab header, even alone in its tile: it names the dock, carries the
-        // close/float actions and is the drag handle. The exception is the Preview on its own: a
-        // picture needs no title, and the height is better spent on the picture.
         for (_, leaf) in tree.iter_leaves_mut() {
-            leaf.tab_bar_hidden = leaf.tabs() == [crate::layout::Dock::Preview];
+            leaf.tab_bar_hidden = header_hidden(leaf.tabs(), locked);
         }
         self.transitions_open = self.layout_has_transitions(&tree);
         let mut viewer = DockViewer {
@@ -369,6 +365,13 @@ impl FerrousApp {
     }
 }
 
+/// Whether a tile goes without its header. Every dock keeps it, even alone in its tile: it names the
+/// dock, carries the close and float actions, and is what you drag to move it. Only the Preview on its
+/// own in a locked layout does without: nothing can be moved there, so the picture gets the height.
+fn header_hidden(tabs: &[crate::layout::Dock], locked: bool) -> bool {
+    locked && tabs == [crate::layout::Dock::Preview]
+}
+
 /// A dock that scrolls when its content is taller than it is.
 fn dock_page(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     egui::ScrollArea::vertical()
@@ -401,18 +404,6 @@ pub(super) struct DockViewer<'a> {
     locked: bool,
 }
 
-impl DockViewer<'_> {
-    /// Whether this canvas dock's header carries the output switch. The Preview alone in its tile
-    /// has no header; its switch is in the bar under the picture.
-    fn preview_has_header(&self, tab: &crate::layout::Dock) -> bool {
-        match tab {
-            crate::layout::Dock::Preview => self.mates.contains_key(tab),
-            crate::layout::Dock::Vertical => true,
-            _ => false,
-        }
-    }
-}
-
 /// Height of the strip along the top of a tile without a header that still drags it. As tall as the
 /// air above the preview picture, so it never covers the picture.
 pub const DRAG_STRIP_H: f32 = 8.0;
@@ -428,7 +419,13 @@ impl egui_stack::TabViewer for DockViewer<'_> {
         use crate::layout::Dock;
         let name: egui::WidgetText = match tab {
             Dock::Preview if self.app.studio_mode => "Studio Mode".into(),
-            Dock::Preview if self.app.editing_vertical() => "Preview: Vertical".into(),
+            Dock::Preview if self.app.preview_shows_vertical() => "Preview: Vertical".into(),
+            Dock::Preview | Dock::Vertical
+                if self.app.both_canvases_open()
+                    && self.app.editing_vertical() == (*tab == Dock::Vertical) =>
+            {
+                format!("{} (editing)", tab.title()).into()
+            }
             Dock::Properties => match self.app.selected.and_then(|id| {
                 self.app
                     .item_mut(id)
@@ -436,10 +433,6 @@ impl egui_stack::TabViewer for DockViewer<'_> {
             }) {
                 Some(kind) => format!("Properties · {kind}").into(),
                 None => "Properties".into(),
-            },
-            Dock::Vertical => match self.app.vertical_size() {
-                Some((w, h)) => format!("Vertical Canvas · {}×{}", w as u32, h as u32).into(),
-                None => "Vertical Canvas".into(),
             },
             Dock::Custom(id) => match self
                 .app
@@ -461,27 +454,22 @@ impl egui_stack::TabViewer for DockViewer<'_> {
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
         self.app.header_free = !self.mates.contains_key(tab);
-        // The canvas docks carry the output-mode switch in their header, centred between the tab
-        // title and the close/grip actions. Drawn as a foreground area over the tab bar; the tab
-        // painter reserves its width so the title ellipsises first.
-        if self.preview_has_header(tab) && !self.app.studio_mode {
-            let bar = header_bar(ui);
-            // One live control for the one `Settings.output`: the Preview owns it whenever that
-            // dock is open (in `Both` both headers are on screen), otherwise the canvas that is
-            // (a vertical-only layout closes the Preview). The other header echoes the same value
-            // read-only, so the two can never disagree - both read the one settings value.
-            let owner =
-                canvas_switch_owner(*tab, self.app.layout.is_open(crate::layout::Dock::Preview));
-            if owner == *tab {
-                self.app.canvas_header_switch(ui, bar, *tab);
+        // The output switch goes in the header of a canvas dock that is alone in its tile. Sharing it
+        // (the header is then full of tabs) or without a header, it is under the picture instead.
+        self.app.switch_in_header = self.app.header_free
+            && !header_hidden(&[*tab], self.locked)
+            && self.app.has_output_switch();
+        if self.app.switch_in_header && tab.is_canvas() {
+            // The Preview's picture runs to the tile's edges, so its body has no padding to add back.
+            let bar = if *tab == crate::layout::Dock::Preview {
+                let body = ui.max_rect();
+                body.with_min_y(body.top() - theme::tab_height())
+                    .with_max_y(body.top())
             } else {
-                canvas_output_echo_ui(
-                    ui,
-                    &self.app.settings,
-                    bar,
-                    egui::Id::new(("canvas_header_output_echo", tab.id())),
-                );
-            }
+                header_bar(ui)
+            };
+            let room = super::canvas_switch::header_room(bar);
+            self.app.output_switch(ui, room, *tab);
         }
         // The tab body paints the flat glass film; this adds the concept's top-to-bottom falloff
         // and lit top/left edge before the content, so it sits behind rows and controls.
@@ -536,5 +524,21 @@ impl egui_stack::TabViewer for DockViewer<'_> {
         } else {
             [false, true]
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::header_hidden;
+    use crate::layout::Dock;
+
+    #[test]
+    fn every_dock_can_be_picked_up_by_its_header_unless_the_layout_is_locked() {
+        for dock in [Dock::Preview, Dock::Vertical, Dock::Mixer] {
+            assert!(!header_hidden(&[dock], false), "{dock:?}");
+        }
+        assert!(header_hidden(&[Dock::Preview], true));
+        assert!(!header_hidden(&[Dock::Preview, Dock::Vertical], true));
+        assert!(!header_hidden(&[Dock::Mixer], true));
     }
 }

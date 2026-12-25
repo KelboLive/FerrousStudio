@@ -606,15 +606,31 @@ impl FerrousApp {
                         ink,
                     );
                     p.circle_filled(egui::pos2(end.left() - 10.0, y), 4.0, ink);
-                    let size = format!("{vw:.0} \u{d7} {vh:.0}, {} fps", self.settings.video.fps);
-                    crate::kit::one_line(
-                        p,
-                        egui::pos2(left, y),
-                        &size,
-                        theme::font_ui(13.0),
-                        theme::text(),
-                        end.left() - 24.0 - left,
-                    );
+                    let room = end.left() - 24.0 - left;
+                    let list = super::canvas_switch::SwitchWidths::of(ui).list;
+                    // Under its picture the switch takes the size's place: its choices say the sizes.
+                    if self.has_output_switch()
+                        && !self.switch_in_header
+                        && !self.canvases_open.0
+                        && room >= list
+                    {
+                        let at = Rect::from_center_size(
+                            egui::pos2(left + list / 2.0, y),
+                            Vec2::new(list, foot),
+                        );
+                        self.output_switch(ui, at, d);
+                    } else {
+                        let size =
+                            format!("{vw:.0} \u{d7} {vh:.0}, {} fps", self.settings.video.fps);
+                        crate::kit::one_line(
+                            p,
+                            egui::pos2(left, y),
+                            &size,
+                            theme::font_ui(13.0),
+                            theme::text(),
+                            room,
+                        );
+                    }
                 }
                 ui.allocate_rect(full, egui::Sense::hover());
                 self.canvas_pane(ui, rect, true);
@@ -637,9 +653,7 @@ impl FerrousApp {
         }
         let full = full.shrink(theme::SPACE_S);
         if !self.studio_mode {
-            // The Preview dock is the canvas being edited: the Sources switch moves it between the
-            // landscape and vertical canvases, and drags target the one on screen.
-            self.canvas_pane(ui, full, self.editing_vertical());
+            self.canvas_pane(ui, full, self.preview_shows_vertical());
             if self.edit_scene().items.is_empty() && self.settings.ui.preview_enabled {
                 let p = ui.painter_at(full);
                 p.text(
@@ -890,43 +904,15 @@ impl FerrousApp {
         ui.spacing_mut().item_spacing.x = theme::SPACE_S;
         // What goes out, at the right: only a choice when the profile has two canvases.
         let mut room = bar.width();
-        if self.vertical_size().is_some() && !self.studio_mode && self.header_free {
-            let font = theme::font_ui(theme::TYPE_MICRO);
-            let labels = ["Landscape", "Vertical", "Both"];
-            let w = settings_ui::segmented_width(ui, &labels, &font, theme::SPACE_L);
-            if room > w + 420.0 {
+        if self.has_output_switch() && !self.switch_in_header {
+            let widths = super::canvas_switch::SwitchWidths::of(ui);
+            // The source's name and buttons come first.
+            if let Some(w) = widths.fit((room - 420.0).max(widths.list)) {
                 room -= w;
-                let at = Rect::from_min_size(
-                    egui::pos2(
-                        bar.right() - theme::SPACE_M - w,
-                        bar.center().y - theme::control_height_compact() / 2.0,
-                    ),
-                    Vec2::new(w, theme::control_height_compact()),
-                );
-                let mut slot = ui.new_child(egui::UiBuilder::new().id_salt("output").max_rect(at));
-                let tips: Vec<String> = OutputMode::ALL
-                    .iter()
-                    .map(|m| settings_ui::output_consequence_for(&self.settings, *m))
-                    .collect();
-                let selected = OutputMode::ALL
-                    .iter()
-                    .position(|m| *m == self.settings.output)
-                    .unwrap_or(0);
-                let picked = settings_ui::segmented(
-                    &mut slot,
-                    "preview_output",
-                    "Output",
-                    None,
-                    &labels,
-                    selected,
-                    &[true; 3],
-                    &[Some(&tips[0]), Some(&tips[1]), Some(&tips[2])],
-                    font,
-                    theme::control_height_compact(),
-                );
-                if let Some(mode) = picked.and_then(|i| OutputMode::ALL.get(i).copied()) {
-                    self.set_output_mode(mode);
-                }
+                let at = bar
+                    .with_min_x(bar.right() - theme::SPACE_M - w)
+                    .with_max_x(bar.right() - theme::SPACE_M);
+                self.output_switch(ui, at, crate::layout::Dock::Preview);
             }
         }
         let vert = self.editing_vertical();
@@ -1129,6 +1115,17 @@ impl FerrousApp {
 
     /// Which canvas the Sources list's eye and transform commands edit, and which canvas the
     /// Preview dock shows. Never vertical without a vertical canvas to edit.
+    /// Whether the Preview dock has the vertical canvas: when that is the one being edited and it has
+    /// no dock of its own on screen. Beside its own dock, the Preview stays on the landscape canvas.
+    pub(super) fn preview_shows_vertical(&self) -> bool {
+        self.editing_vertical() && !self.canvases_open.1
+    }
+
+    /// Whether both canvases have a dock, so the one being edited needs marking.
+    pub(super) fn both_canvases_open(&self) -> bool {
+        self.vertical_size().is_some() && !self.studio_mode && self.canvases_open == (true, true)
+    }
+
     pub(super) fn editing_vertical(&self) -> bool {
         self.edit_vertical && self.vertical_size().is_some()
     }
@@ -1315,6 +1312,14 @@ impl FerrousApp {
             ui.id().with(("canvas", vert)),
             Sense::click_and_drag(),
         );
+        // Side by side, working on a canvas makes it the one being edited everywhere.
+        let both = self.both_canvases_open();
+        let can_edit = vert || self.settings.output != OutputMode::Vertical;
+        if both && can_edit && resp.is_pointer_button_down_on() && self.edit_vertical != vert {
+            self.edit_vertical = vert;
+            ui.ctx().request_repaint();
+        }
+        let marked = both && self.editing_vertical() == vert;
         let painter = ui.painter_at(avail);
 
         painter.rect_filled(rect, rounding, Color32::BLACK);
@@ -1346,8 +1351,16 @@ impl FerrousApp {
         painter.rect_stroke(
             rect.shrink(0.5),
             rounding,
-            Stroke::new(1.0, theme::line_soft()),
-            StrokeKind::Inside,
+            if marked {
+                Stroke::new(2.0, theme::accent())
+            } else {
+                Stroke::new(1.0, theme::line_soft())
+            },
+            if marked {
+                StrokeKind::Outside
+            } else {
+                StrokeKind::Inside
+            },
         );
         if self.engine.is_streaming() && !self.studio_mode {
             live_badge(&painter, rect);

@@ -726,9 +726,8 @@ pub(crate) fn device_failure_message(kind: DeviceKind, target: Option<&str>) -> 
         None => "the system default audio device".to_string(),
     };
     format!(
-        "{who} keeps returning a stream error after {REOPEN_MAX_ATTEMPTS} reopens in a row; not \
-         reopening it again. Check it in Windows sound settings, or choose another device in \
-         Settings ({})",
+        "Lost the sound from {who}, and {REOPEN_MAX_ATTEMPTS} tries to get it back didn't work. Check \
+         it in Windows sound settings, or choose another one in Settings ({})",
         kind.label()
     )
 }
@@ -870,6 +869,35 @@ struct StreamHealth {
     failed: AtomicBool,
     /// Error reports since the device thread last logged this slot's failure.
     errors: AtomicU64,
+    /// What the last failure was, for the log and the notice.
+    why: Mutex<Option<cpal::ErrorKind>>,
+}
+
+impl StreamHealth {
+    /// One report from a stream, on its real-time thread.
+    ///
+    /// The library sends remarks the same way as failures: a skipped buffer (which a virtual device
+    /// such as Voicemeeter reports whenever its own engine hiccups), a refused thread priority, a
+    /// default device that was followed. The stream plays on after those, and reopening it for them
+    /// ended in a healthy device being given up.
+    fn report(&self, kind: cpal::ErrorKind) {
+        use cpal::ErrorKind::{DeviceChanged, RealtimeDenied, Xrun};
+        if matches!(kind, Xrun | RealtimeDenied | DeviceChanged) {
+            return;
+        }
+        if let Some(mut why) = self.why.try_lock() {
+            *why = Some(kind);
+        }
+        self.failed.store(true, Ordering::Relaxed);
+        self.errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The last failure in words, for the log.
+    fn reason(&self) -> String {
+        self.why
+            .lock()
+            .map_or_else(|| "unknown".into(), |k| k.to_string())
+    }
 }
 
 /// The device thread's per-tick read of a slot's health.
@@ -1310,7 +1338,7 @@ impl Mixer {
                         state.generation += 1;
                         state.error = None;
                         notice = Some((
-                            format!("\"{label}\" was reopened after a stream error"),
+                            format!("\"{label}\" stopped for a moment and is back"),
                             true,
                         ));
                     }
@@ -1759,8 +1787,9 @@ impl AudioEngine {
                             // line per failure episode with the number it suppressed.
                             if let Some(n) = take_stream_error(&health[k], &mut error_reported[k]) {
                                 log::warn!(
-                                    "audio {}: stream error ({n} report(s) since the stream was last healthy)",
-                                    kind.label()
+                                    "audio {}: the stream stopped ({n} report(s) since it was last healthy): {}",
+                                    kind.label(),
+                                    health[k].reason()
                                 );
                             }
                             // Leave the flag raised while a backoff is pending, so the error is not
@@ -2778,11 +2807,10 @@ fn open_monitor(
                 }
             }
         },
-        move |_e| {
+        move |e| {
             // No formatting and no logger lock on the real-time stream thread (F4). The device
             // thread's 50 ms tick logs once per failure episode with this count.
-            stream_health.failed.store(true, Ordering::Relaxed);
-            stream_health.errors.fetch_add(1, Ordering::Relaxed);
+            stream_health.report(e.kind());
         },
         None,
     )?;
@@ -2853,11 +2881,10 @@ where
                 buf.push(&resampled);
             }
         },
-        move |_e| {
+        move |e| {
             // No formatting and no logger lock on the real-time capture thread (F4). The device
             // thread's 50 ms tick logs once per failure episode with this count.
-            stream_health.failed.store(true, Ordering::Relaxed);
-            stream_health.errors.fetch_add(1, Ordering::Relaxed);
+            stream_health.report(e.kind());
         },
         None,
     )?;
@@ -3992,7 +4019,7 @@ mod device_watch_tests {
         assert_eq!(after.lost, 0, "a reopen is not a loss");
         let notices = mixer.take_device_notices();
         assert!(
-            notices.iter().any(|n| n.message.contains("reopened")),
+            notices.iter().any(|n| n.message.contains("is back")),
             "the reopen is reported: {notices:?}"
         );
     }
@@ -4082,6 +4109,31 @@ mod device_watch_tests {
         let mut out = Vec::new();
         pass.process(&block, &mut out);
         assert_eq!(out, block, "a matching rate is a pass-through");
+    }
+
+    /// Voicemeeter's devices skip a buffer now and then and say so. That is not a dead device: it was
+    /// reopened five times over and then left silent.
+    #[test]
+    fn a_skipped_buffer_does_not_count_as_a_failure() {
+        use cpal::ErrorKind;
+        let health = StreamHealth::default();
+        let mut reported = false;
+        for _ in 0..100 {
+            health.report(ErrorKind::Xrun);
+        }
+        health.report(ErrorKind::RealtimeDenied);
+        health.report(ErrorKind::DeviceChanged);
+        assert_eq!(take_stream_error(&health, &mut reported), None);
+        for kind in [
+            ErrorKind::DeviceNotAvailable,
+            ErrorKind::StreamInvalidated,
+            ErrorKind::BackendError,
+        ] {
+            let health = StreamHealth::default();
+            health.report(kind);
+            assert_eq!(take_stream_error(&health, &mut false), Some(1), "{kind:?}");
+            assert_eq!(health.reason(), kind.to_string());
+        }
     }
 
     /// F4: a stream that errors on every buffer must produce one log line per failure episode,
@@ -4285,7 +4337,7 @@ mod reopen_tests {
     fn the_give_up_notice_names_the_device_and_what_to_do() {
         let m = device_failure_message(DeviceKind::Output, Some(KEY));
         assert!(m.contains(KEY), "{m}");
-        assert!(m.contains("5 reopens"), "{m}");
+        assert!(m.contains("5 tries"), "{m}");
         assert!(m.contains("Windows sound settings"), "{m}");
         assert!(m.contains("desktop audio device"), "{m}");
         let d = device_failure_message(DeviceKind::Input, None);

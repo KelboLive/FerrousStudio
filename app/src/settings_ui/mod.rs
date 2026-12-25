@@ -89,7 +89,21 @@ const SEARCH_W: f32 = 300.0;
 /// The dialog's designed minimum size, in points: a *preferred* floor, which [`settings_floor`]
 /// clamps to the work area.
 const MIN_W: f32 = 760.0;
+const WINDOW_ID: &str = "settings_window";
+/// The window's size where the screen has room: like OBS's, small enough to see the app around it.
+const WINDOW_SIZE: Vec2 = Vec2::new(1000.0, 720.0);
 const MIN_H: f32 = 420.0;
+
+/// Draws in exactly `rect`, already allocated: what does not fit is cut, and the parent never grows.
+fn within(ui: &mut egui::Ui, rect: egui::Rect, add: impl FnOnce(&mut egui::Ui)) {
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    child.set_clip_rect(rect.expand(2.0).intersect(ui.clip_rect()));
+    add(&mut child);
+}
 
 /// The dialog's floor in points: the 760 × 420 design minimum, never larger than the work area it
 /// opens on. At `ui_scale` 2.0 on a 1280 × 800 display the work area is 640 × 400 pt, and a fixed
@@ -375,30 +389,33 @@ impl SettingsWindow {
         let screen = ctx.content_rect().size();
         let work = self.work_area.unwrap_or(screen);
         let want = egui::vec2(
-            (screen.x - theme::SPACE_XL * 2.0).clamp(MIN_W, 1400.0),
-            (screen.y - theme::SPACE_XL * 2.0).clamp(480.0, 860.0),
+            (screen.x - theme::SPACE_XL * 2.0).clamp(MIN_W, WINDOW_SIZE.x),
+            (screen.y - theme::SPACE_XL * 2.0).clamp(480.0, WINDOW_SIZE.y),
         );
         let size = egui::vec2(want.x.min(work.x), want.y.min(work.y));
         // The floor is clamped to the same area the default is: the work area when the app has
         // reported it, otherwise the window itself, so it is never larger than what is visible.
         let floor = settings_floor(Some(work));
-        let min_h = (size.y - 120.0).max(floor.y).min(work.y);
+        let size = size.max(floor);
+        let inner = size - egui::Vec2::splat(theme::SPACE_L * 2.0);
         let default_pos = egui::pos2(
             ((screen.x - size.x) / 2.0).max(0.0),
             ((screen.y - size.y) / 2.0).max(0.0),
         );
         egui::Window::new("Settings")
+            .id(egui::Id::new(WINDOW_ID))
             .open(&mut open)
             .title_bar(false)
             .drag_area(egui::WindowDrag::Anywhere)
             .frame(frame)
             .default_pos(default_pos)
-            .default_size([size.x, size.y])
-            .min_size([floor.x, min_h])
+            // One size, whatever the page: moved by dragging it, never grown by what it holds.
+            .fixed_size(inner)
             .collapsible(false)
             .show(ctx, |ui| {
                 // A hotkey row in capture mode takes the next key anywhere in the dialog, so Esc
                 // cancels rather than closing and Backspace clears rather than editing a field.
+                ui.set_max_width(inner.x);
                 self.process_hotkey_capture(ui);
                 // Ctrl+F focuses the search box, wherever focus is.
                 if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
@@ -458,68 +475,66 @@ impl SettingsWindow {
                 } else {
                     // The rail and the page share one fixed-height band; only the page body
                     // scrolls, so the title, sub-nav and footer never move.
-                    let size = egui::vec2(ui.available_width(), body_h);
-                    ui.allocate_ui_with_layout(
-                        size,
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.set_width(size.x);
-                            ui.horizontal_top(|ui| {
-                                self.rail(ui, &changes);
-                                // A line between the list of pages and the page.
-                                let (gap, _) = ui.allocate_exact_size(
-                                    egui::vec2(theme::SPACE_L, body_h),
-                                    egui::Sense::hover(),
-                                );
-                                ui.painter().vline(
-                                    gap.left() + 2.0,
-                                    gap.y_range(),
-                                    egui::Stroke::new(1.0, theme::line_soft()),
-                                );
-                                ui.vertical(|ui| {
-                                    ui.set_width(ui.available_width());
-                                    let band_top = ui.cursor().top();
-                                    self.page_header(ui);
-                                    if !changes.is_empty() && self.show_diff {
-                                        ui.add_space(theme::SPACE_S);
-                                        self.pending_bar(ui, &changes);
-                                    }
-                                    if self.tab != Tab::Home {
-                                        self.recommended_bar(ui);
-                                    }
-                                    // The page band ends at `band_top + body_h`; size the scroll
-                                    // viewport from that, not from a nested `available_height`
-                                    // (which can shrink to the content and leave dead space).
-                                    let used = (ui.cursor().top() - band_top).max(0.0);
-                                    let scroll_h = (body_h - used).max(140.0);
-                                    let body_w = ui.available_width();
-                                    egui::ScrollArea::vertical()
-                                        .id_salt(("settings_body", self.tab.key()))
-                                        .max_width(body_w)
-                                        .max_height(scroll_h)
-                                        .auto_shrink([false, false])
-                                        .show(ui, |ui| {
-                                            ui.set_width(body_w);
-                                            match self.tab {
-                                                Tab::Home => self.home_page(ui),
-                                                Tab::General => self.appearance(ui),
-                                                Tab::Stream => self.stream_tab(ui, probe),
-                                                Tab::Recording => self.record_tab(ui, probe),
-                                                Tab::Video => self.video_tab(ui),
-                                                Tab::Audio => self.audio_tab(ui),
-                                                Tab::Hotkeys => self.hotkeys_tab(ui),
-                                                Tab::Link => self.link_tab(ui, probe),
-                                                Tab::Advanced => {
-                                                    if self.advanced_tab(ui, probe) {
-                                                        action = SettingsAction::Reprobe;
-                                                    }
+                    // A child of an exact size: a page wider than its room is cut, not passed on.
+                    let (band, _) =
+                        ui.allocate_exact_size(egui::vec2(inner.x, body_h), egui::Sense::hover());
+                    within(ui, band, |ui| {
+                        ui.horizontal_top(|ui| {
+                            self.rail(ui, &changes);
+                            // A line between the list of pages and the page.
+                            let (gap, _) = ui.allocate_exact_size(
+                                egui::vec2(theme::SPACE_L, body_h),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().vline(
+                                gap.left() + 2.0,
+                                gap.y_range(),
+                                egui::Stroke::new(1.0, theme::line_soft()),
+                            );
+                            ui.vertical(|ui| {
+                                ui.set_width(ui.available_width());
+                                let band_top = ui.cursor().top();
+                                self.page_header(ui);
+                                if !changes.is_empty() && self.show_diff {
+                                    ui.add_space(theme::SPACE_S);
+                                    self.pending_bar(ui, &changes);
+                                }
+                                if self.tab != Tab::Home {
+                                    self.recommended_bar(ui);
+                                }
+                                // The page band ends at `band_top + body_h`; size the scroll
+                                // viewport from that, not from a nested `available_height`
+                                // (which can shrink to the content and leave dead space).
+                                let used = (ui.cursor().top() - band_top).max(0.0);
+                                let scroll_h = (body_h - used).max(140.0);
+                                let body_w = ui.available_width();
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("settings_body", self.tab.key()))
+                                    .max_width(body_w)
+                                    .max_height(scroll_h)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        // The scroll bar has already taken its part.
+                                        ui.set_width(ui.available_width());
+                                        match self.tab {
+                                            Tab::Home => self.home_page(ui),
+                                            Tab::General => self.appearance(ui),
+                                            Tab::Stream => self.stream_tab(ui, probe),
+                                            Tab::Recording => self.record_tab(ui, probe),
+                                            Tab::Video => self.video_tab(ui),
+                                            Tab::Audio => self.audio_tab(ui),
+                                            Tab::Hotkeys => self.hotkeys_tab(ui),
+                                            Tab::Link => self.link_tab(ui, probe),
+                                            Tab::Advanced => {
+                                                if self.advanced_tab(ui, probe) {
+                                                    action = SettingsAction::Reprobe;
                                                 }
                                             }
-                                        });
-                                });
+                                        }
+                                    });
                             });
-                        },
-                    );
+                        });
+                    });
                 }
                 ui.add_space(theme::SPACE_S);
                 rule(ui);
@@ -907,6 +922,35 @@ mod egui_surface_tests {
         let mut out = ctx.run_ui(raw_input(events), |ui| add(ui));
         out.textures_delta.clear(); // no renderer in a test
         out
+    }
+
+    /// Whatever a page holds, the window stays the size it opened at: a page a few points too wide
+    /// widens the window, which widens the page, until it fills the screen.
+    #[test]
+    fn the_window_keeps_its_size_on_every_page() {
+        for tab in TAB_ORDER.iter().copied() {
+            for solid in [false, true] {
+                let ctx = egui::Context::default();
+                crate::theme::apply(&ctx);
+                ctx.all_styles_mut(|s| s.spacing.scroll.floating &= !solid);
+                let mut w = window_with(fixture(), tab);
+                let width = |w: &mut SettingsWindow| {
+                    let _ = run_settings(&ctx, w, Vec::new());
+                    ctx.memory(|m| m.area_rect(egui::Id::new(WINDOW_ID)))
+                        .expect("the window is open")
+                        .width()
+                };
+                for _ in 0..3 {
+                    width(&mut w);
+                }
+                let first = width(&mut w);
+                for _ in 0..20 {
+                    width(&mut w);
+                }
+                let last = width(&mut w);
+                assert!((last - first).abs() < 0.5, "{tab:?}: {first} became {last}");
+            }
+        }
     }
 
     /// Every old horizontal tab is still one rail row, the rail has no `More`, and every row
@@ -1415,16 +1459,26 @@ mod egui_surface_tests {
         let ctx = egui::Context::default();
         let mut w = window_with(fixture(), Tab::Video);
         let tall = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1600.0));
-        let _ = run_settings_on(&ctx, &mut w, tall, Vec::new());
-        let _ = run_settings_on(&ctx, &mut w, tall, Vec::new());
-        let first = run_settings_on(&ctx, &mut w, tall, Vec::new());
         let label = "Let Ferrous Studio go first on the graphics card";
-        let at = find_text(&first, label, f32::INFINITY).unwrap_or_else(|| {
-            panic!(
-                "the GPU-priority checkbox is painted; saw {:?}",
-                texts(&first)
-            )
-        });
+        let shown = |out: &egui::FullOutput| {
+            let mut all = visible_texts(out).into_iter();
+            all.find(|(text, _)| text == label).map(|(_, rect)| rect)
+        };
+        for _ in 0..3 {
+            let _ = run_settings_on(&ctx, &mut w, tall, Vec::new());
+        }
+        // Down the page to it, and still again before pointing at it.
+        for _ in 0..60 {
+            let out = run_settings_on(&ctx, &mut w, tall, wheel(egui::pos2(800.0, 800.0), -60.0));
+            if shown(&out).is_some() {
+                break;
+            }
+        }
+        let mut still = run_settings_on(&ctx, &mut w, tall, Vec::new());
+        for _ in 0..40 {
+            still = run_settings_on(&ctx, &mut w, tall, Vec::new());
+        }
+        let at = shown(&still).expect("the GPU-priority checkbox is on screen");
         let mut out = run_settings_on(
             &ctx,
             &mut w,

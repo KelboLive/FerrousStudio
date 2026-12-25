@@ -108,15 +108,15 @@ The master block answers the two questions that matter without making you read a
 
 - **LUFS is the perceived average level** of the whole mix. **dBFS and dBTP are peaks.** Platforms and
   broadcasters care about both: a mix can be quiet on average and still have peaks that clip.
-- Pick what the mix is for with the target chip: **Streaming (-14 LUFS)**, **Broadcast (-23 LUFS)**,
-  or **Custom** with your own number. The meter draws the target as a notch and a ±1 LU band.
-- The verdict under the meter says **On target**, **12 too quiet** or **5 too loud**. The state chip
-  carries the same message in words; colour is only a second cue. A reading that is silent or older
-  than five seconds shows **No reading**, never a made-up number.
-- **Peaks clipping** appears only when the true peak goes above **-1 dBTP**. Turn the master gain or
-  the loudest source down. The LIMITER row is the second clue: its bar shows how much the limiter is
-  pulling down (its ceiling is **-0.8 dB**), and a bar that moves constantly means the mix is too
-  loud rather than too dynamic.
+- Pick what the mix is for with the button beside the verdict: **For streaming** (-14 LUFS), **For TV**
+  (-23 LUFS), or **My own level** with your own number. The meter draws it as a notch.
+- **Stream volume** says **good**, **a little quiet**, **too quiet**, **a little loud** or **too loud**.
+  Click it to see by how many dB to turn your sources up or down. With nothing playing it says **no
+  sound yet**, never a made-up number.
+- **Loudest parts may crackle** appears only when the true peak goes above **-1 dBTP**. Turn the master
+  gain or the loudest source down. The LIMITER row is the second clue: its bar shows how much the
+  limiter is pulling down (its ceiling is **-0.8 dB**), and a bar that moves constantly means the mix is
+  too loud rather than too dynamic.
 - **Streaming services normalize playback around -14 LUFS.** Pushing a streaming mix louder mostly
   costs peaks without sounding louder to viewers; a broadcast mix is measured against -23 LUFS.
 - The details popup behind the loudness state keeps the numbers for anyone who wants them: **average

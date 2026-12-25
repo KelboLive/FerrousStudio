@@ -88,6 +88,7 @@ use frame::*;
 use shell_widgets::*;
 use toasts::*;
 
+pub use canvas_switch::SwitchWidths;
 pub use dock::DRAG_STRIP_H;
 
 use dock::{header_bar, GRIP_W};
@@ -247,6 +248,11 @@ pub struct FerrousApp {
     strips: HashMap<String, crate::mixer::Strip>,
     /// The dock being drawn is alone in its tile, so its header is free for its tools.
     header_free: bool,
+    /// Whether the Preview and the Vertical Canvas have a dock. Noted before the docks are drawn: the
+    /// layout's tree is taken out of `layout` meanwhile, which then says nothing is open.
+    canvases_open: (bool, bool),
+    /// Whether the canvas dock being drawn has the output switch in its header, not under its picture.
+    switch_in_header: bool,
     /// Whether the Scene Transitions dock is open: it carries Studio Mode's button.
     transitions_open: bool,
     /// The mixer meters' edge wake: a settled meter asks for no frame at all, and this wakes one
@@ -508,6 +514,8 @@ impl FerrousApp {
             dock_editor: None,
             strips: HashMap::new(),
             header_free: false,
+            canvases_open: (true, false),
+            switch_in_header: false,
             transitions_open: true,
             meter_wake,
             meter_drawn: None,
@@ -2248,8 +2256,8 @@ mod tests {
 #[cfg(test)]
 mod switch_surface_tests {
     use super::{
-        apply_output_pick, canvas_edit_switch_ui, canvas_output_control, canvas_output_switch_ui,
-        canvas_switch_owner, toggle_source_visibility,
+        apply_output_pick, canvas_edit_switch_ui, canvas_output_switch_ui, canvas_switch_owner,
+        toggle_source_visibility,
     };
     use eframe::egui::{self, pos2, vec2, Pos2, Rect};
     use ferrous_core::{OutputMode, SceneCollection, Settings, SourceConfig};
@@ -2321,14 +2329,23 @@ mod switch_surface_tests {
         settings: &Settings,
         events: Vec<egui::Event>,
     ) -> (Option<OutputMode>, egui::FullOutput) {
-        // The floating area fades in; with no wall clock in a test the fade would never finish.
-        ctx.global_style_mut(|style| style.animation_time = 0.0);
         let bar = Rect::from_min_size(pos2(200.0, 40.0), vec2(420.0, 44.0));
+        run_output_switch_in(ctx, settings, bar, events)
+    }
+
+    fn run_output_switch_in(
+        ctx: &egui::Context,
+        settings: &Settings,
+        room: Rect,
+        events: Vec<egui::Event>,
+    ) -> (Option<OutputMode>, egui::FullOutput) {
+        // The list fades in; with no wall clock in a test the fade would never finish.
+        ctx.global_style_mut(|style| style.animation_time = 0.0);
         let mut picked = None;
         let mut out = ctx.run_ui(raw_input(events), |ui| {
             ui.allocate_space(vec2(820.0, 140.0));
             picked =
-                canvas_output_switch_ui(ui, settings, bar, egui::Id::new("switch_test_control"));
+                canvas_output_switch_ui(ui, settings, room, egui::Id::new("switch_test_control"));
         });
         out.textures_delta.clear(); // no renderer in a test
         (picked, out)
@@ -2344,39 +2361,15 @@ mod switch_surface_tests {
         let mut picked = None;
         let mut out = ctx.run_ui(raw_input(events), |ui| {
             ui.set_width(420.0);
-            picked = canvas_edit_switch_ui(ui, mode, has_vertical, editing_vertical);
+            picked = canvas_edit_switch_ui(
+                ui,
+                mode,
+                ((1920, 1080), has_vertical.then_some((1080, 1920))),
+                editing_vertical,
+            );
         });
         out.textures_delta.clear(); // no renderer in a test
         (picked, out)
-    }
-
-    /// The two canvas headers of `Both` in one pass: the Preview's live control and the Vertical's
-    /// read-only echo, at two separate places on screen.
-    const LIVE_BAR: Rect = Rect {
-        min: Pos2 { x: 40.0, y: 40.0 },
-        max: Pos2 { x: 460.0, y: 84.0 },
-    };
-    const ECHO_BAR: Rect = Rect {
-        min: Pos2 { x: 500.0, y: 200.0 },
-        max: Pos2 { x: 960.0, y: 244.0 },
-    };
-
-    fn run_both_headers(
-        ctx: &egui::Context,
-        settings: &Settings,
-        events: Vec<egui::Event>,
-    ) -> ((Option<OutputMode>, Option<OutputMode>), egui::FullOutput) {
-        ctx.global_style_mut(|style| style.animation_time = 0.0);
-        let mut picks = (None, None);
-        let mut out = ctx.run_ui(raw_input(events), |ui| {
-            ui.allocate_space(vec2(1000.0, 320.0));
-            picks.0 =
-                canvas_output_control(ui, settings, LIVE_BAR, egui::Id::new("live_test"), false);
-            picks.1 =
-                canvas_output_control(ui, settings, ECHO_BAR, egui::Id::new("echo_test"), true);
-        });
-        out.textures_delta.clear(); // no renderer in a test
-        (picks, out)
     }
 
     fn find(text: &[(String, Rect)], needle: &str) -> Rect {
@@ -2476,69 +2469,46 @@ mod switch_surface_tests {
         assert_eq!(owners, vec![Dock::Preview]);
     }
 
-    /// `Both`: the Preview header owns the switch, the Vertical header echoes it. The echo is not
-    /// clickable and both headers paint the one `Settings.output`, whatever it is.
+    /// The switch never leaves the room it is given: buttons where they fit, a list that works the
+    /// same where they do not, and nothing in a sliver.
     #[test]
-    fn the_echo_header_shows_the_same_mode_and_cannot_write_it() {
+    fn the_output_switch_stays_inside_a_narrow_dock() {
         let mut settings = Settings::default();
         settings.video.vertical = Some((1080, 1920));
-        for mode in OutputMode::ALL {
-            settings.output = mode;
+        settings.output = OutputMode::Both;
+        for width in [420.0, 200.0, 112.0, 60.0] {
             let ctx = egui::Context::default();
-            // Warm the floating areas: their first pass is still fading in.
-            let _ = run_both_headers(&ctx, &settings, Vec::new());
-            let (picked, out) = run_both_headers(&ctx, &settings, Vec::new());
-            assert_eq!(picked, (None, None), "a paint pass picks nothing");
-            let (text, filled) = painted(&out);
-            // One control per header: every segment is painted twice.
-            for label in ["Landscape", "Vertical", "Both"] {
-                let painted = text.iter().filter(|(text, _)| text == label).count();
-                assert_eq!(painted, 2, "{label} is painted once per header");
-            }
-            // Each header marks the same mode, and it is `Settings.output`.
-            for bar in [LIVE_BAR, ECHO_BAR] {
-                let here: Vec<Rect> = filled
-                    .iter()
-                    .copied()
-                    .filter(|rect| bar.contains(rect.center()))
-                    .collect();
-                assert_eq!(here.len(), 1, "{mode:?}: one selected segment per header");
-                let current = text
-                    .iter()
-                    .find(|(label, rect)| *label == label_of(mode) && bar.contains(rect.center()))
-                    .map(|(_, rect)| *rect)
-                    .expect("the selected mode's label");
-                assert!(
-                    (here[0].center().x - current.center().x).abs() < 1.5,
-                    "{mode:?}: both headers select the same mode"
-                );
+            let room = Rect::from_min_size(pos2(200.0, 40.0), vec2(width, 34.0));
+            let _ = run_output_switch_in(&ctx, &settings, room, Vec::new());
+            let (_, out) = run_output_switch_in(&ctx, &settings, room, Vec::new());
+            let (text, _) = painted(&out);
+            let expected = match width {
+                w if w > 400.0 => 3,
+                w if w > 100.0 => 1,
+                _ => 0,
+            };
+            assert_eq!(text.len(), expected, "{width}: {text:?}");
+            for (label, rect) in &text {
+                assert!(room.contains_rect(*rect), "{width}: {label} is outside");
             }
         }
-
-        // The echo's own segment writes nothing; the Preview's copy is the one live control.
+        // The list picks like the buttons do.
         let ctx = egui::Context::default();
-        settings.output = OutputMode::Both;
-        let _ = run_both_headers(&ctx, &settings, Vec::new());
-        let (_, out) = run_both_headers(&ctx, &settings, Vec::new());
-        let (text, _) = painted(&out);
-        let echo_landscape = text
-            .iter()
-            .find(|(label, rect)| label == "Landscape" && ECHO_BAR.contains(rect.center()))
-            .map(|(_, rect)| *rect)
-            .expect("the echo paints its segments");
-        let (picked, _) = run_both_headers(&ctx, &settings, click_events(echo_landscape.center()));
-        assert_eq!(picked, (None, None), "the echo is not a control");
-        let live_landscape = text
-            .iter()
-            .find(|(label, rect)| label == "Landscape" && LIVE_BAR.contains(rect.center()))
-            .map(|(_, rect)| *rect)
-            .expect("the live switch paints its segments");
-        let (picked, _) = run_both_headers(&ctx, &settings, click_events(live_landscape.center()));
-        assert_eq!(
-            picked,
-            (Some(OutputMode::Landscape), None),
-            "the Preview's copy writes the pick"
-        );
+        let room = Rect::from_min_size(pos2(200.0, 40.0), vec2(130.0, 34.0));
+        let mut shown = Vec::new();
+        for events in [
+            Vec::new(),
+            click_events(pos2(300.0, 57.0)),
+            Vec::new(),
+            Vec::new(),
+        ] {
+            let (picked, out) = run_output_switch_in(&ctx, &settings, room, events);
+            assert_eq!(picked, None);
+            shown = painted(&out).0;
+        }
+        let at = find(&shown, "Landscape").center();
+        let (picked, _) = run_output_switch_in(&ctx, &settings, room, click_events(at));
+        assert_eq!(picked, Some(OutputMode::Landscape));
     }
 
     /// Without a vertical canvas the two modes that need it are painted but not clickable, and the
@@ -2573,11 +2543,11 @@ mod switch_surface_tests {
         let (picked, out) = run_edit_switch(&ctx, OutputMode::Both, true, false, Vec::new());
         assert!(picked.is_none());
         let (text, filled) = painted(&out);
-        find(&text, "Editing");
+        find(&text, "You're editing");
         let landscape = find(&text, "Landscape");
         find(&text, "Vertical");
         assert_eq!(filled.len(), 1);
-        assert!((filled[0].center().x - landscape.center().x).abs() < 1.5);
+        assert!(filled[0].contains_rect(landscape));
 
         let click = find(&text, "Vertical").center();
         let (picked, _) = run_edit_switch(&ctx, OutputMode::Both, true, false, click_events(click));
@@ -2587,7 +2557,7 @@ mod switch_surface_tests {
         let (text, filled) = painted(&out);
         let vertical = find(&text, "Vertical");
         assert_eq!(filled.len(), 1);
-        assert!((filled[0].center().x - vertical.center().x).abs() < 1.5);
+        assert!(filled[0].contains_rect(vertical));
 
         let click = find(&text, "Landscape").center();
         let (picked, _) = run_edit_switch(&ctx, OutputMode::Both, true, true, click_events(click));
@@ -2596,7 +2566,7 @@ mod switch_surface_tests {
         let (text, filled) = painted(&out);
         let landscape = find(&text, "Landscape");
         assert_eq!(filled.len(), 1);
-        assert!((filled[0].center().x - landscape.center().x).abs() < 1.5);
+        assert!(filled[0].contains_rect(landscape));
 
         let (_, out) = run_edit_switch(&ctx, OutputMode::Both, false, false, Vec::new());
         let (text, _) = painted(&out);

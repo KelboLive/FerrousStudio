@@ -182,18 +182,25 @@ impl FerrousApp {
         }
     }
 
-    /// The output-mode switch in a canvas dock's header: `Landscape · Vertical · Both`, centred in
-    /// the header row between the tab title (left) and the close/grip affordances (right). The
-    /// title ellipsises into what the centred control leaves; the control never shrinks or moves
-    /// with the selection (equal segments). Sizes and the session count are on hover.
-    pub(super) fn canvas_header_switch(
+    /// Whether there is anything to choose: a profile with two canvases, outside studio mode (whose
+    /// Preview shows two scenes, not a canvas).
+    pub(super) fn has_output_switch(&self) -> bool {
+        self.vertical_size().is_some() && !self.studio_mode
+    }
+
+    /// The Landscape, Vertical or Both switch, at the right end of `room`, when `dock` is the one that
+    /// has it.
+    pub(super) fn output_switch(
         &mut self,
         ui: &mut egui::Ui,
-        bar: Rect,
+        room: Rect,
         dock: crate::layout::Dock,
     ) {
-        let id = egui::Id::new(("canvas_header_output", dock.id()));
-        if let Some(mode) = super::canvas_output_switch_ui(ui, &self.settings, bar, id) {
+        if super::canvas_switch_owner(dock, self.canvases_open.0) != dock {
+            return;
+        }
+        let id = egui::Id::new(("canvas_output", dock.id()));
+        if let Some(mode) = super::canvas_output_switch_ui(ui, &self.settings, room, id) {
             self.set_output_mode(mode);
         }
     }

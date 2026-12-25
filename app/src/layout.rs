@@ -722,7 +722,7 @@ pub fn style(egui_style: &egui::Style) -> Style {
         top: BODY_TOP as i8,
         ..Margin::same(theme::pad() as i8)
     };
-    // A tile without a tab bar is dragged by the strip holding its corner title.
+    // Only the Preview in a locked layout has no tab bar; a strip along its top stands in for it.
     s.tab.tab_body.hidden_tab_bar_drag_height = Some(crate::app::DRAG_STRIP_H);
     s.tab.tab_body.stroke = Stroke::NONE;
     // One radius on all four corners: the body reads as the same tile as a
@@ -781,22 +781,28 @@ pub const BODY_TOP: f32 = 4.0;
 /// replacements. This overrides exactly the tab; the bar, body, drag ghosts, separators, sections
 /// and tool rows keep the crate's default painting.
 ///
-/// A canvas dock's header carries the output-mode switch centred over the bar. The painter cannot
-/// draw an interactive control, so it only **reserves** its width: the title's room ends before the
-/// centred gap, which is what makes the title ellipsise first while the control keeps its full
-/// width and position.
+/// One canvas dock's header carries the output switch at its right end. The painter cannot draw an
+/// interactive control, so it only keeps the title clear of it.
 pub struct TabPainter {
-    /// Width of the centred control a canvas dock's header draws (0 = none). Passed by
-    /// `FerrousApp::dock_area`; it matches `settings_ui::segmented_width` for the same labels.
-    pub center_reserve_w: f32,
+    /// Whether the Preview has the switch (else the Vertical Canvas), and how wide the switch is.
+    pub switch: Option<(bool, crate::app::SwitchWidths)>,
 }
 
-/// Whether `title` belongs to a canvas dock, whose header carries the output-mode switch. The
-/// titles come from `DockViewer::title` (`Preview`, `Preview · Vertical`, `Preview · Program`,
-/// `Vertical Canvas · 1080×1920`); matching the stable prefix keeps the painter free of the tab
-/// type.
-fn is_canvas_header(title: &str) -> bool {
-    title.starts_with("Preview") || title.starts_with("Vertical Canvas")
+impl TabPainter {
+    /// What the switch takes from this title, if this is the header it is in.
+    fn switch_width(&self, tab: &TabPaint<'_>) -> Option<f32> {
+        let (preview, widths) = self.switch?;
+        let name = if preview {
+            "Preview"
+        } else {
+            "Vertical Canvas"
+        };
+        // Only a dock alone in its tile has it: its tab fills the bar.
+        let alone = tab.rect.width() > tab.bar.width() * 0.75;
+        (alone && tab.title.text().starts_with(name))
+            .then(|| widths.fit_header(tab.bar.width()))
+            .flatten()
+    }
 }
 
 /// The tab's title, elided with `…` when it does not fit its share of the bar. The galley's own
@@ -894,16 +900,15 @@ impl DockPainter for TabPainter {
         }
 
         // The title on the 12 pt inset, one line. It ellipsises (never clips mid-glyph) inside the
-        // room left by the action column and, on a canvas dock, by the centred mode switch, and
+        // room left by the action column and, on a canvas dock, by the output switch, and
         // the full name is the hover text when it had to.
-        let reserve = (self.center_reserve_w > 0.0 && is_canvas_header(tab.title.text()))
-            .then_some(self.center_reserve_w);
-        let text_right = match (reserve, action) {
-            // The centred control's left edge, one gap before it.
-            (Some(width), _) => tab.bar.center().x - width / 2.0 - theme::SPACE_S,
-            (None, Some(a)) => a.left() - theme::SPACE_XS,
-            (None, None) => rect.right() - theme::SPACE_M,
+        let mut text_right = match action {
+            Some(a) => a.left() - theme::SPACE_XS,
+            None => rect.right() - theme::SPACE_M,
         };
+        if let Some(w) = self.switch_width(tab) {
+            text_right -= w + theme::SPACE_XS;
+        }
         let title = egui::Rect::from_min_max(
             egui::pos2(rect.left() + theme::SPACE_M, rect.top()),
             egui::pos2(text_right.max(rect.left() + theme::SPACE_M), rect.bottom()),

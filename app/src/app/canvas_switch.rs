@@ -1,20 +1,9 @@
 // Moved verbatim from app/mod.rs (APP-SPLIT-PLAN-2, commit 3).
 use super::*;
 
-/// The hover sentence on a canvas header that only echoes the output-mode switch: the Preview
-/// dock's copy owns the control (see [`canvas_switch_owner`]).
-pub(super) const CANVAS_ECHO_TIP: &str = "Change this in the Preview dock";
-
-/// The three segments' hover text in an echo header: one sentence, on every segment.
-pub(super) const CANVAS_ECHO_TIPS: [Option<&str>; 3] = [Some(CANVAS_ECHO_TIP); 3];
-
-/// Which canvas dock's header carries the **live** output-mode switch while `canvas` is drawing:
-/// the Preview whenever it is open, otherwise the canvas itself (a vertical-only layout closes the
-/// Preview, and that header then owns the control).
-///
-/// Exactly one open canvas header owns it in every mode, so `Both` never has two live controls for
-/// one value. The other header draws [`canvas_output_echo_ui`]: the same `Settings.output`, read
-/// from the same settings, with no way to write it back.
+/// Which canvas dock carries the output-mode switch while `canvas` is drawing: the Preview whenever
+/// it is open, otherwise the canvas itself (a vertical-only layout closes the Preview). One dock owns
+/// it in every mode, so there are never two controls for one value; the other shows none.
 pub(super) fn canvas_switch_owner(
     canvas: crate::layout::Dock,
     preview_open: bool,
@@ -27,98 +16,121 @@ pub(super) fn canvas_switch_owner(
     }
 }
 
-/// The canvas header's whole output-mode control: the `Landscape · Vertical · Both` segments in
-/// their floating area over the header. Returns the mode the user picked, or `None`. Free so the
-/// headless tests can click the real control without building an engine; the header calls exactly
-/// this and then [`apply_output_pick`].
+const MODES: [&str; 3] = ["Landscape", "Vertical", "Both"];
+
+/// What a canvas dock's title keeps for itself beside the switch.
+const TITLE_ROOM: f32 = 128.0;
+
+/// How wide the switch is as three buttons, and as the drop-down it becomes where they do not fit.
+#[derive(Clone, Copy)]
+pub struct SwitchWidths {
+    pub buttons: f32,
+    pub list: f32,
+}
+
+impl SwitchWidths {
+    pub(super) fn of(ui: &egui::Ui) -> Self {
+        let font = theme::font_ui(theme::TYPE_MICRO);
+        Self {
+            buttons: crate::settings_ui::segmented_width(ui, &MODES, &font, theme::SPACE_L),
+            list: 112.0,
+        }
+    }
+
+    /// The width it takes in `room`: the buttons, else the list, else it is left out.
+    pub fn fit(self, room: f32) -> Option<f32> {
+        [self.buttons, self.list].into_iter().find(|w| *w <= room)
+    }
+
+    /// The same in a header `bar_w` wide, beside the dock's title and before its close button and
+    /// grip.
+    pub fn fit_header(self, bar_w: f32) -> Option<f32> {
+        self.fit(bar_w - TITLE_ROOM - super::dock::GRIP_W)
+    }
+}
+
+/// The room for the switch in a canvas dock's header.
+pub(super) fn header_room(bar: Rect) -> Rect {
+    Rect::from_min_max(
+        egui::pos2(bar.left() + TITLE_ROOM, bar.top()),
+        egui::pos2(bar.right() - super::dock::GRIP_W, bar.bottom()),
+    )
+}
+
+/// The output-mode switch at the right end of `room`, never wider than it: three buttons, or a
+/// drop-down in a narrow dock. Returns the mode the user picked. Free so the headless tests can click
+/// the real control without building an engine; the caller then does [`apply_output_pick`].
 pub(super) fn canvas_output_switch_ui(
     ui: &mut egui::Ui,
     settings: &Settings,
-    bar: Rect,
+    room: Rect,
     id: egui::Id,
 ) -> Option<OutputMode> {
-    canvas_output_control(ui, settings, bar, id, false)
-}
-
-/// The read-only echo in the canvas header that does not own the switch: the same segments and the
-/// same selected mode, every segment disabled, and one hover sentence saying where the control is.
-/// It returns nothing, so it cannot write `Settings.output`; both headers read that one value, so
-/// they cannot disagree.
-pub(super) fn canvas_output_echo_ui(
-    ui: &mut egui::Ui,
-    settings: &Settings,
-    bar: Rect,
-    id: egui::Id,
-) {
-    let _ = canvas_output_control(ui, settings, bar, id, true);
-}
-
-/// [`canvas_output_switch_ui`]'s body; `echo` paints the same control read-only (see
-/// [`canvas_output_echo_ui`]).
-pub(super) fn canvas_output_control(
-    ui: &mut egui::Ui,
-    settings: &Settings,
-    bar: Rect,
-    id: egui::Id,
-    echo: bool,
-) -> Option<OutputMode> {
-    let font = theme::font_ui(theme::TYPE_BODY);
-    let labels = ["Landscape", "Vertical", "Both"];
-    let width = crate::settings_ui::segmented_width(ui, &labels, &font, theme::SPACE_L);
-    let pos = egui::pos2(
-        bar.center().x - width / 2.0,
-        bar.center().y - theme::control_height() / 2.0,
+    let widths = SwitchWidths::of(ui);
+    let width = widths.fit(room.width())?;
+    let height = theme::control_height_compact();
+    let at = Rect::from_min_size(
+        egui::pos2(room.right() - width, room.center().y - height / 2.0),
+        Vec2::new(width, height),
     );
     let has_vertical = settings.video.vertical.is_some();
-    // A live control lists each choice's size; the echo has nothing to choose, so it builds none.
-    let sizes: Vec<String> = if echo {
-        Vec::new()
-    } else {
-        OutputMode::ALL
-            .iter()
-            .map(|mode| {
-                if *mode != OutputMode::Landscape && !has_vertical {
-                    "Turn on the vertical canvas in Settings → Video → Canvas.".to_string()
-                } else {
-                    crate::settings_ui::output_consequence_for(settings, *mode)
-                }
-            })
-            .collect()
-    };
-    let sized_tips: Vec<Option<&str>> = sizes.iter().map(|size| Some(size.as_str())).collect();
-    let tips: &[Option<&str>] = if echo { &CANVAS_ECHO_TIPS } else { &sized_tips };
-    let enabled = if echo {
-        [false, false, false]
-    } else {
-        [true, has_vertical, has_vertical]
-    };
+    let tips: Vec<String> = OutputMode::ALL
+        .iter()
+        .map(|mode| {
+            if *mode != OutputMode::Landscape && !has_vertical {
+                "Turn on the vertical canvas in Settings → Video → Canvas.".to_string()
+            } else {
+                crate::settings_ui::output_consequence_for(settings, *mode)
+            }
+        })
+        .collect();
+    let enabled = [true, has_vertical, has_vertical];
     let selected = OutputMode::ALL
         .iter()
         .position(|mode| *mode == settings.output)
         .unwrap_or(0);
-    let detail = format!(", {}", crate::settings_ui::output_sessions_text(settings));
-    egui::Area::new(id)
-        .fixed_pos(pos)
-        // Middle, not Foreground: above the dock body it belongs to, below a modal window
-        // (Settings) that may overlap the header.
-        .order(egui::Order::Middle)
-        .show(ui.ctx(), |ui| {
-            ui.set_width(width);
-            crate::settings_ui::segmented(
-                ui,
-                "canvas_header_mode",
-                "Output mode",
-                Some(&detail),
-                &labels,
-                selected,
-                &enabled,
-                tips,
-                font.clone(),
-                theme::control_height(),
-            )
-        })
-        .inner
-        .map(|index| OutputMode::ALL[index])
+    let mut slot = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(at));
+    // A header is outside the body it is drawn from.
+    slot.set_clip_rect(room.expand(2.0));
+    let font = theme::font_ui(theme::TYPE_MICRO);
+    let picked = if width >= widths.buttons {
+        let detail = format!(", {}", crate::settings_ui::output_sessions_text(settings));
+        crate::settings_ui::segmented(
+            &mut slot,
+            "canvas_output",
+            "Output mode",
+            Some(&detail),
+            &MODES,
+            selected,
+            &enabled,
+            &[Some(&tips[0]), Some(&tips[1]), Some(&tips[2])],
+            font,
+            height,
+        )
+    } else {
+        let mut picked = None;
+        slot.spacing_mut().interact_size.y = height;
+        slot.spacing_mut().button_padding.y = 2.0;
+        egui::ComboBox::from_id_salt("canvas_output_list")
+            .selected_text(RichText::new(MODES[selected]).font(font))
+            .width(width)
+            .show_ui(&mut slot, |ui| {
+                ui.spacing_mut().interact_size.y = theme::control_height();
+                for (i, mode) in MODES.iter().enumerate() {
+                    let item = egui::Button::selectable(i == selected, *mode);
+                    let resp = ui.add_enabled(enabled[i], item);
+                    if resp.clicked() {
+                        picked = Some(i);
+                    }
+                    resp.on_hover_text(&tips[i])
+                        .on_disabled_hover_text(&tips[i]);
+                }
+            })
+            .response
+            .on_hover_text("What you record and stream");
+        picked
+    };
+    picked.map(|index| OutputMode::ALL[index])
 }
 
 /// Writes an output-mode pick into a draft settings document the way the canvas header must before
@@ -138,76 +150,126 @@ pub(super) fn apply_output_pick(settings: &mut Settings, picked: OutputMode) -> 
     Some(picked)
 }
 
-/// The Sources dock's `Editing: Landscape | Vertical` switch. It only returns the new editing
-/// canvas; navigation state, not a scene write (the caller repaints). Disabled segments explain
-/// themselves through `tips`. Free so the headless tests can click the real control.
+/// The Sources dock's choice of canvas: two buttons, each a small picture of its canvas's shape with
+/// its name and size, under a line saying what they choose. It only returns the new editing canvas;
+/// navigation state, not a scene write (the caller repaints). A button that cannot be used says why
+/// when pointed at. Free so the headless tests can click the real control.
 pub(super) fn canvas_edit_switch_ui(
     ui: &mut egui::Ui,
     mode: OutputMode,
-    has_vertical: bool,
+    sizes: ((u32, u32), Option<(u32, u32)>),
     editing_vertical: bool,
 ) -> Option<bool> {
+    let (wide, tall) = sizes;
     // Landscape is the primary in Landscape and Both; Vertical is the primary alone, so the
     // landscape canvas is not composed then. Land a broken Vertical-with-no-canvas profile on
     // the canvas that does exist.
-    let landscape_enabled = mode != OutputMode::Vertical || !has_vertical;
-    let vertical_enabled = has_vertical;
-    let tips = [
-        if !landscape_enabled {
-            Some(
-                "This profile outputs the 9:16 canvas only. Choose Both in Settings → Stream \
-                 to edit the 16:9 one.",
-            )
-        } else {
-            None
-        },
-        if !vertical_enabled {
-            Some(
-                "The vertical canvas is off. Turn it on in Settings → Video → Canvas to edit \
-                 it.",
-            )
-        } else if mode == OutputMode::Landscape {
-            Some(
-                "A vertical destination still uses this canvas. Editing it here changes what \
-                 that destination streams.",
-            )
-        } else {
-            None
-        },
-    ];
+    let wide_on = mode != OutputMode::Vertical || tall.is_none();
+    let wide_tip = if wide_on {
+        "Move, size, show and hide sources in the wide picture"
+    } else {
+        "You only stream the vertical picture now. Choose Both above the preview to edit this one."
+    };
+    let tall_tip = if tall.is_none() {
+        "The vertical canvas is off. Turn it on in Settings → Video → Canvas."
+    } else if mode == OutputMode::Landscape {
+        "Move, size, show and hide sources in the tall picture. It goes out only to vertical destinations."
+    } else {
+        "Move, size, show and hide sources in the tall picture"
+    };
+    ui.label(
+        RichText::new("You're editing")
+            .font(theme::font_ui(13.0))
+            .color(theme::muted()),
+    );
     let mut picked = None;
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-        // The switch says enough by itself when there is no room for both.
-        let words = if ui.available_width() > 250.0 {
-            "Editing"
-        } else {
-            ""
-        };
-        if !words.is_empty() {
-            ui.label(
-                RichText::new(words)
-                    .font(theme::font_ui(theme::TYPE_MICRO))
-                    .color(theme::muted()),
-            )
-            .on_hover_text(
-                "Which canvas the eye and the Transform commands edit. The Preview follows it.",
-            );
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let w = ((ui.available_width() - 6.0) / 2.0).floor();
+        let (tw, th) = tall.unwrap_or((1080, 1920));
+        for (vertical, name, (cw, ch), on, tip) in [
+            (false, "Landscape", wide, wide_on, wide_tip),
+            (true, "Vertical", (tw, th), tall.is_some(), tall_tip),
+        ] {
+            let chosen = vertical == editing_vertical;
+            if canvas_tile(ui, w, name, (cw, ch), chosen, on, tip).clicked() {
+                picked = Some(vertical);
+            }
         }
-        let selected = usize::from(editing_vertical);
-        picked = crate::settings_ui::segmented(
-            ui,
-            "sources_edit_canvas",
-            "Editing canvas",
-            None,
-            &["Landscape", "Vertical"],
-            selected,
-            &[landscape_enabled, vertical_enabled],
-            &tips,
-            theme::font_ui(theme::TYPE_MICRO),
-            theme::control_height_compact(),
-        )
-        .map(|index| index == 1);
     });
     picked
+}
+
+/// One of [`canvas_edit_switch_ui`]'s buttons.
+fn canvas_tile(
+    ui: &mut egui::Ui,
+    width: f32,
+    name: &str,
+    (cw, ch): (u32, u32),
+    chosen: bool,
+    enabled: bool,
+    tip: &str,
+) -> egui::Response {
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 46.0), sense);
+    let radius = theme::radius_control();
+    let fill = if chosen {
+        theme::selected_fill()
+    } else if enabled && resp.hovered() {
+        theme::hover_fill()
+    } else {
+        theme::control_fill()
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, radius, fill);
+    if chosen {
+        let edge = Stroke::new(1.5, theme::accent());
+        p.rect_stroke(rect, radius, edge, egui::StrokeKind::Inside);
+    }
+    if resp.has_focus() {
+        p.rect_stroke(rect, radius, theme::focus_ring(), egui::StrokeKind::Inside);
+    }
+    let (ink, soft) = match (enabled, chosen) {
+        (false, _) => (
+            theme::disabled(theme::text()),
+            theme::disabled(theme::muted()),
+        ),
+        (_, true) => (theme::text(), theme::accent()),
+        _ => (theme::text(), theme::muted()),
+    };
+    // The canvas's own shape, as large as fits its place.
+    let mut x = rect.left() + 10.0;
+    if width >= 104.0 {
+        let place = 24.0;
+        let scale = place / cw.max(ch).max(1) as f32;
+        let shape = Rect::from_center_size(
+            egui::pos2(x + place / 2.0, rect.center().y),
+            Vec2::new(cw as f32 * scale, ch as f32 * scale),
+        );
+        if chosen {
+            p.rect_filled(shape, 2.5, theme::accent());
+        } else {
+            let edge = Stroke::new(1.5, soft);
+            p.rect_stroke(shape, 2.5, edge, egui::StrokeKind::Inside);
+        }
+        x += place + 9.0;
+    }
+    let room = rect.right() - x - 6.0;
+    let at = |dy: f32| egui::pos2(x, rect.center().y + dy);
+    let title = theme::font_display(theme::TYPE_BODY);
+    crate::kit::one_line(p, at(-8.5), name, title, ink, room);
+    let size = format!("{cw} \u{d7} {ch}");
+    crate::kit::one_line(p, at(9.5), &size, theme::font_ui(12.5), soft, room);
+    resp.widget_info(|| {
+        let label = format!("Edit the {name} canvas");
+        egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, chosen, label)
+    });
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text(tip)
 }

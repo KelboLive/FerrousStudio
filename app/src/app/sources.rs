@@ -621,10 +621,11 @@ impl FerrousApp {
     /// the canvas header (or Settings → Stream), and this one can never contradict it: a canvas the
     /// mode cannot output (or that does not exist) is disabled and says why.
     fn canvas_edit_switch(&mut self, ui: &mut egui::Ui) {
+        let size = |(w, h): (f32, f32)| (w as u32, h as u32);
         let picked = super::canvas_edit_switch_ui(
             ui,
             self.settings.output,
-            self.vertical_size().is_some(),
+            (size(self.canvas_size()), self.vertical_size().map(size)),
             self.editing_vertical(),
         );
         if let Some(vertical) = picked {
@@ -632,7 +633,7 @@ impl FerrousApp {
             // Switching is navigation, not a scene write: draw the other canvas this frame.
             ui.ctx().request_repaint();
         }
-        ui.add_space(theme::SPACE_XS);
+        ui.add_space(theme::SPACE_S);
     }
 
     pub(super) fn sources_dock(&mut self, ui: &mut egui::Ui) {

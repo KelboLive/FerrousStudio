@@ -22,8 +22,8 @@
 //!   readout. Fixed rows and columns are what line every strip's fader up and keep
 //!   the scale from reflowing while a meter moves;
 //! - [`master_loudness`] draws the master's plain-language loudness verdict
-//!   (`Loudness: on target`, `Loudness: 12 LU under target`, `… over target`,
-//!   `no reading yet`), the ±1 LU target band with its notch, the target chip, the
+//!   (`Stream volume: good`, `… too quiet`, `… a little loud`,
+//!   `no sound yet`), the ±1 LU target band with its notch, the target chip, the
 //!   peaks warning and the limiter row; the raw INT/TP/LRA numbers live behind its
 //!   `Details` header.
 
@@ -359,11 +359,10 @@ fn span(rect: Rect, vertical: bool, t0: f32, t1: f32) -> Rect {
     )
 }
 
-/// The Qt meter's traffic-light ramp, bottom to top, as fractions of the bar: the owner's stop
-/// table from `ui-qt/ChannelStrip.qml:770-775`. Consecutive stops of the same colour are the flat
-/// zones; a gap between different colours **is** the blend (0.58→0.66 green→amber, 0.82→0.90
-/// amber→red). There is no border anywhere between zones.
-const RAMP: [f32; 6] = [0.00, 0.58, 0.66, 0.82, 0.90, 1.00];
+/// The meter's traffic-light ramp, bottom to top, as fractions of the bar. Consecutive stops of the
+/// same colour are the flat zones; a gap between different colours is a fade, long enough to read as
+/// one: green into amber over 0.42→0.66 (-20 dB), amber into red over 0.72→0.90 (-6 dB).
+const RAMP: [f32; 6] = [0.00, 0.42, 0.66, 0.72, 0.90, 1.00];
 
 /// The colour of ramp stop `i`: green below the amber point, amber in the hot zone, red at the top.
 fn ramp_stop_colour(i: usize) -> Color32 {
@@ -387,7 +386,7 @@ fn ramp_stop_colour(i: usize) -> Color32 {
     }
 }
 
-/// The meter fill's colour at `fraction` of the bar, 0 = bottom of the scale: the Qt ramp,
+/// The meter fill's colour at `fraction` of the bar, 0 = bottom of the scale: the ramp,
 /// piecewise-linearly interpolated between the six stops in sRGB (Qt's `Gradient` interpolates in
 /// sRGB, so the blend is not one of egui's linear-space vertex blends).
 pub fn meter_colour(fraction: f32) -> Color32 {
@@ -453,13 +452,8 @@ fn bar(
 ) {
     let r = bar_radius(rect).min(3.0);
     p.rect_filled(rect, r, theme::well());
-    // The unlit scale is the same ramp dimmed: one band per stop segment (the wells are only a
-    // few points tall, so the blends there read as a tint rather than a gradient).
-    for w in 1..RAMP.len() {
-        let (a, b) = (RAMP[w - 1], RAMP[w]);
-        let c = grey(meter_colour((a + b) * 0.5), mute_t).linear_multiply(0.13);
-        zone_fill(p, rect, vertical, a, b, r, c);
-    }
+    // The unlit scale is the same ramp dimmed.
+    draw_ramp(p, rect, vertical, 0.0, 1.0, 0.13, mute_t, r, false);
     if active {
         // Peak section (softer), then the RMS section (full brightness), both the continuous ramp.
         let tp = db_to_meter(peak).min(1.0);
@@ -526,16 +520,8 @@ fn bar_radius(rect: Rect) -> f32 {
     theme::radius_control().min(rect.width().min(rect.height()) * 0.5)
 }
 
-/// A slice of a meter bar. Only the ends of the bar itself are rounded, so the
-/// slices stack into one continuous pill.
-fn zone_fill(p: &egui::Painter, rect: Rect, vertical: bool, ta: f32, tb: f32, r: f32, c: Color32) {
-    let lo = if ta <= 1e-4 { r } else { 0.0 };
-    let hi = if tb >= 1.0 - 1e-4 { r } else { 0.0 };
-    slice(p, rect, vertical, ta, tb, lo, hi, c);
-}
-
 /// One slice of a bar from `ta` to `tb` of its length, with the end radii along its axis `lo`/`hi`
-/// given explicitly (0 = square). The meter's fill is one of these per band of the ramp.
+/// given explicitly (0 = square). The meter's flat zones are these.
 #[allow(clippy::too_many_arguments)]
 fn slice(
     p: &egui::Painter,
@@ -566,42 +552,21 @@ fn slice(
     p.rect_filled(span(rect, vertical, ta, tb), cr, c);
 }
 
-/// The bands [`draw_ramp`] paints for `[t0, t1]` of a bar `len_px` points long: one flat band per
-/// ramp segment, subdivided to roughly one per 4 points across a blend (never fewer than two). A
-/// flat zone stays one band, so a dim scale costs five rectangles, not a mesh.
-fn ramp_bands(t0: f32, t1: f32, len_px: f32, mut band: impl FnMut(f32, f32)) {
+/// The parts [`draw_ramp`] paints for `[t0, t1]` of a bar: one for each stretch between two stops,
+/// and whether the colour changes across it.
+fn ramp_parts(t0: f32, t1: f32, mut part: impl FnMut(f32, f32, bool)) {
     let lo = t0.min(t1).clamp(0.0, 1.0);
     let hi = t0.max(t1).clamp(0.0, 1.0);
-    if hi - lo <= 0.0 {
-        return;
-    }
     for w in 1..RAMP.len() {
-        let (a, b) = (RAMP[w - 1], RAMP[w]);
-        let (s, e) = (a.max(lo), b.min(hi));
-        if e <= s {
-            continue;
-        }
-        let blend = ramp_stop_colour(w - 1) != ramp_stop_colour(w);
-        let n = if blend {
-            (((e - s) * len_px / 4.0).ceil() as usize).clamp(2, 24)
-        } else {
-            1
-        };
-        for k in 0..n {
-            let u = s + (e - s) * (k as f32 / n as f32);
-            let v = s + (e - s) * ((k + 1) as f32 / n as f32);
-            band(u, v);
+        let (s, e) = (RAMP[w - 1].max(lo), RAMP[w].min(hi));
+        if e > s {
+            part(s, e, ramp_stop_colour(w - 1) != ramp_stop_colour(w));
         }
     }
 }
 
-/// Paints `[t0, t1]` of a bar as the Qt traffic-light ramp, in flat bands sampled from
-/// [`meter_colour`].
-///
-/// Flat bands rather than one vertex-coloured mesh: egui interpolates vertex colours in *linear*
-/// space while Qt's `Gradient` interpolates in sRGB, so bands of a few points keep the identical
-/// blend. There are at least two bands across each blend, so a 14 point horizontal meter still
-/// shows green→amber→red instead of three flat rectangles.
+/// Paints `[t0, t1]` of a bar as the traffic-light ramp: a flat zone is one rectangle, and a fade is
+/// one quad with a colour at each end, so it is smooth at any height and costs no more than the zone.
 #[allow(clippy::too_many_arguments)]
 fn draw_ramp(
     p: &egui::Painter,
@@ -614,20 +579,50 @@ fn draw_ramp(
     radius: f32,
     round_tip: bool,
 ) {
-    let len = if vertical {
-        rect.height()
-    } else {
-        rect.width()
-    };
-    ramp_bands(t0, t1, len, |lo, hi| {
+    let colour = |t: f32| grey(meter_colour(t), mute_t).linear_multiply(alpha);
+    let ppp = p.ctx().pixels_per_point();
+    ramp_parts(t0, t1, |lo, hi, fade| {
+        if fade {
+            // On whole pixels, as the painter puts the rectangles it meets.
+            let r = egui::emath::GuiRounding::round_to_pixels(span(rect, vertical, lo, hi), ppp);
+            let (from, to) = (colour(lo), colour(hi));
+            // Clockwise from the top left.
+            let inks = if vertical {
+                [to, to, from, from]
+            } else {
+                [from, to, to, from]
+            };
+            let mut mesh = egui::Mesh::default();
+            let corners = [
+                r.left_top(),
+                r.right_top(),
+                r.right_bottom(),
+                r.left_bottom(),
+            ];
+            for (at, ink) in corners.into_iter().zip(inks) {
+                mesh.colored_vertex(at, ink);
+            }
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            p.add(mesh);
+            return;
+        }
         let round_lo = if lo <= 1e-6 { radius } else { 0.0 };
         let round_hi = if hi >= 1.0 - 1e-6 || (round_tip && (hi - t1).abs() <= 1e-6) {
             radius
         } else {
             0.0
         };
-        let c = grey(meter_colour((lo + hi) * 0.5), mute_t).linear_multiply(alpha);
-        slice(p, rect, vertical, lo, hi, round_lo, round_hi, c);
+        slice(
+            p,
+            rect,
+            vertical,
+            lo,
+            hi,
+            round_lo,
+            round_hi,
+            colour((lo + hi) * 0.5),
+        );
     });
 }
 
@@ -1239,6 +1234,8 @@ pub mod loudness {
     pub const LOUDNESS_TARGET_MAX: i32 = -5;
     /// "On target" is ±1 LU around the target (the same band the meter draws).
     pub const LOUDNESS_ON_TARGET_LU: f32 = 1.0;
+    /// Up to this far off, it is only "a little" quiet or loud.
+    const A_LITTLE_LU: i32 = 4;
     /// True peaks above this are worth a warning.
     pub const LOUDNESS_CLIP_DBTP: f32 = -1.0;
     /// A reading older than this (engine clock) is treated as unavailable.
@@ -1326,12 +1323,12 @@ pub mod loudness {
             self.custom.clamp(LOUDNESS_TARGET_MIN, LOUDNESS_TARGET_MAX)
         }
 
-        /// The chip's text: `Streaming -14`, `Broadcast -23`, `Custom -18`.
-        pub fn label(self) -> String {
+        /// The chip's text: what the mix is for.
+        pub fn label(self) -> &'static str {
             match self.preset() {
-                LoudnessPreset::Streaming => format!("Streaming {LOUDNESS_STREAMING_TARGET}"),
-                LoudnessPreset::Broadcast => format!("Broadcast {LOUDNESS_BROADCAST_TARGET}"),
-                LoudnessPreset::Custom => format!("Custom {}", self.custom()),
+                LoudnessPreset::Streaming => "For streaming",
+                LoudnessPreset::Broadcast => "For TV",
+                LoudnessPreset::Custom => "My own level",
             }
         }
 
@@ -1376,44 +1373,37 @@ pub mod loudness {
     }
 
     impl LoudnessVerdict {
-        /// One sentence, one unit: `Loudness: 12 LU under target`. The old
-        /// `Loudness: 12 too quiet` left the number unitless and read as a fragment.
+        /// How the whole mix sounds to viewers, in everyday words.
         pub fn text(self) -> String {
+            let word = match self.state {
+                LoudnessState::Unknown => "no sound yet",
+                LoudnessState::OnTarget => "good",
+                LoudnessState::Quiet if self.magnitude() <= A_LITTLE_LU => "a little quiet",
+                LoudnessState::Quiet => "too quiet",
+                LoudnessState::Loud if self.magnitude() <= A_LITTLE_LU => "a little loud",
+                LoudnessState::Loud => "too loud",
+            };
+            format!("Stream volume: {word}")
+        }
+
+        /// What to do about it. One LU is one dB, which is what the faders show.
+        pub fn advice(self) -> String {
+            let by = self.magnitude();
             match self.state {
-                LoudnessState::Unknown => "Loudness: no reading yet".into(),
-                LoudnessState::OnTarget => "Loudness: on target".into(),
+                LoudnessState::Unknown => "It is measured once something is playing.".into(),
+                LoudnessState::OnTarget => "Viewers hear you at a comfortable level.".into(),
                 LoudnessState::Quiet => {
-                    format!("Loudness: {} LU under target", self.magnitude())
+                    format!("Turn your sources up by about {by} dB so viewers can hear you well.")
                 }
-                LoudnessState::Loud => format!("Loudness: {} LU over target", self.magnitude()),
+                LoudnessState::Loud => {
+                    format!("Turn your sources down by about {by} dB so it is easy to listen to.")
+                }
             }
         }
 
         /// Whole LU, never 0 while off target (the band covers ±1).
         fn magnitude(self) -> i32 {
             self.delta.abs().round().max(1.0) as i32
-        }
-    }
-
-    /// The verdict line as the master block draws it: the sentence, then the reading
-    /// in one unit. The parenthetical is added only when it fits `max_w` whole, so a
-    /// narrow dock drops the optional number instead of cutting one in half; `measure`
-    /// is the row's own text measurement. `Unknown` never gets a parenthetical, so the
-    /// fixed row never invents a number.
-    pub fn verdict_line(
-        verdict: &LoudnessVerdict,
-        max_w: f32,
-        measure: impl Fn(&str) -> f32,
-    ) -> String {
-        let sentence = verdict.text();
-        if verdict.state == LoudnessState::Unknown {
-            return sentence;
-        }
-        let with_reading = format!("{sentence}  (reading {:+.1} LU)", verdict.delta);
-        if measure(&with_reading) <= max_w {
-            with_reading
-        } else {
-            sentence
         }
     }
 
@@ -1640,7 +1630,7 @@ pub mod loudness {
             LoudnessState::Unknown => Icon::Waves,
             _ => Icon::Warn,
         };
-        let words = verdict.text().replace("Loudness: ", "Loudness ");
+        let words = verdict.text();
         let galley = ui
             .painter()
             .layout_no_wrap(words, theme::font_ui(theme::TYPE_MICRO), colour);
@@ -1701,9 +1691,10 @@ pub mod loudness {
             }
         }
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label.clone()));
-        Some(
-            resp.on_hover_text("How loud your whole mix is. Click for the numbers and the target."),
-        )
+        Some(resp.on_hover_text(format!(
+            "{} This is everything together, as viewers hear it. Click for more.",
+            verdict.advice()
+        )))
     }
 
     /// The master strip's loudness block: one verdict line with the signed delta and
@@ -1751,17 +1742,15 @@ pub mod loudness {
             ui.spacing_mut().item_spacing.x = GAP_S;
             let meter_w = (ui.available_width() * 0.30).clamp(48.0, 110.0);
             loudness_meter(ui, meter_w, &verdict, target.target()).on_hover_ui(|ui| {
-                // The same numbers as Details, without opening it: the Qt
-                // shell puts them on the meter's tooltip too.
-                ui.label(verdict.text());
+                // The same numbers as Details, without opening it.
+                ui.label("The line is where it should be; the filled part is where it is.");
                 for line in loudness_details(snapshot, clock_ms) {
                     ui.label(line);
                 }
             });
         });
-        // The verdict owns a fixed 16 pt row, so `no reading yet` and the sentence sit
+        // The verdict owns a fixed 16 pt row, so `no sound yet` and the others sit
         // on the same baseline and the first reading cannot push the limiter row down.
-        // The optional reading is dropped rather than cut when the dock is too narrow.
         //
         // The target chip is on this row, a bounded gap after the verdict, not at the dock's far
         // edge: the label and the chip it explains read as one unit however wide the dock is.
@@ -1773,7 +1762,7 @@ pub mod loudness {
         let chip_w = ui
             .painter()
             .layout_no_wrap(
-                chip_label.clone(),
+                chip_label.to_owned(),
                 theme::font_ui(theme::TYPE_MICRO),
                 theme::accent(),
             )
@@ -1781,13 +1770,7 @@ pub mod loudness {
             .x
             + 2.0 * theme::SPACE_S;
         let text_width = (width - chip_w - theme::SPACE_M).max(96.0);
-        let line = verdict_line(&verdict, text_width, |s| {
-            ui.painter()
-                .layout_no_wrap(s.to_owned(), font.clone(), colour)
-                .size()
-                .x
-        });
-        let galley = wrapped(ui, &line, font, colour, text_width, 1);
+        let galley = wrapped(ui, &verdict.text(), font, colour, text_width, 1);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = theme::SPACE_M;
             let (row, _) =
@@ -1799,10 +1782,10 @@ pub mod loudness {
             );
             let chip = loudness_chip(
                 ui,
-                &chip_label,
-                &format!("Loudness target: {chip_label}"),
+                chip_label,
+                &format!("What it is for: {chip_label}"),
                 theme::accent(),
-                "Loudness target. Click to cycle Streaming -14, Broadcast -23 and Custom. Choose Custom to type a number.",
+                "How loud to aim for. Click to switch between streaming (-14 LUFS), TV (-23 LUFS) and a level of your own.",
             );
             if chip.clicked() {
                 target.cycle();
@@ -1821,16 +1804,27 @@ pub mod loudness {
             }
         });
 
+        let advice = ui.painter().layout(
+            verdict.advice(),
+            theme::font_ui(13.0),
+            theme::muted(),
+            width,
+        );
+        // At least two lines, so nothing below it moves when the words change.
+        let h = advice.size().y.max(36.0);
+        let (row, _) = ui.allocate_exact_size(Vec2::new(width, h), Sense::hover());
+        ui.painter().galley(row.min, advice, theme::muted());
+
         if clipping {
             // Right-aligned to the block's edge, like the target chip above it.
             ui.add_space(GAP_S);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let chip = loudness_chip(
                     ui,
-                    "Peaks clipping",
-                    "Peaks clipping: true peak above -1 dBTP",
+                    "Loudest parts may crackle",
+                    "Loudest parts may crackle: true peak above -1 dBTP",
                     theme::warn(),
-                    "The highest peaks are above -1 dBTP. Click for the numbers.",
+                    "The loudest moments are above -1 dBTP and can distort. Click for the numbers.",
                 );
                 if chip.clicked() {
                     open_details = true;
@@ -2233,11 +2227,7 @@ fn activated_by_key(ui: &egui::Ui, response: &egui::Response) -> bool {
 fn gradient_meter(p: &egui::Painter, rect: Rect, peak: f32, hold: f32, mute_t: f32, active: bool) {
     let r = 3.0f32.min(rect.width() * 0.5);
     p.rect_filled(rect, r, theme::well());
-    for w in 1..RAMP.len() {
-        let (a, b) = (RAMP[w - 1], RAMP[w]);
-        let c = grey(meter_colour((a + b) * 0.5), mute_t).linear_multiply(0.12);
-        zone_fill(p, rect, true, a, b, r, c);
-    }
+    draw_ramp(p, rect, true, 0.0, 1.0, 0.12, mute_t, r, false);
     let level = if active { db_to_meter(peak) } else { 0.0 };
     if level > 0.0 && rect.height() > 1.0 {
         draw_ramp(p, rect, true, 0.0, level, 1.0, mute_t, r, false);
@@ -2774,12 +2764,12 @@ mod tests {
         if theme::patterns() {
             return; // the colour-blind ramp swaps the hues on purpose
         }
-        // ChannelStrip.qml:770-775, bottom to top.
+        // Bottom to top.
         let stops: [(f32, (u8, u8, u8)); 6] = [
             (0.00, (0x37, 0xe0, 0xa0)),
-            (0.58, (0x37, 0xe0, 0xa0)),
+            (0.42, (0x37, 0xe0, 0xa0)),
             (0.66, (0xff, 0xc0, 0x4d)),
-            (0.82, (0xff, 0xc0, 0x4d)),
+            (0.72, (0xff, 0xc0, 0x4d)),
             (0.90, (0xff, 0x4d, 0x6d)),
             (1.00, (0xff, 0x4d, 0x6d)),
         ];
@@ -2797,8 +2787,8 @@ mod tests {
         if theme::patterns() {
             return; // the colour-blind ramp swaps the hues on purpose
         }
-        // The gaps are the blends: green→amber over 0.58..0.66, amber→red over 0.82..0.90.
-        for (a, b) in [(0.58, 0.66), (0.82, 0.90)] {
+        // The gaps are the blends: green→amber over 0.42..0.66, amber→red over 0.72..0.90.
+        for (a, b) in [(0.42, 0.66), (0.72, 0.90)] {
             let mid = meter_colour((a + b) * 0.5);
             let (lo, hi) = (meter_colour(a), meter_colour(b));
             let mean = |x: u8, y: u8| ((u16::from(x) + u16::from(y)) as f32 / 2.0).round() as i32;
@@ -2816,7 +2806,7 @@ mod tests {
         // And the amber→red gap darkens monotonically (red is the hot colour by hue, not by luma).
         let mut prev = f32::INFINITY;
         for step in 0..=16 {
-            let t = 0.82 + 0.08 * step as f32 / 16.0;
+            let t = 0.72 + 0.18 * step as f32 / 16.0;
             let l = luma(meter_colour(t));
             assert!(
                 l <= prev + 0.51,
@@ -2827,29 +2817,27 @@ mod tests {
     }
 
     #[test]
-    fn the_ramp_is_drawn_in_bands_across_each_blend() {
-        // A 40 point bar: each blend is 3.2 points, still at least two bands, so it cannot render
-        // as three flat rectangles; the flat zones stay one band each.
-        let mut bands = Vec::new();
-        ramp_bands(0.0, 1.0, 40.0, |a, b| bands.push((a, b)));
-        let in_gap = |x: f32, a: f32, b: f32| x > a + 1e-6 && x < b - 1e-6;
-        for (a, b) in [(0.58, 0.66), (0.82, 0.90)] {
-            let inside = bands
-                .iter()
-                .filter(|(lo, hi)| in_gap(*lo, a, b) || in_gap(*hi, a, b))
-                .count();
-            assert!(inside >= 2, "blend {a}..{b} got {inside} band(s)");
+    fn the_ramp_fades_between_its_colours_without_a_gap_or_a_step() {
+        let mut parts = Vec::new();
+        ramp_parts(0.0, 1.0, |a, b, fade| parts.push((a, b, fade)));
+        let fades: Vec<bool> = parts.iter().map(|p| p.2).collect();
+        assert_eq!(fades, [false, true, false, true, false]);
+        assert_eq!((parts[0].0, parts[4].1), (0.0, 1.0));
+        assert!(parts.windows(2).all(|p| p[0].1 == p[1].0));
+        // Nowhere along the bar does the colour jump.
+        for i in 0..500 {
+            let (a, b) = (
+                meter_colour(i as f32 / 500.0),
+                meter_colour((i + 1) as f32 / 500.0),
+            );
+            for (x, y) in [(a.r(), b.r()), (a.g(), b.g()), (a.b(), b.b())] {
+                assert!(x.abs_diff(y) <= 4, "a step at {i}: {a:?} to {b:?}");
+            }
         }
-        // Contiguous and inside the bar.
-        for pair in bands.windows(2) {
-            assert!((pair[0].1 - pair[1].0).abs() < 1e-6 || pair[0].1 <= pair[1].0);
-        }
-        assert!((bands.first().unwrap().0 - 0.0).abs() < 1e-6);
-        assert!((bands.last().unwrap().1 - 1.0).abs() < 1e-6);
-        // A fill that stops early only covers its own part of the ramp.
+        // A level part of the way up covers only its own part of the ramp.
         let mut half = Vec::new();
-        ramp_bands(0.0, 0.7, 600.0, |a, b| half.push((a, b)));
-        assert!(half.iter().all(|(_, hi)| *hi <= 0.7 + 1e-6));
+        ramp_parts(0.0, 0.5, |a, b, _| half.push((a, b)));
+        assert_eq!(half, [(0.0, 0.42), (0.42, 0.5)]);
     }
 
     #[test]
@@ -3051,19 +3039,19 @@ mod tests {
         let s = reading(Some(-14.0), Some(-3.0), Some(2.0));
         let v = loudness_verdict(Some(&s), -14, 2_000);
         assert_eq!(v.state, LoudnessState::OnTarget);
-        assert_eq!(v.text(), "Loudness: on target");
+        assert_eq!(v.text(), "Stream volume: good");
         assert!(v.delta.abs() < 1e-4);
 
         let s = reading(Some(-26.0), None, None);
         let v = loudness_verdict(Some(&s), -14, 2_000);
         assert_eq!(v.state, LoudnessState::Quiet);
-        assert_eq!(v.text(), "Loudness: 12 LU under target");
+        assert_eq!(v.text(), "Stream volume: too quiet");
         assert!((v.delta + 12.0).abs() < 1e-4);
 
         let s = reading(Some(-9.0), None, None);
         let v = loudness_verdict(Some(&s), -14, 2_000);
         assert_eq!(v.state, LoudnessState::Loud);
-        assert_eq!(v.text(), "Loudness: 5 LU over target");
+        assert_eq!(v.text(), "Stream volume: too loud");
 
         // Just inside/outside the ±1 LU band.
         let band = reading(Some(-15.0), None, None);
@@ -3080,7 +3068,7 @@ mod tests {
         // No snapshot, no integrated value, and a stale reading are all unknown.
         let unknown = loudness_verdict(None, -14, 2_000);
         assert_eq!(unknown.state, LoudnessState::Unknown);
-        assert_eq!(unknown.text(), "Loudness: no reading yet");
+        assert_eq!(unknown.text(), "Stream volume: no sound yet");
         assert_eq!(unknown.delta, 0.0);
         assert_eq!(
             loudness_verdict(Some(&reading(None, None, None)), -14, 2_000).state,
@@ -3098,47 +3086,24 @@ mod tests {
     }
 
     #[test]
-    fn the_verdict_line_is_one_sentence_with_one_unit() {
-        // The drawn line: the sentence, then the reading in LU. No bare numbers and
-        // no second unit; Unknown never gets a parenthetical.
-        let roomy = |_: &str| 0.0;
-        let quiet = loudness_verdict(Some(&reading(Some(-26.3), None, None)), -14, 2_000);
-        assert_eq!(
-            verdict_line(&quiet, 300.0, roomy),
-            "Loudness: 12 LU under target  (reading -12.3 LU)"
-        );
-        let loud = loudness_verdict(Some(&reading(Some(-9.0), None, None)), -14, 2_000);
-        assert_eq!(
-            verdict_line(&loud, 300.0, roomy),
-            "Loudness: 5 LU over target  (reading +5.0 LU)"
-        );
-        let on_target = loudness_verdict(Some(&reading(Some(-14.0), None, None)), -14, 2_000);
-        assert_eq!(
-            verdict_line(&on_target, 300.0, roomy),
-            "Loudness: on target  (reading +0.0 LU)"
-        );
-        let unknown = loudness_verdict(None, -14, 2_000);
-        assert_eq!(
-            verdict_line(&unknown, 300.0, roomy),
-            "Loudness: no reading yet"
-        );
-
-        // A row too narrow for the parenthetical keeps the sentence whole instead of
-        // drawing half a number: the sentence is 153 pt, the full line 252 pt at 12 pt.
-        let tight = |s: &str| if s.contains("reading") { 252.4 } else { 153.1 };
-        assert_eq!(
-            verdict_line(&quiet, 226.0, tight),
-            "Loudness: 12 LU under target"
-        );
-        assert_eq!(
-            verdict_line(&quiet, 253.0, tight),
-            "Loudness: 12 LU under target  (reading -12.3 LU)"
-        );
-        // Unknown stays the sentence even when the row is wide.
-        assert_eq!(
-            verdict_line(&unknown, 900.0, tight),
-            "Loudness: no reading yet"
-        );
+    fn the_verdict_says_what_to_do_in_everyday_words() {
+        let at = |lufs| loudness_verdict(Some(&reading(Some(lufs), None, None)), -14, 2_000);
+        assert_eq!(at(-17.0).text(), "Stream volume: a little quiet");
+        assert_eq!(at(-11.5).text(), "Stream volume: a little loud");
+        assert!(at(-26.3).advice().contains("up by about 12 dB"));
+        assert!(at(-9.0).advice().contains("down by about 5 dB"));
+        // The terms of the trade stay behind Details.
+        for v in [
+            at(-30.0),
+            at(-14.0),
+            at(-5.0),
+            loudness_verdict(None, -14, 2_000),
+        ] {
+            let words = format!("{} {}", v.text(), v.advice());
+            for term in ["LU", "target", "true peak"] {
+                assert!(!words.contains(term), "{words}");
+            }
+        }
     }
 
     #[test]
@@ -3157,21 +3122,21 @@ mod tests {
     #[test]
     fn loudness_target_cycles_presets_and_remembers_custom() {
         let mut t = LoudnessTarget::default();
-        assert_eq!(t.label(), "Streaming -14");
+        assert_eq!(t.label(), "For streaming");
         assert_eq!(t.target(), LOUDNESS_STREAMING_TARGET);
 
         t.cycle();
         assert_eq!(t.preset(), LoudnessPreset::Broadcast);
-        assert_eq!(t.label(), "Broadcast -23");
+        assert_eq!(t.label(), "For TV");
         assert_eq!(t.target(), LOUDNESS_BROADCAST_TARGET);
 
         t.cycle();
         assert_eq!(t.preset(), LoudnessPreset::Custom);
-        assert_eq!(t.label(), "Custom -18");
+        assert_eq!(t.label(), "My own level");
         assert_eq!(t.target(), LOUDNESS_CUSTOM_DEFAULT);
 
         t.set_custom(-20);
-        assert_eq!(t.label(), "Custom -20");
+        assert_eq!(t.label(), "My own level");
         assert_eq!(t.target(), -20);
 
         // Cycling away and back restores the custom number.
@@ -3179,7 +3144,7 @@ mod tests {
         assert_eq!(t.preset(), LoudnessPreset::Streaming);
         t.cycle();
         t.cycle();
-        assert_eq!(t.label(), "Custom -20");
+        assert_eq!(t.label(), "My own level");
 
         // The editor clamps rather than accepting a nonsense target.
         t.set_custom(-100);
@@ -3213,12 +3178,12 @@ mod tests {
         let json = serde_json::to_string(&t).expect("target serializes");
         let back: LoudnessTarget = serde_json::from_str(&json).expect("target deserializes");
         assert_eq!(back, t);
-        assert_eq!(back.label(), "Custom -19");
+        assert_eq!(back.label(), "My own level");
 
         // An old profile without the fields gets the documented default.
         let back: LoudnessTarget = serde_json::from_str("{}").expect("empty object is valid");
         assert_eq!(back, LoudnessTarget::default());
-        assert_eq!(back.label(), "Streaming -14");
+        assert_eq!(back.label(), "For streaming");
     }
 
     fn linear(byte: u8) -> f64 {
