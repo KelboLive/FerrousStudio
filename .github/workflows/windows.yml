@@ -250,12 +250,14 @@ jobs:
           subject-path: release/*
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        # Only the tag release job consumes the ~290 MB package; uploading it on every main/PR
-        # push spent minutes and artifact storage for nothing.
-        if: startsWith(github.ref, 'refs/tags/v')
+        # Kept for tags (the release job consumes it), and for the shipping branch and manual runs so
+        # a test build can be downloaded from the run's page. The package is ~290 MB, so pull
+        # requests and main do not upload it, and test builds are deleted after a week.
+        if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/ui/modern-shell' || github.event_name == 'workflow_dispatch'
         with:
           name: FerrousStudio-windows-x64
           path: release/
+          retention-days: ${{ startsWith(github.ref, 'refs/tags/v') && 90 || 7 }}
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')

@@ -173,10 +173,11 @@ Ferrous/Ember data; recordings are never removed, and a silent uninstall keeps d
 
 ### Option A: GitHub Actions (no local setup)
 
-Push this folder to a GitHub repository. The included workflow (`.github/workflows/windows.yml`)
-runs the tests, builds the release, bundles FFmpeg (a GPL build with every encoder above), builds the
-installer with Inno Setup and uploads both as the `FerrousStudio-windows-x64` artifact. Pushing a `v*` tag
-publishes them as a GitHub release.
+Every push to `ui/modern-shell` runs the tests and builds the app with FFmpeg and the installer
+(`.github/workflows/windows.yml`). To get a test build, sign in to GitHub, open **Actions > Windows build**,
+pick the newest green run and download `FerrousStudio-windows-x64` at the bottom of the page. The zip holds
+the installer and the portable version; test builds are kept for 7 days. Pushing a `v*` tag publishes them
+as a GitHub release.
 
 ### Option B: locally on Windows 10 (1903+) or 11
 
