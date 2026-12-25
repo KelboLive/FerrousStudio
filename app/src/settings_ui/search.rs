@@ -44,7 +44,7 @@ pub(super) fn search_results_ui(
         }
         ui.add_space(theme::SPACE_S);
         ui.label(
-            RichText::new("Try a label, a tab, a key path, or a value like 1440p, mkv or nvenc.")
+            RichText::new("Try a shorter word, or a value like 1440p, mkv or nvenc.")
                 .font(theme::font_ui(theme::TYPE_MICRO))
                 .color(theme::faint()),
         );

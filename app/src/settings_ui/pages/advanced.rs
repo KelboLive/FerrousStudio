@@ -80,10 +80,10 @@ impl SettingsWindow {
             ProbeState::Running => {
                 row(
                     ui,
-                    "",
+                    "encoders",
                     "Testing them now",
                     "Each one encodes a short clip",
-                    None,
+                    focus,
                     |ui| {
                         ui.spinner();
                     },
@@ -93,11 +93,11 @@ impl SettingsWindow {
                 row_with(
                     ui,
                     None,
-                    "",
+                    "encoders",
                     "The test didn't run",
                     e,
                     theme::warn(),
-                    None,
+                    focus,
                     |ui| {
                         again = kit::button(ui, Some(Icon::Redo), "Test again").clicked();
                     },
@@ -138,9 +138,16 @@ impl SettingsWindow {
                 } else {
                     format!("Not in this FFmpeg: {}", missing.join(", "))
                 };
-                row(ui, "", "New graphics card or driver?", &what, None, |ui| {
-                    again = kit::button(ui, Some(Icon::Redo), "Test again").clicked();
-                });
+                row(
+                    ui,
+                    "encoders",
+                    "New graphics card or driver?",
+                    &what,
+                    focus,
+                    |ui| {
+                        again = kit::button(ui, Some(Icon::Redo), "Test again").clicked();
+                    },
+                );
             }
         });
 

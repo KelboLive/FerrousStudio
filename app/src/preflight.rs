@@ -487,7 +487,7 @@ impl Probe {
             "encoder" => "Encoder",
             "destination" => "Stream server",
             "disk" => "Disk space",
-            "mic" => "Microphone signal",
+            "mic" => "Microphone",
             "canvas" => "Canvas picture",
             "port" => "Local UDP port",
             _ => "Setup",
@@ -721,7 +721,19 @@ pub fn start(host: &dyn Host, settings: &Settings, budget: Duration) -> Job {
     });
 
     // 4. Microphone: 300 ms of the post-fader peak.
-    if settings.audio.mic_enabled {
+    if settings.audio.mic_enabled && settings.audio.mic_muted {
+        let mut muted = ready(
+            "mic",
+            ProbeResult::Warn(MIC_MUTED.into()),
+            started,
+            specs[3].bound,
+        );
+        muted.fix = Some(EricFix::Unmute {
+            channel: "mic",
+            label: "Unmute".into(),
+        });
+        slots[3] = Some(muted);
+    } else if settings.audio.mic_enabled {
         match host.mic_tap("mic") {
             Some(tap) => {
                 let bound = specs[3].bound.min(budget);
@@ -850,31 +862,27 @@ fn ready(name: &'static str, result: ProbeResult, started: Instant, bound: Durat
     }
 }
 
-fn probe_fix(name: &'static str) -> Option<EricFix> {
+pub(crate) fn probe_fix(name: &'static str) -> Option<EricFix> {
     let settings = |tab: EricTab, field: Option<&'static str>, label: &str| EricFix::Settings {
         tab,
         field,
         label: label.to_string(),
     };
     Some(match name {
-        "encoder" => settings(
-            EricTab::Advanced,
-            Some("Encoders on this PC"),
-            "Re-test the encoders",
-        ),
+        "encoder" => settings(EricTab::Advanced, Some("encoders"), "Re-test the encoders"),
         "destination" => settings(
             EricTab::Stream,
-            Some("Stream service and server"),
+            Some("stream.server"),
             "Open Stream settings",
         ),
         "disk" => settings(
             EricTab::Recording,
-            Some("Recording folder"),
+            Some("record.folder"),
             "Open Recording settings",
         ),
         "mic" => settings(
             EricTab::Audio,
-            Some("Desktop and microphone devices"),
+            Some("audio.mic_device"),
             "Open Audio settings",
         ),
         "canvas" => EricFix::AddSource {
@@ -1125,32 +1133,58 @@ pub fn disk_result(free: Option<u64>, bytes_per_sec: u64) -> ProbeResult {
 // ---------------------------------------------------------------------------------------------
 // Microphone
 
+/// −50 dB: quieter than this is not a voice anybody would hear.
+const MIC_ENOUGH: f32 = 0.00316;
+// Not a failure: a noise gate sends nothing at all between two sentences.
+const MIC_NOTHING: &str = "I heard nothing at all. Say something and I'll notice. If it stays quiet, pick another microphone or raise its fader in the Audio Mixer.";
+const MIC_MUTED: &str = "It's muted, so nobody will hear you.";
+const MIC_QUIET: &str = "It's very quiet";
+
 /// Turns a linear post-fader peak into a verdict, with the actual dBFS in the text.
+///
+/// See [`heard`] for how a warning about too little goes away again.
 pub fn mic_result(peak: f32) -> ProbeResult {
     if !peak.is_finite() || peak <= 1e-5 {
-        return ProbeResult::Fail(
-            "The microphone is silent (peak −∞ dBFS). Check the device, the mute button and the fader in Settings → Audio / the Audio Mixer."
-                .into(),
-        );
+        return ProbeResult::Warn(MIC_NOTHING.into());
     }
     if peak >= 0.999 {
         return ProbeResult::Fail(
-            "The microphone is clipping at 0.0 dBFS. Lower the gain or move back from the microphone; clipped audio cannot be fixed later."
+            "It's so loud that it distorts, and that can't be repaired later. Turn the microphone down or move back from it."
                 .into(),
         );
     }
     let db = 20.0 * peak.log10();
-    if peak < 0.00316 {
+    if peak < MIC_ENOUGH {
         ProbeResult::Warn(format!(
-            "The microphone is very quiet (peak {db:.1} dBFS). Raise the fader or the input gain."
+            "{MIC_QUIET} ({db:.0} dB at its loudest). Raise its fader in the Audio Mixer."
         ))
     } else if peak > 0.89 {
         ProbeResult::Warn(format!(
-            "The microphone is close to clipping (peak {db:.1} dBFS). Leave a little headroom."
+            "It's close to distorting ({db:.0} dB at its loudest). Turn it down a little."
         ))
     } else {
         ProbeResult::Ok(format!("microphone peak {db:.1} dBFS"))
     }
+}
+
+/// Whether `rows` warns of a microphone that is too quiet or muted, so it is worth listening on.
+pub fn wants_to_hear(rows: &[Probe]) -> bool {
+    let quiet =
+        |text: &str| [MIC_NOTHING, MIC_MUTED].contains(&text) || text.starts_with(MIC_QUIET);
+    rows.iter()
+        .any(|p| p.name == "mic" && matches!(&p.result, ProbeResult::Warn(t) if quiet(t)))
+}
+
+/// Settles such a warning once the microphone reaches a normal level. True when it did. One that is
+/// too loud stays: it is always quiet between two words.
+pub fn heard(rows: &mut [Probe], peak: f32) -> bool {
+    if !wants_to_hear(rows) || !peak.is_finite() || peak < MIC_ENOUGH {
+        return false;
+    }
+    if let Some(mic) = rows.iter_mut().find(|p| p.name == "mic") {
+        mic.result = ProbeResult::Ok("heard".into());
+    }
+    true
 }
 
 fn sample_mic(tap: &MicTap, window: Duration, bound: Duration) -> ProbeResult {
@@ -1237,17 +1271,13 @@ pub fn probe_advice(probes: &[Probe]) -> Vec<EricAdvice> {
                 probe,
                 EricSeverity::Blocker,
                 format!(
-                    "Did not answer within {} ms, so the check was stopped instead of hanging the app. Try again, or open Settings → Advanced.",
-                    probe.bound_ms
+                    "No answer after {:.1} seconds, so I stopped waiting. Try again.",
+                    f64::from(probe.bound_ms as u32) / 1000.0
                 ),
             )),
             ProbeResult::Skipped(_) => {}
             ProbeResult::Checking => {
-                let mut advice = advice_for(
-                    probe,
-                    EricSeverity::Tip,
-                    format!("Checking… (up to {} ms)", probe.bound_ms),
-                );
+                let mut advice = advice_for(probe, EricSeverity::Tip, "Checking…".into());
                 advice.id = "probe-checking";
                 advice.fix = EricFix::None {
                     label: "No action".into(),
@@ -1270,17 +1300,17 @@ pub fn probe_advice(probes: &[Probe]) -> Vec<EricAdvice> {
         } else {
             format!("{total} of {considered} checks passed")
         };
-        let names = passed
-            .iter()
-            .map(|p| p.title())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let ms = passed.iter().map(|p| p.ms).max().unwrap_or(0);
+        let names: Vec<_> = passed.iter().map(|p| p.title()).collect();
+        let detail = match names.as_slice() {
+            [one] => format!("{one} looks good."),
+            [most @ .., last] => format!("{} and {last} look good.", most.join(", ")),
+            [] => String::new(),
+        };
         out.push(EricAdvice {
             id: "probe-pass",
             severity: EricSeverity::Tip,
             title,
-            detail: format!("{names} answered in {ms} ms."),
+            detail,
             fix: EricFix::None {
                 label: "No action".into(),
             },
@@ -1708,7 +1738,7 @@ mod probe_tests {
             &row.fix,
             EricFix::Settings {
                 tab: EricTab::Advanced,
-                field: Some("Encoders on this PC"),
+                field: Some("encoders"),
                 ..
             }
         ));
@@ -1773,9 +1803,11 @@ mod probe_tests {
     #[test]
     fn mic_silence_and_clipping_fail_with_the_db() {
         let silent = mic_result(0.0);
-        assert!(matches!(silent, ProbeResult::Fail(_)));
-        assert!(silent.text().contains("silent"));
-        assert!(silent.text().contains("dBFS"));
+        assert!(
+            matches!(silent, ProbeResult::Warn(_)),
+            "a pause is not a fault"
+        );
+        assert!(silent.text().contains("nothing"));
 
         let six = mic_result(0.501);
         assert!(matches!(six, ProbeResult::Ok(_)));
@@ -1783,10 +1815,39 @@ mod probe_tests {
 
         let clipped = mic_result(1.0);
         assert!(matches!(clipped, ProbeResult::Fail(_)));
-        assert!(clipped.text().contains("clipping"));
-        assert!(clipped.text().contains("0.0 dBFS"));
+        assert!(clipped.text().contains("distorts"));
 
         assert!(matches!(mic_result(0.9), ProbeResult::Warn(_)));
+    }
+
+    #[test]
+    fn a_quiet_microphone_is_settled_by_a_voice_and_a_loud_one_is_not() {
+        let rows = |peak: f32| {
+            let mut host = good();
+            host.mic = mic(peak);
+            run_probes(&host, &settings(), Duration::from_millis(500))
+        };
+        for quiet in [0.0, 0.001] {
+            let mut rows = rows(quiet);
+            assert!(wants_to_hear(&rows));
+            assert!(!heard(&mut rows, 0.0) && !heard(&mut rows, 0.002));
+            assert!(heard(&mut rows, 0.2));
+            assert!(!wants_to_hear(&rows));
+            let advice = probe_advice(&rows);
+            assert_eq!(advice.len(), 1, "{advice:?}");
+            assert_eq!(advice[0].id, "probe-pass");
+        }
+        for loud in [0.95, 1.0] {
+            let mut rows = rows(loud);
+            assert!(!heard(&mut rows, 0.2) && !probe(&rows, "mic").result.is_ok());
+        }
+        // Muted: asked for before anything is listened to.
+        let mut s = settings();
+        s.audio.mic_muted = true;
+        let mut rows = run_probes(&good(), &s, Duration::from_millis(500));
+        let fix = probe(&rows, "mic").fix.clone();
+        assert!(matches!(fix, Some(EricFix::Unmute { channel: "mic", .. })));
+        assert!(heard(&mut rows, 0.2));
     }
 
     #[test]

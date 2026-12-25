@@ -24,7 +24,7 @@ impl SettingsWindow {
         let v = &mut self.draft.video;
         let (cols, w) = grid(ui.available_width(), 280.0, 12.0);
         let w = w.min(460.0);
-        ui.horizontal_wrapped(|ui| {
+        let cards = ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
             let _ = cols;
             canvas_card(
@@ -50,6 +50,11 @@ impl SettingsWindow {
                 v.vertical = on.then_some((tw, th));
             }
         });
+        if self.draft.video.vertical.is_none() {
+            // Its size row only shows once it is on; until then its card is the setting.
+            focus_mark(ui, cards.response, "video.vertical", focus);
+        }
+        let v = &mut self.draft.video;
         ui.add_space(10.0);
         card(ui, |ui| {
             row(

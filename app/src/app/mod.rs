@@ -345,6 +345,10 @@ pub struct FerrousApp {
     eric_last_input: f64,
     /// The on-demand probe job, if one is running.
     eric_probe: Option<crate::preflight::Job>,
+    /// What that check found, kept while the card is up so it can change with the world.
+    eric_rows: Vec<crate::preflight::Probe>,
+    /// When the card was last looked over.
+    eric_looked: std::time::Instant,
     /// Page of the first-run tour being shown.
     tour_step: usize,
     troubleshooting: bool,
@@ -628,6 +632,8 @@ impl FerrousApp {
             eric_nudged: false,
             eric_last_input: 0.0,
             eric_probe: None,
+            eric_rows: Vec::new(),
+            eric_looked: std::time::Instant::now(),
             tour_step: 0,
             troubleshooting: false,
             troubleshooting_filter: String::new(),
@@ -1808,6 +1814,9 @@ impl eframe::App for FerrousApp {
                     Ok(()) => {
                         self.adopt_settings(new);
                         self.settings_win.rebase_baseline();
+                        if self.eric_advice.is_some() && self.eric_on_demand {
+                            self.start_eric_probes(); // perhaps that was the fix
+                        }
                         if let Err(e) = self
                             .library
                             .save_profile(&self.active.profile, &self.settings)
@@ -1940,7 +1949,9 @@ impl eframe::App for FerrousApp {
         };
         if let Some(rows) = rows {
             self.eric_advice = Some(crate::preflight::probe_advice(&rows));
+            self.eric_rows = rows;
         }
+        self.keep_eric_current(&ctx);
         if finished {
             self.eric_probe = None;
         } else if self.eric_probe.is_some() {

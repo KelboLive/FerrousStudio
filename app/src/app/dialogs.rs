@@ -1077,7 +1077,12 @@ impl FerrousApp {
         }
         let prefs = crate::eric::Prefs::from_settings(&self.settings);
         let dismissed = self.settings.ui.eric_dismissed;
-        let continue_label = self.eric_gate.then_some("Go live anyway");
+        let held = advice
+            .iter()
+            .any(|a| a.severity != crate::helper::Severity::Tip);
+        let continue_label =
+            self.eric_gate
+                .then_some(if held { "Go live anyway" } else { "Go live" });
         let sleepy = self.eric_sleepy.then_some(crate::eric::Mood::Sleepy);
         let mut reply = None;
         // Draggable: the first frame puts the card where the anchor used to (bottom-right, above the

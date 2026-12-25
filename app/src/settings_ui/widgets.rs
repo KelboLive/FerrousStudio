@@ -292,6 +292,10 @@ pub(super) fn paint_icon_button(
     enabled && (response.clicked() || activated)
 }
 
+/// Where [`focus_mark`] notes what it ringed, for tests.
+#[cfg(test)]
+pub(super) const RINGED: &str = "settings-ringed";
+
 /// Rings a row for 1.5 s and scrolls it into view when a search result landed on it.
 pub(super) fn focus_mark(
     ui: &mut egui::Ui,
@@ -300,6 +304,8 @@ pub(super) fn focus_mark(
     focus: Option<&str>,
 ) -> egui::Response {
     if focus == Some(path) {
+        #[cfg(test)]
+        ui.data_mut(|d| d.insert_temp(egui::Id::new(RINGED), path.to_owned()));
         response.scroll_to_me(Some(egui::Align::Center));
         ui.painter().rect_stroke(
             response.rect.expand(theme::SPACE_XS),

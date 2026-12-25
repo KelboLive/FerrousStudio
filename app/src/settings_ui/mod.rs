@@ -179,6 +179,8 @@ pub struct SettingsWindow {
     search: String,
     /// Focus the search box the next time the window is shown (opening Settings).
     focus_search: bool,
+    /// Come out from under whatever sent the person here.
+    raise: bool,
     show_key: bool,
     outputs: Vec<String>,
     inputs: Vec<String>,
@@ -244,6 +246,7 @@ impl SettingsWindow {
             levels: [None; 2],
             search: String::new(),
             focus_search: false,
+            raise: false,
             show_key: false,
             outputs: Vec::new(),
             inputs: Vec::new(),
@@ -281,6 +284,7 @@ impl SettingsWindow {
         self.draft = current.clone();
         // Home is the landing page; a rail click or a caller's tab moves on from here.
         self.tab = Tab::Home;
+        self.search.clear();
         // The pending-changes bar is "since you opened this"; a fresh open is a fresh baseline.
         self.baseline = Some(settings_diff::Baseline::capture(current));
         self.show_diff = false;
@@ -342,12 +346,10 @@ impl SettingsWindow {
     ) {
         self.open_with(current, scenes);
         self.tab = Tab::from_key(tab);
-        self.search.clear();
     }
 
-    /// [`open_at`](Self::open_at) with the search box primed with a setting's name, so Eric's
-    /// "Fix it" lands on the exact control (the index's first hit) instead of only its tab.
-    #[allow(dead_code)] // the app.rs lane's Eric hook calls this (docs/archive/APP-ERIC.md §6.5)
+    /// [`open_at`](Self::open_at), scrolled to one setting and with a ring around it: where a
+    /// "Fix it" goes. `field` is a key path, see [`crate::helper::Fix::Settings`].
     pub fn open_at_setting(
         &mut self,
         current: &Settings,
@@ -356,9 +358,18 @@ impl SettingsWindow {
         field: Option<&str>,
     ) {
         self.open_at(current, scenes, tab);
-        if let Some(field) = field {
-            self.search = field.to_string();
-        }
+        self.raise = true;
+        let Some(field) = field else { return };
+        let unfinished = |d: &ferrous_core::StreamDestination| {
+            d.enabled && !d.ask_each_time && (d.server.trim().is_empty() || d.key.trim().is_empty())
+        };
+        let place = self.draft.destinations.iter().position(unfinished);
+        let path = field.replace('?', &place.unwrap_or(0).to_string());
+        // Longer than after a search: the person has not seen this page yet.
+        let from = Instant::now() + HIGHLIGHT_FOR;
+        self.pending_field = Some((path, from));
+        self.jump_highlight = Some((tab.to_string(), from));
+        self.focus_search = false;
     }
 
     pub fn show(&mut self, ctx: &egui::Context, probe: &ProbeState) -> SettingsAction {
@@ -459,19 +470,24 @@ impl SettingsWindow {
                 // in an auto-sized Window that is a circular dependency and the first frame's
                 // small value would lock the dialog short.
                 let body_h = (size.y - 120.0).max(260.0);
+                // However little a search finds, the window stays the size it was.
                 if searching {
-                    egui::ScrollArea::vertical()
-                        .id_salt("settings_search")
-                        .max_height(body_h)
-                        .show(ui, |ui| {
-                            search_results_ui(
-                                ui,
-                                &results,
-                                &self.search,
-                                self.search_selected,
-                                &mut chosen,
-                            );
-                        });
+                    let (band, _) =
+                        ui.allocate_exact_size(egui::vec2(inner.x, body_h), egui::Sense::hover());
+                    within(ui, band, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings_search")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                search_results_ui(
+                                    ui,
+                                    &results,
+                                    &self.search,
+                                    self.search_selected,
+                                    &mut chosen,
+                                );
+                            });
+                    });
                 } else {
                     // The rail and the page share one fixed-height band; only the page body
                     // scrolls, so the title, sub-nav and footer never move.
@@ -623,6 +639,12 @@ impl SettingsWindow {
                     });
                 });
             });
+        // Not in the frame of the click itself: what was clicked goes to the top then, and would win.
+        if self.raise && !ctx.input(|i| i.pointer.any_pressed()) {
+            self.raise = false;
+            let id = egui::Id::new(WINDOW_ID);
+            ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
+        }
         if !open {
             self.open = false;
         }
@@ -671,6 +693,14 @@ impl SettingsWindow {
                 ui.spacing_mut().item_spacing.x = theme::SPACE_S;
                 close = crate::kit::icon_button(ui, crate::icons::Icon::Close, "Close Settings")
                     .clicked();
+                if !self.search.is_empty()
+                    && crate::kit::button(ui, None, "Clear")
+                        .on_hover_text("Back to the settings pages")
+                        .clicked()
+                {
+                    self.search.clear();
+                    self.search_selected = 0;
+                }
                 let w = (ui.available_width() - theme::SPACE_S).clamp(160.0, SEARCH_W);
                 let hint = format!(
                     "{}  Search every setting",
@@ -922,6 +952,162 @@ mod egui_surface_tests {
         let mut out = ctx.run_ui(raw_input(events), |ui| add(ui));
         out.textures_delta.clear(); // no renderer in a test
         out
+    }
+
+    /// What was searched for last time is gone when the window opens again, and a search that finds
+    /// nothing does not shrink the window.
+    #[test]
+    fn an_old_search_is_forgotten_and_never_resizes_the_window() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut w = window_with(fixture(), Tab::Audio);
+        let size = |w: &mut SettingsWindow| {
+            for _ in 0..4 {
+                let _ = run_settings(&ctx, w, Vec::new());
+            }
+            ctx.memory(|m| m.area_rect(egui::Id::new(WINDOW_ID)))
+                .expect("the window is open")
+                .size()
+        };
+        let page = size(&mut w);
+        for query in ["no such setting", "bitrate"] {
+            w.search = query.into();
+            let found = size(&mut w);
+            assert!(
+                (found - page).length() < 1.0,
+                "{query}: {page} became {found}"
+            );
+        }
+        w.open_with(&fixture(), &Default::default());
+        assert!(w.search.is_empty());
+        let out = run_settings(&ctx, &mut w, Vec::new());
+        assert!(!texts(&out).iter().any(|(t, _)| t.starts_with("Nothing")));
+    }
+
+    /// Every "Fix it" opens a page that has the setting it promises, with a ring around it. The
+    /// problems are made one at a time, because a page can look different with each.
+    #[test]
+    fn every_fix_it_lands_on_its_setting() {
+        use crate::helper::{self, Fix};
+        let good = helper::EngineStatus {
+            working_encoders: Some(vec!["h264_nvenc".into(), "libx264".into()]),
+            ffmpeg_found: Some(true),
+            ..Default::default()
+        };
+        let mut base = Settings::default();
+        base.stream.server = "rtmp://live.twitch.tv/app".into();
+        base.stream.key = "live_ABC".into();
+        base.stream.encoder.encoder = "h264_nvenc".into();
+        type Change = fn(&mut Settings, &mut helper::EngineStatus);
+        let changes: &[Change] = &[
+            |s, _| s.stream.key.clear(),
+            |s, _| s.stream.key = " live_ABC".into(),
+            |s, _| {
+                s.stream.server.clear();
+                s.stream.key.clear();
+            },
+            |s, _| {
+                s.stream.key.clear();
+                let full = ferrous_core::StreamDestination::default();
+                s.destinations.push(full);
+                s.destinations.push(ferrous_core::StreamDestination {
+                    enabled: true,
+                    ..Default::default()
+                });
+                s.destinations[0].enabled = false;
+            },
+            |_, st| st.ffmpeg_found = Some(false),
+            |_, st| st.working_encoders = Some(vec!["libx264".into()]),
+            |s, st| {
+                s.stream.encoder.encoder = "hevc_nvenc".into();
+                st.working_encoders = Some(vec!["hevc_nvenc".into()]);
+            },
+            |s, _| s.stream.encoder.bitrate_kbps = 600,
+            |s, _| s.stream.encoder.bitrate_kbps = 40_000,
+            |s, _| {
+                s.stream.encoder.encoder = "libx264".into();
+                (s.video.base_width, s.video.base_height) = (3840, 2160);
+                (s.video.output_width, s.video.output_height) = (3840, 2160);
+                s.video.fps = 60;
+            },
+            |s, _| (s.video.output_width, s.video.output_height) = (1280, 720),
+            |s, _| s.video.fps = 120,
+            |s, _| s.stream.encoder.keyframe_interval_secs = 8,
+            |s, _| {
+                s.video.vertical = None;
+                s.destinations.push(ferrous_core::StreamDestination {
+                    enabled: true,
+                    server: "rtmp://example.invalid/app".into(),
+                    key: "k".into(),
+                    canvas: Canvas::Vertical,
+                    ..Default::default()
+                });
+            },
+            |s, _| {
+                s.record.same_as_stream = true;
+                s.stream.encoder.rate_control = RateControl::Vbr;
+            },
+            |s, st| {
+                s.stream.encoder.bitrate_kbps = 8000;
+                st.replay_active = true;
+            },
+        ];
+        let mut wanted: Vec<(String, Settings, Fix)> = Vec::new();
+        for change in changes {
+            let (mut s, mut st) = (base.clone(), good.clone());
+            change(&mut s, &mut st);
+            for a in helper::check_my_setup(&s, &st) {
+                wanted.push((a.id.to_string(), s.clone(), a.fix));
+            }
+        }
+        for name in ["encoder", "destination", "disk", "mic", "canvas", "port"] {
+            let fix = crate::preflight::probe_fix(name).unwrap();
+            wanted.push((format!("check of {name}"), base.clone(), fix));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (what, s, fix) in wanted {
+            let Fix::Settings { tab, field, .. } = fix else {
+                continue;
+            };
+            let Some(field) = field else { continue };
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx);
+            let mut w = SettingsWindow::new();
+            w.open_at_setting(&s, &Default::default(), tab.key(), Some(field));
+            for _ in 0..3 {
+                let _ = run_settings(&ctx, &mut w, Vec::new());
+            }
+            assert!(w.search.is_empty());
+            let ringed = ctx.data(|d| d.get_temp::<String>(egui::Id::new(RINGED)));
+            let path = w.pending_field_path();
+            assert!(
+                ringed.is_some() && ringed == path,
+                "{what}: nothing on the {} page is called {field}",
+                tab.label()
+            );
+            seen.insert(field);
+        }
+        // The rules above really came up.
+        for field in [
+            "stream.key",
+            "stream.service",
+            "destinations.?.server",
+            "ffmpeg_path",
+            "stream.encoder.encoder",
+            "stream.encoder.bitrate_kbps",
+            "stream.encoder.keyframe_interval_secs",
+            "video.output_width",
+            "video.fps",
+            "video.vertical",
+            "record.same_as_stream",
+            "replay.seconds",
+            "encoders",
+            "stream.server",
+            "record.folder",
+            "audio.mic_device",
+        ] {
+            assert!(seen.contains(field), "{field} was not tried");
+        }
     }
 
     /// Whatever a page holds, the window stays the size it opened at: a page a few points too wide

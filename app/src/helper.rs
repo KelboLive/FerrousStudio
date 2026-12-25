@@ -112,10 +112,9 @@ impl SettingsTab {
 
 /// Where a row's "Fix it" goes.
 ///
-/// The Settings variant is the shape the dialog can act on: a tab key, plus the name of a real
-/// entry from `settings_ui::index()` when one names the setting (`None` when the exact control
-/// has no index entry, e.g. the stream's audio-track picker). The other two cover the two
-/// blockers no Settings page can fix — an empty scene and a source that needs selecting.
+/// `field` is the setting's key path, as its row on the page has it (`audio.mic_device`): the page
+/// scrolls to that row and rings it. `None` when the whole page is the place. `destinations.?.` is
+/// the first extra place that still needs filling in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fix {
     Settings {
@@ -130,6 +129,11 @@ pub enum Fix {
         id: u64,
         label: String,
     },
+    /// Nothing to set up: switch the sound of this mixer channel back on.
+    Unmute {
+        channel: &'static str,
+        label: String,
+    },
     /// Nothing to click: a passed check or an in-flight row. The panel hides its button.
     None {
         label: String,
@@ -142,6 +146,7 @@ impl Fix {
             Self::Settings { label, .. }
             | Self::AddSource { label }
             | Self::Source { label, .. }
+            | Self::Unmute { label, .. }
             | Self::None { label } => label,
         }
     }
@@ -149,11 +154,9 @@ impl Fix {
     /// The hover text: the exact destination of the click.
     pub fn hint(&self) -> String {
         match self {
-            Self::Settings { tab, field, .. } => match field {
-                Some(f) => format!("Open Settings → {} → {f}", tab.label()),
-                None => format!("Open Settings → {}", tab.label()),
-            },
+            Self::Settings { tab, .. } => format!("Open Settings → {}", tab.label()),
             Self::AddSource { .. } => "Open Add Source".into(),
+            Self::Unmute { .. } => "Turn its sound back on".into(),
             Self::Source { .. } => "Select it in the Sources list".into(),
             Self::None { .. } => "No action needed".into(),
         }
@@ -382,7 +385,7 @@ fn destination_advice(s: &Settings) -> Option<Advice> {
 
     let (field, label, detail) = if let Some(d) = late {
         (
-            Some("Multistream destinations"),
+            Some("destinations.?.server"),
             "Fill in the destination",
             format!(
                 "“{}” is enabled but has no server or key, and the main stream has none either. Fill it in, or put your stream key in the main slot above.",
@@ -391,13 +394,13 @@ fn destination_advice(s: &Settings) -> Option<Advice> {
         )
     } else if server.is_empty() {
         (
-            Some("Stream service and server"),
+            Some("stream.service"),
             "Choose a server",
             "Pick your service in Settings → Stream. Without a server there is nowhere to send the stream.".into(),
         )
     } else {
         (
-            Some("Stream key"),
+            Some("stream.key"),
             "Open the stream key",
             "Paste the stream key from your service's dashboard into Settings → Stream. It is long; copy all of it.".into(),
         )
@@ -432,7 +435,7 @@ fn key_space_advice(s: &Settings) -> Option<Advice> {
         format!(
             "The key for {where_} contains a space, tab or line break. Services reject the whole key in that case. Copy it again from the dashboard; it is one unbroken string."
         ),
-        settings_fix(SettingsTab::Stream, Some("Stream key"), "Fix the stream key"),
+        settings_fix(SettingsTab::Stream, Some("stream.key"), "Fix the stream key"),
     ))
 }
 
@@ -609,7 +612,7 @@ fn ffmpeg_advice(outputs: &[Out<'_>], status: &EngineStatus) -> Option<Advice> {
         "FFmpeg was not found".into(),
         "Ferrous needs ffmpeg.exe to encode. Put it next to Ferrous Studio.exe, or point to it in Settings → Advanced → FFmpeg path."
             .into(),
-        settings_fix(SettingsTab::Advanced, Some("FFmpeg path"), "Set the FFmpeg path"),
+        settings_fix(SettingsTab::Advanced, Some("ffmpeg_path"), "Set the FFmpeg path"),
     ))
 }
 
@@ -647,7 +650,7 @@ fn encoder_advice(outputs: &[Out<'_>], status: &EngineStatus) -> Option<Advice> 
         detail,
         settings_fix(
             SettingsTab::Stream,
-            Some("Streaming encoder and bitrate"),
+            Some("stream.encoder.encoder"),
             "Pick a working encoder",
         ),
     ))
@@ -677,7 +680,7 @@ fn twitch_codec_advice(outputs: &[Out<'_>]) -> Option<Advice> {
         ),
         settings_fix(
             SettingsTab::Stream,
-            Some("Streaming encoder and bitrate"),
+            Some("stream.encoder.encoder"),
             "Switch to an H.264 encoder",
         ),
     ))
@@ -723,7 +726,7 @@ fn bitrate_advice(s: &Settings) -> Option<Advice> {
             ),
             settings_fix(
                 SettingsTab::Stream,
-                Some("Streaming encoder and bitrate"),
+                Some("stream.encoder.bitrate_kbps"),
                 "Raise the bitrate",
             ),
         ));
@@ -743,7 +746,7 @@ fn bitrate_advice(s: &Settings) -> Option<Advice> {
             ),
             settings_fix(
                 SettingsTab::Stream,
-                Some("Streaming encoder and bitrate"),
+                Some("stream.encoder.bitrate_kbps"),
                 "Lower the bitrate",
             ),
         ));
@@ -766,7 +769,7 @@ fn software_4k_advice(s: &Settings) -> Option<Advice> {
             ),
             settings_fix(
                 SettingsTab::Stream,
-                Some("Streaming encoder and bitrate"),
+                Some("stream.encoder.encoder"),
                 "Use a hardware encoder or a smaller frame",
             ),
         ));
@@ -782,7 +785,6 @@ struct AudioSource {
     muted: bool,
     tracks: u32,
     volume: f32,
-    main: bool,
 }
 
 fn audio_sources(s: &Settings, status: &EngineStatus) -> Vec<AudioSource> {
@@ -793,7 +795,6 @@ fn audio_sources(s: &Settings, status: &EngineStatus) -> Vec<AudioSource> {
             muted: s.audio.mic_muted,
             tracks: s.audio.mic_tracks,
             volume: s.audio.mic_volume,
-            main: true,
         });
     }
     if s.audio.desktop_enabled {
@@ -802,7 +803,6 @@ fn audio_sources(s: &Settings, status: &EngineStatus) -> Vec<AudioSource> {
             muted: s.audio.desktop_muted,
             tracks: s.audio.desktop_tracks,
             volume: s.audio.desktop_volume,
-            main: true,
         });
     }
     for e in s.audio.extra_inputs.iter().filter(|e| e.enabled) {
@@ -811,7 +811,6 @@ fn audio_sources(s: &Settings, status: &EngineStatus) -> Vec<AudioSource> {
             muted: e.muted,
             tracks: e.tracks,
             volume: e.volume,
-            main: false,
         });
     }
     for it in status.sources.iter().filter(|i| i.audio) {
@@ -820,7 +819,6 @@ fn audio_sources(s: &Settings, status: &EngineStatus) -> Vec<AudioSource> {
             muted: it.audio_muted,
             tracks: it.audio_tracks,
             volume: it.audio_volume,
-            main: false,
         });
     }
     out
@@ -874,7 +872,20 @@ fn audio_advice(s: &Settings, status: &EngineStatus) -> Option<Advice> {
         .map(|a| a.name.clone())
         .collect::<Vec<_>>()
         .join(", ");
-    let main_muted = routed.iter().any(|a| a.main && a.muted);
+    let muted = |on: bool, muted: bool| on && muted;
+    let fix = if muted(s.audio.mic_enabled, s.audio.mic_muted) {
+        Fix::Unmute {
+            channel: "mic",
+            label: "Unmute".into(),
+        }
+    } else if muted(s.audio.desktop_enabled, s.audio.desktop_muted) {
+        Fix::Unmute {
+            channel: "desktop",
+            label: "Unmute".into(),
+        }
+    } else {
+        settings_fix(SettingsTab::Audio, None, "Open Audio settings")
+    };
     Some(advice(
         "audio-muted",
         Severity::Warning,
@@ -883,11 +894,7 @@ fn audio_advice(s: &Settings, status: &EngineStatus) -> Option<Advice> {
             "{names} {} muted or at zero volume. Click the speaker in the Audio Mixer to unmute, or raise the fader. Silence can be deliberate; if it is not, nobody will hear the stream.",
             if routed.len() == 1 { "is" } else { "are" }
         ),
-        settings_fix(
-            SettingsTab::Audio,
-            main_muted.then_some("Desktop and microphone devices"),
-            "Open Audio settings",
-        ),
+        fix,
     ))
 }
 
@@ -929,7 +936,7 @@ fn canvas_advice(s: &Settings) -> Option<Advice> {
         ),
         settings_fix(
             SettingsTab::Video,
-            Some("Canvas and output resolution"),
+            Some("video.output_width"),
             "Match the canvas and output",
         ),
     ))
@@ -948,7 +955,7 @@ fn fps_advice(s: &Settings) -> Option<Advice> {
             s.video.fps,
             s.video.fps.div_ceil(60)
         ),
-        settings_fix(SettingsTab::Video, Some("Frame rate"), "Set 60 fps"),
+        settings_fix(SettingsTab::Video, Some("video.fps"), "Set 60 fps"),
     ))
 }
 
@@ -974,7 +981,7 @@ fn keyframe_advice(outputs: &[Out<'_>]) -> Option<Advice> {
         detail,
         settings_fix(
             SettingsTab::Stream,
-            Some("Streaming encoder and bitrate"),
+            Some("stream.encoder.keyframe_interval_secs"),
             "Set keyframes to 2 s",
         ),
     ))
@@ -996,7 +1003,7 @@ fn vertical_advice(s: &Settings) -> Option<Advice> {
             "“{}” is set to the vertical canvas, but it is off, so the destination would send the main 16:9 picture to a 9:16 platform. Turn on Vertical canvas in Settings → Video, or switch the destination to Main canvas.",
             d.name
         ),
-        settings_fix(SettingsTab::Video, Some("Vertical canvas"), "Turn on the vertical canvas"),
+        settings_fix(SettingsTab::Video, Some("video.vertical"), "Turn on the vertical canvas"),
     ))
 }
 
@@ -1038,7 +1045,7 @@ fn record_same_advice(s: &Settings) -> Option<Advice> {
             e.bitrate_kbps,
             e.rate_control.label()
         ),
-        settings_fix(SettingsTab::Recording, Some("Recording encoder"), "Give recording its own encoder"),
+        settings_fix(SettingsTab::Recording, Some("record.same_as_stream"), "Give recording its own encoder"),
     ))
 }
 
@@ -1060,7 +1067,7 @@ fn replay_advice(s: &Settings, status: &EngineStatus) -> Option<Advice> {
             "The replay buffer runs a second encoder at your stream settings ({} kbps, {}). That competes for the same encoder or CPU and can cost the stream frames. Stop the replay buffer while streaming, or move the stream to a hardware encoder.",
             o.bitrate_kbps, o.encoder
         ),
-        settings_fix(SettingsTab::Recording, Some("Replay buffer"), "Open Replay buffer settings"),
+        settings_fix(SettingsTab::Recording, Some("replay.seconds"), "Open Replay buffer settings"),
     ))
 }
 
@@ -1247,7 +1254,11 @@ pub fn eric_panel_with(
 
         for a in advice.iter().take(5) {
             let hint = a.fix.hint();
-            let action = (!a.fix.is_none()).then_some(("Fix it", hint.as_str()));
+            let label = match &a.fix {
+                Fix::Unmute { label, .. } => label.as_str(),
+                _ => "Fix it",
+            };
+            let action = (!a.fix.is_none()).then_some((label, hint.as_str()));
             let (row, clicked) = finding(ui, mark(a), &a.title, &a.detail, action);
             if clicked {
                 reply = Some(Reply::Fix(a.fix.clone()));
@@ -1269,10 +1280,7 @@ pub fn eric_panel_with(
             Layout::right_to_left(Align::Center),
             |ui| {
                 if let Some(label) = continue_label {
-                    if kit::button(ui, None, label)
-                        .on_hover_text("Start even though Eric found something.")
-                        .clicked()
-                    {
+                    if kit::button(ui, None, label).clicked() {
                         reply = Some(Reply::Continue);
                     }
                 }
@@ -1488,7 +1496,7 @@ mod tests {
             &a.fix,
             Fix::Settings {
                 tab: SettingsTab::Stream,
-                field: Some("Stream key"),
+                field: Some("stream.key"),
                 ..
             }
         ));
@@ -1516,7 +1524,7 @@ mod tests {
         assert!(matches!(
             &a.fix,
             Fix::Settings {
-                field: Some("Multistream destinations"),
+                field: Some("destinations.?.server"),
                 ..
             }
         ));
@@ -1573,7 +1581,7 @@ mod tests {
             &a.fix,
             Fix::Settings {
                 tab: SettingsTab::Stream,
-                field: Some("Streaming encoder and bitrate"),
+                field: Some("stream.encoder.encoder"),
                 ..
             }
         ));
@@ -1596,7 +1604,7 @@ mod tests {
             &a.fix,
             Fix::Settings {
                 tab: SettingsTab::Advanced,
-                field: Some("FFmpeg path"),
+                field: Some("ffmpeg_path"),
                 ..
             }
         ));
@@ -1688,7 +1696,7 @@ mod tests {
             &a.fix,
             Fix::Settings {
                 tab: SettingsTab::Video,
-                field: Some("Canvas and output resolution"),
+                field: Some("video.output_width"),
                 ..
             }
         ));
@@ -1729,7 +1737,7 @@ mod tests {
             &a.fix,
             Fix::Settings {
                 tab: SettingsTab::Video,
-                field: Some("Vertical canvas"),
+                field: Some("video.vertical"),
                 ..
             }
         ));
@@ -1908,37 +1916,6 @@ mod tests {
                 "{} is not a Settings tab",
                 tab.key()
             );
-        }
-    }
-
-    #[test]
-    fn fix_fields_are_real_settings_names() {
-        let names: HashSet<&str> = crate::settings_ui::index()
-            .into_iter()
-            .map(|(name, _, _)| name)
-            .collect();
-        let (mut s, mut st) = healthy();
-        // Drive every rule with a field at once.
-        s.stream.key.clear();
-        s.stream.encoder.encoder = "h264_nvenc".into();
-        s.stream.encoder.keyframe_interval_secs = 6;
-        s.video.output_width = 1280;
-        s.video.output_height = 720;
-        s.video.fps = 120;
-        s.audio.mic_muted = true;
-        s.audio.desktop_muted = true;
-        s.record.same_as_stream = true;
-        s.stream.encoder.bitrate_kbps = 40000;
-        st.replay_active = true;
-        st.working_encoders = Some(vec!["libx264".into()]);
-        st.ffmpeg_found = Some(false);
-        for a in check_my_setup(&s, &st) {
-            if let Fix::Settings {
-                field: Some(field), ..
-            } = a.fix
-            {
-                assert!(names.contains(field), "{}: invented field {field}", a.id);
-            }
         }
     }
 
