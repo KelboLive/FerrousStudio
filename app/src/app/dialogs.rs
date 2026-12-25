@@ -47,10 +47,12 @@ impl FerrousApp {
         }
     }
 
-    /// Draws the Add Source window and carries out what it asks for.
+    /// Draws the Add Source window and carries out what it asks for. The picked source runs hidden
+    /// in the scene the engine gets (never in the saved one), so it is seen before it is added.
     pub(super) fn add_source_window(&mut self, ctx: &egui::Context) {
         use crate::add_source::{Catalog, Existing, Kind, Outcome};
         if !self.add_source.open {
+            self.trying = None;
             return;
         }
         let own = self.edit_scene().name.clone();
@@ -74,41 +76,90 @@ impl FerrousApp {
             .map(|(id, name, _)| (id, name))
             .collect();
         let obs = crate::obs_ui::types();
-        let other_scenes = self.scenes.scenes.iter().any(|s| s.name != own);
         let recent = self.settings.ui.recent_sources.clone();
         let cat = Catalog {
             recent: &recent,
             existing: &existing,
             plugins: &plugins,
             obs: obs.as_deref(),
-            other_scenes,
+            other_scenes: self.scenes.scenes.iter().any(|s| s.name != own),
+            scene: &own,
+            ready: self.trying.as_ref().is_some_and(|t| can_add(&t.source)),
         };
-        let outcome = crate::add_source::show(ctx, &mut self.add_source, &cat);
-        let visible = self.add_source.visible;
-        let added = match outcome {
-            Outcome::None => None,
-            Outcome::New(kind, name) => {
-                let made = self.make_source(&kind);
-                if made.is_some() {
+        let mut st = std::mem::take(&mut self.add_source);
+        let picture = st.kind.as_ref().is_some_and(Kind::has_picture);
+        let mut name = std::mem::take(&mut st.name);
+        let looking = st.looking_at();
+        let trying = self.trying.as_ref().map(|t| t.id);
+        let outcome = crate::add_source::show(ctx, &mut st, &cat, &mut |ui| {
+            if let Some(id) = looking {
+                self.trying_picture(ui, id);
+                return;
+            }
+            let Some(trying) = trying else { return };
+            if picture {
+                self.trying_picture(ui, trying);
+            }
+            crate::kit::label(ui, "Name", "");
+            let hint = self
+                .trying
+                .as_ref()
+                .map_or("", |t| t.name.as_str())
+                .to_owned();
+            crate::kit::field(ui, egui::TextEdit::singleline(&mut name).hint_text(hint));
+            self.properties_contents(ui, trying, super::properties::PropsPart::New);
+        });
+        st.name = name;
+        let visible = st.visible;
+        let mut added = None;
+        match outcome {
+            Outcome::None => {}
+            Outcome::Close => st.open = false,
+            Outcome::Try(kind) => {
+                self.tried += 1;
+                // Far above any a scene hands out.
+                let own = u64::MAX - self.tried;
+                self.trying = self.new_source(&kind, false).map(|(name, cfg)| {
+                    let mut c = ferrous_core::SceneCollection::default();
+                    let id = c.add_item_to(0, name, cfg);
+                    let mut item = c.scenes[0].items.pop().expect("just added");
+                    debug_assert_eq!(item.id, id);
+                    item.id = own;
+                    item.visible = false;
+                    item
+                });
+                st.kind = self.trying.is_some().then_some(kind);
+            }
+            Outcome::Add => {
+                if let (Some(item), Some(kind)) = (self.trying.take(), &st.kind) {
                     let r = &mut self.settings.ui.recent_sources;
                     r.retain(|k| *k != kind.key());
                     r.insert(0, kind.key());
                     r.truncate(8);
+                    let typed = st.name.trim();
+                    let name = if typed.is_empty() {
+                        source_name(&item)
+                    } else {
+                        typed.to_owned()
+                    };
+                    added = Some((name, item.source));
                 }
-                made.map(|(default, cfg)| (name.unwrap_or(default), cfg))
             }
             Outcome::Existing(id) => {
                 // A source already in a scene is shown again as a clone of it.
-                let original = self
-                    .scenes
-                    .scenes
-                    .iter()
-                    .flat_map(|s| &s.items)
-                    .find(|i| i.id == id)
-                    .map(|i| i.name.clone());
-                original.map(|n| (format!("{n} (clone)"), SourceConfig::Clone { source: id }))
+                let original = existing.iter().find(|i| i.id == id);
+                added = original.map(|e| {
+                    (
+                        format!("{} (clone)", e.name),
+                        SourceConfig::Clone { source: id },
+                    )
+                });
             }
-        };
+        }
+        if added.is_some() {
+            st.open = false;
+        }
+        self.add_source = st;
         if let Some((name, cfg)) = added {
             let target = self.edit_index();
             let id = self.scenes.add_item_to(target, name, cfg);
@@ -117,6 +168,46 @@ impl FerrousApp {
             }
             self.pending_fit.insert(id);
             self.selected = Some(id);
+        }
+    }
+
+    /// The picked source, live, at the top of the window's right side.
+    fn trying_picture(&mut self, ui: &mut egui::Ui, id: u64) {
+        let w = ui.available_width();
+        let (r, _) = ui.allocate_exact_size(Vec2::new(w, (w * 9.0 / 16.0).round()), Sense::hover());
+        let radius = theme::radius_card();
+        let p = ui.painter_at(r);
+        p.rect_filled(r, radius, Color32::BLACK);
+        let info = self.engine.source_info(id);
+        let broken = matches!(info, Some((_, Some(_))));
+        match &self.source_tex {
+            Some((_, tex)) if !broken => {
+                let [tw, th] = tex.size();
+                let at = super::preview::picture_rect(
+                    r,
+                    tw as f32,
+                    th as f32,
+                    ui.ctx().pixels_per_point(),
+                );
+                let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                p.image(tex.id(), at, uv, Color32::WHITE);
+            }
+            _ => {
+                let own = self.trying.as_ref().filter(|t| t.id == id);
+                let ready = own.is_none_or(|t| can_add(&t.source));
+                let text = if ready {
+                    "Waiting for a picture…"
+                } else {
+                    "Choose it below to see it here"
+                };
+                p.text(
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    text,
+                    theme::font_ui(theme::TYPE_BODY),
+                    theme::muted(),
+                );
+            }
         }
     }
 
@@ -353,10 +444,11 @@ impl FerrousApp {
 
     pub(super) fn obs_wizard_window(&mut self, ctx: &egui::Context) {
         use crate::obs_import::{Done, Outcome};
+        let prefs = crate::eric::Prefs::from_settings(&self.settings);
         let Some(w) = &mut self.obs_wizard else {
             return;
         };
-        match w.ui(ctx) {
+        match w.ui(ctx, prefs) {
             Outcome::None => {}
             Outcome::Close => self.obs_wizard = None,
             Outcome::Run {
@@ -379,7 +471,7 @@ impl FerrousApp {
                             match self.library.save_collection(&name, &coll) {
                                 Ok(()) => {
                                     first.get_or_insert(name.clone());
-                                    results.push(Done::Collection { name, report });
+                                    results.push(Done::Collection { report });
                                 }
                                 Err(e) => results.push(Done::Failed {
                                     file: stem,
@@ -437,27 +529,31 @@ impl FerrousApp {
             return;
         };
         let mut open = true;
-        egui::Window::new("Imported from OBS")
-            .open(&mut open)
-            .default_width(460.0)
-            .show(ctx, |ui| {
-                ui.label(format!(
-                    "Created scene collection \"{name}\": {} scenes, {} sources, {} filters.",
-                    r.scenes, r.items, r.filters
-                ));
+        crate::sheet::window(
+            ctx,
+            "import_report",
+            "Your scenes are here",
+            Vec2::new(480.0, 380.0),
+            &mut open,
+            |ui| {
+                crate::kit::card(ui, |ui| {
+                    crate::sheet::line(ui, "New scene collection", name);
+                    crate::sheet::line(ui, "Scenes", &r.scenes.to_string());
+                    crate::sheet::line(ui, "Sources", &r.items.to_string());
+                    crate::sheet::line(ui, "Filters", &r.filters.to_string());
+                });
                 if r.skipped.is_empty() {
-                    ui.colored_label(theme::ok(), "Everything was imported.");
+                    crate::kit::note(ui, "Everything came across.");
                 } else {
-                    ui.label(RichText::new("Needs attention:").strong());
-                    egui::ScrollArea::vertical()
-                        .max_height(260.0)
-                        .show(ui, |ui| {
-                            for s in &r.skipped {
-                                ui.label(RichText::new(format!("• {s}")).small());
-                            }
-                        });
+                    crate::sheet::group(ui, "These need a look");
+                    crate::kit::card(ui, |ui| {
+                        for s in &r.skipped {
+                            crate::kit::note(ui, s);
+                        }
+                    });
                 }
-            });
+            },
+        );
         if !open {
             self.import_report = None;
         }
@@ -524,6 +620,40 @@ impl FerrousApp {
         }
     }
 
+    /// "Stop streaming?", so a stray click or hotkey can't end the show.
+    pub(super) fn stop_question(&mut self, ctx: &egui::Context) {
+        self.in_front = ctx.input(|i| i.viewport().focused.unwrap_or(false));
+        if !self.ask_stop {
+            return;
+        }
+        if !self.engine.is_streaming() {
+            self.ask_stop = false;
+            return;
+        }
+        let (mut stop, mut keep) = (false, false);
+        let modal = egui::Modal::new(egui::Id::new("stop_question")).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.label(
+                RichText::new("Stop streaming?").font(theme::font_display(theme::TYPE_DIALOG)),
+            );
+            crate::kit::note(ui, "Your viewers will see the stream end.");
+            ui.add_space(4.0);
+            crate::kit::pair(
+                ui,
+                |ui| keep = crate::kit::secondary(ui, None, "Keep streaming").clicked(),
+                |ui| stop = crate::kit::danger(ui, None, "Stop").clicked(),
+            );
+            crate::kit::note(ui, "You can turn this question off in Settings, General.");
+        });
+        if stop {
+            self.ask_stop = false;
+            self.engine.stop_streaming();
+        } else if keep || modal.should_close() {
+            self.ask_stop = false;
+        }
+    }
+
     /// View → Docks → Custom Browser Docks…: add, rename, re-point or
     /// remove docks that show a web page.
     pub(super) fn custom_docks_window(&mut self, ctx: &egui::Context) {
@@ -532,47 +662,61 @@ impl FerrousApp {
         };
         let mut open = true;
         let (mut apply, mut cancel) = (false, false);
-        egui::Window::new("Custom Browser Docks").open(&mut open).collapsible(false).show(ctx, |ui| {
-            ui.set_min_width(600.0);
-            ui.label(
-                RichText::new("Each one becomes a dock you can snap anywhere, like the built-in ones. Sign-ins (e.g. to chat) are remembered.")
-                    .small()
-                    .color(theme::muted()),
-            );
-            ui.add_space(6.0);
-            let mut remove = None;
-            egui::Grid::new("custom_docks").num_columns(3).spacing([8.0, 6.0]).show(ui, |ui| {
-                if !draft.is_empty() {
-                    ui.label(RichText::new("Dock name").small().strong());
-                    ui.label(RichText::new("URL").small().strong());
-                    ui.end_row();
-                }
+        let used = draft
+            .iter()
+            .chain(&self.settings.ui.custom_docks)
+            .map(|d| d.id)
+            .max();
+        let next_id = used.unwrap_or(0) + 1;
+        crate::sheet::window(
+            ctx,
+            "custom_docks",
+            "Custom browser docks",
+            Vec2::new(620.0, 420.0),
+            &mut open,
+            |ui| {
+                use crate::icons::Icon;
+                use crate::kit;
+                kit::note(ui, "Any web page as a dock you can put anywhere: chat, alerts, a song list. It stays signed in.");
+                let mut remove = None;
                 for (i, d) in draft.iter_mut().enumerate() {
-                    ui.add_sized([150.0, 24.0], egui::TextEdit::singleline(&mut d.name));
-                    ui.add_sized([390.0, 24.0], egui::TextEdit::singleline(&mut d.url).hint_text("https://…"));
-                    if ui.small_button("🗑").on_hover_text("Remove this dock").clicked() {
-                        remove = Some(i);
-                    }
-                    ui.end_row();
+                    kit::card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let w = ui.available_width() - kit::FIELD_H - 16.0;
+                            let part = |ui: &mut egui::Ui, w: f32, edit: egui::TextEdit<'_>| {
+                                ui.allocate_ui(Vec2::new(w, kit::FIELD_H), |ui| {
+                                    kit::field(ui, edit)
+                                });
+                            };
+                            part(
+                                ui,
+                                w * 0.32,
+                                egui::TextEdit::singleline(&mut d.name).hint_text("Name"),
+                            );
+                            part(
+                                ui,
+                                w * 0.68,
+                                egui::TextEdit::singleline(&mut d.url).hint_text("https://…"),
+                            );
+                            if kit::icon_button(ui, Icon::Trash, "Remove this dock").clicked() {
+                                remove = Some(i);
+                            }
+                        });
+                    });
                 }
-            });
-            if let Some(i) = remove {
-                draft.remove(i);
-            }
-            if draft.is_empty() {
-                ui.label(RichText::new("No custom docks yet.").small().color(theme::muted()));
-            }
-            ui.add_space(4.0);
-            let next_id = draft.iter().map(|d| d.id).chain(self.settings.ui.custom_docks.iter().map(|d| d.id)).max().unwrap_or(0) + 1;
-            ui.horizontal(|ui| {
-                if ui.button("+ Add dock").clicked() {
-                    draft.push(ferrous_core::CustomDock { id: next_id, name: format!("Dock {}", draft.len() + 1), url: String::new() });
+                if let Some(i) = remove {
+                    draft.remove(i);
                 }
-                ui.menu_button("+ Common…", |ui| {
+                ui.horizontal(|ui| {
+                if kit::button(ui, Some(Icon::Plus), "Add a dock").clicked() {
+                    let name = format!("Dock {}", draft.len() + 1);
+                    draft.push(ferrous_core::CustomDock { id: next_id, name, url: String::new() });
+                }
+                ui.menu_button("Add a chat", |ui| {
                     for (name, url, tip) in [
-                        ("Twitch Chat", "https://www.twitch.tv/popout/CHANNEL/chat?darkpopout", "Replace CHANNEL with your channel name"),
-                        ("Twitch Activity Feed", "https://dashboard.twitch.tv/popout/u/CHANNEL/stream-manager/activity-feed", "Replace CHANNEL with your channel name"),
-                        ("YouTube Live Chat", "https://www.youtube.com/live_chat?is_popout=1&v=VIDEO_ID", "Replace VIDEO_ID with your stream's video id"),
+                        ("Twitch chat", "https://www.twitch.tv/popout/CHANNEL/chat?darkpopout", "Put your channel's name where it says CHANNEL"),
+                        ("Twitch activity feed", "https://dashboard.twitch.tv/popout/u/CHANNEL/stream-manager/activity-feed", "Put your channel's name where it says CHANNEL"),
+                        ("YouTube live chat", "https://www.youtube.com/live_chat?is_popout=1&v=VIDEO_ID", "Put your stream's video id where it says VIDEO_ID"),
                     ] {
                         if ui.button(name).on_hover_text(tip).clicked() {
                             draft.push(ferrous_core::CustomDock { id: next_id, name: name.into(), url: url.into() });
@@ -581,13 +725,19 @@ impl FerrousApp {
                     }
                 });
             });
-            ui.label(RichText::new("StreamElements, Streamlabs and other services give you a dock or popout URL in their dashboards.").small().color(theme::muted()));
-            ui.separator();
-            ui.horizontal(|ui| {
-                apply = ui.button("Apply").clicked();
-                cancel = ui.button("Cancel").clicked();
-            });
-        });
+                if draft
+                    .iter()
+                    .any(|d| d.url.contains("CHANNEL") || d.url.contains("VIDEO_ID"))
+                {
+                    kit::trouble(ui, "Put your own channel's name where it says CHANNEL, or your video's id where it says VIDEO_ID.");
+                }
+                ui.add_space(4.0);
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    apply = crate::sheet::act(ui, "Save", true, true);
+                    cancel = crate::sheet::act(ui, "Cancel", false, true);
+                });
+            },
+        );
         if apply {
             let mut new = self.dock_editor.take().unwrap_or_default();
             for d in &mut new {
@@ -625,194 +775,210 @@ impl FerrousApp {
         };
         let mut open = true;
         let mut settings_changed = false;
-        let title = format!("Audio: {}", ch.name.lock());
-        egui::Window::new(title)
-            .id(egui::Id::new(("audio_props", &id)))
-            .open(&mut open)
-            .default_width(380.0)
-            .show(ctx, |ui| {
-                // Tracks and monitoring live on the channel; persist them where the channel's settings live.
-                let item_id: Option<u64> = id.strip_prefix("source-").and_then(|n| n.parse().ok());
-                let extra = self
-                    .settings
-                    .audio
-                    .extra_inputs
-                    .iter()
-                    .find(|e| e.id == id)
-                    .cloned();
-                let (mut tracks, mut monitor) = match (id.as_str(), &extra) {
-                    ("desktop", _) => (
-                        self.settings.audio.desktop_tracks,
-                        self.settings.audio.desktop_monitor,
-                    ),
-                    ("mic", _) => (
-                        self.settings.audio.mic_tracks,
-                        self.settings.audio.mic_monitor,
-                    ),
-                    (_, Some(e)) => (e.tracks, e.monitor),
-                    _ => item_id
-                        .and_then(|i| self.item_mut(i))
-                        .map(|it| (it.audio_tracks, it.audio_monitor))
-                        .unwrap_or((1, 0)),
-                };
-                let mut delay = match (id.as_str(), &extra) {
-                    ("desktop", _) => self.settings.audio.desktop_delay_ms,
-                    ("mic", _) => self.settings.audio.mic_delay_ms,
-                    (_, Some(e)) => e.delay_ms,
-                    _ => item_id
-                        .and_then(|i| self.item_mut(i))
-                        .map(|it| it.audio_sync_ms)
-                        .unwrap_or(0),
-                };
-                let d0 = delay;
-                let (t0, m0) = (tracks, monitor);
-                widgets::section_title(ui, "Tracks");
-                ui.horizontal(|ui| {
-                    for t in 0..6 {
-                        let mut on = tracks & (1 << t) != 0;
-                        if ui.checkbox(&mut on, format!("{}", t + 1)).changed() {
-                            tracks ^= 1 << t;
-                        }
-                    }
-                });
-                widgets::section_title(ui, "Sync offset");
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::DragValue::new(&mut delay)
-                            .range(0..=ferrous_audio::MAX_DELAY_MS)
-                            .speed(5)
-                            .suffix(" ms"),
-                    );
-                    ui.label(
-                        RichText::new("Holds this audio back to line it up with the picture.")
-                            .small()
-                            .color(theme::muted()),
-                    );
-                });
-                widgets::section_title(ui, "Monitoring");
-                egui::ComboBox::from_id_salt("mon")
-                    .selected_text(
-                        ["Off", "Monitor only (mute output)", "Monitor and output"]
-                            [monitor.min(2) as usize],
-                    )
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut monitor, 0, "Off");
-                        ui.selectable_value(&mut monitor, 1, "Monitor only (mute output)");
-                        ui.selectable_value(&mut monitor, 2, "Monitor and output");
+        let title = format!("Sound of {}", ch.name.lock());
+        let key = ("audio_props", id.clone());
+        crate::sheet::window(ctx, key, &title, Vec2::new(760.0, 600.0), &mut open, |ui| {
+            // Tracks and monitoring live on the channel; persist them where the channel's settings live.
+            let item_id: Option<u64> = id.strip_prefix("source-").and_then(|n| n.parse().ok());
+            let extra = self
+                .settings
+                .audio
+                .extra_inputs
+                .iter()
+                .find(|e| e.id == id)
+                .cloned();
+            let (mut tracks, mut monitor) = match (id.as_str(), &extra) {
+                ("desktop", _) => (
+                    self.settings.audio.desktop_tracks,
+                    self.settings.audio.desktop_monitor,
+                ),
+                ("mic", _) => (
+                    self.settings.audio.mic_tracks,
+                    self.settings.audio.mic_monitor,
+                ),
+                (_, Some(e)) => (e.tracks, e.monitor),
+                _ => item_id
+                    .and_then(|i| self.item_mut(i))
+                    .map(|it| (it.audio_tracks, it.audio_monitor))
+                    .unwrap_or((1, 0)),
+            };
+            let mut delay = match (id.as_str(), &extra) {
+                ("desktop", _) => self.settings.audio.desktop_delay_ms,
+                ("mic", _) => self.settings.audio.mic_delay_ms,
+                (_, Some(e)) => e.delay_ms,
+                _ => item_id
+                    .and_then(|i| self.item_mut(i))
+                    .map(|it| it.audio_sync_ms)
+                    .unwrap_or(0),
+            };
+            let d0 = delay;
+            let (t0, m0) = (tracks, monitor);
+            crate::kit::card(ui, |ui| {
+                let row = |ui: &mut egui::Ui,
+                           name: &str,
+                           text: &str,
+                           add: &mut dyn FnMut(&mut egui::Ui)| {
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(44.0);
+                        ui.vertical(|ui| {
+                            ui.set_max_width((ui.available_width() - 230.0).max(100.0));
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(
+                                RichText::new(name).font(theme::font_display(theme::TYPE_BODY)),
+                            );
+                            crate::kit::note(ui, text);
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| add(ui));
                     });
-                if monitor != 0 && id == "desktop" {
-                    ui.colored_label(
-                        theme::warn(),
-                        "Monitoring desktop audio on the same device will echo.",
-                    );
-                }
-                if (tracks, monitor) != (t0, m0) {
-                    match id.as_str() {
-                        "desktop" => {
-                            self.settings.audio.desktop_tracks = tracks;
-                            self.settings.audio.desktop_monitor = monitor;
-                            settings_changed = true;
-                        }
-                        "mic" => {
-                            self.settings.audio.mic_tracks = tracks;
-                            self.settings.audio.mic_monitor = monitor;
-                            settings_changed = true;
-                        }
-                        _ if extra.is_some() => {
-                            if let Some(e) = self
-                                .settings
-                                .audio
-                                .extra_inputs
-                                .iter_mut()
-                                .find(|e| e.id == id)
-                            {
-                                e.tracks = tracks;
-                                e.monitor = monitor;
-                            }
-                            settings_changed = true;
-                        }
-                        _ => {
-                            if let Some(it) = item_id.and_then(|i| self.item_mut(i)) {
-                                it.audio_tracks = tracks;
-                                it.audio_monitor = monitor;
-                            }
-                        }
-                    }
-                }
-                if delay != d0 {
-                    match id.as_str() {
-                        "desktop" => {
-                            self.settings.audio.desktop_delay_ms = delay;
-                            settings_changed = true;
-                        }
-                        "mic" => {
-                            self.settings.audio.mic_delay_ms = delay;
-                            settings_changed = true;
-                        }
-                        _ if extra.is_some() => {
-                            if let Some(e) = self
-                                .settings
-                                .audio
-                                .extra_inputs
-                                .iter_mut()
-                                .find(|e| e.id == id)
-                            {
-                                e.delay_ms = delay;
-                            }
-                            settings_changed = true;
-                        }
-                        _ => {
-                            if let Some(it) = item_id.and_then(|i| self.item_mut(i)) {
-                                it.audio_sync_ms = delay;
-                            }
-                        }
-                    }
-                }
-                ui.separator();
-                widgets::section_title(ui, "Filters");
+                };
+                row(
+                    ui,
+                    "Audio tracks",
+                    "Which tracks of your recording it is on",
+                    &mut |ui| {
+                        crate::settings_ui::tracks(ui, &mut tracks);
+                    },
+                );
+                row(
+                    ui,
+                    "Delay",
+                    "Holds the sound back until it fits the picture",
+                    &mut |ui| {
+                        ui.allocate_ui(Vec2::new(130.0, crate::kit::FIELD_H), |ui| {
+                            crate::kit::number(
+                                ui,
+                                &mut delay,
+                                0..=ferrous_audio::MAX_DELAY_MS,
+                                "ms",
+                            );
+                        });
+                    },
+                );
+                row(
+                    ui,
+                    "Hear it yourself",
+                    "Through your headphones",
+                    &mut |ui| {
+                        ui.allocate_ui(Vec2::new(220.0, crate::kit::FIELD_H), |ui| {
+                            let names =
+                                ["Off", "Only you, not your viewers", "You and your viewers"];
+                            crate::kit::dropdown(ui, "mon", names[monitor.min(2) as usize], |ui| {
+                                for (i, name) in names.into_iter().enumerate() {
+                                    ui.selectable_value(&mut monitor, i as _, name);
+                                }
+                            });
+                        });
+                    },
+                );
+            });
+            if monitor != 0 && id == "desktop" {
+                crate::kit::trouble(ui, "You already hear this PC's sound, so this will echo.");
+            }
+            if (tracks, monitor) != (t0, m0) {
                 match id.as_str() {
-                    "desktop" | "mic" => {
-                        let list = if id == "desktop" {
-                            &mut self.settings.audio.desktop_filters
-                        } else {
-                            &mut self.settings.audio.mic_filters
-                        };
-                        let before = list.clone();
-                        crate::filters_ui::audio_filters(ui, &id, list, Some(&ch.filters));
-                        settings_changed |= *list != before;
+                    "desktop" => {
+                        self.settings.audio.desktop_tracks = tracks;
+                        self.settings.audio.desktop_monitor = monitor;
+                        settings_changed = true;
                     }
-                    other if extra.is_some() => {
+                    "mic" => {
+                        self.settings.audio.mic_tracks = tracks;
+                        self.settings.audio.mic_monitor = monitor;
+                        settings_changed = true;
+                    }
+                    _ if extra.is_some() => {
                         if let Some(e) = self
                             .settings
                             .audio
                             .extra_inputs
                             .iter_mut()
-                            .find(|e| e.id == other)
+                            .find(|e| e.id == id)
                         {
-                            let before = e.filters.clone();
-                            crate::filters_ui::audio_filters(
-                                ui,
-                                other,
-                                &mut e.filters,
-                                Some(&ch.filters),
-                            );
-                            settings_changed |= e.filters != before;
+                            e.tracks = tracks;
+                            e.monitor = monitor;
                         }
+                        settings_changed = true;
                     }
-                    other => {
-                        let item_id: Option<u64> =
-                            other.strip_prefix("source-").and_then(|n| n.parse().ok());
-                        if let Some(item) = item_id.and_then(|i| self.item_mut(i)) {
-                            crate::filters_ui::audio_filters(
-                                ui,
-                                other,
-                                &mut item.audio_filters,
-                                Some(&ch.filters),
-                            );
+                    _ => {
+                        if let Some(it) = item_id.and_then(|i| self.item_mut(i)) {
+                            it.audio_tracks = tracks;
+                            it.audio_monitor = monitor;
                         }
                     }
                 }
-            });
+            }
+            if delay != d0 {
+                match id.as_str() {
+                    "desktop" => {
+                        self.settings.audio.desktop_delay_ms = delay;
+                        settings_changed = true;
+                    }
+                    "mic" => {
+                        self.settings.audio.mic_delay_ms = delay;
+                        settings_changed = true;
+                    }
+                    _ if extra.is_some() => {
+                        if let Some(e) = self
+                            .settings
+                            .audio
+                            .extra_inputs
+                            .iter_mut()
+                            .find(|e| e.id == id)
+                        {
+                            e.delay_ms = delay;
+                        }
+                        settings_changed = true;
+                    }
+                    _ => {
+                        if let Some(it) = item_id.and_then(|i| self.item_mut(i)) {
+                            it.audio_sync_ms = delay;
+                        }
+                    }
+                }
+            }
+            match id.as_str() {
+                "desktop" | "mic" => {
+                    let list = if id == "desktop" {
+                        &mut self.settings.audio.desktop_filters
+                    } else {
+                        &mut self.settings.audio.mic_filters
+                    };
+                    let before = list.clone();
+                    crate::filters_ui::audio_filters(ui, &id, list, Some(&ch.filters));
+                    settings_changed |= *list != before;
+                }
+                other if extra.is_some() => {
+                    if let Some(e) = self
+                        .settings
+                        .audio
+                        .extra_inputs
+                        .iter_mut()
+                        .find(|e| e.id == other)
+                    {
+                        let before = e.filters.clone();
+                        crate::filters_ui::audio_filters(
+                            ui,
+                            other,
+                            &mut e.filters,
+                            Some(&ch.filters),
+                        );
+                        settings_changed |= e.filters != before;
+                    }
+                }
+                other => {
+                    let item_id: Option<u64> =
+                        other.strip_prefix("source-").and_then(|n| n.parse().ok());
+                    if let Some(item) = item_id.and_then(|i| self.item_mut(i)) {
+                        crate::filters_ui::audio_filters(
+                            ui,
+                            other,
+                            &mut item.audio_filters,
+                            Some(&ch.filters),
+                        );
+                    }
+                }
+            }
+        });
         if settings_changed {
             if let Err(e) = self.engine.apply_settings(self.settings.clone()) {
                 self.toast(e.to_string(), true);
@@ -867,6 +1033,7 @@ impl FerrousApp {
                                     ToastAction::Undo => "↶ Undo".to_string(),
                                     ToastAction::Fix(f) => f.label().to_string(),
                                     ToastAction::Open { label, .. } => label.clone(),
+                                    ToastAction::TallLayout => "Use it".to_string(),
                                 };
                                 ui.horizontal(|ui| {
                                     if ui.button(label).clicked() {
@@ -890,6 +1057,10 @@ impl FerrousApp {
         }
         match clicked {
             Some(ToastAction::Undo) => self.undo_edit(),
+            Some(ToastAction::TallLayout) => {
+                self.settings.ui.tall_layout = Some(true);
+                self.shape_layout(false, true);
+            }
             Some(ToastAction::Fix(f)) => self.apply_fix(f),
             Some(ToastAction::Open { url, .. }) => ctx.open_url(egui::OpenUrl::new_tab(url)),
             None => {}
@@ -1059,6 +1230,30 @@ impl FerrousApp {
             };
         }
     }
+}
+
+/// Whether a source has what it needs to be worth adding.
+fn can_add(source: &SourceConfig) -> bool {
+    match source {
+        SourceConfig::Image { path } => !path.as_os_str().is_empty(),
+        SourceConfig::Media { input, .. } => !input.trim().is_empty(),
+        SourceConfig::Browser { url, .. } => !url.trim().is_empty(),
+        _ => true,
+    }
+}
+
+/// A picked file names its source; anything else keeps the kind's name.
+fn source_name(item: &ferrous_core::SceneItem) -> String {
+    let stem = |p: &std::path::Path| p.file_stem().map(|s| s.to_string_lossy().into_owned());
+    match &item.source {
+        SourceConfig::Image { path } => stem(path),
+        SourceConfig::Media { input, .. } if !input.contains("://") => {
+            stem(std::path::Path::new(input))
+        }
+        SourceConfig::Scene { name } => Some(name.clone()),
+        _ => None,
+    }
+    .unwrap_or_else(|| item.name.clone())
 }
 
 #[cfg(test)]

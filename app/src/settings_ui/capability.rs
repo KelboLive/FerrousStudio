@@ -278,7 +278,7 @@ impl SettingsWindow {
     /// The recommended encoder pair for this machine. `Settings::restore_recommended` decides what
     /// moves (only values still at the portable default); this only asks it.
     pub(super) fn recommended_card(&mut self, ui: &mut egui::Ui) {
-        theme::card().show(ui, |ui| {
+        crate::kit::card(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(

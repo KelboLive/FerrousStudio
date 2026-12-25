@@ -158,7 +158,7 @@ impl FerrousApp {
     /// Applies a mode chosen in a canvas header: immediately, on the one `Settings.output` value
     /// that Settings → Stream also edits, and says what actually happened. A live output keeps its
     /// canvas, so the toast says "next start" instead of pretending it changed shape.
-    fn set_output_mode(&mut self, mode: OutputMode) {
+    pub(super) fn set_output_mode(&mut self, mode: OutputMode) {
         let live = self.live_output_running();
         let mut next = self.settings.clone();
         // The same pure handler the headless test drives: it refuses the current mode and a mode
@@ -204,59 +204,18 @@ impl FerrousApp {
         }
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            // Design order: Start Streaming (primary), Start Recording, then the replay pair and the
-            // virtual camera, with Settings/Recordings as the footer. Studio Mode sits in "More" so
-            // it never pushes Stop off the dock.
-            let h = theme::control_height();
+            // Streaming, recording, the replay pair, the virtual camera, then Settings and the
+            // recordings folder: seven rows that share the dock's height within limits, so Stop is
+            // never pushed off a short dock.
             let gap = theme::row_gap();
-            // Dock padding, two primary rows, three secondary rows, the lifecycle
-            // line, More, the footer and the gaps between them.
-            let primary = h + theme::SPACE_M;
-            let full =
-                2.0 * primary + 3.0 * h + theme::SPACE_L + 2.0 * h + 6.0 * gap + theme::SPACE_M;
-            self.controls_compact = ui.available_height() < full;
-            let action_h = if self.controls_compact {
-                h + theme::SPACE_XS
-            } else {
-                primary
-            };
+            ui.spacing_mut().item_spacing.y = gap;
+            let extra = if self.transitions_open { 0.0 } else { 1.0 };
+            let share = (ui.available_height() - gap * (6.0 + extra)) / (7.6 + extra);
+            let row_h = share.floor().clamp(theme::control_height_compact(), 42.0);
+            self.controls_row_h = row_h;
+            let action_h = (row_h * 1.3).round().min(50.0);
             let st = self.engine.status();
-            ui.horizontal(|ui| {
-                if theme::is_in_dock() {
-                    // The tab names the dock, but this row also carries the Settings/Recordings
-                    // actions and the LIVE/REC pills: without its own title it reads as an empty
-                    // bordered header.
-                    theme::label(ui, "Controls");
-                } else {
-                    widgets::dock_title(ui, "Controls");
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button("📁")
-                        .on_hover_text("Recordings: open the folder")
-                        .clicked()
-                    {
-                        open_folder(&self.settings.record.folder);
-                    }
-                    if ui.small_button("⚙").on_hover_text("Settings").clicked() {
-                        self.settings_win.open_with(&self.settings, &self.scenes);
-                    }
-                    if st.recording.active {
-                        status_pill(
-                            ui,
-                            &format!("REC {}", fmt_duration(st.recording.elapsed)),
-                            theme::rec(),
-                        );
-                    }
-                    if st.streaming.active {
-                        status_pill(
-                            ui,
-                            &format!("LIVE {}", fmt_duration(st.streaming.elapsed)),
-                            theme::live(),
-                        );
-                    }
-                });
-            });
+            widgets::dock_title(ui, "Controls");
             let streaming = self.engine.is_streaming();
             let label = if self.is_starting(StartKind::Stream) {
                 "Starting…"
@@ -265,12 +224,20 @@ impl FerrousApp {
             } else {
                 "Start Streaming"
             };
-            let streaming_icon = if streaming { Icon::Stop } else { Icon::Play };
-            // The primary action: the one accent gradient in the column.
-            if widgets::action_button(
+            // How long it has been running sits in the button that stops it.
+            let time = |active: bool, elapsed| {
+                if active {
+                    fmt_duration(elapsed)
+                } else {
+                    String::new()
+                }
+            };
+            // The primary action: the one filled button in the column.
+            if widgets::action_button_with(
                 ui,
-                Some(streaming_icon),
+                Some(Icon::Broadcast),
                 label,
+                &time(st.streaming.active, st.streaming.elapsed),
                 Tone::Primary,
                 streaming,
                 action_h,
@@ -288,13 +255,14 @@ impl FerrousApp {
                 "Start Recording"
             };
             // Everything else is one button style, icon in the 20 pt gutter.
-            if secondary_action(
+            if secondary_action_with(
                 ui,
                 Lead::Icon(
                     if recording { Icon::Stop } else { Icon::Record },
                     theme::rec(),
                 ),
                 label,
+                &time(st.recording.active, st.recording.elapsed),
                 recording,
                 true,
                 Vec2::new(ui.available_width(), action_h),
@@ -305,7 +273,10 @@ impl FerrousApp {
             }
             self.replay_and_vcam(ui);
             self.output_lifecycle_line(ui, &st);
-            self.more_disclosure(ui);
+            // Studio Mode lives in the Scene Transitions dock; without that dock it is here.
+            if !self.transitions_open {
+                self.more_disclosure(ui);
+            }
             self.settings_and_recordings(ui);
         });
     }
@@ -344,35 +315,42 @@ impl FerrousApp {
         )
         .clicked()
         {
-            self.studio_mode = !self.studio_mode;
-            self.studio_scene = self.scenes.current;
-            self.selected = None;
+            self.toggle_studio_mode();
         }
+    }
+
+    pub(super) fn toggle_studio_mode(&mut self) {
+        self.studio_mode = !self.studio_mode;
+        self.studio_scene = self.scenes.current;
+        self.selected = None;
     }
 
     /// The Simple layout's controls: two big buttons and little else.
     fn simple_controls(&mut self, ui: &mut egui::Ui) {
         use crate::preflight::Kind as Start;
         use StartKind as Start2;
-        self.controls_compact = false;
+        self.controls_row_h = theme::control_height();
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             widgets::dock_title(ui, "Controls");
             // The two big buttons are page-title weight on the control radius; the
             // 52 pt height is the control height plus a section gap.
             let big_h = theme::control_height() + theme::SPACE_XL;
-            let big = |ui: &mut egui::Ui, text: &str, active: bool| -> egui::Response {
-                let base = if active {
-                    theme::live()
+            // One filled button: going live. Recording is the quieter of the two until it runs.
+            let big = |ui: &mut egui::Ui, text: &str, active: bool, main: bool| -> egui::Response {
+                let (base, ink) = if active {
+                    (theme::live(), theme::on(theme::live()))
+                } else if main {
+                    (theme::accent(), theme::on_accent())
                 } else {
-                    theme::accent().linear_multiply(0.75)
+                    (theme::surface(), theme::text())
                 };
                 ui.add_sized(
                     [ui.available_width(), big_h],
                     egui::Button::new(
                         RichText::new(text)
                             .font(theme::font_display(theme::TYPE_DIALOG))
-                            .color(Color32::WHITE),
+                            .color(ink),
                     )
                     .fill(base)
                     .corner_radius(theme::radius_control() as u8),
@@ -386,7 +364,7 @@ impl FerrousApp {
             } else {
                 "●  Start Recording"
             };
-            if big(ui, label, recording)
+            if big(ui, label, recording, false)
                 .on_hover_text("Saves a video of what's in the preview.")
                 .clicked()
             {
@@ -406,9 +384,9 @@ impl FerrousApp {
             } else if streaming {
                 "■  Stop Streaming"
             } else {
-                "📡  Go Live"
+                "Go Live"
             };
-            if big(ui, label, streaming)
+            if big(ui, label, streaming, true)
                 .on_hover_text("Streams the preview to your streaming service.")
                 .clicked()
             {
@@ -424,7 +402,7 @@ impl FerrousApp {
             self.more_disclosure(ui);
             // The footer sits at the bottom of the card when it is tall: a column
             // that ends in a gap reads as a missing panel.
-            let footer = theme::control_height();
+            let footer = 2.0 * theme::control_height() + theme::row_gap();
             let spare = ui.available_height() - footer;
             if spare.is_finite() && spare > theme::SPACE_L {
                 ui.add_space(spare - theme::SPACE_L);
@@ -435,72 +413,24 @@ impl FerrousApp {
         });
     }
 
-    /// Settings and Recordings, sharing the row evenly so they stay centred at any dock width (and
-    /// stacking when it is too narrow for both labels). Two halves of the one action style.
+    /// Settings and the recordings folder, on the same rows as everything above them.
     fn settings_and_recordings(&mut self, ui: &mut egui::Ui) {
-        // A hairline and a little air separate the footer from the action stack.
-        let top = ui.available_rect_before_wrap().top();
-        ui.painter().hline(
-            ui.available_rect_before_wrap().x_range(),
-            top,
-            Stroke::new(1.0, theme::line_soft()),
-        );
-        ui.add_space(theme::SPACE_S);
-        let full = ui.available_width();
-        let gap = theme::SPACE_S;
-        let h = theme::control_height();
-        let (settings, recordings) = if full >= 220.0 {
-            let w = (full - gap) / 2.0;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                (
-                    secondary_action(
-                        ui,
-                        Lead::Glyph("⚙"),
-                        "Settings",
-                        false,
-                        true,
-                        Vec2::new(w, h),
-                    )
-                    .clicked(),
-                    secondary_action(
-                        ui,
-                        Lead::Glyph("📁"),
-                        "Recordings",
-                        false,
-                        true,
-                        Vec2::new(w, h),
-                    )
-                    .clicked(),
-                )
-            })
-            .inner
-        } else {
-            (
-                secondary_action(
-                    ui,
-                    Lead::Glyph("⚙"),
-                    "Settings",
-                    false,
-                    true,
-                    Vec2::new(full, h),
-                )
-                .clicked(),
-                secondary_action(
-                    ui,
-                    Lead::Glyph("📁"),
-                    "Recordings",
-                    false,
-                    true,
-                    Vec2::new(full, h),
-                )
-                .clicked(),
+        let size = Vec2::new(ui.available_width(), self.controls_row_h);
+        let row = |ui: &mut egui::Ui, icon, label| {
+            secondary_action(
+                ui,
+                Lead::Icon(icon, theme::muted()),
+                label,
+                false,
+                true,
+                size,
             )
+            .clicked()
         };
-        if settings {
+        if row(ui, Icon::Gear, "Settings") {
             self.settings_win.open_with(&self.settings, &self.scenes);
         }
-        if recordings {
+        if row(ui, Icon::Folder, "Recordings folder") {
             open_folder(&self.settings.record.folder);
         }
     }
@@ -543,11 +473,7 @@ impl FerrousApp {
     /// Instant replay and the virtual camera, stacked full width in the design. Both are the one
     /// secondary action style, so their icons line up in the 20 pt gutter.
     fn replay_and_vcam(&mut self, ui: &mut egui::Ui) {
-        let row_h = if self.controls_compact {
-            theme::control_height_compact()
-        } else {
-            theme::control_height()
-        };
+        let row_h = self.controls_row_h;
         let replay = self.engine.is_replay_active();
         let label = if self.is_starting(StartKind::Replay) {
             "Starting…"
@@ -559,8 +485,8 @@ impl FerrousApp {
         let toggle = secondary_action(
             ui,
             Lead::Icon(
-                if replay { Icon::Stop } else { Icon::Play },
-                theme::text(),
+                if replay { Icon::Stop } else { Icon::Clock },
+                theme::muted(),
             ),
             label,
             replay,
@@ -573,7 +499,7 @@ impl FerrousApp {
         .clicked();
         let save = secondary_action(
             ui,
-            Lead::Icon(Icon::Save, theme::text()),
+            Lead::Icon(Icon::Save, theme::muted()),
             "Save Replay",
             false,
             replay,
@@ -596,12 +522,12 @@ impl FerrousApp {
         let vcam = self.engine.virtual_camera_status();
         let label = match vcam {
             None => "Start Virtual Camera".to_string(),
-            Some((true, _)) => "Stop Virtual Camera  ·  in use".to_string(),
+            Some((true, _)) => "Stop Virtual Camera (in use)".to_string(),
             Some((false, _)) => "Stop Virtual Camera".to_string(),
         };
         let r = secondary_action(
             ui,
-            Lead::Icon(Icon::Monitor, theme::text()),
+            Lead::Icon(Icon::Webcam, theme::muted()),
             &label,
             vcam.is_some(),
             true,

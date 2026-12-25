@@ -1,55 +1,54 @@
 // Moved verbatim from app/mod.rs (APP-SPLIT-PLAN-2, commit 4).
 use super::*;
 
-/// The shortest a vertical mixer strip card may be. `mixer::strip` shrinks its
-/// rack to whatever height it is given; below this the name, the readout and the
-/// M/S row start to collide. A card must never be *taller* than the dock body it
-/// is drawn in, or the dock clips its bottom (the `0.0 dB` readout) first.
-pub(super) const MIXER_STRIP_MIN_H: f32 = 108.0;
+/// The shortest a vertical mixer strip card may be: `mixer::strip` shrinks its rack to whatever
+/// height it is given, and below this the rows start to collide. A card must never be *taller* than
+/// the dock body it is drawn in, or the dock clips its bottom (the readout) first.
+pub(super) const MIXER_STRIP_MIN_H: f32 = 124.0;
 
-/// The widest a vertical mixer strip card is allowed to grow when the dock has
-/// room to spare. Past this the card is mostly air (the fader, scale and meter
-/// columns are fixed), so the extra width goes to the margins and the group is
-/// centred instead.
-pub(super) const MIXER_STRIP_MAX_W: f32 = 140.0;
-
-/// How a row of vertical mixer strips divides `available`:
-/// `(card_width, leading_space)`.
+/// How a row of vertical mixer strips divides `available`: the width of one card.
 ///
-/// Every card gets an equal share of what the headers and gaps leave, clamped to
-/// `mixer::STRIP_MIN_W`..`MIXER_STRIP_MAX_W`; whatever is left over is split
-/// evenly, so a dock wider than the cards need shows the group **centred**
-/// rather than packed against the left edge (which read as an unfinished layout).
-/// A dock too narrow for the floor returns the floor and no lead, and the
-/// horizontal scroll bar takes over.
+/// Every card gets an equal share of what the headers and gaps leave, within
+/// `mixer::STRIP_MIN_W`..`STRIP_MAX_W`. The row starts at the left, under the dock's title. A dock
+/// too narrow for the floor returns the floor, and the horizontal scroll bar takes over.
 ///
-/// `headers_w` is the summed width of the group headers in the row and `slots`
-/// the number of elements (headers + cards) that take a `SPACE_XS` gap between
-/// them.
-pub(super) fn mixer_strip_row(
-    available: f32,
-    strips: usize,
-    headers_w: f32,
-    slots: usize,
-) -> (f32, f32) {
+/// `headers_w` is the summed width of the group headers in the row and `slots` the number of
+/// elements (headers + cards) that take a `SPACE_S` gap between them.
+pub(super) fn mixer_strip_row(available: f32, strips: usize, headers_w: f32, slots: usize) -> f32 {
     if strips == 0 || !available.is_finite() {
-        return (0.0, 0.0);
+        return 0.0;
     }
-    let gaps = slots.saturating_sub(1) as f32 * theme::SPACE_XS;
+    let gaps = slots.saturating_sub(1) as f32 * theme::SPACE_S;
     let room = (available - headers_w - gaps).max(0.0);
-    let share = room / strips as f32;
-    let card = if share > crate::mixer::STRIP_MAX_W {
-        // Room to spare: let the card grow past the strip's own maximum (the
-        // fader, scale and meter columns then sit in more air), but not past the
-        // cap - beyond that the extra width is just margin between cards.
-        share.min(MIXER_STRIP_MAX_W)
+    crate::mixer::strip_width((room / strips as f32).floor())
+}
+
+/// A channel's icon and colour, from what it carries. An extra input is known only by its name.
+pub(super) fn channel_look(id: &str, name: &str) -> (Icon, Color32) {
+    use theme::hue;
+    match id {
+        "desktop" => return (Icon::Desktop, hue::blue()),
+        "mic" => return (Icon::Mic, hue::cyan()),
+        "soundboard" => return (Icon::Grid, hue::pink()),
+        _ => {}
+    }
+    let name = name.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| name.contains(w));
+    if has(&["music", "spotify", "song"]) {
+        (Icon::Music, hue::violet())
+    } else if has(&["discord", "chat", "voice", "call"]) {
+        (Icon::Headset, hue::amber())
+    } else if has(&["game"]) {
+        (Icon::Game, hue::violet())
+    } else if has(&["mic"]) {
+        (Icon::Mic, hue::cyan())
+    } else if has(&["cam"]) {
+        (Icon::Webcam, hue::blue())
+    } else if has(&["system", "desktop"]) {
+        (Icon::Desktop, hue::blue())
     } else {
-        // Inside the strip's own range, let the mixer normalise it (its floor and
-        // its maximum are its business).
-        crate::mixer::strip_width(share)
-    };
-    let used = card * strips as f32 + headers_w + gaps;
-    (card, ((available - used) / 2.0).max(0.0))
+        (Icon::Waves, hue::teal())
+    }
 }
 
 impl FerrousApp {
@@ -121,7 +120,7 @@ impl FerrousApp {
 }
 
 /// Size of the mixer's small icon buttons (mute, monitoring, settings), so they line up.
-pub(super) const ICON_BUTTON: Vec2 = Vec2::new(22.0, 20.0);
+pub(super) const ICON_BUTTON: Vec2 = Vec2::new(28.0, 24.0);
 
 /// A collapsed group's combined level (loudest member), 0.0-1.0.
 pub(super) fn group_peak(members: &[Arc<ferrous_audio::AudioChannel>]) -> f32 {
@@ -266,36 +265,19 @@ pub(super) fn group_header_vertical(
 
 /// Speaker button that crossfades to red when muted.
 pub(super) fn mute_button(ui: &mut egui::Ui, muted: bool, t: f32) -> egui::Response {
-    let fill = theme::surface().lerp_to_gamma(theme::live().linear_multiply(0.55), t);
-    ui.add_sized(
-        ICON_BUTTON,
-        egui::Button::new(RichText::new(if muted { "🔇" } else { "🔊" }).size(11.0)).fill(fill),
-    )
-    .on_hover_text(if muted { "Unmute" } else { "Mute" })
+    let (id, rect) = ui.allocate_space(ICON_BUTTON);
+    crate::mixer::mute_button(ui, rect, id, muted, t)
 }
 
 /// Monitoring on/off (🎧), lit while you can hear the channel: like OBS's monitor toggle, it
 /// switches between Off and "Monitor and output" (both other modes are in the channel's settings).
 pub(super) fn monitor_button(ui: &mut egui::Ui, mode: u8) -> egui::Response {
-    let tip = match mode {
-        1 => "Monitoring: monitor only (not in the output). Click to turn off.",
-        2 => "Monitoring: on (you hear it, and it's in the output). Click to turn off.",
-        _ => "Monitoring: off. Click to hear this channel through your monitoring device.",
-    };
-    icon_button(ui, "🎧", mode != 0).on_hover_text(tip)
+    let (id, rect) = ui.allocate_space(ICON_BUTTON);
+    crate::mixer::monitor_button(ui, rect, id, mode)
 }
 
-/// A mixer icon button at the shared size; `on` fills it with the accent.
-pub(super) fn icon_button(ui: &mut egui::Ui, icon: &str, on: bool) -> egui::Response {
-    let b = egui::Button::new(RichText::new(icon).size(11.0).color(if on {
-        theme::on(theme::accent())
-    } else {
-        theme::text()
-    }));
-    let b = if on {
-        b.fill(theme::accent())
-    } else {
-        b.fill(theme::surface())
-    };
-    ui.add_sized(ICON_BUTTON, b)
+/// Opens a channel's settings from its row in the horizontal layout.
+pub(super) fn channel_menu_button(ui: &mut egui::Ui) -> egui::Response {
+    let (id, rect) = ui.allocate_space(ICON_BUTTON);
+    crate::mixer::menu_button(ui, rect, id)
 }

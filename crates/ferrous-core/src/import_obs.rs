@@ -496,8 +496,11 @@ pub fn import_json(text: &str) -> anyhow::Result<(SceneCollection, ImportReport)
             let transform = Transform {
                 x: f(&it["pos"], "x", 0.0),
                 y: f(&it["pos"], "y", 0.0),
-                scale_x: f(&it["scale"], "x", 1.0),
-                scale_y: f(&it["scale"], "y", 1.0),
+                // OBS keeps a flip as a negative scale.
+                scale_x: f(&it["scale"], "x", 1.0).abs(),
+                scale_y: f(&it["scale"], "y", 1.0).abs(),
+                flip_x: f(&it["scale"], "x", 1.0) < 0.0,
+                flip_y: f(&it["scale"], "y", 1.0) < 0.0,
                 crop: [
                     it["crop_left"].as_u64().unwrap_or(0) as u32,
                     it["crop_top"].as_u64().unwrap_or(0) as u32,
@@ -829,6 +832,29 @@ mod tests {
         {"id": "spectralizer", "name": "Spectralizer", "settings": {}}
       ]
     }"#;
+
+    #[test]
+    fn a_flipped_obs_item_stays_flipped_and_in_place() {
+        // OBS mirrors about the item's position: aligned left with a scale of -0.5, the picture
+        // lies to the left of it.
+        let json = SAMPLE.replacen(
+            r#""scale": {"x": 0.5, "y": 0.5}"#,
+            r#""scale": {"x": -0.5, "y": 0.5}"#,
+            1,
+        );
+        assert_ne!(json, SAMPLE);
+        let (c, _) = import_json(&json).unwrap();
+        let item = &c.scenes[0].items[0];
+        let t = item.transform;
+        assert!(t.flip_x && !t.flip_y);
+        assert_eq!((t.scale_x, t.scale_y), (0.5, 0.5));
+        let placed = item.pending_layout.as_ref().unwrap().resolve(
+            &Transform { x: 1000.0, ..t },
+            1920,
+            1080,
+        );
+        assert_eq!(placed.x, 1000.0 - (1920.0 - 10.0) * 0.5);
+    }
 
     #[test]
     fn imports_obs_collection() {

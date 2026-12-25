@@ -4,6 +4,8 @@
 
 // Child modules share the parent's imports and private helpers.
 use super::*;
+use crate::icons::{self, Icon};
+use crate::kit;
 
 impl FerrousApp {
     /// The Multiview dock's one engine write per frame: request (or withdraw) the tile sheet from
@@ -38,6 +40,7 @@ impl FerrousApp {
         }
         let mut close = false;
         let mut go = None;
+        let mut full = false;
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("ferrous-multiview"),
             egui::ViewportBuilder::default()
@@ -52,11 +55,7 @@ impl FerrousApp {
                 // minimised or covered draws no visible picture, so the engine is not asked for one.
                 self.multiview_visible = !Self::window_hidden(root.ctx());
                 egui::CentralPanel::default()
-                    .frame(
-                        egui::Frame::NONE
-                            .fill(Color32::from_rgb(8, 8, 10))
-                            .inner_margin(8.0),
-                    )
+                    .frame(egui::Frame::NONE.fill(theme::bg()).inner_margin(12.0))
                     .show_inside(root, |ui| {
                         let (cw, ch) = self.canvas_size();
                         // The one grid rule: fit the cells' aspect (the canvas's) to the window,
@@ -79,131 +78,210 @@ impl FerrousApp {
                             && self.multiview_visible
                             && !Self::window_hidden(ui.ctx());
                         let status = self.engine.multiview_status();
-                        let sheet_live = self.window_multiview.is_some() && status.sheet.is_some();
-                        if sheet_live {
-                            // The live tile sheet replaces the carousel once the engine has
-                            // published one; until then the carousel below is the honest picture.
-                            let view = crate::docks::multiview::MultiviewView {
-                                open: dock_open,
-                                present_sheet,
-                                programme: self.program_texture(),
-                                sheet: self.window_multiview.map(|(_, texture)| {
-                                    crate::docks::multiview::MultiviewSheetTexture {
-                                        texture,
-                                        size: status.sheet.unwrap_or((0, 0)),
-                                    }
-                                }),
-                            };
-                            crate::docks::multiview::multiview_dock(
-                                ui,
-                                &self.multiview_dock,
-                                &self.engine,
-                                canvas,
-                                view,
-                            );
-                        } else {
-                            let aspect = cw / ch;
-                            let n = self.scenes.scenes.len();
-                            let cols = if n <= 4 {
-                                2
-                            } else if n <= 9 {
-                                3
-                            } else {
-                                4
-                            };
-                            let gap = 8.0;
-                            let cell_w = ((ui.available_width() - gap * (cols as f32 - 1.0))
-                                / cols as f32)
-                                .max(60.0);
-                            let cell = Vec2::new(cell_w, cell_w / aspect);
-                            let live = self.scenes.current;
-                            let preview = self.studio_mode.then_some(self.studio_scene);
-                            egui::ScrollArea::vertical().show(ui, |ui| {
-                                ui.spacing_mut().item_spacing = Vec2::splat(gap);
-                                egui::Grid::new("multiview_grid")
-                                    .spacing(Vec2::splat(gap))
-                                    .show(ui, |ui| {
-                                        for i in 0..n {
-                                            let (rect, resp) =
-                                                ui.allocate_exact_size(cell, Sense::click());
-                                            let p = ui.painter();
-                                            p.rect_filled(rect, 2.0, Color32::BLACK);
-                                            if let Some(Some((_, tex))) = self.multiview_tex.get(i)
-                                            {
-                                                p.image(
-                                                    tex.id(),
-                                                    rect,
-                                                    Rect::from_min_max(
-                                                        Pos2::ZERO,
-                                                        Pos2::new(1.0, 1.0),
-                                                    ),
-                                                    Color32::WHITE,
-                                                );
-                                            }
-                                            let colour = if i == live {
-                                                Some(theme::live())
-                                            } else if preview == Some(i) {
-                                                Some(theme::ok())
-                                            } else {
-                                                None
-                                            };
-                                            if let Some(c) = colour {
-                                                p.rect_stroke(
-                                                    rect,
-                                                    2.0,
-                                                    Stroke::new(3.0, c),
-                                                    StrokeKind::Inside,
-                                                );
-                                            } else if resp.hovered() {
-                                                p.rect_stroke(
-                                                    rect,
-                                                    2.0,
-                                                    Stroke::new(2.0, theme::accent()),
-                                                    StrokeKind::Inside,
-                                                );
-                                            }
-                                            let label = p.layout_no_wrap(
-                                                format!(
-                                                    "{}  {}",
-                                                    i + 1,
-                                                    self.scenes.scenes[i].name
-                                                ),
-                                                egui::FontId::proportional(13.0),
-                                                Color32::WHITE,
-                                            );
-                                            let tag = Rect::from_min_size(
-                                                rect.min,
-                                                label.size() + Vec2::new(12.0, 6.0),
-                                            );
-                                            p.rect_filled(tag, 2.0, Color32::from_black_alpha(170));
-                                            p.galley(
-                                                tag.min + Vec2::new(6.0, 3.0),
-                                                label,
-                                                Color32::WHITE,
-                                            );
-                                            if resp.clicked() {
-                                                go = Some(i);
-                                            }
-                                            if (i + 1) % cols == 0 {
-                                                ui.end_row();
-                                            }
-                                        }
-                                    });
-                            });
-                        }
+                        let _ = (canvas, status);
+                        let view = crate::docks::multiview::MultiviewView {
+                            open: dock_open,
+                            present_sheet,
+                            programme: self.program_texture(),
+                            sheet: self.window_multiview.map(|(_, texture)| {
+                                crate::docks::multiview::MultiviewSheetTexture {
+                                    texture,
+                                    size: self.engine.multiview_status().sheet.unwrap_or((0, 0)),
+                                }
+                            }),
+                        };
+                        let live = crate::docks::multiview::live_pictures(&self.engine, &view);
+                        (go, full) = self.multiview_grid(ui, cw / ch.max(1.0), live);
                     });
+                if full {
+                    let on = root
+                        .ctx()
+                        .input(|i| i.viewport().fullscreen.unwrap_or(false));
+                    root.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Fullscreen(!on));
+                }
+                if root.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+                    root.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                }
             },
         );
         if close {
             self.multiview_open = false;
         }
-        if let Some(i) = go {
-            if self.studio_mode {
+        if let Some((i, air)) = go {
+            if self.studio_mode && !air {
                 self.studio_scene = i;
             } else {
                 self.scenes.current = i;
             }
             self.selected = None;
         }
+    }
+
+    /// Every scene as a picture: in studio mode the next and the live one large on top, then all of
+    /// them. Returns the scene that was picked (and whether to go live with it), and whether the
+    /// full-screen button was pressed.
+    fn multiview_grid(
+        &self,
+        ui: &mut egui::Ui,
+        aspect: f32,
+        live: Option<(egui::TextureId, Vec<(usize, Rect)>)>,
+    ) -> (Option<(usize, bool)>, bool) {
+        let whole = ui.available_rect_before_wrap();
+        let foot = 48.0;
+        let area = whole.with_max_y(whole.bottom() - foot);
+        let gap = 10.0;
+        let n = self.scenes.scenes.len();
+        let mut picked = None;
+        let every = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        let picture = |i: usize| -> Option<(egui::TextureId, Rect)> {
+            if i == self.scenes.current {
+                if let Some(t) = self.program_texture() {
+                    return Some((t, every));
+                }
+            }
+            if let Some((t, cells)) = &live {
+                if let Some((_, uv)) = cells.iter().find(|c| c.0 == i) {
+                    return Some((*t, *uv));
+                }
+            }
+            let own = self.multiview_tex.get(i)?.as_ref()?;
+            Some((own.1.id(), every))
+        };
+        let next = self.studio_mode.then_some(self.studio_scene);
+        let mut cell = |ui: &mut egui::Ui, rect: Rect, i: usize, big: Option<&str>| {
+            let id = ui.id().with(("multiview", i, big.is_some()));
+            let resp = ui.interact(rect, id, Sense::click());
+            let radius = theme::radius_control();
+            let p = ui.painter_at(rect.expand(3.0));
+            p.rect_filled(rect, radius, theme::card_fill());
+            if let Some((t, uv)) = picture(i) {
+                p.add(
+                    egui::epaint::RectShape::filled(rect, radius, Color32::WHITE)
+                        .with_texture(t, uv),
+                );
+            } else {
+                let c =
+                    Rect::from_center_size(rect.center() - Vec2::new(0.0, 8.0), Vec2::splat(26.0));
+                icons::paint(&p, c, Icon::Scene, theme::faint());
+            }
+            let name = &self.scenes.scenes[i].name;
+            let size = if big.is_some() { 15.0 } else { 13.0 };
+            let h = size * 2.0;
+            let strip = rect.with_min_y(rect.bottom() - h);
+            let low = egui::CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: radius as u8,
+                se: radius as u8,
+            };
+            p.rect_filled(strip, low, Color32::from_black_alpha(165));
+            let text = big.map_or_else(|| name.clone(), |w| format!("{w}: {name}"));
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                text,
+                theme::font_display(size),
+                Color32::WHITE,
+            );
+            job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 16.0);
+            let g = p.layout_job(job);
+            p.galley(strip.center() - g.size() / 2.0, g, Color32::WHITE);
+            let edge = if i == self.scenes.current && big != Some("Next") {
+                Some(Stroke::new(3.0, theme::live()))
+            } else if next == Some(i) {
+                Some(Stroke::new(3.0, theme::ok()))
+            } else if resp.hovered() || resp.has_focus() {
+                Some(Stroke::new(2.0, theme::accent()))
+            } else {
+                None
+            };
+            if let Some(edge) = edge {
+                p.rect_stroke(rect, radius, edge, StrokeKind::Inside);
+            }
+            let on = i == self.scenes.current;
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, name));
+            if resp.double_clicked() {
+                picked = Some((i, true));
+            } else if resp.clicked() && big.is_none() {
+                picked = Some((i, false));
+            }
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        };
+        let mut rest = area;
+        if let Some(next) = next.filter(|i| *i < n && area.height() > 380.0) {
+            let w = ((area.width() - gap) / 2.0).min(area.height() * 0.52 * aspect);
+            let size = Vec2::new(w, w / aspect);
+            let left = area.center().x - w - gap / 2.0;
+            cell(
+                ui,
+                Rect::from_min_size(egui::pos2(left, area.top()), size),
+                next,
+                Some("Next"),
+            );
+            cell(
+                ui,
+                Rect::from_min_size(egui::pos2(left + w + gap, area.top()), size),
+                self.scenes.current,
+                Some("Live"),
+            );
+            rest.min.y += size.y + gap + 4.0;
+        }
+        // The columns that make the pictures largest.
+        let best = (1..=n.max(1))
+            .map(|cols| {
+                let rows = n.div_ceil(cols).max(1) as f32;
+                let w = (rest.width() - gap * (cols as f32 - 1.0)) / cols as f32;
+                let h = (rest.height() - gap * (rows - 1.0)) / rows;
+                (cols, w.min(h * aspect))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((cols, w)) = best.filter(|b| b.1 > 20.0) {
+            let size = Vec2::new(w, w / aspect);
+            let rows = n.div_ceil(cols).max(1) as f32;
+            let left = rest.center().x - (w * cols as f32 + gap * (cols as f32 - 1.0)) / 2.0;
+            let used = size.y * rows + gap * (rows - 1.0);
+            let top = rest.top() + ((rest.height() - used) / 2.0).max(0.0);
+            for i in 0..n {
+                let at = Vec2::new(
+                    (i % cols) as f32 * (w + gap),
+                    (i / cols) as f32 * (size.y + gap),
+                );
+                cell(
+                    ui,
+                    Rect::from_min_size(egui::pos2(left, top) + at, size),
+                    i,
+                    None,
+                );
+            }
+        }
+        let bar = Rect::from_min_max(egui::pos2(whole.left(), area.bottom() + 8.0), whole.max);
+        let mut end = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(bar)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        let on = ui.ctx().input(|i| i.viewport().fullscreen.unwrap_or(false));
+        let words = if on {
+            "Leave full screen"
+        } else {
+            "Full screen"
+        };
+        let full = kit::button(&mut end, Some(Icon::Fit), words).clicked();
+        let text = if self.studio_mode {
+            "Click a scene to line it up, double-click to go live with it."
+        } else {
+            "Click a scene to switch to it."
+        };
+        let room = end.min_rect().left() - bar.left() - 12.0;
+        kit::one_line(
+            ui.painter(),
+            egui::pos2(bar.left() + 2.0, bar.center().y),
+            text,
+            theme::font_ui(theme::TYPE_BODY),
+            theme::muted(),
+            room,
+        );
+        ui.allocate_rect(whole, Sense::hover());
+        (picked, full)
     }
 }

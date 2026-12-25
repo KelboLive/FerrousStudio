@@ -178,14 +178,22 @@ pub(super) fn canvas_edit_switch_ui(
     let mut picked = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-        ui.label(
-            RichText::new("Editing")
-                .font(theme::font_ui(theme::TYPE_MICRO))
-                .color(theme::muted()),
-        )
-        .on_hover_text(
-            "Which canvas the eye and the Transform commands edit. The Preview follows it.",
-        );
+        // The switch says enough by itself when there is no room for both.
+        let words = if ui.available_width() > 250.0 {
+            "Editing"
+        } else {
+            ""
+        };
+        if !words.is_empty() {
+            ui.label(
+                RichText::new(words)
+                    .font(theme::font_ui(theme::TYPE_MICRO))
+                    .color(theme::muted()),
+            )
+            .on_hover_text(
+                "Which canvas the eye and the Transform commands edit. The Preview follows it.",
+            );
+        }
         let selected = usize::from(editing_vertical);
         picked = crate::settings_ui::segmented(
             ui,

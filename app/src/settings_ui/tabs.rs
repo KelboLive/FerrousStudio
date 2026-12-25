@@ -21,8 +21,8 @@ pub(super) const TAB_ORDER: &[Tab] = &[
     Tab::General,
     Tab::Stream,
     Tab::Recording,
-    Tab::Video,
     Tab::Audio,
+    Tab::Video,
     Tab::Hotkeys,
     Tab::Link,
     Tab::Advanced,
@@ -40,32 +40,6 @@ pub(super) const OLD_TABS: &[Tab] = &[
     Tab::Hotkeys,
     Tab::Link,
     Tab::Advanced,
-];
-
-pub(super) struct RailGroup {
-    pub(super) title: &'static str,
-    pub(super) items: &'static [Tab],
-}
-
-/// The rail: Home on its own, then SETUP / OUTPUT / SYSTEM. One page at a time; no "More" menu and
-/// no third level.
-pub(super) const RAIL: &[RailGroup] = &[
-    RailGroup {
-        title: "",
-        items: &[Tab::Home],
-    },
-    RailGroup {
-        title: "SETUP",
-        items: &[Tab::General],
-    },
-    RailGroup {
-        title: "OUTPUT",
-        items: &[Tab::Stream, Tab::Recording, Tab::Video, Tab::Audio],
-    },
-    RailGroup {
-        title: "SYSTEM",
-        items: &[Tab::Hotkeys, Tab::Link, Tab::Advanced],
-    },
 ];
 
 /// Everything worth finding in Settings, for the search box:
@@ -258,80 +232,34 @@ impl Tab {
         }
     }
 
-    pub(super) fn icon(self) -> theme::SettingsIcon {
+    pub(super) fn look(self) -> (crate::icons::Icon, egui::Color32) {
+        use crate::icons::Icon;
+        use theme::hue;
         match self {
-            Tab::Home => theme::SettingsIcon::Home,
-            Tab::General => theme::SettingsIcon::Sliders,
-            Tab::Stream => theme::SettingsIcon::Broadcast,
-            Tab::Recording => theme::SettingsIcon::Record,
-            Tab::Video => theme::SettingsIcon::Monitor,
-            Tab::Audio => theme::SettingsIcon::Speaker,
-            Tab::Hotkeys => theme::SettingsIcon::Keyboard,
-            Tab::Link => theme::SettingsIcon::Link,
-            Tab::Advanced => theme::SettingsIcon::Wrench,
+            Tab::Home => (Icon::Home, theme::accent()),
+            Tab::General => (Icon::Gear, hue::grey()),
+            Tab::Stream => (Icon::Broadcast, theme::live()),
+            Tab::Recording => (Icon::Record, hue::pink()),
+            Tab::Video => (Icon::Studio, hue::blue()),
+            Tab::Audio => (Icon::Speaker, hue::cyan()),
+            Tab::Hotkeys => (Icon::Keyboard, hue::amber()),
+            Tab::Link => (Icon::Link, hue::teal()),
+            Tab::Advanced => (Icon::Wrench, hue::violet()),
         }
     }
 
     /// One sentence under the title: what this page is for, in the operator's words.
     pub(super) fn subtitle(self) -> &'static str {
         match self {
-            Tab::Home => "This PC at a glance. Change anything here, or open a page for the details.",
-            Tab::General => "Look, size and the checks that run before you go live.",
-            Tab::Stream => "Where it goes, how it is encoded, and which audio track it carries.",
-            Tab::Recording => "What lands on disk: the recording, the encoder it shares with Stream, and the replay buffer.",
-            Tab::Video => "The canvas everything is composed on, and the size the encoder receives.",
-            Tab::Audio => "Desktop, microphone and monitoring devices.",
-            Tab::Hotkeys => "Global shortcuts, and whether Windows accepted each chord.",
-            Tab::Link => "Send this PC's video and audio to another Ferrous Studio on the network.",
-            Tab::Advanced => "FFmpeg, remote control, plugins and the encoder scan.",
-        }
-    }
-
-    /// The page's real sections, if it has any. Only these two pages draw a sub-nav; everything
-    /// else is one flat field grid.
-    pub(super) fn sections(self) -> &'static [&'static str] {
-        match self {
-            Tab::Video => &["Canvas", "Output", "Compositor", "Performance"],
-            Tab::Recording => &["Recording", "Stream", "Replay"],
-            _ => &[],
-        }
-    }
-
-    /// Which sub-nav section a search result / pending row belongs to, so a jump opens the section
-    /// that actually contains the control.
-    pub(super) fn section_for_path(self, path: &str) -> Option<usize> {
-        match self {
-            Tab::Video => {
-                if path.starts_with("video.output") {
-                    Some(1)
-                } else if path.starts_with("video.renderer") {
-                    Some(2)
-                } else if path.starts_with("video.gpu")
-                    || path.starts_with("video.zero_copy")
-                    || path.starts_with("video.link_frames")
-                    || path.starts_with("cpu_mode")
-                {
-                    Some(3)
-                } else if path.starts_with("video.") {
-                    Some(0)
-                } else {
-                    None
-                }
-            }
-            Tab::Recording => {
-                if path.starts_with("replay.") {
-                    Some(2)
-                } else if path.starts_with("record.same_as_stream")
-                    || path.starts_with("record.encoder")
-                {
-                    Some(1)
-                } else if path.starts_with("record.") || path.starts_with("recording_presets") {
-                    Some(0)
-                } else {
-                    None
-                }
-            }
-            _ => None,
+            Tab::Home => "This PC at a glance.",
+            Tab::General => "How Ferrous Studio looks and behaves.",
+            Tab::Stream => "Where you go live and how good it looks.",
+            Tab::Recording => "Where your videos are saved, and how good they look.",
+            Tab::Video => "Picture size, frame rate and performance.",
+            Tab::Audio => "Your microphone, speakers and headphones.",
+            Tab::Hotkeys => "Control everything without leaving your game.",
+            Tab::Link => "Send your picture to another PC over your network.",
+            Tab::Advanced => "Remote control, encoders and files.",
         }
     }
 }

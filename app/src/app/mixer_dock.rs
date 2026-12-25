@@ -124,13 +124,91 @@ impl FerrousApp {
         let device_errors = self.audio_device_errors.clone();
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            widgets::dock_title(ui, "Audio Mixer");
-            // Loudness verdict: one plain line, a +/-1 LU target band on the meter and the target
-            // chip; the raw INT/TP/LRA numbers live behind Details. Reads the mixer the dock already
-            // polls - no timer, no extra state.
-            let loudness = mixer_handle.master_loudness();
-            mixer::loudness::master_loudness(ui, Some(&loudness), mixer_handle.loudness_clock_ms());
-            ui.separator();
+            // The dock's tools sit in its header beside the title. Sharing a tile with other docks,
+            // the header belongs to their tabs, and the tools take a row of their own.
+            let bar = if self.header_free {
+                header_bar(ui)
+            } else {
+                let (row, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), theme::control_height()),
+                    egui::Sense::hover(),
+                );
+                row
+            };
+            let title_w = if self.header_free { 118.0 } else { 0.0 };
+            let mut slot = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("mixer_header")
+                    .max_rect(Rect::from_min_max(
+                        egui::pos2(bar.left() + title_w, bar.top()),
+                        egui::pos2(
+                            bar.right() - if self.header_free { GRIP_W } else { 0.0 },
+                            bar.bottom(),
+                        ),
+                    ))
+                    .layout(Layout::right_to_left(Align::Center)),
+            );
+            slot.set_clip_rect(bar);
+            {
+                let ui = &mut slot;
+                ui.spacing_mut().item_spacing.x = theme::SPACE_S;
+                let long = [
+                    format!("{}  Vertical", Icon::Faders.glyph()),
+                    format!("{}  Horizontal", Icon::Sliders.glyph()),
+                ];
+                let short = [
+                    Icon::Faders.glyph().to_string(),
+                    Icon::Sliders.glyph().to_string(),
+                ];
+                let font = theme::font_ui(theme::TYPE_MICRO);
+                let width = |labels: &[&str]| {
+                    crate::settings_ui::segmented_width(ui, labels, &font, theme::SPACE_L)
+                };
+                let long: [&str; 2] = [&long[0], &long[1]];
+                let short: [&str; 2] = [&short[0], &short[1]];
+                let room = ui.available_width();
+                // Too narrow for both: a channel's menu still has the choice.
+                let labels = if room >= width(&long) + 180.0 {
+                    Some(long)
+                } else if room >= width(&short) {
+                    Some(short)
+                } else {
+                    None
+                };
+                if let Some(labels) = labels {
+                    let picked = crate::settings_ui::segmented(
+                        ui,
+                        "mixer_layout",
+                        "Mixer layout",
+                        None,
+                        &labels,
+                        usize::from(!vertical),
+                        &[true, true],
+                        &[
+                            Some("Upright faders side by side"),
+                            Some("One row per channel"),
+                        ],
+                        font.clone(),
+                        theme::control_height_compact(),
+                    );
+                    toggle_layout |= picked.is_some_and(|i| (i == 0) != vertical);
+                }
+                // Loudness: the plain verdict here, the numbers, target and limiter behind it.
+                // Reads the mixer the dock already polls - no timer, no extra state.
+                let loudness = mixer_handle.master_loudness();
+                let clock = mixer_handle.loudness_clock_ms();
+                let room = ui.available_width();
+                if let Some(button) =
+                    mixer::loudness::status_button(ui, Some(&loudness), clock, room)
+                {
+                    egui::Popup::menu(&button)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            ui.set_width(300.0);
+                            mixer::loudness::master_loudness(ui, Some(&loudness), clock);
+                        });
+                }
+            }
             let strip_menu = |ui: &mut egui::Ui,
                               ch: &ferrous_audio::AudioChannel,
                               set_volume: &mut Vec<(String, f32)>,
@@ -138,30 +216,40 @@ impl FerrousApp {
                               toggle_layout: &mut bool,
                               start_rename: &mut Option<String>| {
                 if ui
-                    .button(if ch.muted() { "Unmute" } else { "Mute" })
+                    .button(if ch.muted() {
+                        menu_text(Icon::Speaker, "Unmute")
+                    } else {
+                        menu_text(Icon::Muted, "Mute")
+                    })
                     .clicked()
                 {
                     ch.set_muted(!ch.muted());
                     ui.close();
                 }
-                if ui.button("Reset volume to 0 dB").clicked() {
+                if ui
+                    .button(menu_text(Icon::Undo, "Reset volume to 0 dB"))
+                    .clicked()
+                {
                     set_volume.push((ch.id.clone(), 1.0));
                     ui.close();
                 }
-                if ui.button("Rename…").clicked() {
+                if ui.button(menu_text(Icon::Rename, "Rename…")).clicked() {
                     *start_rename = Some(ch.id.clone());
                     ui.close();
                 }
-                if ui.button("Filters, tracks, monitoring…").clicked() {
+                if ui
+                    .button(menu_text(Icon::Filters, "Filters, tracks, monitoring…"))
+                    .clicked()
+                {
                     *open_props = Some(ch.id.clone());
                     ui.close();
                 }
                 ui.separator();
                 if ui
                     .button(if vertical {
-                        "Horizontal layout"
+                        menu_text(Icon::Sliders, "Horizontal layout")
                     } else {
-                        "Vertical layout"
+                        menu_text(Icon::Faders, "Vertical layout")
                     })
                     .clicked()
                 {
@@ -170,9 +258,7 @@ impl FerrousApp {
                 }
             };
             if vertical {
-                // Equal shares of the dock, capped at MIXER_STRIP_MAX_W, with the
-                // leftover split into margins so the group is centred: three
-                // strips in a wide dock read as a row, not as a packed corner.
+                // Equal shares of the dock, so three or four channels fill it.
                 let mut strips = 0usize;
                 let mut headers = 0usize;
                 let mut headers_w = 0.0f32;
@@ -187,23 +273,23 @@ impl FerrousApp {
                     }
                     strips += members.len();
                 }
-                let (card_w, lead) =
+                let card_w =
                     mixer_strip_row(ui.available_width(), strips, headers_w, headers + strips);
                 egui::ScrollArea::horizontal().show(ui, |ui| {
                     ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
                         // The strip card takes the dock body's height and lets the
                         // strip shrink its rack into it. The old 240 floor made the
                         // card taller than a short dock, so the dock clipped its
                         // bottom - the `0.0 dB` readout went first. 108 is the
                         // shortest height `mixer::strip` lays out cleanly.
                         let h = ui.available_height().max(MIXER_STRIP_MIN_H);
-                        ui.add_space(lead);
                         let mut first = true;
                         for (group, members) in &rows {
                             if let Some(name) = group {
                                 let collapsed = collapsed_groups.iter().any(|g| g == name);
                                 if !first {
-                                    ui.add_space(theme::SPACE_XS);
+                                    ui.add_space(theme::SPACE_S);
                                 }
                                 first = false;
                                 let (rect, _) = ui.allocate_exact_size(
@@ -225,7 +311,7 @@ impl FerrousApp {
                             for ch in members {
                                 let st = self.strips.get_mut(&ch.id).unwrap();
                                 if !first {
-                                    ui.add_space(theme::SPACE_XS);
+                                    ui.add_space(theme::SPACE_S);
                                 }
                                 first = false;
                                 let (rect, _) = ui.allocate_exact_size(
@@ -246,9 +332,8 @@ impl FerrousApp {
                                         name: &name,
                                         gain: ch.volume(),
                                         muted: ch.muted(),
-                                        solo: false,
                                         monitor: monitors.get(&ch.id).copied().unwrap_or(0),
-                                        colour: None,
+                                        look: channel_look(&ch.id, &name),
                                         mute_t,
                                         active: ch.active(),
                                         meter: st,
@@ -262,6 +347,18 @@ impl FerrousApp {
                                 }
                                 if r.monitor_clicked {
                                     toggle_monitor = Some(ch.id.clone());
+                                }
+                                if let Some(menu) = &r.menu {
+                                    egui::Popup::menu(menu).show(|ui| {
+                                        strip_menu(
+                                            ui,
+                                            ch,
+                                            &mut set_volume,
+                                            &mut open_props,
+                                            &mut toggle_layout,
+                                            &mut start_rename,
+                                        )
+                                    });
                                 }
                                 r.response.context_menu(|ui| {
                                     strip_menu(
@@ -319,14 +416,13 @@ impl FerrousApp {
                                 if mute_button(ui, ch.muted(), mute_t).clicked() {
                                     ch.set_muted(!ch.muted());
                                 }
+                                let look = channel_look(&ch.id, &ch.name.lock());
+                                icons::tile_ui(ui, 24.0, look.0, look.1);
                                 // Right-hand items first, then the name gets what's
                                 // left (truncated), so nothing overprints when narrow.
                                 let name = ch.name.lock().clone();
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if icon_button(ui, "⚙", false)
-                                        .on_hover_text("Filters, tracks, monitoring")
-                                        .clicked()
-                                    {
+                                    if channel_menu_button(ui).clicked() {
                                         open_props = Some(ch.id.clone());
                                     }
                                     if monitor_button(
@@ -338,14 +434,24 @@ impl FerrousApp {
                                         toggle_monitor = Some(ch.id.clone());
                                     }
                                     ui.label(
-                                        RichText::new(mixer::fmt_db(ch.volume()))
-                                            .small()
-                                            .color(theme::muted()),
+                                        RichText::new(if ch.muted() {
+                                            "Muted".to_string()
+                                        } else {
+                                            mixer::fmt_db(ch.volume())
+                                        })
+                                        .font(theme::font_display(theme::TYPE_MICRO))
+                                        .color(
+                                            if ch.muted() {
+                                                theme::live()
+                                            } else {
+                                                theme::text()
+                                            },
+                                        ),
                                     );
                                     let name_w = ui.fonts_mut(|f| {
                                         f.layout_no_wrap(
                                             name.clone(),
-                                            egui::FontId::proportional(14.0),
+                                            theme::font_display(theme::TYPE_BODY),
                                             theme::text(),
                                         )
                                         .size()
@@ -375,8 +481,11 @@ impl FerrousApp {
                                     }
                                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                         let r = ui.add(
-                                            egui::Label::new(RichText::new(&name).strong())
-                                                .truncate(),
+                                            egui::Label::new(
+                                                RichText::new(&name)
+                                                    .font(theme::font_display(theme::TYPE_BODY)),
+                                            )
+                                            .truncate(),
                                         );
                                         if !ch.active() {
                                             r.on_hover_text(format!("{name}: no device"));

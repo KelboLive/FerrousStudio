@@ -19,15 +19,15 @@
 use eframe::egui::{CursorIcon, Pos2, Rect, Vec2};
 use ferrous_core::Transform;
 
-use crate::canvas_drag::{Axis, CanvasKind, Guide, GuideKind, SnapTarget};
+use crate::canvas_drag::{nearest_line, Axis, CanvasKind, Guide, SnapTarget};
 
-/// Drawn size of a grip, in **screen** pixels.
-pub const HANDLE_SCREEN_PX: f32 = 8.0;
+/// Drawn size of a corner grip, in **screen** pixels.
+pub const HANDLE_SCREEN_PX: f32 = 11.0;
 /// Grab radius of a grip, in **screen** pixels. Larger than the drawn square,
 /// like the old `handle_size = 10.0` in `canvas_pane`.
 pub const HANDLE_HIT_SCREEN_PX: f32 = 10.0;
 /// Distance from the top edge to the centre of the rotate knob, screen px.
-pub const ROTATE_GAP_SCREEN_PX: f32 = 22.0;
+pub const ROTATE_GAP_SCREEN_PX: f32 = 28.0;
 /// Below this drawn size — the box's **shorter side** in screen pixels — the
 /// four edge grips are dropped and only the corners remain, so no two grips
 /// can overlap. 40 px is `4 * HANDLE_HIT_SCREEN_PX`: at that size an edge grip
@@ -148,18 +148,6 @@ pub fn box_rect(transform: &Transform, src_size: (u32, u32)) -> Rect {
     Rect::from_min_size(Pos2::new(transform.x, transform.y), Vec2::new(w, h))
 }
 
-/// The grips for an unrotated box. Equivalent to `handles_for(rect, 0.0,
-/// view_scale, HandleMode::Resize)`; kept as the simple case.
-pub fn handles(rect: Rect, view_scale: f32) -> [HandleHit; 9] {
-    handles_for(rect, 0.0, view_scale, HandleMode::Resize)
-}
-
-/// The grips for a box rotated by `rotation` degrees clockwise about its
-/// centre (the same convention as [`Transform::rotation`]).
-pub fn handles_rotated(rect: Rect, rotation: f32, view_scale: f32) -> [HandleHit; 9] {
-    handles_for(rect, rotation, view_scale, HandleMode::Resize)
-}
-
 /// The grips for a box, rotated and for one mode. Crop mode hides the rotate
 /// knob (crop gestures are the eight edges/corners only).
 pub fn handles_for(rect: Rect, rotation: f32, view_scale: f32, mode: HandleMode) -> [HandleHit; 9] {
@@ -255,6 +243,7 @@ pub fn hit_test(hits: &[HandleHit], pointer: Pos2) -> Option<HandleKind> {
 }
 
 /// The grip under a pointer for one box and mode in a single call.
+#[cfg(test)]
 pub fn handle_at(
     rect: Rect,
     rotation: f32,
@@ -311,10 +300,11 @@ pub struct HandleDrag {
     current: Transform,
     src_size: (u32, u32),
     canvas: CanvasKind,
-    /// Set every frame from Shift: while resizing it releases the shape lock (every resize keeps
-    /// the source's aspect by default, OBS's "scale to inner bounds"), and while rotating it snaps
-    /// to 15° detents.
+    /// Set every frame from Shift: a corner stretches freely while it is held (otherwise it keeps
+    /// the shape), and a rotation goes in 15° steps.
     pub shift_held: bool,
+    /// The crop frame's width divided by its height, while the crop view holds it to one.
+    pub ratio: Option<f32>,
     /// Resize limits; the defaults are the Qt overlay's.
     pub min_scale: f32,
     pub max_scale: f32,
@@ -322,6 +312,8 @@ pub struct HandleDrag {
     committed: bool,
     guides: Vec<Guide>,
     label: Option<String>,
+    /// From the grip's own centre to where it was grabbed, so the edge does not jump to the pointer.
+    grab: Vec2,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -360,13 +352,26 @@ impl HandleDrag {
             src_size,
             canvas,
             shift_held: false,
+            ratio: None,
             min_scale: MIN_SCALE,
             max_scale: MAX_SCALE,
             cancelled: false,
             committed: false,
             guides: Vec::new(),
             label: None,
+            grab: if gesture == Gesture::Resize {
+                let (fx, fy) = handle.fraction();
+                let (x, y) = original.point(src_size.0, src_size.1, fx, fy);
+                start_pointer - Pos2::new(x, y)
+            } else {
+                Vec2::ZERO
+            },
         }
+    }
+
+    /// The press-time transform: where the outline of the old place is drawn.
+    pub fn original(&self) -> Transform {
+        self.original
     }
 
     pub fn handle(&self) -> HandleKind {
@@ -382,20 +387,37 @@ impl HandleDrag {
         self.current
     }
 
-    /// Line guides from the latest update (crop edges; empty for resize and
-    /// rotate, whose feedback is [`label`](Self::label)).
+    /// The lines a resize has snapped to in the latest update.
     pub fn guides(&self) -> &[Guide] {
         &self.guides
     }
 
-    /// Degrees while rotating, inset values while cropping.
+    /// The size while resizing or cropping, degrees while rotating.
     pub fn label(&self) -> Option<&str> {
         self.label.as_deref()
     }
 
+    /// One line on what the gesture is doing and the key that changes it.
+    pub fn hint(&self) -> &'static str {
+        match self.gesture {
+            Gesture::Resize if !self.handle.is_corner() => "Stretching this side",
+            Gesture::Resize if self.shift_held => "Stretching freely",
+            Gesture::Resize => "Shape kept. Hold Shift to stretch",
+            Gesture::Rotate if self.shift_held => "15° steps",
+            Gesture::Rotate => "Hold Shift for 15° steps",
+            Gesture::Crop => "Cropping",
+        }
+    }
+
+    /// Whether the gesture keeps the source's shape (the hint carries a closed lock).
+    pub fn keeps_shape(&self) -> bool {
+        self.gesture == Gesture::Resize && self.handle.is_corner() && !self.shift_held
+    }
+
     /// Feeds a pointer position (canvas units). Call once per frame while the
-    /// button is down; it never writes the scene.
-    pub fn update(&mut self, pointer: Pos2) -> Transform {
+    /// button is down; it never writes the scene. A resize snaps to `targets` within `threshold`
+    /// canvas pixels; pass none to move freely.
+    pub fn update(&mut self, pointer: Pos2, targets: &[SnapTarget], threshold: f32) -> Transform {
         if self.cancelled || self.committed {
             return self.current;
         }
@@ -410,8 +432,9 @@ impl HandleDrag {
             self.label = None;
             return self.current;
         }
+        self.guides.clear();
         let raw = match self.gesture {
-            Gesture::Resize => self.resize(pointer),
+            Gesture::Resize => self.resize(pointer - self.grab, targets, threshold),
             Gesture::Rotate => self.rotate(pointer),
             Gesture::Crop => self.crop(pointer),
         };
@@ -485,7 +508,7 @@ impl HandleDrag {
         t
     }
 
-    fn resize(&self, pointer: Pos2) -> Transform {
+    fn resize(&mut self, pointer: Pos2, targets: &[SnapTarget], threshold: f32) -> Transform {
         let (src_w, src_h) = self.src_size;
         let (w0, h0) = self.original.output_size(src_w, src_h);
         let base_w = src_w as f32 - (self.original.crop[0] + self.original.crop[2]) as f32;
@@ -511,46 +534,84 @@ impl HandleDrag {
         let dx = pointer.x - anchor.0;
         let dy = pointer.y - anchor.1;
 
+        let (live_x, live_y) = (fx != 0.5, fy != 0.5);
         let mut w = w0;
         let mut h = h0;
-        let mut from_width = false;
-        let mut from_height = false;
-        if fx != 0.5 {
+        if live_x {
             w = (dx * ux + dy * uy) * (fx - ax);
-            from_width = true;
         }
-        if fy != 0.5 {
+        if live_y {
             h = (dx * vx + dy * vy) * (fy - ay);
-            from_height = true;
         }
 
-        // OBS's default bounding box ("scale to inner bounds"): every resize keeps the source's
-        // shape. A display capture dragged by a corner or an edge must not silently turn a 16:9
-        // picture into something else, so the shape lock is on unless Shift says "stretch".
-        let lock = !self.shift_held;
-        if lock {
-            // Keep the press-time shape. With both axes live, the axis that
-            // moved more (relatively) drives; an edge drag grows the other
-            // dimension symmetrically about the anchored edge's centre.
-            let aspect = w0 / h0;
-            if from_width && from_height {
-                let dw = (w / w0 - 1.0).abs();
-                let dh = (h / h0 - 1.0).abs();
-                if dw >= dh {
-                    h = w / aspect;
-                } else {
-                    w = h * aspect;
+        // As in OBS: a corner keeps the shape until Shift says otherwise, a side stretches. The
+        // pointer is projected onto the box's diagonal, so the size never jumps between "follow the
+        // width" and "follow the height".
+        let keep = live_x && live_y && !self.shift_held;
+        if keep {
+            let k = (w * w0 + h * h0) / (w0 * w0 + h0 * h0);
+            w = w0 * k;
+            h = h0 * k;
+        }
+
+        // The moving edges catch the canvas and the other sources, like a move does. Only an
+        // upright box has edges a line can meet.
+        if !self.original.is_rotated() {
+            let edge_x = anchor.0 + (fx - ax) * w;
+            let edge_y = anchor.1 + (fy - ay) * h;
+            let near = |axis, edge, live: bool| {
+                live.then(|| nearest_line(edge, targets, axis, threshold))
+                    .flatten()
+            };
+            let (on_x, on_y) = (near(Axis::X, edge_x, live_x), near(Axis::Y, edge_y, live_y));
+            let to_w = |t: &SnapTarget| (t.value - anchor.0) * (fx - ax);
+            let to_h = |t: &SnapTarget| (t.value - anchor.1) * (fy - ay);
+            if keep {
+                // One size fits one line; take the closer.
+                let x_first = match (on_x, on_y) {
+                    (Some(a), Some(b)) => (a.value - edge_x).abs() <= (b.value - edge_y).abs(),
+                    (a, _) => a.is_some(),
+                };
+                if let Some(t) = on_x.filter(|t| x_first && to_w(t) > 0.0) {
+                    w = to_w(t);
+                    h = w * h0 / w0;
+                } else if let Some(t) = on_y.filter(|t| to_h(t) > 0.0) {
+                    h = to_h(t);
+                    w = h * w0 / h0;
                 }
-            } else if from_width {
-                h = w / aspect;
-            } else if from_height {
-                w = h * aspect;
+                // Say so for every line the box now meets (both, when the shape matches).
+                for (t, edge) in [
+                    (on_x, anchor.0 + (fx - ax) * w),
+                    (on_y, anchor.1 + (fy - ay) * h),
+                ] {
+                    if let Some(t) = t.filter(|t| (t.value - edge).abs() < 0.5) {
+                        self.guides.push(Guide::from(t));
+                    }
+                }
+            } else {
+                if let Some(t) = on_x.filter(|t| to_w(t) > 0.0) {
+                    w = to_w(t);
+                    self.guides.push(Guide::from(t));
+                }
+                if let Some(t) = on_y.filter(|t| to_h(t) > 0.0) {
+                    h = to_h(t);
+                    self.guides.push(Guide::from(t));
+                }
             }
         }
 
         let (min, max) = self.scale_limits();
         let (min_w, max_w) = (base_w * min, base_w * max);
         let (min_h, max_h) = (base_h * min, base_h * max);
+        if keep && w.is_finite() {
+            // Both sides stop together, or the shape would give way at the limit.
+            let k = (w / w0)
+                .max(min_w / w0)
+                .max(min_h / h0)
+                .min((max_w / w0).min(max_h / h0));
+            w = w0 * k;
+            h = h0 * k;
+        }
         w = if w.is_finite() {
             w.clamp(min_w, max_w)
         } else {
@@ -612,73 +673,191 @@ impl HandleDrag {
         let now = self.original.to_local(src_w, src_h, pointer.x, pointer.y);
         let dloc = (now.0 - start.0, now.1 - start.1);
 
+        // The frame inside the whole picture as it is drawn, in canvas pixels.
+        let full = full_size(&self.original, self.src_size);
+        let mut frame = visible_frame(&self.original, self.src_size);
         let (fx, fy) = self.handle.fraction();
-        let [l0, t0, r0, b0] = self.original.crop.map(|v| v as f32);
-        let (mut left, mut top, mut right, mut bottom) = (l0, t0, r0, b0);
+        let floor = Vec2::new(sx, sy) * CROP_MIN_KEEP_PX as f32;
         if fx == 0.0 {
-            left += dloc.0 / sx;
+            frame.min.x = (frame.min.x + dloc.0).clamp(0.0, frame.max.x - floor.x);
         } else if fx == 1.0 {
-            right -= dloc.0 / sx;
+            frame.max.x = (frame.max.x + dloc.0).clamp(frame.min.x + floor.x, full.x);
         }
         if fy == 0.0 {
-            top += dloc.1 / sy;
+            frame.min.y = (frame.min.y + dloc.1).clamp(0.0, frame.max.y - floor.y);
         } else if fy == 1.0 {
-            bottom -= dloc.1 / sy;
+            frame.max.y = (frame.max.y + dloc.1).clamp(frame.min.y + floor.y, full.y);
         }
-        let crop = clamp_crop(left, top, right, bottom, (src_w, src_h));
-
-        let mut t = self.original;
-        t.crop = crop;
-        // Keep the kept picture where it was: the box follows a left/top crop
-        // (OBS's behaviour, and what the Qt overlay commits).
-        t.x = self.original.x + (crop[0] as f32 - l0) * sx;
-        t.y = self.original.y + (crop[1] as f32 - t0) * sy;
-        t
+        if let Some(ratio) = self.ratio.filter(|r| r.is_finite() && *r > 0.0) {
+            frame = hold_ratio(frame, full, ratio, (fx, fy));
+        }
+        with_frame(&self.original, self.src_size, frame)
     }
 
     fn refresh_feedback(&mut self) {
-        self.guides.clear();
         self.label = None;
         match self.gesture {
-            Gesture::Resize => {
+            Gesture::Resize | Gesture::Crop => {
                 let (w, h) = self.current.output_size(self.src_size.0, self.src_size.1);
-                self.label = Some(if self.shift_held {
-                    format!("{w:.0} × {h:.0}")
-                } else {
-                    format!("{w:.0} × {h:.0}  ·  Shift to stretch")
-                });
+                self.label = Some(format!("{w:.0} × {h:.0}"));
             }
             Gesture::Rotate => {
-                self.label = Some(format!("{:.1}°", self.current.rotation));
-            }
-            Gesture::Crop => {
-                let c = self.current.crop;
-                self.label = Some(format!("L {}  T {}  R {}  B {}", c[0], c[1], c[2], c[3]));
-                // Crop edges are lines only when the box is unrotated; a
-                // rotated crop's edges are not canvas-axis lines.
-                if !self.current.is_rotated() {
-                    let (w, h) = self.current.output_size(self.src_size.0, self.src_size.1);
-                    let (fx, fy) = self.handle.fraction();
-                    let (x, y) = (self.current.x, self.current.y);
-                    let mut push = |axis, value, label: &str| {
-                        let target =
-                            SnapTarget::new(axis, value, GuideKind::Item, label.to_string());
-                        self.guides.push(Guide::from(&target));
-                    };
-                    if fx == 0.0 {
-                        push(Axis::X, x, "Crop left");
-                    } else if fx == 1.0 {
-                        push(Axis::X, x + w, "Crop right");
-                    }
-                    if fy == 0.0 {
-                        push(Axis::Y, y, "Crop top");
-                    } else if fy == 1.0 {
-                        push(Axis::Y, y + h, "Crop bottom");
-                    }
-                }
+                // -0.0 would read as "-0°".
+                let deg = self.current.rotation + 0.0;
+                self.label = Some(if deg.fract() == 0.0 {
+                    format!("{deg:.0}°")
+                } else {
+                    format!("{deg:.1}°")
+                });
             }
         }
     }
+}
+
+/// The whole picture as it would be drawn uncropped, in canvas pixels.
+pub fn full_size(t: &Transform, src: (u32, u32)) -> Vec2 {
+    Vec2::new(src.0 as f32 * t.scale_x, src.1 as f32 * t.scale_y)
+}
+
+/// The crop as it looks: left, top, right, bottom of the box on screen. A flipped picture's left
+/// side is cut by its right inset.
+fn seen_crop(t: &Transform) -> [u32; 4] {
+    let [mut l, mut t0, mut r, mut b] = t.crop;
+    if t.flip_x {
+        std::mem::swap(&mut l, &mut r);
+    }
+    if t.flip_y {
+        std::mem::swap(&mut t0, &mut b);
+    }
+    [l, t0, r, b]
+}
+
+/// Which sides of the box are cut, as seen: left, top, right, bottom.
+pub fn cropped_sides(t: &Transform) -> [bool; 4] {
+    seen_crop(t).map(|v| v > 0)
+}
+
+/// The kept part inside [`full_size`], in canvas pixels, before rotation.
+pub fn visible_frame(t: &Transform, src: (u32, u32)) -> Rect {
+    let [l, t0, _, _] = seen_crop(t);
+    let (w, h) = t.output_size(src.0, src.1);
+    Rect::from_min_size(
+        Pos2::new(l as f32 * t.scale_x, t0 as f32 * t.scale_y),
+        Vec2::new(w, h),
+    )
+}
+
+/// Crops to `frame` (inside [`full_size`]) and moves the box so the picture itself stays where it
+/// is on the canvas, turned or not.
+fn with_frame(t: &Transform, src: (u32, u32), frame: Rect) -> Transform {
+    let full = full_size(t, src);
+    let old = visible_frame(t, src);
+    let crop = clamp_crop(
+        frame.min.x / t.scale_x,
+        frame.min.y / t.scale_y,
+        (full.x - frame.max.x) / t.scale_x,
+        (full.y - frame.max.y) / t.scale_y,
+        src,
+    );
+    let mut out = *t;
+    out.crop = crop;
+    // `seen_crop` is its own inverse.
+    out.crop = seen_crop(&out);
+    let new = visible_frame(&out, src);
+    let d = new.center() - old.center();
+    let (c, s) = t.rotation_cs();
+    let (cx, cy) = t.center(src.0, src.1);
+    out.x = cx + d.x * c - d.y * s - new.width() / 2.0;
+    out.y = cy + d.x * s + d.y * c - new.height() / 2.0;
+    out
+}
+
+/// `frame` brought to `ratio` (width over height). `drag` is the grip being pulled: a corner stays
+/// anchored at the opposite one, a side keeps the frame centred across.
+fn hold_ratio(frame: Rect, full: Vec2, ratio: f32, drag: (f32, f32)) -> Rect {
+    let (fx, fy) = drag;
+    let (w, h) = (frame.width(), frame.height());
+    let mut nw = if fx == 0.5 {
+        h * ratio
+    } else if fy == 0.5 {
+        w
+    } else {
+        w.max(h * ratio)
+    };
+    // The room there is, from the side that stays put.
+    let room = |f: f32, lo: f32, hi: f32, all: f32| match f {
+        0.0 => hi,
+        1.0 => all - lo,
+        _ => all,
+    };
+    nw = nw
+        .min(room(fx, frame.min.x, frame.max.x, full.x))
+        .min(room(fy, frame.min.y, frame.max.y, full.y) * ratio);
+    let nh = nw / ratio;
+    let place = |f: f32, lo: f32, hi: f32, size: f32, all: f32| match f {
+        0.0 => hi - size,
+        1.0 => lo,
+        _ => ((lo + hi - size) / 2.0).clamp(0.0, (all - size).max(0.0)),
+    };
+    Rect::from_min_size(
+        Pos2::new(
+            place(fx, frame.min.x, frame.max.x, nw, full.x),
+            place(fy, frame.min.y, frame.max.y, nh, full.y),
+        ),
+        Vec2::new(nw, nh),
+    )
+}
+
+/// The largest frame of `ratio` the picture holds, centred as near the present one as it goes.
+pub fn crop_to_ratio(t: &Transform, src: (u32, u32), ratio: f32) -> Transform {
+    let full = full_size(t, src);
+    if !(ratio.is_finite() && ratio > 0.0 && full.x > 0.0 && full.y > 0.0) {
+        return *t;
+    }
+    let w = full.x.min(full.y * ratio);
+    let size = Vec2::new(w, w / ratio);
+    let at = visible_frame(t, src).center();
+    let half = size / 2.0;
+    let centre = Pos2::new(
+        at.x.clamp(half.x, (full.x - half.x).max(half.x)),
+        at.y.clamp(half.y, (full.y - half.y).max(half.y)),
+    );
+    with_frame(t, src, Rect::from_center_size(centre, size))
+}
+
+/// `t` with one inset (left, top, right, bottom of the source) set, the picture staying in place.
+pub fn with_crop_side(t: &Transform, src: (u32, u32), side: usize, px: u32) -> Transform {
+    let mut cut = *t;
+    cut.crop[side] = px;
+    // `cut` has the right frame but not the place: the box shrinks towards its own corner.
+    with_frame(t, src, visible_frame(&cut, src))
+}
+
+/// The whole picture again, in place.
+pub fn uncropped(t: &Transform, src: (u32, u32)) -> Transform {
+    let full = full_size(t, src);
+    if !(full.x > 0.0 && full.y > 0.0) {
+        return *t;
+    }
+    with_frame(t, src, Rect::from_min_size(Pos2::ZERO, full))
+}
+
+/// The crop view's middle drag: the frame stays on the canvas and the picture slides under it by
+/// the pointer's movement (canvas pixels) since the press, as far as its edges allow.
+pub fn slide_picture(t: &Transform, delta: Vec2) -> Transform {
+    if !(t.scale_x > 0.0 && t.scale_y > 0.0 && delta.is_finite()) {
+        return *t;
+    }
+    let (c, s) = t.rotation_cs();
+    let local = Vec2::new(delta.x * c + delta.y * s, -delta.x * s + delta.y * c);
+    let [l, t0, r, b] = seen_crop(t).map(|v| v as i64);
+    let by = |v: f32, scale: f32, lo: i64, hi: i64| ((v / scale).round() as i64).clamp(-hi, lo);
+    let dx = by(local.x, t.scale_x, l, r);
+    let dy = by(local.y, t.scale_y, t0, b);
+    let mut out = *t;
+    out.crop = [l - dx, t0 - dy, r + dx, b + dy].map(|v| v as u32);
+    out.crop = seen_crop(&out);
+    out
 }
 
 /// Rounds `v` to `1/k` units (k = 10 for 0.1°, 10_000 for four decimals).
@@ -769,7 +948,7 @@ mod tests {
     ) -> Transform {
         let mut d = HandleDrag::new(handle, mode, from, original, SRC, canvas);
         d.shift_held = shift;
-        d.update(to);
+        d.update(to, &[], 0.0);
         d.commit().expect("a moved gesture commits")
     }
 
@@ -816,27 +995,20 @@ mod tests {
     }
 
     #[test]
-    fn resize_keeps_the_shape_and_anchors_the_opposite_side() {
-        // East: the width follows the pointer, the height follows the width (the shape is kept),
-        // the west edge stays put and the picture stays centred vertically.
-        let east = run(
-            HandleKind::E,
-            HandleMode::Resize,
-            pos2(900.0, 400.0),
-            pos2(910.0, 400.0),
-            base(),
-            CanvasKind::Vertical,
-            false,
-        );
-        assert!(close(east.x, 500.0) && close(east.y, 297.5));
-        assert!(close(east.scale_x, 1.025) && close(east.scale_y, 1.025));
-        let (_, h) = east.output_size(SRC.0, SRC.1);
-        assert!(
-            close(east.y + h * 0.5, 400.0),
-            "the vertical centre is kept"
-        );
-
-        // North: the height follows, the width follows the height, the bottom edge stays at 500.
+    fn a_side_stretches_its_own_axis_and_anchors_the_opposite_side() {
+        for shift in [false, true] {
+            let east = run(
+                HandleKind::E,
+                HandleMode::Resize,
+                pos2(900.0, 400.0),
+                pos2(910.0, 400.0),
+                base(),
+                CanvasKind::Vertical,
+                shift,
+            );
+            assert!(close(east.x, 500.0) && close(east.y, 300.0));
+            assert!(close(east.scale_x, 1.025) && close(east.scale_y, 1.0));
+        }
         let north = run(
             HandleKind::N,
             HandleMode::Resize,
@@ -846,26 +1018,8 @@ mod tests {
             CanvasKind::Vertical,
             false,
         );
-        assert!(close(north.scale_y, 1.05) && close(north.scale_x, 1.05));
-        let (_, h) = north.output_size(SRC.0, SRC.1);
-        assert!(close(north.y + h, 500.0));
-        let (w, _) = north.output_size(SRC.0, SRC.1);
-        assert!(
-            close(north.x + w * 0.5, 700.0),
-            "the horizontal centre is kept"
-        );
-
-        // Shift is the stretch: an edge then moves only its own dimension.
-        let stretch = run(
-            HandleKind::E,
-            HandleMode::Resize,
-            pos2(900.0, 400.0),
-            pos2(910.0, 400.0),
-            base(),
-            CanvasKind::Vertical,
-            true,
-        );
-        assert!(close(stretch.scale_x, 1.025) && close(stretch.scale_y, 1.0));
+        assert!(close(north.scale_y, 1.05) && close(north.scale_x, 1.0));
+        assert!(close(north.y, 290.0), "the bottom edge stays at 500");
     }
 
     #[test]
@@ -880,7 +1034,7 @@ mod tests {
             CanvasKind::Vertical,
         );
         d.min_scale = 0.1;
-        d.update(pos2(-1000.0, 400.0));
+        d.update(pos2(-1000.0, 400.0), &[], 0.0);
         let t = d.commit().unwrap();
         assert!(close(t.scale_x, 0.1));
         assert!(close(t.x, 500.0), "the west edge stays the anchor");
@@ -924,24 +1078,6 @@ mod tests {
             "shift should free the corner, got {} vs {aspect}",
             w / h
         );
-
-        // An edge is single-axis; Shift makes it grow the other dimension too.
-        // An edge with Shift stretches: it moves only its own dimension, so the shape is not kept.
-        let edge = run(
-            HandleKind::E,
-            HandleMode::Resize,
-            pos2(900.0, 400.0),
-            pos2(1000.0, 400.0),
-            base(),
-            CanvasKind::Vertical,
-            true,
-        );
-        let (w, h) = edge.output_size(SRC.0, SRC.1);
-        assert!(
-            (w / h - aspect).abs() > 0.01,
-            "shift should free the edge, got {} vs {aspect}",
-            w / h
-        );
     }
 
     #[test]
@@ -964,9 +1100,9 @@ mod tests {
             CanvasKind::Vertical,
         );
         d.shift_held = true;
-        d.update(at(44.0));
+        d.update(at(44.0), &[], 0.0);
         assert!(close(d.current_transform().rotation, 45.0));
-        assert_eq!(d.label(), Some("45.0°"));
+        assert_eq!(d.label(), Some("45°"));
         assert!(d.commit().is_some());
 
         // Without Shift the same drag is 44.0°.
@@ -1087,7 +1223,7 @@ mod tests {
             SRC,
             CanvasKind::Program,
         );
-        back.update(pos2(-5000.0, 400.0));
+        back.update(pos2(-5000.0, 400.0), &[], 0.0);
         assert_eq!(back.current_transform().crop[0], 0);
         assert!(back.commit().is_none());
 
@@ -1108,7 +1244,7 @@ mod tests {
 
     #[test]
     fn grips_are_where_the_box_is_and_hit_in_priority_order() {
-        let hits = handles(rect(0.0, 0.0, 400.0, 200.0), 1.0);
+        let hits = handles_for(rect(0.0, 0.0, 400.0, 200.0), 0.0, 1.0, HandleMode::Resize);
         assert_eq!(hits[HandleKind::E.index()].center, pos2(400.0, 100.0));
         assert_eq!(hits[HandleKind::N.index()].center, pos2(200.0, 0.0));
         assert_eq!(
@@ -1132,7 +1268,7 @@ mod tests {
         hits[ne].enabled = true;
         assert_eq!(hit_test(&hits, knob), Some(HandleKind::Rotate));
 
-        let mut hits = handles(rect(0.0, 0.0, 400.0, 200.0), 1.0);
+        let mut hits = handles_for(rect(0.0, 0.0, 400.0, 200.0), 0.0, 1.0, HandleMode::Resize);
         let corner = hits[HandleKind::NE.index()].center;
         let n = HandleKind::N.index();
         hits[n].center = corner;
@@ -1143,7 +1279,7 @@ mod tests {
 
     #[test]
     fn small_boxes_drop_the_edges_and_never_overlap() {
-        let small = handles(rect(0.0, 0.0, 20.0, 20.0), 1.0);
+        let small = handles_for(rect(0.0, 0.0, 20.0, 20.0), 0.0, 1.0, HandleMode::Resize);
         for kind in [HandleKind::N, HandleKind::E, HandleKind::S, HandleKind::W] {
             assert!(!small[kind.index()].enabled, "{kind:?} should be hidden");
         }
@@ -1186,7 +1322,7 @@ mod tests {
             SRC,
             CanvasKind::Program,
         );
-        d.update(pos2(910.0, 400.0));
+        d.update(pos2(910.0, 400.0), &[], 0.0);
         assert!(d.commit().is_some());
         assert!(d.commit().is_none());
 
@@ -1198,7 +1334,7 @@ mod tests {
             SRC,
             CanvasKind::Program,
         );
-        d.update(pos2(960.0, 400.0));
+        d.update(pos2(960.0, 400.0), &[], 0.0);
         d.cancel();
         assert_eq!(d.current_transform(), base());
         assert!(d.commit().is_none());
@@ -1231,22 +1367,192 @@ mod tests {
     }
 
     #[test]
-    fn crop_feedback_names_the_edges_and_insets() {
-        let original = base();
+    fn a_crop_reads_out_the_size_that_is_left() {
         let mut d = HandleDrag::new(
             HandleKind::W,
             HandleMode::Crop,
             pos2(500.0, 400.0),
-            original,
+            base(),
             SRC,
             CanvasKind::Program,
         );
-        d.update(pos2(600.0, 400.0));
-        assert_eq!(d.label(), Some("L 100  T 0  R 0  B 0"));
-        assert_eq!(d.guides().len(), 1);
-        assert_eq!(d.guides()[0].axis, Axis::X);
-        assert!(close(d.guides()[0].value, 600.0));
-        assert_eq!(d.guides()[0].kind, GuideKind::Item);
+        d.update(pos2(600.0, 400.0), &[], 0.0);
+        assert_eq!(d.label(), Some("300 × 200"));
+        assert_eq!(
+            cropped_sides(&d.current_transform()),
+            [true, false, false, false]
+        );
+    }
+
+    /// Where a source pixel lands on the canvas.
+    fn lands(t: &Transform, px: f32, py: f32) -> (f32, f32) {
+        let [l, top, r, b] = t.crop.map(|v| v as f32);
+        let (w, h) = (SRC.0 as f32 - l - r, SRC.1 as f32 - top - b);
+        let (mut fx, mut fy) = ((px - l) / w, (py - top) / h);
+        if t.flip_x {
+            fx = 1.0 - fx;
+        }
+        if t.flip_y {
+            fy = 1.0 - fy;
+        }
+        t.point(SRC.0, SRC.1, fx, fy)
+    }
+
+    #[test]
+    fn a_crop_never_moves_the_picture_turned_or_flipped() {
+        for rotation in [0.0, 30.0, 200.0] {
+            for (flip_x, flip_y) in [(false, false), (true, false), (true, true)] {
+                let original = Transform {
+                    rotation,
+                    flip_x,
+                    flip_y,
+                    scale_x: 2.0,
+                    scale_y: 1.5,
+                    crop: [10, 20, 30, 40],
+                    ..base()
+                };
+                let before = lands(&original, 200.0, 100.0);
+                let check = |t: Transform, what: &str| {
+                    let after = lands(&t, 200.0, 100.0);
+                    assert!(
+                        (before.0 - after.0).abs() < 0.02 && (before.1 - after.1).abs() < 0.02,
+                        "{what} at {rotation}° moved {before:?} to {after:?}"
+                    );
+                };
+                for handle in HandleKind::ALL.into_iter().filter(|h| !h.is_rotate()) {
+                    let (fx, fy) = handle.fraction();
+                    let at = original.point(SRC.0, SRC.1, fx, fy);
+                    let c = original.center(SRC.0, SRC.1);
+                    let to = pos2(at.0 + (c.0 - at.0) * 0.3, at.1 + (c.1 - at.1) * 0.3);
+                    let t = run(
+                        handle,
+                        HandleMode::Crop,
+                        pos2(at.0, at.1),
+                        to,
+                        original,
+                        CanvasKind::Vertical,
+                        false,
+                    );
+                    assert_ne!(t.crop, original.crop, "{handle:?} did nothing");
+                    check(t, &format!("{handle:?}"));
+                }
+                check(uncropped(&original, SRC), "reset");
+                check(crop_to_ratio(&original, SRC, 1.0), "square");
+            }
+        }
+    }
+
+    #[test]
+    fn the_seen_side_is_the_one_that_is_cut_on_a_flipped_source() {
+        let original = Transform {
+            flip_x: true,
+            ..base()
+        };
+        let t = run(
+            HandleKind::W,
+            HandleMode::Crop,
+            pos2(500.0, 400.0),
+            pos2(540.0, 400.0),
+            original,
+            CanvasKind::Program,
+            false,
+        );
+        assert_eq!(t.crop, [0, 0, 40, 0]);
+        assert_eq!(cropped_sides(&t), [true, false, false, false]);
+        assert!(close(t.x, 540.0));
+    }
+
+    #[test]
+    fn a_ratio_is_held_from_every_grip() {
+        for handle in HandleKind::ALL.into_iter().filter(|h| !h.is_rotate()) {
+            for ratio in [16.0 / 9.0, 1.0, 9.0 / 16.0] {
+                let start_t = crop_to_ratio(&base(), SRC, ratio);
+                let (fx, fy) = handle.fraction();
+                let at = start_t.point(SRC.0, SRC.1, fx, fy);
+                let c = start_t.center(SRC.0, SRC.1);
+                for k in [0.25, -3.0] {
+                    let mut d = HandleDrag::new(
+                        handle,
+                        HandleMode::Crop,
+                        pos2(at.0, at.1),
+                        start_t,
+                        SRC,
+                        CanvasKind::Vertical,
+                    );
+                    d.ratio = Some(ratio);
+                    d.update(
+                        pos2(at.0 + (c.0 - at.0) * k, at.1 + (c.1 - at.1) * k),
+                        &[],
+                        0.0,
+                    );
+                    let (w, h) = d.current_transform().output_size(SRC.0, SRC.1);
+                    // Whole source pixels: a pixel either way.
+                    assert!((w - h * ratio).abs() <= 2.0, "{handle:?} {ratio}: {w}x{h}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sliding_keeps_the_frame_and_stops_at_the_pictures_edge() {
+        let t = Transform {
+            crop: [50, 20, 30, 10],
+            ..base()
+        };
+        let s = slide_picture(&t, vec2(20.0, -5.0));
+        assert_eq!(s.crop, [30, 25, 50, 5]);
+        assert_eq!((s.x, s.y), (t.x, t.y));
+        assert_eq!(slide_picture(&t, vec2(900.0, 900.0)).crop, [0, 0, 80, 30]);
+        let f = Transform { flip_x: true, ..t };
+        assert_eq!(slide_picture(&f, vec2(20.0, 0.0)).crop, [70, 20, 10, 10]);
+    }
+
+    #[test]
+    fn a_resize_catches_a_line_and_says_which() {
+        let line = SnapTarget::new(
+            Axis::X,
+            1000.0,
+            crate::canvas_drag::GuideKind::Item,
+            "Cam left",
+        );
+        let drag = |handle, from, to, reach: f32| {
+            let mut d = HandleDrag::new(
+                handle,
+                HandleMode::Resize,
+                from,
+                base(),
+                SRC,
+                CanvasKind::Program,
+            );
+            d.update(to, std::slice::from_ref(&line), reach);
+            (d.current_transform(), d.guides().len())
+        };
+        // A side stretches onto it.
+        let (t, lines) = drag(HandleKind::E, pos2(900.0, 400.0), pos2(995.0, 400.0), 8.0);
+        assert!(close(t.x + t.output_size(SRC.0, SRC.1).0, 1000.0));
+        assert!(close(t.scale_y, 1.0));
+        assert_eq!(lines, 1);
+        // A corner reaches it with its shape kept.
+        let (t, lines) = drag(HandleKind::SE, pos2(900.0, 500.0), pos2(996.0, 548.0), 8.0);
+        assert!(close(t.scale_x, 1.25) && close(t.scale_y, 1.25), "{t:?}");
+        assert_eq!(lines, 1);
+        // Out of reach, or with snapping off, it does not.
+        let (_, lines) = drag(HandleKind::E, pos2(900.0, 400.0), pos2(980.0, 400.0), 8.0);
+        assert_eq!(lines, 0);
+    }
+
+    #[test]
+    fn a_grip_grabbed_off_centre_does_not_jump() {
+        let t = run(
+            HandleKind::E,
+            HandleMode::Resize,
+            pos2(906.0, 400.0),
+            pos2(916.0, 400.0),
+            base(),
+            CanvasKind::Program,
+            false,
+        );
+        assert!(close(t.output_size(SRC.0, SRC.1).0, 410.0));
     }
 
     #[test]
@@ -1297,10 +1603,11 @@ mod tests {
         let (sin, cos) = 30.0f32.to_radians().sin_cos();
         let dir = (cos - sin, sin + cos);
         let len = (dir.0 * dir.0 + dir.1 * dir.1).sqrt();
-        d.update(pos2(
-            start.x + dir.0 / len * 10.0,
-            start.y + dir.1 / len * 10.0,
-        ));
+        d.update(
+            pos2(start.x + dir.0 / len * 10.0, start.y + dir.1 / len * 10.0),
+            &[],
+            0.0,
+        );
         let t = d.commit().unwrap();
         let (ax0, ay0) = anchor_of(original, HandleKind::SE, SRC);
         let (ax1, ay1) = anchor_of(t, HandleKind::SE, SRC);
@@ -1309,7 +1616,7 @@ mod tests {
 
     #[test]
     fn hit_radius_uses_the_view_scale() {
-        let hits = handles(rect(0.0, 0.0, 400.0, 200.0), 0.5);
+        let hits = handles_for(rect(0.0, 0.0, 400.0, 200.0), 0.0, 0.5, HandleMode::Resize);
         assert!(close(
             hits[HandleKind::E.index()].radius,
             HANDLE_HIT_SCREEN_PX / 0.5

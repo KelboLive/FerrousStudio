@@ -70,6 +70,39 @@ pub fn toolbar(ui: &mut egui::Ui, count: usize, add: impl FnOnce(&mut egui::Ui, 
     });
 }
 
+/// The same buttons in a dock's header, at the right of `bar`, leaving `inset` for the header's own
+/// grip. Check [`header_fits`] first.
+pub fn header_toolbar(
+    ui: &mut egui::Ui,
+    bar: egui::Rect,
+    inset: f32,
+    count: usize,
+    add: impl FnOnce(&mut egui::Ui, &Toolbar),
+) {
+    let size = Vec2::splat(theme::CONTROL_HEIGHT_COMPACT);
+    let gap = 2.0;
+    let w = count as f32 * size.x + count.saturating_sub(1) as f32 * gap;
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(bar.right() - inset - w, bar.center().y - size.y / 2.0),
+        Vec2::new(w, size.y),
+    );
+    let mut slot = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("header_tools")
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    slot.set_clip_rect(bar);
+    slot.spacing_mut().item_spacing.x = gap;
+    add(&mut slot, &Toolbar { size });
+}
+
+/// Whether a dock's header has room for `count` buttons beside a title `title_w` wide.
+pub fn header_fits(bar: egui::Rect, title_w: f32, inset: f32, count: usize) -> bool {
+    let w = count as f32 * (theme::CONTROL_HEIGHT_COMPACT + 2.0);
+    bar.width() >= title_w + w + inset + theme::SPACE_M * 2.0
+}
+
 /// What a [`Toolbar`] slot draws. A widget so `add_enabled` can suppress clicks.
 struct Tool<'a> {
     size: Vec2,
@@ -104,7 +137,6 @@ impl egui::Widget for Tool<'_> {
                 egui::Rect::from_center_size(rect.center(), Vec2::splat(side)),
                 icon,
                 color,
-                1.7,
             );
         } else if let Some(glyph) = self.glyph {
             ui.painter().text(
@@ -139,27 +171,6 @@ impl Toolbar {
                 size: self.size,
                 icon: Some(icon),
                 glyph: None,
-                label: tip,
-            },
-        )
-        .on_hover_text(tip)
-        .on_disabled_hover_text(tip)
-    }
-
-    /// A text/emoji glyph button; kept so old call sites keep working.
-    pub fn button(
-        &self,
-        ui: &mut egui::Ui,
-        glyph: &str,
-        tip: &str,
-        enabled: bool,
-    ) -> egui::Response {
-        ui.add_enabled(
-            enabled,
-            Tool {
-                size: self.size,
-                icon: None,
-                glyph: Some(glyph),
                 label: tip,
             },
         )
@@ -240,6 +251,19 @@ pub fn action_button(
     active: bool,
     height: f32,
 ) -> egui::Response {
+    action_button_with(ui, icon, label, "", tone, active, height)
+}
+
+/// [`action_button`] with a short value at its right end (a running time).
+pub fn action_button_with(
+    ui: &mut egui::Ui,
+    icon: Option<Icon>,
+    label: &str,
+    trail: &str,
+    tone: Tone,
+    active: bool,
+    height: f32,
+) -> egui::Response {
     let size = Vec2::new(ui.available_width(), height);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let radius = CornerRadius::same(theme::radius_control() as u8);
@@ -261,45 +285,26 @@ pub fn action_button(
     let (ink, dot) = match tone {
         Tone::Primary if active => {
             p.rect_filled(rect, radius, lift(theme::live()));
-            (Color32::WHITE, None)
+            (theme::on(theme::live()), None)
         }
         Tone::Primary => {
-            // Accent gradient: the one decorative use of colour, and it always
-            // means "the main action". 135 degrees, like the concept: light
-            // falls from the top-left. The shell's one shadow lifts it, and is
-            // dropped in high contrast where a soft halo only muddies the edge.
-            let (a, b) = (theme::accent(), theme::accent2());
+            // Solid accent: the one filled control, so it always means "the main action". The
+            // shell's one shadow lifts it, and is dropped in high contrast where a soft halo only
+            // muddies the edge.
             let mut shadow = theme::shadow();
             if theme::high_contrast() {
                 shadow.color = Color32::TRANSPARENT;
             }
             p.add(shadow.as_shape(rect, radius));
-            theme::gradient_rect_angled(p, rect, lift(a), lift(b), theme::radius_control(), 135.0);
+            p.rect_filled(rect, radius, lift(theme::accent()));
             (theme::on_accent(), None)
         }
         Tone::Record => {
-            let outline = if active {
-                theme::rec()
-            } else {
-                theme::line_soft()
-            };
             p.rect_filled(rect, radius, lift(theme::control_fill()));
-            p.rect_stroke(
-                rect,
-                radius,
-                egui::Stroke::new(1.0, outline),
-                egui::StrokeKind::Inside,
-            );
             (theme::text(), Some(theme::rec()))
         }
         Tone::Ghost => {
             p.rect_filled(rect, radius, lift(theme::control_fill()));
-            p.rect_stroke(
-                rect,
-                radius,
-                egui::Stroke::new(1.0, theme::line_soft()),
-                egui::StrokeKind::Inside,
-            );
             (theme::text(), None)
         }
     };
@@ -307,36 +312,51 @@ pub fn action_button(
         p.rect_stroke(rect, radius, focus_stroke(), egui::StrokeKind::Inside);
     }
 
-    // Icon (or dot), then the label, as one group centred on both axes. The label keeps the ramp's
+    theme::raise(p, rect, theme::radius_control());
+
+    // Icon (or dot) in a fixed gutter, then the label: a column of these buttons lines up its icons
+    // and its words. Too narrow for the gutter, the padding goes first. The label keeps the ramp's
     // integer sizes (see `fitted_label`): body when it fits, micro when only that fits, micro with
-    // an ellipsis when neither does. It never shrinks by a fraction of a point.
+    // an ellipsis when neither does.
     let lead = if icon.is_some() {
-        14.0
+        18.0
     } else if dot.is_some() {
-        theme::SPACE_S
+        16.0
     } else {
         0.0
     };
-    let gap = if lead > 0.0 { theme::SPACE_S } else { 0.0 };
-    // The label owns everything the lead and the gap do not: at the Controls column's documented
-    // minimum (120 pt of content) the 11 pt "Start Streaming" is meant to fit exactly, so no extra
-    // inset is taken here.
-    let room = (rect.width() - lead - gap).max(1.0);
+    let pad = ((rect.width() - 120.0) / 4.0).clamp(0.0, theme::SPACE_M);
+    let gap = if lead > 0.0 {
+        theme::SPACE_S + pad / 6.0
+    } else {
+        0.0
+    };
+    let room = (rect.width() - lead - gap - 2.0 * pad).max(1.0);
     let galley = fitted_label(p, label, room, ink);
-    let total = lead + gap + galley.size().x;
-    let left = rect.center().x - total / 2.0;
+    if !trail.is_empty() && galley.size().x + 70.0 < room {
+        p.text(
+            egui::pos2(rect.right() - pad, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            trail,
+            theme::font_display(theme::TYPE_BODY),
+            ink,
+        );
+    }
+    let left = rect.left() + pad;
     let cy = rect.center().y;
     match (icon, dot) {
         (Some(icon), _) => icons::paint(
             p,
-            egui::Rect::from_center_size(egui::pos2(left + lead / 2.0, cy), Vec2::splat(14.0)),
+            egui::Rect::from_center_size(egui::pos2(left + lead / 2.0, cy), Vec2::splat(18.0)),
             icon,
             ink,
-            1.7,
         ),
-        (None, Some(color)) => {
-            p.circle_filled(egui::pos2(left + lead / 2.0, cy), 4.0, color);
-        }
+        (None, Some(color)) => icons::paint(
+            p,
+            egui::Rect::from_center_size(egui::pos2(left + lead / 2.0, cy), Vec2::splat(18.0)),
+            if active { Icon::Stop } else { Icon::Record },
+            color,
+        ),
         (None, None) => {}
     }
     p.galley(

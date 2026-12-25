@@ -1805,6 +1805,17 @@ impl Source for WgcSource {
         Some(self.shared.serial.load(Ordering::Relaxed))
     }
 
+    fn poll(&mut self) {
+        // With the GPU path off the compositor is the CPU consumer: an unpolled window or game
+        // capture would stop making pictures, and a resting scene would never see the next one.
+        if !self.shared.gpu_on() {
+            self.shared.cpu_wanted.store(
+                (self.shared.epoch.elapsed().as_millis() as u64).max(1),
+                Ordering::Relaxed,
+            );
+        }
+    }
+
     fn set_activity(&mut self, activity: crate::SourceActivity) {
         let was_video = self.shared.activity.video();
         self.shared.activity.set(activity);
@@ -1959,6 +1970,9 @@ pub struct GameSource {
     fps: u32,
     max_fps: u32,
     inner: Option<(WgcSource, u32, String)>,
+    /// Bumped whenever the captured window changes or goes away, so [`Source::frame_serial`] moves
+    /// even when the new window's own count equals the old one's.
+    window_changes: u64,
     last_check: std::time::Instant,
     last_report: Option<std::time::Instant>,
     /// When `follow`/`sync_audio` last ran (to not run them twice in one frame pass).
@@ -1997,6 +2011,7 @@ impl GameSource {
             fps,
             max_fps,
             inner: None,
+            window_changes: 0,
             last_check: std::time::Instant::now() - std::time::Duration::from_secs(10),
             last_report: None,
             last_poll: None,
@@ -2075,6 +2090,7 @@ impl GameSource {
         }
         if self.inner.as_ref().is_some_and(|(s, ..)| !s.is_alive()) {
             self.inner = None;
+            self.window_changes += 1;
         }
         // A named program is only re-searched when nothing is captured; the
         // automatic mode also switches to a different game that comes up.
@@ -2162,6 +2178,7 @@ impl GameSource {
             Found::Same => {}
             Found::Started(Ok(s), pid, title) => {
                 self.inner = Some((s, pid, title));
+                self.window_changes += 1;
                 // Losing the game later is reported straight away.
                 self.last_report = None;
             }
@@ -2189,13 +2206,31 @@ impl GameSource {
 
 impl Source for GameSource {
     fn latest_frame(&mut self) -> Option<VideoFrame> {
-        self.poll();
+        GameSource::poll(self);
         self.inner.as_mut().and_then(|(s, ..)| s.latest_frame())
     }
 
     fn latest_gpu_frame(&mut self) -> Option<VideoFrame> {
-        self.poll();
+        GameSource::poll(self);
         self.inner.as_mut().and_then(|(s, ..)| s.latest_gpu_frame())
+    }
+
+    /// The captured window's own count under a count of window changes: a paused game or a menu that
+    /// draws nothing lets the scene rest, and a different game never looks like the last one.
+    fn frame_serial(&self) -> Option<u64> {
+        let pictures = match &self.inner {
+            Some((s, ..)) => s.frame_serial()?,
+            None => 0,
+        };
+        Some((self.window_changes << 40) | (pictures & ((1 << 40) - 1)))
+    }
+
+    /// Following the game happens while it is sampled, so a resting scene still has to do it.
+    fn poll(&mut self) {
+        GameSource::poll(self);
+        if let Some((s, ..)) = self.inner.as_mut() {
+            s.poll();
+        }
     }
 
     fn is_alive(&self) -> bool {
@@ -2222,6 +2257,7 @@ impl Source for GameSource {
                 self.cursor = *capture_cursor;
                 self.max_fps = *max_fps;
                 self.inner = None;
+                self.window_changes += 1;
                 // A search for the old settings is forgotten (its capture, if any, is dropped).
                 self.search = None;
                 self.last_check = std::time::Instant::now() - std::time::Duration::from_secs(10);

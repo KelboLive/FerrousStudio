@@ -1298,6 +1298,10 @@ pub struct StudioSnapshot {
 #[derive(Clone, Debug, Default)]
 pub struct OutputStatus {
     pub active: bool,
+    /// Ferrous encodes this output on the GPU itself and FFmpeg only writes it out (zero copy).
+    /// `false` while active means FFmpeg does the encoding from raw frames. Meaningless when the
+    /// output is not active, and for the virtual camera (which has no encoder).
+    pub zero_copy: bool,
     pub reconnecting: bool,
     /// Where the output is in its life (`starting`/`running`/`stopping`/`stopped`/`failed`/
     /// `cancelled`). For a live output this is the output crate's own phase; a recovery gap reports
@@ -1363,6 +1367,12 @@ pub struct EngineStatus {
     pub renderer: String,
     /// GPU time of the main compositing pass (GPU compositor with timestamp support).
     pub gpu_ms: Option<f32>,
+    /// GPU time Ferrous's own timed work took over the last second, in milliseconds per second (10
+    /// is 1 % of the time): both canvases' whole submissions plus the shell's window pass, the
+    /// `gpu busy` figure of the perf log. Side renders (the studio preview, the multiview sheet) and
+    /// the video encoder's own hardware are not in it. `None` while timings are off
+    /// ([`Engine::set_gpu_timestamps`]) or the adapter cannot time its work.
+    pub gpu_busy_ms_per_s: Option<f32>,
     /// GPU time of the last studio preview compose (a side render into the preview target's ring),
     /// when timestamps are collected. `None` when no preview target composed recently.
     pub preview_gpu_ms: Option<f32>,
@@ -1561,6 +1571,7 @@ struct CachedSource {
     /// The cursor image last built for this source, keyed by the capture's shared image. A moving
     /// cursor whose shape did not change reuses the frame (and with it the compositor's texture);
     /// the per-compose cost is then just the position in the sprite's transform.
+    #[cfg(windows)]
     cursor: Option<(std::sync::Arc<ferrous_capture::CursorImage>, VideoFrame)>,
     /// The source's own `frame_serial` at the last compose: equal means it produced no new picture.
     /// `None` is "the source cannot tell", which the static gate treats as always-changing.
@@ -1702,6 +1713,40 @@ impl CanvasUse {
     }
 }
 
+/// [`CanvasUse`] over the last moments instead of one frame. A preview slower than the canvas (30 of
+/// 60 frames) draws every other frame: read from a single frame, its sources would be "on screen" and
+/// "off screen" in turn, which re-checks every source each frame and lets the still-scene gate take a
+/// playing source for a hidden one.
+struct CanvasSeen {
+    main: Instant,
+    vertical: Instant,
+}
+
+impl CanvasSeen {
+    /// Longer than the slowest preview's interval.
+    const HOLD: Duration = Duration::from_secs(1);
+
+    fn new(now: Instant) -> Self {
+        Self {
+            main: now,
+            vertical: now,
+        }
+    }
+
+    fn frame(&mut self, now: Instant, drawn: CanvasUse) -> CanvasUse {
+        if drawn.main {
+            self.main = now;
+        }
+        if drawn.vertical {
+            self.vertical = now;
+        }
+        CanvasUse {
+            main: now.saturating_duration_since(self.main) < Self::HOLD,
+            vertical: now.saturating_duration_since(self.vertical) < Self::HOLD,
+        }
+    }
+}
+
 /// Items whose sources should be running: the visible items of every scene
 /// on screen (program, studio preview, a transition's outgoing scene, and
 /// whatever Ferrous Link outputs send), through nested scenes.
@@ -1795,6 +1840,26 @@ fn shown_items_for(
         walk(sc, scenes, &mut Vec::new(), &mut out, Some(canvases));
     }
     out.extend(filter_preview);
+    out
+}
+
+/// The items viewers may hear: the program scene's, those of the scene it is coming from, what a
+/// Link sends, and anything the person listens to themselves. A scene that is only lined up in
+/// studio mode or shown in a multiview tile runs too, but is not among them.
+fn heard_items(
+    scenes: &SceneCollection,
+    program: usize,
+    from: Option<&ferrous_core::Scene>,
+    links: &[ferrous_core::LinkSourceTarget],
+    canvases: CanvasUse,
+) -> HashSet<u64> {
+    let mut out = shown_items_for(scenes, program, None, from, links, canvases, None);
+    let kept = scenes
+        .scenes
+        .iter()
+        .flat_map(|s| &s.items)
+        .filter(|i| i.audio_monitor != 0);
+    out.extend(kept.map(|i| i.id));
     out
 }
 
@@ -2974,6 +3039,9 @@ fn start_output_on(
                 log::warn!("GPU encoder not used ({e}); encoding through FFmpeg");
             }
         }
+    }
+    if let Some(why) = zero_copy_blocker(&cfg) {
+        log::warn!("GPU encoder not used ({why}); encoding through FFmpeg");
     }
     // A stop accepted while the GPU encoder was being tried must not spawn FFmpeg behind it.
     if cancel.is_cancelled() {
@@ -5923,6 +5991,7 @@ fn output_status(
             let state = o.state();
             OutputStatus {
                 active: true,
+                zero_copy: o.is_encoded_input(),
                 reconnecting,
                 phase: state.phase,
                 elapsed: o.elapsed(),
@@ -6543,6 +6612,64 @@ fn main_reasons(d: MainDemand) -> [bool; MAIN_REASONS.len()] {
     ]
 }
 
+/// Sums the GPU time of Ferrous's own timed work between two status updates (see
+/// [`EngineStatus::gpu_busy_ms_per_s`]).
+#[derive(Default)]
+struct GpuBusy {
+    ms: f32,
+    /// A timing has been read since collection was switched on. Until then "0 ms" would claim a
+    /// measurement that never happened; after it, a second with no work really is 0.
+    seen: bool,
+}
+
+impl GpuBusy {
+    /// `total` is the whole compose submission; `passes` stand in for it on a device that can only
+    /// time passes (the same rule as the perf log's `gpu busy`).
+    fn frame(&mut self, ui_seen: bool, ui_ms: f32, total: Option<f32>, passes: [Option<f32>; 4]) {
+        let compose = total.or_else(|| {
+            passes
+                .iter()
+                .any(Option::is_some)
+                .then(|| passes.into_iter().flatten().sum())
+        });
+        self.seen |= ui_seen || compose.is_some();
+        self.ms += ui_ms + compose.unwrap_or(0.0);
+    }
+
+    /// The figure for the `secs` since the last call, and starts the next interval.
+    fn take(&mut self, collecting: bool, secs: f32) -> Option<f32> {
+        let ms = std::mem::take(&mut self.ms);
+        if !collecting {
+            self.seen = false;
+            return None;
+        }
+        (self.seen && secs > 0.0).then(|| ms / secs)
+    }
+}
+
+/// Why an output with an NVIDIA encoder is not encoded inside Ferrous, for the log: `None` when the
+/// settings allow it (or the encoder is not NVIDIA's, where FFmpeg encoding is simply the design).
+/// Mirrors the checks at the top of [`zero_copy_config`], which declines silently.
+fn zero_copy_blocker(cfg: &OutputConfig) -> Option<&'static str> {
+    if !matches!(
+        cfg.encoder.encoder.as_str(),
+        "h264_nvenc" | "hevc_nvenc" | "av1_nvenc"
+    ) {
+        return None;
+    }
+    if !cfg.video.zero_copy_encoding {
+        Some("\"Encode on the GPU without copying frames\" is off in Settings, Video")
+    } else if cfg.video.renderer == ferrous_core::RendererMode::Cpu {
+        Some("the compositor is set to CPU only")
+    } else if !cfg.encoder.custom_args.trim().is_empty() {
+        Some("custom FFmpeg encoder options are set")
+    } else if ferrous_encode::preset_number(&cfg.encoder.encoder, &cfg.encoder.preset).is_none() {
+        Some("the encoder preset is not one NVENC has")
+    } else {
+        None
+    }
+}
+
 /// Whether GPU pass timestamps start collected: `FERROUS_GPU_STATS` or `FERROUS_PERF_LOG` is set to
 /// something other than empty/`0` (a stats consumer). Cached once in [`Engine::start`] and in the
 /// compositor's own construction; nothing looks the environment up per frame.
@@ -7084,6 +7211,7 @@ fn render_loop(
     // C8/L9: consumers that poll Link pictures as pixels, and the re-asserts that follow.
     let mut link_gpu_watch = LinkGpuWatch::default();
     let mut fps_window = (Instant::now(), 0u32);
+    let mut gpu_busy = GpuBusy::default();
     let mut lagged = 0u64;
     let mut render_ms_avg = 0f32;
     let mut max_frame_ms = 0f32;
@@ -7105,6 +7233,7 @@ fn render_loop(
     let mut last_synced: Option<Arc<SceneCollection>> = None;
     // Which canvases the last frame drew; decides which of the program scene's items need to run.
     let mut canvas_use = CanvasUse::BOTH;
+    let mut canvas_seen = CanvasSeen::new(Instant::now());
     let mut last_sync = Instant::now();
     // One warning per truncated nested path (the render loop clears the set when the collection
     // changes): a fixed collection must not repeat it every frame.
@@ -7131,6 +7260,10 @@ fn render_loop(
         !std::env::var_os("FERROUS_NV12_FUSE").is_some_and(|v| !v.is_empty() && v == "0");
     // Whether the program canvas was served from the memo last frame (a still picture).
     let mut program_static_last = false;
+    // An edit, a drag step or a source appearing that no composed frame has shown yet. It outlives the
+    // frame it happened on: a preview slower than the canvas does not compose on every frame, and a
+    // still scene has no later change to catch up with.
+    let mut picture_dirty = true;
     let (mut last_multiview, mut multiview_next) = (Instant::now(), 0usize);
     // Multiview tier (b): what the sheet ring was made for (sheet size + consumers), the per-tile
     // source/serial the engine last drew, and the numbers the status reports.
@@ -7512,6 +7645,7 @@ fn render_loop(
                 .filter(|l| l.sender.has_clients())
                 .map(|l| l.cfg.target.clone())
                 .collect();
+            let on_air_targets = link_targets.clone();
             if shared.multiview.load(Ordering::Relaxed) {
                 link_targets.extend(scenes.scenes.iter().map(|s| {
                     ferrous_core::LinkSourceTarget::Scene {
@@ -7519,6 +7653,21 @@ fn render_loop(
                     }
                 }));
             }
+            // A watched item (a source projector, a source being tried out) runs even when it is
+            // hidden; a watched scene brings its own sources along.
+            let watched = *shared.source_watch.lock();
+            let watched = watched.filter(|id| {
+                let items = scenes.scenes.iter().flat_map(|s| &s.items);
+                match items.clone().find(|i| i.id == *id).map(|i| &i.source) {
+                    Some(SourceConfig::Scene { name }) => {
+                        link_targets
+                            .push(ferrous_core::LinkSourceTarget::Scene { name: name.clone() });
+                        true
+                    }
+                    Some(_) => true,
+                    None => false,
+                }
+            });
             let studio_idx = *shared.studio_scene.lock();
             let mut shown = shown_items_for(
                 &scenes,
@@ -7547,8 +7696,25 @@ fn render_loop(
                     video.insert(id);
                 }
             }
+            if let Some(id) = watched {
+                shown.insert(id);
+                video.insert(id);
+            }
             visibility_changed |=
                 sync_sources_with_video(&mut cache, &scenes, &env, &shown, &video);
+            // Seen is not heard: what is only lined up, tiled or tried out stays out of the mix.
+            let heard = heard_items(
+                &scenes,
+                program_idx,
+                transition.as_ref().map(|t| &t.from),
+                &on_air_targets,
+                canvas_use,
+            );
+            for (id, entry) in &cache {
+                if let Some(ch) = &entry.audio {
+                    ch.set_off_air(!heard.contains(id));
+                }
+            }
             last_synced = Some(scenes.clone());
             last_sync = Instant::now();
         }
@@ -8131,6 +8297,7 @@ fn render_loop(
         // preview texture; the next changed frame composes and publishes normally.
         let ring_has_picture = !program_ring_live
             || shared.shared_preview.lock()[CanvasTarget::Program.index()].is_some();
+        picture_dirty |= drag_moved || collection_changed || visibility_changed || in_transition;
         let static_candidate = static_skip_enabled
             && !main_idle
             && !in_transition
@@ -8142,14 +8309,13 @@ fn render_loop(
             && !shared.multiview.load(Ordering::Relaxed)
             && shared.source_watch.lock().is_none()
             && !vcam_on
-            && !drag_moved
-            && !collection_changed
-            && !visibility_changed
+            && !picture_dirty
             && ring_has_picture
             && program_last
                 .as_ref()
                 .is_some_and(|f| (f.width, f.height) == compositor.size())
-            && !presence_animating(&scenes, &cache);
+            && !presence_animating(&scenes, &cache)
+            && !filters_animating(&scenes, &cache);
         let static_scene = static_candidate && !sources_new_picture(&mut cache);
         // R1/R11: this frame's program-ring facts, from one function, so the compose gate and the
         // three counters (`compose_skips`, `ring_publishes`, `ring_gated`) cannot disagree.
@@ -8189,6 +8355,9 @@ fn render_loop(
         // A frame this engine composes for the program picture itself (not a skip, an idle canvas or
         // the GPU mix). Its result is what `program_ring_skip` reuses later.
         let composing_program = !main_idle && !gpu_transition && !program_ring_skip;
+        if composing_program {
+            picture_dirty = false;
+        }
         // Both the idle path and the GPU mix own the incoming picture: an idle
         // main window has nothing to compose, and the mix composes both scenes
         // into its own scratch pictures below.
@@ -8701,7 +8870,10 @@ fn render_loop(
         }
         // Next sync: sources only a canvas that isn't drawn would show can rest. A change of which canvas is
         // drawn re-checks at the next periodic sync (a quarter of a second).
-        let drawn = CanvasUse::from_frame(!main_idle, vcanvas.is_some());
+        let drawn = canvas_seen.frame(
+            Instant::now(),
+            CanvasUse::from_frame(!main_idle, vcanvas.is_some()),
+        );
         if drawn != canvas_use {
             canvas_use = drawn;
             last_sync = Instant::now() - Duration::from_secs(1);
@@ -9230,11 +9402,16 @@ fn render_loop(
                     .iter()
                     .flat_map(|s| s.items.iter())
                     .find(|i| i.id == id);
-                let size = cache
-                    .get(&id)
-                    .map(|c| c.size)
-                    .filter(|(w, h)| *w > 0 && *h > 0);
-                if let (Some(item), Some((sw, sh))) = (item, size) {
+                let canvas = (video.base_width, video.base_height);
+                let size = match item.map(|i| &i.source) {
+                    Some(SourceConfig::Scene { .. }) => canvas,
+                    _ => cache.get(&id).map_or((0, 0), |c| c.size),
+                };
+                // Its size is known once it has been drawn: the first round draws it and shows
+                // nothing, for a source that is in no picture yet.
+                let known = size.0 > 0 && size.1 > 0;
+                let (sw, sh) = if known { size } else { canvas };
+                if let Some(item) = item {
                     let fit = (video.base_width as f32 / sw as f32)
                         .min(video.base_height as f32 / sh as f32)
                         .min(1.0);
@@ -9267,7 +9444,7 @@ fn render_loop(
                         ((sw as f32 * fit).round() as u32).min(f.width),
                         ((sh as f32 * fit).round() as u32).min(f.height),
                     );
-                    if !f.data.is_empty() && w > 0 && h > 0 {
+                    if known && !f.data.is_empty() && w > 0 && h > 0 {
                         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
                         for y in 0..h as usize {
                             let row = &f.data[y * f.width as usize * 4..][..w as usize * 4];
@@ -9468,6 +9645,12 @@ fn render_loop(
         pipe.ring_gated += u64::from(ring_now.gated);
         pipe_total += pipe;
         pipe_frames += 1;
+        gpu_busy.frame(
+            ui_samples > 0,
+            ui_us as f32 / 1000.0,
+            compose_total,
+            [main_pass, vert_pass, main_yuv, vert_yuv],
+        );
         if let Some(p) = &mut perf_log {
             p.gpu_passes([
                 main_pass,
@@ -9510,6 +9693,8 @@ fn render_loop(
             st.lagged_frames = lagged;
             st.max_frame_ms = max_frame_ms;
             st.gpu_ms = compositor.last_gpu_ms();
+            st.gpu_busy_ms_per_s =
+                gpu_busy.take(want_gpu_timestamps, fps_window.0.elapsed().as_secs_f32());
             st.preview_gpu_ms = compositor.last_side_gpu_ms();
             st.gpu_wait_ms = compositor.gpu_wait_ms();
             st.gpu_stalls = total;
@@ -10797,6 +10982,7 @@ fn scene_layers<'a>(
 ///
 /// The image is rebuilt only when the capture hands over a different shape (it `Arc`s one image
 /// per shape), so a moving cursor reuses the same frame and therefore the same compositor texture.
+#[cfg(windows)]
 fn cursor_sprite(
     c: &mut CachedSource,
     frame: &VideoFrame,
@@ -10828,6 +11014,17 @@ fn cursor_sprite(
     })
 }
 
+/// No capture off Windows hands over a cursor.
+#[cfg(not(windows))]
+fn cursor_sprite(
+    _: &mut CachedSource,
+    _: &VideoFrame,
+    _: &ferrous_core::Transform,
+    _: usize,
+) -> Option<ferrous_render::Sprite> {
+    None
+}
+
 /// Where a cursor overlay lands on the canvas for a source at `transform`, or `None` when it is
 /// outside the source's visible (cropped) area.
 ///
@@ -10836,6 +11033,7 @@ fn cursor_sprite(
 /// shows only its visible part), scaled with the source, and — when the source is rotated — rotated
 /// about the same centre as the source. The result is an ordinary sprite transform: a small quad
 /// over the source's frame, never part of the captured picture.
+#[cfg(windows)]
 fn cursor_transform(
     transform: &ferrous_core::Transform,
     frame: (u32, u32),
@@ -10870,8 +11068,18 @@ fn cursor_transform(
     let t = transform;
     let w = vis_w as f32 * t.scale_x;
     let h = vis_h as f32 * t.scale_y;
-    let px = t.x + ((sx + left) as f32 - cl as f32) * t.scale_x;
-    let py = t.y + ((sy + top) as f32 - ct as f32) * t.scale_y;
+    // The pointer keeps its own shape on a flipped source; only its place is mirrored.
+    let (mut ox, mut oy) = (
+        ((sx + left) as f32 - cl as f32) * t.scale_x,
+        ((sy + top) as f32 - ct as f32) * t.scale_y,
+    );
+    if t.flip_x {
+        ox = src_w as f32 * t.scale_x - ox - w;
+    }
+    if t.flip_y {
+        oy = src_h as f32 * t.scale_y - oy - h;
+    }
+    let (px, py) = (t.x + ox, t.y + oy);
     let (x, y) = if t.is_rotated() {
         // Rotate the sprite's centre about the source box's centre, exactly as the source's own
         // corners rotate; the quad carries the source's rotation about its own centre.
@@ -10897,6 +11105,8 @@ fn cursor_transform(
         crop: [left as u32, top as u32, right as u32, bottom as u32],
         opacity: t.opacity,
         rotation: t.rotation,
+        flip_x: false,
+        flip_y: false,
         // A pointer is pixel art: nearest sampling keeps it crisp when the source is scaled.
         scale_filter: ferrous_core::ScaleFilter::Point,
         blend: ferrous_core::BlendMode::Normal,
@@ -11367,10 +11577,17 @@ fn item_frame_with(
 fn sources_new_picture(cache: &mut HashMap<u64, CachedSource>) -> bool {
     let mut changed = false;
     for c in cache.values_mut() {
+        // Only a source on screen can change the picture. A hidden one that is kept running (or
+        // that cannot tell) must not hold the scene awake; showing it again draws by itself
+        // (`visibility_changed`).
+        if !c.activity.video {
+            continue;
+        }
         let (serial, cursor) = {
-            let Some(src) = c.source.as_ref() else {
+            let Some(src) = c.source.as_mut() else {
                 continue;
             };
+            src.poll();
             (src.frame_serial(), cursor_key(&**src))
         };
         if serial.is_none() || serial != c.frame_serial {
@@ -11428,6 +11645,29 @@ fn presence_animating(scenes: &SceneCollection, cache: &HashMap<u64, CachedSourc
                 item.hide_transition
             };
             transition.is_some_and(|tr| at.elapsed().as_millis() < u128::from(tr.ms))
+        })
+}
+
+/// Whether a source on screen has a filter whose result changes while the source's own picture does
+/// not: a scroll moves by time, a background mask arrives after the picture it belongs to, and a
+/// plugin may do anything. The still-scene gate must keep composing for them.
+fn filters_animating(scenes: &SceneCollection, cache: &HashMap<u64, CachedSource>) -> bool {
+    use ferrous_core::filters::VideoFilter;
+    scenes
+        .scenes
+        .iter()
+        .flat_map(|scene| scene.items.iter())
+        .filter(|item| cache.get(&item.id).is_some_and(|c| c.activity.video))
+        .flat_map(|item| item.video_filters.iter())
+        .any(|f| {
+            f.enabled
+                && match &f.filter {
+                    VideoFilter::Scroll { speed_x, speed_y } => *speed_x != 0.0 || *speed_y != 0.0,
+                    VideoFilter::BackgroundRemoval { .. } | VideoFilter::Plugin { .. } => true,
+                    VideoFilter::ChromaKey { .. }
+                    | VideoFilter::ColorCorrection { .. }
+                    | VideoFilter::Lut { .. } => false,
+                }
         })
 }
 
@@ -11917,6 +12157,7 @@ fn sync_sources_with_video(
                 idle_since: None,
                 starting: None,
                 shown: None,
+                #[cfg(windows)]
                 cursor: None,
                 frame_serial: None,
                 cursor_key: None,
@@ -14548,6 +14789,18 @@ mod idle_tests {
             .find(|i| i.id == vert_only)
             .unwrap()
             .visible = false;
+        // Lined up in studio mode it runs, but nobody hears it until it is on air.
+        let mut two = c.clone();
+        two.scenes.push(ferrous_core::Scene::new("Next"));
+        let next = two.add_item_to(1, "Song", two.scenes[0].items[0].source.clone());
+        let both_on = CanvasUse::BOTH;
+        let runs = shown_items_for(&two, 0, Some(1), None, &[], both_on, None);
+        assert!(runs.contains(&next));
+        assert!(!heard_items(&two, 0, None, &[], both_on).contains(&next));
+        assert!(heard_items(&two, 1, None, &[], both_on).contains(&next));
+        two.scenes[1].items[0].audio_monitor = 1;
+        assert!(heard_items(&two, 0, None, &[], both_on).contains(&next));
+
         let run = |use_: CanvasUse| shown_items_for(&c, 0, None, None, &[], use_, None);
         let v = run(CanvasUse {
             main: false,
@@ -15528,6 +15781,7 @@ mod idle_tests {
             idle_since: None,
             starting: None,
             shown: None,
+            #[cfg(windows)]
             cursor: None,
             frame_serial: None,
             cursor_key: None,
@@ -17385,6 +17639,58 @@ mod apply_guard_tests {
 }
 
 #[cfg(test)]
+mod gpu_display_tests {
+    use super::*;
+
+    /// The figure is time per second, whatever the interval was, and absent until measured: a dock
+    /// that shows "0 ms" before the first reading would claim a measurement that never happened.
+    #[test]
+    fn gpu_busy_is_a_rate_and_absent_until_measured() {
+        let mut busy = GpuBusy::default();
+        busy.frame(false, 0.0, None, [None; 4]);
+        assert_eq!(busy.take(true, 1.0), None, "no timing has been read");
+        busy.frame(true, 1.0, Some(3.0), [None; 4]);
+        assert_eq!(busy.take(true, 2.0), Some(2.0), "4 ms over 2 s");
+        // Measured since: a second with no work is a real zero.
+        assert_eq!(busy.take(true, 1.0), Some(0.0));
+        // Collection off forgets, so switching it back on cannot show a stale zero.
+        assert_eq!(busy.take(false, 1.0), None);
+        assert_eq!(busy.take(true, 1.0), None);
+        // A device that times passes only: their sum stands in for the whole submission.
+        busy.frame(false, 0.0, None, [Some(1.0), None, Some(0.5), None]);
+        assert_eq!(busy.take(true, 1.0), Some(1.5));
+    }
+
+    /// Every setting that silently sends an NVIDIA recording through FFmpeg is named in the log.
+    #[test]
+    fn a_blocked_gpu_encode_says_which_setting_blocked_it() {
+        let mut cfg = OutputConfig {
+            ffmpeg: "ffmpeg".into(),
+            target: Target::Stream {
+                url: "rtmp://x".into(),
+            },
+            video: Default::default(),
+            encoder: Default::default(),
+            audio_codec: ferrous_core::AudioCodec::Aac,
+            audio_bitrate_kbps: 160,
+            audio_tracks: Vec::new(),
+        };
+        cfg.encoder.encoder = "libx264".into();
+        cfg.video.zero_copy_encoding = false;
+        assert_eq!(zero_copy_blocker(&cfg), None, "not an NVIDIA encoder");
+        cfg.encoder.encoder = "h264_nvenc".into();
+        cfg.encoder.preset = "p5".into();
+        cfg.encoder.custom_args.clear();
+        assert!(zero_copy_blocker(&cfg).is_some_and(|w| w.contains("off in Settings")));
+        cfg.video.zero_copy_encoding = true;
+        cfg.video.renderer = ferrous_core::RendererMode::Auto;
+        assert_eq!(zero_copy_blocker(&cfg), None);
+        cfg.encoder.custom_args = "-bf 2".into();
+        assert!(zero_copy_blocker(&cfg).is_some_and(|w| w.contains("custom")));
+    }
+}
+
+#[cfg(all(test, windows))]
 mod cursor_overlay_tests {
     use super::*;
 
@@ -18132,6 +18438,7 @@ mod link_sync_tests {
             idle_since: None,
             starting: None,
             shown: None,
+            #[cfg(windows)]
             cursor: None,
             frame_serial: None,
             cursor_key: None,
@@ -18164,6 +18471,62 @@ mod link_sync_tests {
             sources_new_picture(&mut cache),
             "a source that cannot tell is treated as always-changing"
         );
+        // Off screen, neither a new picture nor "cannot tell" keeps the scene awake.
+        cache.get_mut(&1).unwrap().activity = ferrous_capture::SourceActivity::AUDIO_ONLY;
+        assert!(!sources_new_picture(&mut cache));
+    }
+
+    /// A 30 fps preview of a 60 fps canvas draws every other frame. Its sources stay on screen
+    /// throughout; only a canvas nobody has drawn for a while lets them rest.
+    #[test]
+    fn a_canvas_drawn_every_other_frame_stays_in_use() {
+        let start = Instant::now();
+        let mut seen = CanvasSeen::new(start);
+        let at = |frame: u64| start + Duration::from_micros(16_667 * frame);
+        for frame in 0..240 {
+            let drawn = CanvasUse::from_frame(frame % 2 == 0, false);
+            let used = seen.frame(at(frame), drawn);
+            assert!(used.main, "frame {frame}");
+            assert_eq!(used.vertical, frame < 60, "frame {frame}");
+        }
+        let later = at(240) + CanvasSeen::HOLD;
+        assert!(!seen.frame(later, CanvasUse::from_frame(false, false)).main);
+        assert!(seen.frame(later, CanvasUse::from_frame(true, false)).main);
+    }
+
+    /// A still source with a filter that moves by itself is not a still picture.
+    #[test]
+    fn a_filter_that_moves_keeps_the_static_gate_off() {
+        use ferrous_core::filters::{Filter, VideoFilter};
+        let mut scenes = SceneCollection::default();
+        scenes.current_scene_mut().items.clear();
+        let id = scenes.add_item(
+            "still",
+            SourceConfig::Color {
+                bgra: [0, 0, 0, 255],
+                width: 8,
+                height: 8,
+            },
+        );
+        let mut cache = HashMap::new();
+        cache.insert(id, cached_with_serial(Some(0)));
+        assert!(!filters_animating(&scenes, &cache));
+        let scroll = |speed_x| VideoFilter::Scroll {
+            speed_x,
+            speed_y: 0.0,
+        };
+        let set = |scenes: &mut SceneCollection, filter| {
+            scenes.scenes[0].items[0].video_filters = vec![Filter::new(filter)];
+        };
+        set(&mut scenes, scroll(0.0));
+        assert!(!filters_animating(&scenes, &cache), "a parked scroll");
+        set(&mut scenes, scroll(50.0));
+        assert!(filters_animating(&scenes, &cache));
+        scenes.scenes[0].items[0].video_filters[0].enabled = false;
+        assert!(!filters_animating(&scenes, &cache), "switched off");
+        scenes.scenes[0].items[0].video_filters[0].enabled = true;
+        cache.get_mut(&id).unwrap().activity = ferrous_capture::SourceActivity::AUDIO_ONLY;
+        assert!(!filters_animating(&scenes, &cache), "not on screen");
     }
 
     /// A show/hide transition animates by time even when the source frame is still, so the gate must

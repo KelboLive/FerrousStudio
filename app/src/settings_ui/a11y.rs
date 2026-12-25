@@ -586,7 +586,7 @@ mod a11y_tests {
         let changes = crate::settings_diff::diff(&snapshot, &draft);
         assert_eq!(changes.len(), 1);
         assert_eq!(
-            pending_sentence(&changes[0]),
+            super::pending::pending_sentence(&changes[0]),
             "Stream bitrate, 4,500 to 6,000 kbps, applies on OK"
         );
 
@@ -603,7 +603,7 @@ mod a11y_tests {
         draft.hotkeys[0].keys = "F9".into();
         let changes = crate::settings_diff::diff(&snapshot, &draft);
         assert_eq!(
-            pending_sentence(&changes[0]),
+            super::pending::pending_sentence(&changes[0]),
             "Start/Stop Recording, Ctrl + F9 to F9, applies on OK"
         );
     }

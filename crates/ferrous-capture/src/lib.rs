@@ -10,6 +10,7 @@ mod basic;
 pub mod browser;
 #[cfg(windows)]
 mod cursor;
+#[cfg(windows)]
 mod dxgi;
 pub mod ffsource;
 #[cfg(windows)]
@@ -158,6 +159,12 @@ pub trait Source: Send {
     fn frame_serial(&self) -> Option<u64> {
         None
     }
+    /// The engine is showing this source and only holds back because its picture has not changed.
+    ///
+    /// Called instead of [`Source::latest_frame`] on the frames a still scene skips. A source that
+    /// rests when nobody samples it, or that does its own housekeeping while being sampled (a game
+    /// capture looking for the game), must treat this as being sampled.
+    fn poll(&mut self) {}
     /// False once the source has died (e.g. captured window closed); the
     /// engine will try to recreate it.
     fn is_alive(&self) -> bool {

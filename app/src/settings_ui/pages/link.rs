@@ -1,13 +1,89 @@
-// Moved verbatim from settings_ui.rs (APP-SPLIT-PLAN-2, commit 2).
 use super::*;
+use crate::icons::Icon;
+use crate::kit;
+use ferrous_core::{LinkCodec, LinkSourceTarget};
+use theme::hue;
 
 impl SettingsWindow {
     pub(in crate::settings_ui) fn link_tab(&mut self, ui: &mut egui::Ui, probe: &ProbeState) {
-        use ferrous_core::{LinkCodec, LinkSourceTarget};
-        let link_ports = self.link_ports.clone();
-        ui.label(RichText::new("Send this PC's video and audio to another Ferrous Studio on your network (e.g. gaming PC → streaming PC). Receivers add an \"Ferrous Link\" source.").font(theme::font_ui(theme::TYPE_MICRO)).color(theme::muted()));
-        ui.label(RichText::new("CPU placement for all of Ferrous is in Settings → Video → Advanced rendering (X3D CPUs).").font(theme::font_ui(theme::TYPE_MICRO)).color(theme::muted()));
-        ui.label(RichText::new("The hardware codec holds an unchanged picture instead of re-encoding it, so a static scene costs almost no GPU.").font(theme::font_ui(theme::TYPE_MICRO)).color(theme::muted()));
+        let focus = self.pending_field_path();
+        let focus = focus.as_deref();
+        if let Some(n) = focus.and_then(|f| f.strip_prefix("links.")) {
+            self.edit_link = n.split('.').next().and_then(|n| n.parse().ok());
+        }
+        kit::note(ui, "Send this PC's picture and sound to another PC with Ferrous Studio, like a gaming PC to a streaming PC. On the other PC, add a Ferrous Link source.");
+        title(ui, "Outputs from this PC");
+        let (cols, w) = grid(ui.available_width(), 260.0, 12.0);
+        let cell = egui::vec2(w.min(360.0), 96.0);
+        let n = self.draft.links.len() + 1;
+        let mut clicked = None;
+        let mut add = false;
+        for start in (0..n).step_by(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                for i in start..(start + cols).min(n) {
+                    let Some(l) = self.draft.links.get_mut(i) else {
+                        let size = egui::vec2(cell.x.min(200.0), cell.y);
+                        add = add_place(ui, size, "Add an output").clicked();
+                        continue;
+                    };
+                    let what = match &l.target {
+                        LinkSourceTarget::Program => "Your whole picture".to_owned(),
+                        LinkSourceTarget::Scene { name } => format!("The scene {name}"),
+                        LinkSourceTarget::Source { name } => format!("The source {name}"),
+                    };
+                    let running = self.link_ports.iter().any(|(n, _)| *n == l.name);
+                    let foot = match (l.enabled, running, l.pin.is_empty()) {
+                        (false, ..) => "",
+                        (_, false, _) => "Starts when you press Apply",
+                        (.., true) => "Running, open to your network",
+                        _ => "Running, encrypted",
+                    };
+                    let open = self.edit_link == Some(i);
+                    let name = l.name.clone();
+                    if place(
+                        ui,
+                        cell,
+                        (Icon::Broadcast, hue::teal()),
+                        &name,
+                        &what,
+                        foot,
+                        Some(&mut l.enabled),
+                        open,
+                    ) {
+                        clicked = Some(i);
+                    }
+                }
+            });
+            ui.add_space(6.0);
+        }
+        if let Some(i) = clicked {
+            self.edit_link = if self.edit_link == Some(i) {
+                None
+            } else {
+                Some(i)
+            };
+        }
+        if add {
+            self.draft.links.push(ferrous_core::LinkOutputSettings {
+                enabled: true,
+                name: format!("Ferrous Link {n}"),
+                ..Default::default()
+            });
+            self.edit_link = Some(n - 1);
+        }
+        if let Some(i) = self.edit_link {
+            self.link_editor(ui, i, probe, focus);
+        }
+    }
+
+    fn link_editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        i: usize,
+        probe: &ProbeState,
+        focus: Option<&str>,
+    ) {
         let scenes = self.scenes.clone();
         let hw: Vec<String> = match probe {
             ProbeState::Done(p) => p
@@ -18,221 +94,150 @@ impl SettingsWindow {
                 .collect(),
             _ => vec!["libx264".into()],
         };
-        let mut remove = None;
-        for (i, l) in self.draft.links.iter_mut().enumerate() {
-            ui.push_id(("link", i), |ui| {
-                crate::theme::card().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-                        ui.checkbox(&mut l.enabled, "")
-                            .accessible_name(format!("Ferrous Link {} enabled", i + 1));
-                        ui.add(egui::TextEdit::singleline(&mut l.name).desired_width(180.0))
-                            .accessible_name(format!("Ferrous Link {} name", i + 1));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if icon_button(
-                                ui,
-                                "✖",
-                                &format!("Remove Ferrous Link output {}", i + 1),
-                                true,
-                            ) {
-                                remove = Some(i);
-                            }
-                        });
-                    });
-                    egui::Grid::new("lg").num_columns(2).spacing([theme::SPACE_L, theme::SPACE_S]).show(ui, |ui| {
-                        label_cell(ui, "Send");
-                        let label = match &l.target {
-                            LinkSourceTarget::Program => "Program output".to_string(),
-                            LinkSourceTarget::Scene { name } => format!("Scene: {name}"),
-                            LinkSourceTarget::Source { name } => format!("Source: {name}"),
-                        };
-                        ComboBox::from_id_salt("tgt").selected_text(label).width(240.0).show_ui(ui, |ui| {
-                            ui.selectable_value(&mut l.target, LinkSourceTarget::Program, "Program output");
-                            for (n, items) in &scenes {
-                                ui.selectable_value(&mut l.target, LinkSourceTarget::Scene { name: n.clone() }, format!("Scene: {n}"));
-                                for it in items {
-                                    ui.selectable_value(&mut l.target, LinkSourceTarget::Source { name: it.clone() }, format!("    Source: {it}"));
-                                }
-                            }
-                        }).response.accessible_name(format!("Ferrous Link {} source", i + 1));
-                        ui.end_row();
-                        label_cell(ui, "Codec");
-                        ui.horizontal(|ui| {
-                            let is = |c: &LinkCodec, k: u8| matches!((c, k), (LinkCodec::Jpeg { .. }, 0) | (LinkCodec::Lossless, 1) | (LinkCodec::Hardware { .. }, 2));
-                            if ui.selectable_label(is(&l.codec, 0), "JPEG (lowest latency)").clicked() && !is(&l.codec, 0) {
-                                l.codec = LinkCodec::Jpeg { quality: 92, full_chroma: false };
-                            }
-                            if ui.selectable_label(is(&l.codec, 1), "Lossless + alpha").clicked() {
-                                l.codec = LinkCodec::Lossless;
-                            }
-                            if ui.selectable_label(is(&l.codec, 2), "Hardware (lowest bandwidth)").clicked() && !is(&l.codec, 2) {
-                                l.codec = LinkCodec::Hardware { encoder: hw.first().cloned().unwrap_or("libx264".into()), bitrate_kbps: 20_000, preset: 6 };
-                            }
-                        });
-                        ui.end_row();
-                        match &mut l.codec {
-                            LinkCodec::Jpeg { quality, full_chroma } => {
-                                label_cell(ui, "Quality");
-                                ui.horizontal(|ui| {
-                                    ui.add(egui::Slider::new(quality, 30..=100))
-                                        .accessible_name(format!(
-                                            "Ferrous Link {} JPEG quality",
-                                            i + 1
-                                        ));
-                                    ui.checkbox(full_chroma, "Full colour detail")
-                                        .accessible_name(format!(
-                                            "Ferrous Link {} full colour detail",
-                                            i + 1
-                                        ))
-                                        .on_hover_text(
-                                        "Keeps colour at full resolution (4:4:4): sharper coloured text, HUD and thin lines, but about twice the CPU work and more bandwidth. Off sends colour at quarter resolution, like obs-teleport.",
-                                    );
-                                });
-                                ui.end_row();
-                                hint_row_wrapped(
-                                    ui,
-                                    "Recommended on a wired network: works like obs-teleport \
-                                     (whole-frame JPEG on several cores, paced playback). Needs \
-                                     roughly 150–600 Mbps at 1080p–1440p60. Auto CPU placement keeps \
-                                     the workers off the X3D cores; on Wi-Fi, use Hardware.",
-                                );
-                            }
-                            LinkCodec::Hardware { encoder, bitrate_kbps, preset } => {
-                                label_cell(ui, "Encoder");
-                                ui.horizontal(|ui| {
-                                    ComboBox::from_id_salt("lenc").selected_text(encoder.clone()).show_ui(ui, |ui| {
-                                        for e in &hw {
-                                            ui.selectable_value(encoder, e.clone(), e);
-                                        }
-                                    }).response.accessible_name(format!("Ferrous Link {} hardware encoder", i + 1));
-                                    ui.add(DragValue::new(bitrate_kbps).range(1000..=200_000).speed(100).suffix(" kbps"))
-                                        .accessible_name(format!("Ferrous Link {} hardware bitrate", i + 1));
-                                });
-                                ui.end_row();
-                                label_cell(ui, "Preset");
-                                ui.horizontal(|ui| {
-                                    ui.add_enabled_ui(encoder.contains("nvenc"), |ui| {
-                                        pub(in crate::settings_ui) const NAMES: [&str; 7] = ["P1 (fastest)", "P2", "P3", "P4 (balanced)", "P5", "P6 (recommended)", "P7 (best quality)"];
-                                        let current = NAMES[(*preset).clamp(1, 7) as usize - 1];
-                                        ComboBox::from_id_salt("lpreset").selected_text(current).show_ui(ui, |ui| {
-                                            for (i, n) in NAMES.iter().enumerate() {
-                                                ui.selectable_value(preset, i as u8 + 1, *n);
-                                            }
-                                        }).response.accessible_name(format!("Ferrous Link {} preset", i + 1));
-                                    })
-                                    .response
-                                    .on_hover_text("NVENC quality preset. Higher = cleaner detail at the same bitrate, but more GPU work per frame. P5 is the usual gaming sweet spot; P7 is for recordings.");
-                                    if button(
-                                        ui,
-                                        "Gaming",
-                                        Btn::Ghost,
-                                        true,
-                                        theme::control_height_compact(),
-                                        Some("P5 and 40 Mbps: much less encode work, still excellent at 1440p60."),
-                                    ) {
-                                        *preset = 5;
-                                        *bitrate_kbps = 40_000;
-                                    }
-                                });
-                                ui.end_row();
-                                hint_row_wrapped(
-                                    ui,
-                                    "For Wi-Fi or slower networks: GPU encode on this PC, GPU \
-                                     decode on the receiver. 20,000–50,000 kbps looks near-lossless \
-                                     at 1080p60; adds a few frames of latency. An unchanged picture \
-                                     is held, not re-encoded.",
-                                );
-                            }
-                            LinkCodec::Lossless => {
-                                hint_row_wrapped(
-                                    ui,
-                                    "Exact pixels and transparency, for overlays and mostly-static \
-                                     content. Full-screen motion at 1080p60 needs multiple Gbps.",
-                                );
+        let Some(l) = self.draft.links.get_mut(i) else {
+            self.edit_link = None;
+            return;
+        };
+        let port = self
+            .link_ports
+            .iter()
+            .find(|(n, _)| *n == l.name)
+            .map(|p| p.1);
+        let at = |f: &str| format!("links.{i}.{f}");
+        let named = |what: &str| format!("Ferrous Link {} {what}", i + 1);
+        let mut remove = false;
+        ui.push_id(("link", i), |ui| {
+            ui.add_space(4.0);
+            card(ui, |ui| {
+                row(ui, &at("name"), "Name", "What the other PC sees", focus, |ui| {
+                    remove = kit::icon_button(ui, Icon::Trash, &format!("Remove Ferrous Link output {}", i + 1)).clicked();
+                    text(ui, &named("name"), &mut l.name, "", 240.0, false);
+                });
+                row(ui, &at("target"), "What to send", "", focus, |ui| {
+                    let shown = match &l.target {
+                        LinkSourceTarget::Program => "Your whole picture".to_owned(),
+                        LinkSourceTarget::Scene { name } => format!("Scene: {name}"),
+                        LinkSourceTarget::Source { name } => format!("Source: {name}"),
+                    };
+                    pick(ui, "tgt", &named("source"), &shown, 260.0, |ui| {
+                        ui.selectable_value(&mut l.target, LinkSourceTarget::Program, "Your whole picture");
+                        for (n, items) in &scenes {
+                            ui.selectable_value(&mut l.target, LinkSourceTarget::Scene { name: n.clone() }, format!("Scene: {n}"));
+                            for it in items {
+                                ui.selectable_value(&mut l.target, LinkSourceTarget::Source { name: it.clone() }, format!("    Source: {it}"));
                             }
                         }
-                        label_cell(ui, "Size / FPS");
-                        ui.horizontal(|ui| {
-                            ui.add(DragValue::new(&mut l.width).range(0..=7680).prefix("w "))
-                                .accessible_name(format!("Ferrous Link {} width", i + 1));
-                            ui.add(DragValue::new(&mut l.height).range(0..=4320).prefix("h "))
-                                .accessible_name(format!("Ferrous Link {} height", i + 1));
-                            ui.add(DragValue::new(&mut l.fps).range(0..=240).prefix("fps "))
-                                .accessible_name(format!("Ferrous Link {} frame rate", i + 1));
-                            ui.label(RichText::new("0 = same as canvas").font(theme::font_ui(theme::TYPE_MICRO)).color(theme::muted()));
-                        });
-                        ui.end_row();
-                        label_cell(ui, "Audio");
-                        ui.horizontal(|ui| {
-                            crate::widgets::tip(ui.checkbox(&mut l.audio, "Send audio from"), "Send audio from");
-                            ComboBox::from_id_salt("ltrack").selected_text(format!("Track {}", l.audio_track + 1)).show_ui(ui, |ui| {
-                                for t in 0..6 {
-                                    ui.selectable_value(&mut l.audio_track, t, format!("Track {}", t + 1));
-                                }
-                            }).response.accessible_name(format!("Ferrous Link {} audio track", i + 1));
-                        });
-                        ui.end_row();
-                        label_cell(ui, "Pairing PIN");
-                        ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut l.pin).desired_width(90.0).hint_text("none"))
-                                .accessible_name(format!("Ferrous Link {} pairing PIN", i + 1));
-                            ui.label(RichText::new(if l.pin.is_empty() { "Open link (anyone on the network can watch)" } else { "Encrypted; receivers need this PIN" }).font(theme::font_ui(theme::TYPE_MICRO)).color(theme::muted()));
-                        });
-                        ui.end_row();
-                        label_cell(ui, "Port");
-                        ui.add(DragValue::new(&mut l.port).range(0..=65535)).on_hover_text("0 = automatic (47778 or next free)")
-                            .accessible_name(format!("Ferrous Link {} port", i + 1));
-                        ui.end_row();
-                        label_cell(ui, "Receivers use");
-                        ui.vertical(|ui| {
-                            // The port actually bound, once this output is running.
-                            let live = link_ports.iter().find(|(n, _)| *n == l.name).map(|(_, p)| *p);
-                            match live {
-                                Some(port) => {
-                                    let addrs = ferrous_link::discovery::local_addresses();
-                                    if addrs.is_empty() {
-                                        ui.label(RichText::new("No network adapter is connected.").font(theme::font_ui(theme::TYPE_MICRO)).color(theme::warn()));
-                                    }
-                                    for (adapter, ip, virt) in addrs {
-                                        ui.horizontal(|ui| {
-                                            let text = format!("{ip}:{port}");
-                                            let r = ui.add(egui::Label::new(RichText::new(&text).monospace().color(if virt { theme::muted() } else { theme::text() })).sense(egui::Sense::click()));
-                                            if r.on_hover_text("Click to copy").clicked() {
-                                                ui.ctx().copy_text(text);
-                                            }
-                                            ui.label(RichText::new(if virt { format!("{adapter} (virtual — usually not this one)") } else { adapter }).font(theme::font_ui(theme::TYPE_MICRO)).color(theme::muted()));
-                                        });
-                                    }
-                                    ui.label(RichText::new("Or pick it by name in the receiver's Ferrous Link source.").font(theme::font_ui(theme::TYPE_MICRO)).color(theme::muted()));
-                                }
-                                None => {
-                                    ui.label(RichText::new("Not running: enable it and click Apply.").font(theme::font_ui(theme::TYPE_MICRO)).color(theme::warn()));
-                                }
-                            }
-                        });
-                        ui.end_row();
                     });
                 });
+                let (kind, what) = match &l.codec {
+                    LinkCodec::Jpeg { .. } => (0, "For a wired network: 150 to 600 Mbps at 1080p to 1440p"),
+                    LinkCodec::Hardware { .. } => (1, "For Wi-Fi or slower networks. Adds a few frames of delay"),
+                    LinkCodec::Lossless => (2, "Exact, with transparency. For overlays: full-screen motion needs several Gbps"),
+                };
+                row(ui, &at("codec"), "Picture", what, focus, |ui| {
+                    let labels = ["Lowest delay", "Least network", "Lossless"];
+                    match segments(ui, "codec", &named("picture"), &labels, kind).filter(|k| *k != kind) {
+                        Some(0) => l.codec = LinkCodec::Jpeg { quality: 92, full_chroma: false },
+                        Some(1) => {
+                            let encoder = hw.first().cloned().unwrap_or("libx264".into());
+                            l.codec = LinkCodec::Hardware { encoder, bitrate_kbps: 20_000, preset: 6 };
+                        }
+                        Some(_) => l.codec = LinkCodec::Lossless,
+                        None => {}
+                    }
+                });
+                match &mut l.codec {
+                    LinkCodec::Jpeg { quality, full_chroma } => {
+                        row(ui, "", "Quality", "", None, |ui| {
+                            kit::slider_inline(ui, &named("JPEG quality"), quality, 30..=100, 30..=100, kit::Unit::plain(0));
+                        });
+                        let what = "Sharper colored text and thin lines, for about twice the processor work";
+                        flag(ui, "", "Full color detail", what, None, full_chroma);
+                    }
+                    LinkCodec::Hardware { encoder, bitrate_kbps, preset } => {
+                        row(ui, "", "Encoder", "", None, |ui| {
+                            pick(ui, "lenc", &named("hardware encoder"), &encoder.clone(), 220.0, |ui| {
+                                for e in &hw {
+                                    ui.selectable_value(encoder, e.clone(), e);
+                                }
+                            });
+                        });
+                        row(ui, "", "Bitrate", "20 to 50 Mbps looks near perfect at 1080p", None, |ui| {
+                            let mbps = kit::Unit { scale: 0.001, decimals: 0, suffix: " Mbps" };
+                            kit::slider_inline(ui, &named("hardware bitrate"), bitrate_kbps, 1000..=200_000, 5000..=100_000, mbps);
+                        });
+                        if encoder.contains("nvenc") {
+                            let what = "Higher is cleaner, with more work for the graphics card. P5 suits gaming";
+                            row(ui, "", "Effort", what, None, |ui| {
+                                let name = |p: u8| match p {
+                                    1 => "P1, fastest".to_owned(),
+                                    5 => "P5, for gaming".to_owned(),
+                                    6 => "P6, recommended".to_owned(),
+                                    7 => "P7, best".to_owned(),
+                                    p => format!("P{p}"),
+                                };
+                                pick(ui, "lpreset", &named("preset"), &name(*preset), 180.0, |ui| {
+                                    for p in 1..=7 {
+                                        ui.selectable_value(preset, p, name(p));
+                                    }
+                                });
+                            });
+                        }
+                    }
+                    LinkCodec::Lossless => {}
+                }
+                row(ui, &at("width"), "Size", "0 is the canvas's own size", focus, |ui| {
+                    size(ui, &named("size"), &mut l.width, &mut l.height, (7680, 4320), 0);
+                });
+                row(ui, &at("fps"), "Frame rate", "0 is the canvas's own", focus, |ui| {
+                    number(ui, &named("frame rate"), &mut l.fps, 0..=240, "fps");
+                });
+                row(ui, &at("audio"), "Sound", "", focus, |ui| {
+                    kit::toggle(ui, &mut l.audio, &named("sound"));
+                    if l.audio {
+                        super::stream::track_pick(ui, "ltrack", &named("audio track"), &mut l.audio_track);
+                    }
+                });
+                let what = if l.pin.is_empty() {
+                    "None: anyone on your network can watch"
+                } else {
+                    "Encrypted. The other PC needs this to watch"
+                };
+                row(ui, &at("pin"), "Pairing PIN", what, focus, |ui| {
+                    if kit::button(ui, Some(Icon::Redo), "New PIN").clicked() {
+                        use std::hash::{BuildHasher, Hasher};
+                        // Seeded by the system's own randomness, a new one each time.
+                        let n = std::collections::hash_map::RandomState::new().build_hasher().finish();
+                        l.pin = format!("{:06}", n % 1_000_000);
+                    }
+                    text(ui, &named("pairing PIN"), &mut l.pin, "none", 120.0, false);
+                });
+                row(ui, &at("port"), "Port", "0 picks a free one by itself", focus, |ui| {
+                    number(ui, &named("port"), &mut l.port, 0..=65535, "");
+                });
             });
-            ui.add_space(theme::SPACE_S);
-        }
-        if let Some(i) = remove {
+            if let Some(port) = port {
+                title(ui, "On the other PC");
+                card(ui, |ui| {
+                    row(ui, "", "Pick it by name", "It shows up by itself in the Ferrous Link source", None, |ui| {
+                        ui.label(RichText::new(&l.name).font(theme::font_display(theme::TYPE_BODY)));
+                    });
+                    for (adapter, ip, virt) in ferrous_link::discovery::local_addresses() {
+                        let what = if virt { "Virtual, usually not this one" } else { "Or type this address" };
+                        let address = format!("{ip}:{port}");
+                        row(ui, "", &adapter, what, None, |ui| {
+                            if kit::button(ui, Some(Icon::Copy), "Copy").clicked() {
+                                ui.ctx().copy_text(address.clone());
+                            }
+                            ui.label(&address);
+                        });
+                    }
+                });
+            }
+        });
+        if remove {
             self.draft.links.remove(i);
-        }
-        if button(
-            ui,
-            "+ Add Ferrous Link output",
-            Btn::Secondary,
-            true,
-            theme::control_height(),
-            None,
-        ) {
-            let n = self.draft.links.len() + 1;
-            self.draft.links.push(ferrous_core::LinkOutputSettings {
-                enabled: true,
-                name: format!("Ferrous Link {n}"),
-                ..Default::default()
-            });
+            self.edit_link = None;
         }
     }
 }

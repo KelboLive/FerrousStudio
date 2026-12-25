@@ -1,13 +1,9 @@
 //! Typography for Ferrous Studio.
 //!
-//! egui's bundled face is thin and low-contrast, which is most of why the old UI
-//! read as "bland". We register the Windows UI face (Segoe UI Variable on
-//! Windows 11, the static Segoe UI otherwise) for text, its semibold cut for
-//! headings, and Consolas for the tabular numerals the docks rely on.
-//!
-//! If a file cannot be read - a cut-down Windows image, or CI - the family falls
-//! back to egui's own fonts, so the app always starts. Everything is one atlas
-//! built once at start-up: no extra GPU passes and no per-frame cost.
+//! The text face is Geist (regular and semibold, with one-width digits) and the icons are Phosphor,
+//! both bundled so the app looks the same on every PC. Windows' Segoe UI stands behind them for the
+//! scripts they do not cover, and egui's own faces behind that, so the app always starts. Everything
+//! is one atlas built once at start-up: no extra GPU passes and no per-frame cost.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -17,6 +13,8 @@ use eframe::egui::{self, FontData, FontDefinitions, FontFamily};
 /// Family names registered here and used by `theme::font_*`.
 pub const UI: &str = "ferrous-ui";
 pub const DISPLAY: &str = "ferrous-display";
+/// Large numbers only: it holds the digits and what a number is written with.
+pub const NUMBERS: &str = "ferrous-numbers";
 pub const MONO: &str = "ferrous-mono";
 
 const REGULAR: &[&str] = &[
@@ -41,73 +39,82 @@ fn read_first(paths: &[&str]) -> Option<Vec<u8>> {
     paths.iter().find_map(|path| std::fs::read(path).ok())
 }
 
+/// The interface's own faces, so the app looks the same on every PC. Built by
+/// `tools/build_ui_fonts.py`; the licences are beside the files.
+const UI_REGULAR: &[u8] = include_bytes!("../assets/fonts/FerrousUI-Regular.ttf");
+const UI_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/FerrousUI-SemiBold.ttf");
+const UI_BOLD: &[u8] = include_bytes!("../assets/fonts/FerrousUI-Bold.ttf");
+const ICONS: &[u8] = include_bytes!("../assets/fonts/FerrousIcons.ttf");
+
 /// The app's font families, with every face available on this machine.
 pub fn definitions() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
-    let proportional = fonts
-        .families
-        .get(&FontFamily::Proportional)
-        .cloned()
-        .unwrap_or_default();
-    let monospace = fonts
-        .families
-        .get(&FontFamily::Monospace)
-        .cloned()
-        .unwrap_or_default();
-
-    // Text: the system UI face first, egui's fonts (and its emoji faces) after,
-    // so 🎁 and friends keep working.
-    let ui = match read_first(REGULAR) {
-        Some(bytes) => {
-            fonts.font_data.insert(
-                "ferrous-segoe".to_owned(),
-                Arc::new(FontData::from_owned(bytes)),
-            );
-            let mut list = vec!["ferrous-segoe".to_owned()];
-            list.extend(proportional.iter().cloned());
-            fonts
-                .families
-                .insert(FontFamily::Proportional, list.clone());
-            list
-        }
-        None => proportional.clone(),
+    let family_of = |fonts: &FontDefinitions, family: &FontFamily| {
+        fonts.families.get(family).cloned().unwrap_or_default()
     };
+    let proportional = family_of(&fonts, &FontFamily::Proportional);
+    let monospace = family_of(&fonts, &FontFamily::Monospace);
+    for (name, bytes) in [
+        ("ferrous-regular", UI_REGULAR),
+        ("ferrous-semibold", UI_SEMIBOLD),
+        ("ferrous-bold", UI_BOLD),
+        ("ferrous-icons", ICONS),
+    ] {
+        fonts
+            .font_data
+            .insert(name.to_owned(), Arc::new(FontData::from_static(bytes)));
+    }
+    // Windows' own face behind ours: it has the scripts ours does not (a viewer's name, a file
+    // name, a window title can be in any language). egui's faces come last.
+    let mut fallback = |name: &str, paths: &[&str]| -> Vec<String> {
+        read_first(paths)
+            .map(|bytes| {
+                fonts
+                    .font_data
+                    .insert(name.to_owned(), Arc::new(FontData::from_owned(bytes)));
+                name.to_owned()
+            })
+            .into_iter()
+            .collect()
+    };
+    let system = fallback("ferrous-segoe", REGULAR);
+    let system_semibold = fallback("ferrous-segoe-semibold", SEMIBOLD);
+    let system_mono = fallback("ferrous-mono", MONOSPACE);
+
+    // The icon face is first everywhere: it only answers for its own symbols, so letters fall
+    // through to the text face, while a symbol inside a label is drawn in the app's icon set.
+    let stack = |lists: &[&[String]]| -> Vec<String> {
+        let mut out = vec!["ferrous-icons".to_owned()];
+        for list in lists {
+            for name in *list {
+                if !out.contains(name) {
+                    out.push(name.clone());
+                }
+            }
+        }
+        out
+    };
+    let regular = ["ferrous-regular".to_owned()];
+    let semibold = ["ferrous-semibold".to_owned()];
+    let bold = ["ferrous-bold".to_owned()];
+    let ui = stack(&[&regular, &system, &proportional]);
+    let display = stack(&[&semibold, &system_semibold, &system, &proportional]);
+    let code = stack(&[&system_mono, &monospace]);
+    // Readouts use the text face too: its digits are all one width, so columns still line up.
+    let numbers = ui.clone();
+    let heavy = stack(&[&bold, &semibold, &system_semibold]);
     fonts
         .families
-        .insert(FontFamily::Name(UI.into()), ui.clone());
-
-    // Headings: the semibold cut, falling back to the regular text face.
-    let display = match read_first(SEMIBOLD) {
-        Some(bytes) => {
-            fonts.font_data.insert(
-                "ferrous-segoe-semibold".to_owned(),
-                Arc::new(FontData::from_owned(bytes)),
-            );
-            let mut list = vec!["ferrous-segoe-semibold".to_owned()];
-            list.extend(ui.iter().cloned());
-            list
-        }
-        None => ui,
-    };
+        .insert(FontFamily::Name(NUMBERS.into()), heavy);
+    fonts.families.insert(FontFamily::Proportional, ui.clone());
+    fonts.families.insert(FontFamily::Monospace, code);
+    fonts.families.insert(FontFamily::Name(UI.into()), ui);
     fonts
         .families
         .insert(FontFamily::Name(DISPLAY.into()), display);
-
-    // Numbers: a monospace face makes fps, ms and dB columns line up.
-    let mono = match read_first(MONOSPACE) {
-        Some(bytes) => {
-            fonts.font_data.insert(
-                "ferrous-mono".to_owned(),
-                Arc::new(FontData::from_owned(bytes)),
-            );
-            let mut list = vec!["ferrous-mono".to_owned()];
-            list.extend(monospace.iter().cloned());
-            fonts.families.insert(FontFamily::Monospace, list.clone());
-            list
-        }
-        None => monospace,
-    };
-    fonts.families.insert(FontFamily::Name(MONO.into()), mono);
+    fonts
+        .families
+        .insert(FontFamily::Name(MONO.into()), numbers);
     fonts
 }
 

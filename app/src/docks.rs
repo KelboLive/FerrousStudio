@@ -24,23 +24,7 @@ use crate::theme;
 // `theme.rs`). The only number that stays local is the readout row: a readout is a compact
 // control, so it asks the theme for that height.
 
-/// The dock's scroll bars: one width, one colour, and a resting thumb. Floating bars sit on the
-/// content instead of taking a column, so a scrolling dock never reflows. The shell-wide default
-/// belongs in `theme.rs`; this keeps the Stats surfaces identical until it moves there.
-///
-/// egui's floating default hides the bar until the pointer enters the dock (`dormant_*_opacity`
-/// 0), which made a clipped Performance card row look like the end of the list. The dormant
-/// values below keep the thumb visible while the content overflows, without adding a column.
-fn dock_scroll(ui: &mut egui::Ui) {
-    let scroll = &mut ui.style_mut().spacing.scroll;
-    scroll.bar_width = theme::SPACE_S;
-    scroll.floating_width = theme::SPACE_S;
-    scroll.floating_allocated_width = 0.0;
-    scroll.handle_min_length = theme::control_height_compact();
-    scroll.foreground_color = true;
-    scroll.dormant_background_opacity = 0.10;
-    scroll.dormant_handle_opacity = 1.0;
-}
+mod view;
 
 /// Menus line their items up on a 24 pt rhythm instead of egui's default.
 fn menu_rhythm(ui: &mut egui::Ui) {
@@ -150,23 +134,25 @@ pub fn view_menu(
         });
     }
     ui.separator();
-    preview_menu(ui, settings);
-    ui.separator();
     let edit_custom = ui
-        .button("🌐 Custom Browser Docks…")
+        .button(format!(
+            "{}  Custom browser docks…",
+            crate::icons::Icon::Browser.glyph()
+        ))
         .on_hover_text("Add docks that show a web page: chat, alerts, activity feeds")
         .clicked();
     if edit_custom {
         ui.close();
     }
     ui.separator();
-    ui.checkbox(&mut settings.lock_layout, "🔒 Lock layout")
+    ui.checkbox(&mut settings.lock_layout, "Lock docks")
         .on_hover_text("Prevent docks from being dragged or closed by accident");
     ui.separator();
     ui.menu_button("Layout presets", |ui| {
         for p in PRESETS {
             if ui.button(p.label()).clicked() {
                 *l = Layout::from_preset(p);
+                settings.tall_layout = Some(p == Preset::Tall);
                 ui.close();
             }
         }
@@ -256,7 +242,7 @@ impl History {
 pub fn sparkline(ui: &mut egui::Ui, h: &History, max: f32, col: Color32, size: Vec2) {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, theme::radius_control(), theme::bg());
+    p.rect_filled(rect, theme::radius_control(), theme::well());
     if h.0.len() < 2 {
         return;
     }
@@ -332,7 +318,7 @@ impl Smooth {
     }
 }
 
-fn fmt_bytes(b: u64) -> String {
+pub(crate) fn fmt_bytes(b: u64) -> String {
     let gb = b as f64 / 1_073_741_824.0;
     if gb >= 1.0 {
         format!("{gb:.1} GB")
@@ -400,6 +386,8 @@ pub struct StatsInput<'a> {
     pub receivers: &'a [LinkReceiverQuality],
     pub remote_clients: Option<usize>,
     pub fps_target: u32,
+    /// `video.gpu_priority`: only then does the scheduling-priority row mean anything.
+    pub gpu_priority: bool,
 }
 
 const STAT_GROUPS: &[(&str, &[(&str, &str)])] = &[
@@ -422,7 +410,7 @@ const STAT_GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("sys_cpu", "System CPU"),
             ("sys_mem", "System memory"),
             ("gpu", "GPU usage"),
-            ("gpu_engines", "GPU engine breakdown"),
+            ("gpu_engines", "Windows GPU counter (diagnostic)"),
             ("vram", "GPU memory (VRAM)"),
         ],
     ),
@@ -475,7 +463,7 @@ fn starts_numeric(text: &str) -> bool {
 fn value_widget(text: &str, tone: Color32) -> egui::WidgetText {
     let (number, unit) = split_unit(text);
     let font = if starts_numeric(number) {
-        theme::font_mono(theme::TYPE_BODY)
+        theme::font_display(theme::TYPE_BODY)
     } else {
         theme::font_ui(theme::TYPE_BODY)
     };
@@ -494,8 +482,8 @@ fn value_widget(text: &str, tone: Color32) -> egui::WidgetText {
             unit,
             0.0,
             egui::TextFormat {
-                font_id: theme::font_ui(theme::TYPE_MICRO),
-                color: theme::faint(),
+                font_id: theme::font_display(theme::TYPE_BODY),
+                color: tone,
                 ..Default::default()
             },
         );
@@ -507,15 +495,18 @@ fn value_widget(text: &str, tone: Color32) -> egui::WidgetText {
 fn stat_header(ui: &mut egui::Ui, text: &str) {
     ui.add(
         egui::Label::new(
-            RichText::new(text.to_uppercase())
-                .font(theme::font_ui(theme::TYPE_MICRO))
-                .color(theme::muted()),
+            RichText::new(text)
+                .font(theme::font_display(theme::TYPE_BODY))
+                .color(theme::text()),
         )
         .truncate(),
     );
 }
 
-/// One readout row: muted label left, right-hand content right, one hairline under it. The label
+/// Height of a readout.
+const ROW_H: f32 = 36.0;
+
+/// One readout row: label left, right-hand content right, one hairline under it. The label
 /// shrinks (with an ellipsis) before it can push the value out of the dock, and the right-hand
 /// block is laid out right-to-left, so every value in a group ends on the same edge.
 fn stat_row_with(
@@ -524,9 +515,9 @@ fn stat_row_with(
     right: impl FnOnce(&mut egui::Ui),
 ) -> egui::Response {
     let top = ui.available_rect_before_wrap();
-    let rect = top.with_max_y(top.min.y + theme::control_height_compact());
+    let rect = top.with_max_y(top.min.y + ROW_H);
     egui::Sides::new()
-        .height(theme::control_height_compact())
+        .height(ROW_H)
         .spacing(theme::SPACE_S)
         .shrink_left()
         .truncate()
@@ -536,7 +527,7 @@ fn stat_row_with(
                 ui.add(egui::Label::new(
                     RichText::new(label)
                         .font(theme::font_ui(theme::TYPE_BODY))
-                        .color(theme::muted()),
+                        .color(theme::text().lerp_to_gamma(theme::muted(), 0.35)),
                 ));
             },
             right,
@@ -578,8 +569,8 @@ fn stat_row(ui: &mut egui::Ui, label: &str, value: RichText, note: Option<&str>)
             ui.add(
                 egui::Label::new(
                     RichText::new(n)
-                        .font(theme::font_mono(theme::TYPE_MICRO))
-                        .color(theme::faint()),
+                        .font(theme::font_ui(13.0))
+                        .color(theme::muted()),
                 )
                 .truncate(),
             );
@@ -619,15 +610,6 @@ impl Level {
         }
     }
 
-    /// The one-glyph cue for a cell too tight for a word. The word still goes on hover and in the
-    /// accessible name, so the glyph is never the whole cue.
-    fn glyph(self) -> Option<&'static str> {
-        match self {
-            Self::Normal => None,
-            Self::High | Self::Over => Some("!"),
-        }
-    }
-
     /// The ink the level is drawn in; `normal` is the reading's own colour.
     fn ink(self, normal: Color32) -> Color32 {
         match self {
@@ -642,6 +624,7 @@ impl Level {
 /// returned unchanged, so a healthy row reads exactly as it did before.
 fn level_caption(caption: &str, level: Level) -> String {
     match level.word() {
+        Some(word) if caption.is_empty() => word.to_string(),
         Some(word) => format!("{caption} · {word}"),
         None => caption.to_string(),
     }
@@ -650,14 +633,6 @@ fn level_caption(caption: &str, level: Level) -> String {
 /// A performance card's headline, e.g. `"12.34 ms total · high"`; normal is unchanged.
 fn perf_total_text(total: f32, level: Level) -> String {
     level_caption(&format!("{total:.2} ms total"), level)
-}
-
-/// The accessible name of a tight performance-stage cell, e.g. `"Capture, high"`.
-fn figure_name(label: &str, level: Level) -> String {
-    match level.word() {
-        Some(word) => format!("{label}, {word}"),
-        None => label.to_string(),
-    }
 }
 
 /// A readout with a level: label left, value and caption right, and the
@@ -681,25 +656,28 @@ fn stat_bar_row(
         ui.add(
             egui::Label::new(
                 RichText::new(&caption)
-                    .font(theme::font_mono(theme::TYPE_MICRO))
-                    .color(theme::faint()),
+                    .font(theme::font_ui(13.0))
+                    .color(theme::muted()),
             )
             .truncate(),
         );
     });
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Status, true, spoken.clone()));
-    let rect = resp.rect;
-    let track = egui::Rect::from_min_max(
-        Pos2::new(rect.left(), rect.bottom() - 2.0),
-        Pos2::new(rect.right(), rect.bottom()),
-    );
+    // The bar has a strip of its own under the words, over the row's hairline.
+    let (strip, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 10.0), Sense::hover());
+    let over = resp.rect.bottom() - 0.5;
     ui.painter()
-        .rect_filled(track, 1.0, theme::border().linear_multiply(0.5));
-    let w = track.width() * frac.clamp(0.0, 1.0);
-    if w > 0.5 {
-        let fill = egui::Rect::from_min_max(track.min, Pos2::new(track.left() + w, track.bottom()));
-        ui.painter().rect_filled(fill, 1.0, level.ink(normal));
-    }
+        .hline(strip.x_range(), over, Stroke::new(1.0, theme::card_fill()));
+    let track = egui::Rect::from_min_size(
+        Pos2::new(strip.left(), strip.top() - 2.0),
+        Vec2::new(strip.width(), 5.0),
+    );
+    crate::kit::meter(ui.painter(), track, frac, level.ink(normal));
+    ui.painter().hline(
+        strip.x_range(),
+        strip.bottom() - 0.5,
+        Stroke::new(1.0, theme::line_soft()),
+    );
     resp
 }
 
@@ -735,7 +713,7 @@ impl Stat {
                         pill(ui, &n.to_string(), tone);
                     } else {
                         ui.add(egui::Label::new(
-                            RichText::new("0").font(theme::font_mono(theme::TYPE_BODY)).color(tone),
+                            RichText::new("0").font(theme::font_display(theme::TYPE_BODY)).color(tone),
                         ));
                     }
                 })
@@ -875,66 +853,96 @@ fn gpu_engines_line(engines: &HashMap<String, f32>) -> Option<String> {
     )
 }
 
-const GPU_ENGINES_HINT: &str = "Ferrous Studio's shares of the same Task Manager \"GPU Engine\" counters. 3D is render and composite work, Copy is texture copies and readbacks, and Video Encode/Decode are the graphics card's hardware codec engines.";
+const GPU_ENGINES_HINT: &str = "What Task Manager shows for Ferrous Studio. Windows' own GPU counter is not a reliable measure of this app: it has read 66 % while the whole graphics card was 4 % busy, and has gone above 100 %. Kept for diagnostics only. Use Ferrous GPU work and Graphics card above.";
 
-/// The OS per-engine row's value and note. `None` (not Windows, or the counter is missing) reads
-/// **unknown**, never 0: a 0 would claim the app scheduled no GPU work, which is a different fact
-/// from "this machine cannot report it".
-fn gpu_os_engine_text(os: Option<f32>) -> (String, String) {
-    match os {
-        Some(v) => (
-            format!("{v:.0} %"),
-            "scheduling time, not utilisation".to_string(),
-        ),
-        None => (
-            "unknown".to_string(),
-            "OS engine counter unavailable".to_string(),
-        ),
+const GPU_WORK_HINT: &str = "Time the graphics card spent on Ferrous Studio's own work: drawing your scenes, the vertical canvas and this window. It leaves out the video encoder, which is separate hardware with its own row, and the extra pictures of studio mode and multiview.";
+
+const GPU_CARD_HINT: &str = "How busy the whole graphics card is, counting every program on it, as reported by NVIDIA's driver (the same figure nvidia-smi shows). While you play, most of this is your game.";
+
+const GPU_ENCODER_HINT: &str = "How busy the graphics card's video encoder is, counting every program that uses it. It is separate hardware from the part that draws your game.";
+
+/// The share of time a "ms of GPU work per second" figure stands for, in percent.
+pub(crate) fn gpu_busy_percent(ms_per_s: f32) -> f32 {
+    ms_per_s / 10.0
+}
+
+/// A small percentage with enough digits to be a reading rather than "0%".
+pub(crate) fn fine_percent(v: f32) -> String {
+    if v < 10.0 {
+        format!("{v:.1}%")
+    } else {
+        format!("{v:.0}%")
     }
 }
 
-/// The OS per-engine figure for this process: Windows' `\GPU Engine(*)\Utilization Percentage`, the
-/// source Task Manager's GPU graph draws. It is the **scheduled time** of an engine, not
-/// utilisation, so it reads 10–30× high for a compositor presenting a large window.
-fn gpu_os_engine_row(os: Option<f32>) -> Stat {
-    let (value, note) = gpu_os_engine_text(os);
-    Stat::Pair(
-        "GPU (OS engine)".into(),
-        RichText::new(value).color(if os.is_some() {
-            theme::text()
-        } else {
-            theme::muted()
-        }),
-        Some(note),
-    )
-    .hint(GPU_OS_ENGINE_HINT)
-}
-
-const GPU_OS_ENGINE_HINT: &str = "The two GPU numbers, side by side. The GPU row above is the graphics card's whole-GPU utilisation from the driver — the same figure nvidia-smi reports, and the one the GPU budget is judged by. This row is Ferrous Studio's share of Windows' \"GPU Engine\" counters, the source Task Manager's GPU graph draws: it measures how much of each window an engine had a context scheduled, including present and queue time, so a compositor presenting a large window reads 10-30x high (35 % here while the whole card is at 3 %). It is scheduling time, not utilisation. Judge this app by the GPU row above and by GPU compositing (the app's own pass time), never by this number or Task Manager's graph.";
-
-/// The GPU group's two headline rows, in draw order: the driver's whole-GPU utilisation first (the
-/// trustworthy number the budget is judged by), then the OS per-engine figure for this process. The
-/// priority/clock/encoder rows follow outside this helper.
-fn gpu_rows(gpu: Option<f32>, os_engine: Option<f32>) -> Vec<Stat> {
-    let mut rows = Vec::with_capacity(2);
-    match gpu {
-        Some(v) => rows.push(Stat::Bar(
-            "GPU".into(),
-            format!("{v:.0}%"),
-            "busiest engine".into(),
-            v / 100.0,
-            theme::ok(),
-            Level::of(v, 80.0, 95.0),
-        )),
-        None => rows.push(Stat::Pair(
-            "GPU".into(),
-            RichText::new("n/a on this system"),
-            None,
-        )),
+/// The GPU group's rows, in draw order: Ferrous Studio's own work, then the whole card, then the
+/// video encoder. Each says whose load it is. A figure that could not be measured says so; Windows'
+/// "GPU Engine" counter is never drawn in its place.
+fn gpu_rows(busy_ms_per_s: Option<f32>, card: Option<f32>, encoder: Option<f32>) -> Vec<Stat> {
+    let missing = |label: &str, why: &str| {
+        Stat::Pair(
+            label.into(),
+            RichText::new("\u{2013}").color(theme::muted()),
+            Some(why.into()),
+        )
+    };
+    let mut rows = Vec::with_capacity(3);
+    rows.push(
+        match busy_ms_per_s {
+            Some(ms) => {
+                let pct = gpu_busy_percent(ms);
+                Stat::Bar(
+                    "Ferrous GPU work".into(),
+                    fine_percent(pct),
+                    format!("{ms:.0} ms a second"),
+                    pct / 100.0,
+                    theme::ok(),
+                    Level::of(pct, 25.0, 50.0),
+                )
+            }
+            None => missing("Ferrous GPU work", "no GPU timing yet"),
+        }
+        .hint(GPU_WORK_HINT),
+    );
+    rows.push(
+        match card {
+            // Never coloured as a warning: a game is supposed to fill the card.
+            Some(v) => Stat::Bar(
+                "Graphics card".into(),
+                format!("{v:.0}%"),
+                "all apps".into(),
+                v / 100.0,
+                theme::accent2(),
+                Level::Normal,
+            ),
+            None => missing("Graphics card", "NVIDIA only"),
+        }
+        .hint(GPU_CARD_HINT),
+    );
+    if let Some(v) = encoder {
+        rows.push(
+            Stat::Pair(
+                "Video encoder".into(),
+                RichText::new(format!("{v:.0}%")),
+                Some("all apps".into()),
+            )
+            .hint(GPU_ENCODER_HINT),
+        );
     }
-    rows.push(gpu_os_engine_row(os_engine));
     rows
 }
+
+/// Who compresses a running output's video, in words, and whether it is the fast path. `None` while
+/// it is not running.
+fn encoder_path(o: &ferrous_engine::OutputStatus) -> Option<(&'static str, bool)> {
+    o.active.then_some(if o.zero_copy {
+        ("Ferrous, on the GPU", true)
+    } else {
+        ("FFmpeg", false)
+    })
+}
+
+const ENCODER_PATH_HINT: &str = "Who compresses the video. \"Ferrous, on the GPU\" is the fast path: frames never leave the graphics card. \"FFmpeg\" copies every frame out first, which costs CPU and memory. With an NVIDIA encoder, the log says why the fast path was not used.";
 
 // ---------------------------------------------------------------- Ferrous Link
 
@@ -1993,73 +2001,136 @@ fn section_hint(ui: &mut egui::Ui, text: &str) {
     ui.add_space(theme::SPACE_S);
 }
 
+/// The rows of the Outputs card: the stream and its destinations, the recording, the replay buffer.
+fn output_rows(s: &StatsInput<'_>) -> Vec<view::OutputRow> {
+    use crate::icons::Icon;
+    let mbps = |kbps: f32| format!("{:.1} Mbps", kbps / 1000.0);
+    let one = |name: &str, look, o: &ferrous_engine::OutputStatus| {
+        let total = (o.frames_written + o.frames_skipped).max(1);
+        let pct = o.frames_skipped as f32 * 100.0 / total as f32;
+        view::OutputRow {
+            name: name.into(),
+            look,
+            state: if o.reconnecting && !o.active {
+                ("Reconnecting", theme::warn())
+            } else if o.active {
+                ("Running", theme::ok())
+            } else {
+                ("Off", theme::muted())
+            },
+            time: if o.active {
+                crate::widgets::fmt_duration(o.elapsed)
+            } else {
+                String::new()
+            },
+            bitrate: if o.active {
+                mbps(o.bitrate_kbps)
+            } else {
+                String::new()
+            },
+            skipped: (o.active && o.frames_skipped > 0).then(|| {
+                let level = Level::of(pct, 0.5, 2.0);
+                (
+                    level_caption(
+                        &format!("{} frames skipped ({pct:.1}%)", o.frames_skipped),
+                        level,
+                    ),
+                    level,
+                )
+            }),
+            by: encoder_path(o),
+            slow: (o.active && o.speed > 0.0 && o.speed < 0.97)
+                .then(|| format!("Encoding at {:.0}% of real time", o.speed * 100.0)),
+        }
+    };
+    let mut rows = vec![one(
+        "Stream",
+        (Icon::Broadcast, theme::hue::violet()),
+        &s.status.streaming,
+    )];
+    for (name, live, retry, kbps, skipped) in s.destinations {
+        rows.push(view::OutputRow {
+            name: name.clone(),
+            look: (Icon::Broadcast, theme::hue::pink()),
+            state: if *live {
+                ("Running", theme::ok())
+            } else if *retry {
+                ("Reconnecting", theme::warn())
+            } else {
+                ("Down", theme::warn())
+            },
+            time: String::new(),
+            bitrate: if *live { mbps(*kbps) } else { String::new() },
+            skipped: (*skipped > 0).then(|| (format!("{skipped} frames skipped"), Level::High)),
+            by: None,
+            slow: None,
+        });
+    }
+    rows.push(one(
+        "Recording",
+        (Icon::Record, theme::rec()),
+        &s.status.recording,
+    ));
+    rows.push(view::OutputRow {
+        name: "Replay buffer".into(),
+        look: (Icon::Save, theme::hue::amber()),
+        state: if s.replay_active {
+            ("Running", theme::ok())
+        } else {
+            ("Off", theme::muted())
+        },
+        time: String::new(),
+        bitrate: if s.replay_active {
+            "Keeping the last moments".into()
+        } else {
+            String::new()
+        },
+        skipped: None,
+        by: None,
+        slow: None,
+    });
+    rows
+}
+
 pub fn stats_dock(
     ui: &mut egui::Ui,
     s: &StatsInput<'_>,
     cfg: &mut UiSettings,
     smooth: &mut Smooth,
 ) {
-    ui.horizontal(|ui| {
-        if !theme::is_in_dock() {
-            stat_header(ui, "Stats");
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.menu_button("⚙ Choose stats", |ui| {
-                menu_rhythm(ui);
-                for (group, items) in STAT_GROUPS {
-                    let title = if theme::uppercase_headers() {
-                        group.to_uppercase()
-                    } else {
-                        (*group).to_string()
-                    };
-                    ui.label(
-                        RichText::new(title)
-                            .font(theme::font_ui(theme::TYPE_MICRO))
-                            .strong()
-                            .color(theme::muted()),
-                    );
-                    for (id, label) in *items {
-                        let mut on = !cfg.hidden_stats.iter().any(|h| h == id);
-                        if ui
-                            .checkbox(&mut on, RichText::new(*label).color(theme::text()))
-                            .changed()
-                        {
-                            if on {
-                                cfg.hidden_stats.retain(|h| h != id);
-                            } else {
-                                cfg.hidden_stats.push(id.to_string());
-                            }
-                        }
-                    }
-                }
-                ui.separator();
-                if ui.button("Show all").clicked() {
-                    cfg.hidden_stats.clear();
-                }
-            });
-        });
-    });
+    if !theme::is_in_dock() {
+        stat_header(ui, "Stats");
+    }
+    let fps = smooth.get("fps", s.status.fps);
+    let ft = smooth.get("ft", s.status.render_ms);
+    let budget = 1000.0 / s.fps_target.max(1) as f32;
+    let target = s.fps_target as f32;
+    let health = if fps < target - 5.0 || ft > budget {
+        Level::Over
+    } else if fps < target - 1.0 || ft > budget * 0.7 || s.sys.sys_cpu > 90.0 {
+        Level::High
+    } else {
+        Level::Normal
+    };
+    view::stats_header(ui, health, cfg);
+    ui.add_space(theme::SPACE_XS);
     let on = |id: &str| !cfg.hidden_stats.iter().any(|h| h == id);
     let st = s.status;
     let sys = s.sys;
-    dock_scroll(ui);
     egui::ScrollArea::vertical().id_salt("stats_scroll").show(ui, |ui| {
-        // Collected first, then laid out in as many columns as the dock's width holds (a wide dock
-        // used to show one column with empty space beside it, and needed scrolling).
-        let budget = 1000.0 / s.fps_target.max(1) as f32;
-        let fps = smooth.get("fps", st.fps);
-        let ft = smooth.get("ft", st.render_ms);
+        ui.spacing_mut().item_spacing.y = 12.0;
         let mut groups: Vec<(&str, Vec<Stat>)> = Vec::new();
 
         let mut g = Vec::new();
         if on("fps") {
-            g.push(Stat::Pair("Frame rate".into(), RichText::new(format!("{fps:.1} / {} fps", s.fps_target)).color(level(s.fps_target as f32 - fps, 1.0, 5.0)), on("max_frame").then(|| format!("worst {:.1} ms", st.max_frame_ms))));
-        } else if on("max_frame") {
-            g.push(Stat::Pair("Worst frame (1 s)".into(), RichText::new(format!("{:.2} ms", st.max_frame_ms)), None));
+            g.push(Stat::Pair("Frame rate".into(), RichText::new(format!("{fps:.1}")).color(level(s.fps_target as f32 - fps, 1.0, 5.0)), Some(format!("of {} fps", s.fps_target))));
+        }
+        if on("max_frame") {
+            g.push(Stat::Pair("Worst frame".into(), RichText::new(format!("{:.1} ms", st.max_frame_ms)), Some("last second".into())));
         }
         if on("frame_time") {
             let frac = ft / budget;
-            g.push(Stat::Bar("Frame time".into(), format!("{ft:.1} ms"), format!("of {budget:.1} ms budget"), frac, theme::accent2(), Level::of(frac * 100.0, 70.0, 100.0)));
+            g.push(Stat::Bar("Frame time".into(), format!("{ft:.1} ms"), format!("of {budget:.1} ms"), frac, theme::accent2(), Level::of(frac * 100.0, 70.0, 100.0)));
         }
         if on("renderer") {
             g.push(Stat::Pair("Compositor".into(), RichText::new(st.renderer.clone()), None));
@@ -2075,21 +2146,22 @@ pub fn stats_dock(
         let mut g = Vec::new();
         if on("ember_cpu") {
             let v = smooth.get("own_cpu", sys.own.cpu / sys.cores.max(1) as f32);
-            g.push(Stat::Bar("CPU".into(), format!("{v:.1}%"), format!("{:.0}% of one core", sys.own.cpu), v / 100.0, theme::accent(), Level::of(v, 50.0, 80.0)));
+            g.push(Stat::Bar("Processor".into(), format!("{v:.1}%"), String::new(), v / 100.0, theme::accent(), Level::of(v, 50.0, 80.0)));
         }
         if on("ember_mem") {
             let frac = sys.own.mem_bytes as f32 / sys.sys_mem_total.max(1) as f32;
-            g.push(Stat::Bar("Memory".into(), fmt_bytes(sys.own.mem_bytes), format!("{:.1}% of system memory", frac * 100.0), frac, theme::accent().lerp_to_gamma(theme::accent2(), 0.5), Level::Normal));
+            g.push(Stat::Bar("Memory".into(), fmt_bytes(sys.own.mem_bytes), format!("of {}", fmt_bytes(sys.sys_mem_total)), frac, theme::accent().lerp_to_gamma(theme::accent2(), 0.5), Level::Normal));
         }
         groups.push(("Ferrous Studio", g));
 
         let mut g = Vec::new();
         if on("gpu") {
-            let gpu = sys.gpu.map(|v| smooth.get("gpu", v));
-            // The trustworthy whole-GPU number first, then the OS per-engine figure (scheduled time)
-            // beside it, so nobody reads Task Manager's graph as this app's utilisation again.
-            g.extend(gpu_rows(gpu, sys.own.gpu));
-            if sys.elevated == Some(false) {
+            g.extend(gpu_rows(
+                st.gpu_busy_ms_per_s.map(|v| smooth.get("gpu_busy", v)),
+                sys.gpu.map(|v| smooth.get("gpu", v)),
+                sys.gpu_encoder.map(|v| smooth.get("gpu_encoder", v)),
+            ));
+            if s.gpu_priority && sys.elevated == Some(false) {
                 g.push(Stat::Pair("GPU priority".into(), RichText::new("limited (not administrator)").color(theme::live()), None).hint("Windows only gives a program the top GPU scheduling priority when it runs as administrator. When a game uses the whole GPU, Ferrous Studio can then fall behind. Close it and start it again with right-click, Run as administrator."));
             }
             if !sys.other_encoders.is_empty() {
@@ -2108,21 +2180,21 @@ pub fn stats_dock(
         }
         if on("gpu_engines") {
             if let Some(line) = gpu_engines_line(&sys.own_gpu_engines) {
-                g.push(Stat::Pair("GPU engines".into(), RichText::new(line), None).hint(GPU_ENGINES_HINT));
+                g.push(Stat::Pair("Windows GPU counter".into(), RichText::new(line).color(theme::muted()), None).hint(GPU_ENGINES_HINT));
             }
         }
         if on("sys_cpu") {
             let v = smooth.get("sys_cpu", sys.sys_cpu);
-            g.push(Stat::Bar("System CPU".into(), format!("{v:.1}%"), format!("{} threads", sys.cores), v / 100.0, theme::accent(), Level::of(v, 70.0, 90.0)));
+            g.push(Stat::Bar("Processor".into(), format!("{v:.1}%"), String::new(), v / 100.0, theme::accent(), Level::of(v, 70.0, 90.0)));
         }
         if on("sys_mem") {
             let pct = sys.sys_mem_used as f32 / sys.sys_mem_total.max(1) as f32 * 100.0;
-            g.push(Stat::Bar("System memory".into(), format!("{pct:.0}%"), format!("{} of {}", fmt_bytes(sys.sys_mem_used), fmt_bytes(sys.sys_mem_total)), pct / 100.0, theme::accent2(), Level::of(pct, 80.0, 92.0)));
+            g.push(Stat::Bar("Memory".into(), fmt_bytes(sys.sys_mem_used), format!("of {}", fmt_bytes(sys.sys_mem_total)), pct / 100.0, theme::accent2(), Level::of(pct, 80.0, 92.0)));
         }
         if on("vram") {
             g.push(Stat::Pair("GPU memory".into(), RichText::new(sys.vram_used.map(fmt_bytes).unwrap_or_else(|| "n/a".into())), None));
         }
-        groups.push(("System", g));
+        groups.push(("This PC", g));
 
         let mut g = Vec::new();
         if on("disk_free") {
@@ -2131,26 +2203,14 @@ pub fn stats_dock(
         if on("rec_left") {
             let kbps = if st.recording.active && st.recording.bitrate_kbps > 0.0 { st.recording.bitrate_kbps } else { s.record_kbps_setting as f32 };
             let left = sys.disk_free.map(|b| b as f32 * 8.0 / 1000.0 / kbps.max(1.0));
-            g.push(Stat::Pair("Recording time left".into(), match left {
+            g.push(Stat::Pair("Room to record".into(), match left {
                 Some(secs) => RichText::new(recording_left_text(secs)).color(if secs < 1800.0 { theme::live() } else { theme::text() }),
                 None => RichText::new("unknown"),
-            }, Some(format!("at {:.1} Mbps", kbps / 1000.0))));
+            }, Some(format!("at {:.0} Mbps", kbps / 1000.0))));
         }
         groups.push(("Storage", g));
         groups.retain(|(_, g)| !g.is_empty());
 
-        // Overall health, in the header pill.
-        let (health, tone) = if fps < s.fps_target as f32 - 5.0 || ft > budget {
-            ("Struggling", theme::live())
-        } else if fps < s.fps_target as f32 - 1.0 || ft > budget * 0.7 || sys.sys_cpu > 90.0 {
-            ("Under strain", theme::warn())
-        } else {
-            ("All smooth", theme::ok())
-        };
-        ui.horizontal(|ui| {
-            pill(ui, health, tone);
-        });
-        ui.add_space(theme::SPACE_S);
         // Nothing left to show: every readout was switched off under "Choose stats". A quiet hint
         // instead of a blank body between the health pill and the bottom of the dock. The sections
         // below the columns count as readouts too, so the hint only appears when all of them are off.
@@ -2163,121 +2223,16 @@ pub fn stats_dock(
             return;
         }
 
-        // As many columns of groups as the dock's width holds. The 18 pt pitch is the column
-        // gutter, not element spacing: it is part of the column arithmetic below.
-        const COL_PITCH: f32 = 18.0;
-        let width = ui.available_width();
-        let cols = ((width + COL_PITCH) / 300.0).floor().clamp(1.0, 4.0) as usize;
-        let col_w = (width - COL_PITCH * (cols as f32 - 1.0)) / cols as f32;
-        let mut columns: Vec<Vec<&(&str, Vec<Stat>)>> = vec![Vec::new(); cols];
-        let mut heights = vec![0usize; cols];
-        for gr in &groups {
-            let c = (0..cols).min_by_key(|&c| heights[c]).unwrap_or(0);
-            heights[c] += gr.1.len() + 1;
-            columns[c].push(gr);
+        if !groups.is_empty() {
+            view::stat_cards(ui, groups);
         }
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = COL_PITCH;
-            for col in &columns {
-                ui.allocate_ui_with_layout(Vec2::new(col_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    ui.set_width(col_w);
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    for (i, &(name, ref stats)) in col.iter().enumerate() {
-                        if i > 0 {
-                            ui.add_space(theme::SPACE_M);
-                        }
-                        stat_header(ui, name);
-                        ui.add_space(theme::SPACE_XS);
-                        for st in stats {
-                            st.show(ui);
-                        }
-                    }
-                });
-            }
-        });
-        if on("outputs") && ui.available_width() < 520.0 {
-            // Narrow dock: one wrapped line per output instead of a six-column table.
-            ui.add_space(theme::SPACE_M);
-            stat_header(ui, "Outputs");
-            ui.add_space(theme::SPACE_XS);
-            let out = |ui: &mut egui::Ui, name: &str, o: &ferrous_engine::OutputStatus| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-                    ui.label(RichText::new(name).font(theme::font_ui(theme::TYPE_BODY)).strong().color(theme::text()));
-                    let (txt, col) = if o.reconnecting && !o.active { ("Reconnecting", theme::warn()) } else if o.active { ("Live", theme::ok()) } else { ("Off", theme::muted()) };
-                    ui.label(RichText::new(txt).font(theme::font_ui(theme::TYPE_MICRO)).color(col));
-                    if o.active {
-                        let total = (o.frames_written + o.frames_skipped).max(1);
-                        let pct = o.frames_skipped as f32 * 100.0 / total as f32;
-                        ui.label(RichText::new(crate::widgets::fmt_duration(o.elapsed)).font(theme::font_mono(theme::TYPE_MICRO)).color(theme::muted()));
-                        ui.label(RichText::new(format!("{:.0} kbps", o.bitrate_kbps)).font(theme::font_mono(theme::TYPE_MICRO)).color(theme::muted()));
-                        ui.label(RichText::new(format!("{} skipped ({pct:.1}%)", o.frames_skipped)).font(theme::font_mono(theme::TYPE_MICRO)).color(level(pct, 0.5, 2.0)));
-                        if o.speed > 0.0 {
-                            ui.label(RichText::new(format!("{:.2}x", o.speed)).font(theme::font_mono(theme::TYPE_MICRO)).color(if o.speed < 0.97 { theme::warn() } else { theme::muted() }));
-                        }
-                    }
-                });
-            };
-            out(ui, "Stream", &st.streaming);
-            out(ui, "Recording", &st.recording);
-            for (name, live, retry, kbps, skipped) in s.destinations {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-                    ui.add(egui::Label::new(RichText::new(name).font(theme::font_ui(theme::TYPE_BODY)).strong().color(theme::text())).truncate());
-                    ui.label(RichText::new(if *live { "Live" } else if *retry { "Reconnecting" } else { "Down" }).font(theme::font_ui(theme::TYPE_MICRO)).color(if *live { theme::ok() } else { theme::warn() }));
-                    ui.label(RichText::new(format!("{kbps:.0} kbps · {skipped} skipped")).font(theme::font_mono(theme::TYPE_MICRO)).color(theme::muted()));
-                });
-            }
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-                ui.label(RichText::new("Replay buffer").font(theme::font_ui(theme::TYPE_BODY)).strong().color(theme::text()));
-                ui.label(RichText::new(if s.replay_active { "Buffering" } else { "Off" }).font(theme::font_ui(theme::TYPE_MICRO)).color(if s.replay_active { theme::ok() } else { theme::muted() }));
-            });
-        } else if on("outputs") {
-            ui.add_space(theme::SPACE_M);
-            stat_header(ui, "Outputs");
-            ui.add_space(theme::SPACE_XS);
-            egui::Grid::new("outputs_grid").num_columns(6).spacing([theme::SPACE_M, 6.0]).show(ui, |ui| {
-                for h in ["Output", "Status", "Time", "Bitrate", "Skipped (encoder)", "Speed"] {
-                    ui.label(RichText::new(h.to_uppercase()).font(theme::font_ui(theme::TYPE_MICRO)).strong().color(theme::muted()));
-                }
-                ui.end_row();
-                let mut out = |name: &str, o: &ferrous_engine::OutputStatus| {
-                    ui.label(RichText::new(name).font(theme::font_ui(theme::TYPE_BODY)).color(theme::text()));
-                    let (txt, col) = if o.reconnecting && !o.active { ("Reconnecting", theme::warn()) } else if o.active { ("Live", theme::ok()) } else { ("Off", theme::muted()) };
-                    ui.label(RichText::new(txt).font(theme::font_ui(theme::TYPE_MICRO)).color(col));
-                    ui.label(RichText::new(if o.active { crate::widgets::fmt_duration(o.elapsed) } else { "-".into() }).font(theme::font_mono(theme::TYPE_MICRO)).color(theme::text()));
-                    ui.label(RichText::new(if o.active { format!("{:.0} kbps", o.bitrate_kbps) } else { "-".into() }).font(theme::font_mono(theme::TYPE_MICRO)).color(theme::text()));
-                    let total = (o.frames_written + o.frames_skipped).max(1);
-                    let pct = o.frames_skipped as f32 * 100.0 / total as f32;
-                    ui.label(RichText::new(if o.active { format!("{} ({pct:.1}%)", o.frames_skipped) } else { "-".into() }).font(theme::font_mono(theme::TYPE_MICRO)).color(level(pct, 0.5, 2.0)));
-                    ui.label(RichText::new(if o.active && o.speed > 0.0 { format!("{:.2}x", o.speed) } else { "-".into() }).font(theme::font_mono(theme::TYPE_MICRO)).color(if o.active && o.speed > 0.0 && o.speed < 0.97 { theme::warn() } else { theme::text() }));
-                    ui.end_row();
-                };
-                out("Stream", &st.streaming);
-                out("Recording", &st.recording);
-                for (name, live, retry, kbps, skipped) in s.destinations {
-                    ui.label(RichText::new(name).font(theme::font_ui(theme::TYPE_BODY)).color(theme::text()));
-                    ui.label(RichText::new(if *live { "Live" } else if *retry { "Reconnecting" } else { "Down" }).font(theme::font_ui(theme::TYPE_MICRO)).color(if *live { theme::ok() } else { theme::warn() }));
-                    ui.label(RichText::new("-").font(theme::font_mono(theme::TYPE_MICRO)).color(theme::muted()));
-                    ui.label(RichText::new(format!("{kbps:.0} kbps")).font(theme::font_mono(theme::TYPE_MICRO)).color(theme::text()));
-                    ui.label(RichText::new(skipped.to_string()).font(theme::font_mono(theme::TYPE_MICRO)).color(theme::text()));
-                    ui.label(RichText::new("-").font(theme::font_mono(theme::TYPE_MICRO)).color(theme::muted()));
-                    ui.end_row();
-                }
-                ui.label(RichText::new("Replay buffer").font(theme::font_ui(theme::TYPE_BODY)).color(theme::text()));
-                ui.label(RichText::new(if s.replay_active { "Buffering" } else { "Off" }).font(theme::font_ui(theme::TYPE_MICRO)).color(if s.replay_active { theme::ok() } else { theme::muted() }));
-                for _ in 0..4 {
-                    ui.label("");
-                }
-                ui.end_row();
-            });
+        if on("outputs") {
+            view::outputs(ui, &output_rows(s));
         }
         if on("audio_buffers") && !s.channels.is_empty() {
-            ui.add_space(theme::SPACE_M);
-            stat_header(ui, "Audio buffers");
-            ui.add_space(theme::SPACE_XS);
-            ui.scope(|ui| {
+            crate::kit::card(ui, |ui| {
+                let sound = theme::hue::teal();
+                crate::kit::heading(ui, crate::icons::Icon::Waves, sound, "Sound waiting to be mixed", |_| {});
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for (name, ms, active) in s.channels {
                     let value = if *active {
@@ -2295,7 +2250,9 @@ pub fn stats_dock(
             // or as soon as anything asks for attention. Nothing here is green unless a session is
             // actually live (C10).
             let health = link_health(s.links, s.receivers);
-            ui.add_space(theme::SPACE_M);
+            crate::kit::card(ui, |ui| {
+            let link = theme::hue::teal();
+            crate::kit::heading(ui, crate::icons::Icon::Link, link, "Ferrous Link", |_| {});
             let resp = link_health_row(ui, &health);
             let expanded = !health.compact || resp.hovered();
             if expanded {
@@ -2360,17 +2317,18 @@ pub fn stats_dock(
                     }
                 }
             }
+            });
         } else if on("links") {
             // The section is on and there is nothing to report yet: say so in one quiet line
             // rather than leaving the dock with a gap where the Link rows would be.
             section_hint(ui, "No Ferrous Link outputs or receivers on this PC.");
         }
         if on("remote") {
-            ui.add_space(theme::SPACE_M);
-            ui.label(RichText::new(match s.remote_clients {
-                Some(n) => format!("Remote control: {n} client(s) connected"),
-                None => "Remote control: off".into(),
-            }).font(theme::font_ui(theme::TYPE_MICRO)).color(theme::muted()));
+            crate::kit::note(ui, &match s.remote_clients {
+                Some(1) => "1 device is connected for remote control".to_owned(),
+                Some(n) => format!("{n} devices are connected for remote control"),
+                None => "Remote control is off".to_owned(),
+            });
         }
     });
 }
@@ -2384,8 +2342,12 @@ pub struct PerfState {
     proc_cpu: HashMap<String, History>,
     total_cpu: History,
     total_gpu: History,
+    /// Ferrous Studio's own share of the card, measured.
+    own_gpu: History,
     last_sample: Option<Instant>,
     sort_by_cost: bool,
+    /// The source whose own graphs are open.
+    open: Option<u64>,
 }
 
 pub struct PerfRow {
@@ -2393,6 +2355,8 @@ pub struct PerfRow {
     pub scene: String,
     pub name: String,
     pub kind: &'static str,
+    /// Its icon and colour, as in the Sources list.
+    pub look: (crate::icons::Icon, Color32),
     pub perf: SourcePerf,
 }
 
@@ -2408,10 +2372,11 @@ pub fn perf_dock(
     rows: &[PerfRow],
     outputs: &[(String, u32)],
     sys: &Snapshot,
-    fps: f32,
+    status: &EngineStatus,
     cfg: &mut UiSettings,
     smooth: &mut Smooth,
 ) {
+    let fps = status.fps.max(1.0);
     // Sample histories at the input period (1 Hz, the rate the counters move).
     if st.last_sample.is_none_or(|t| t.elapsed() >= INPUT_PERIOD) {
         st.last_sample = Some(Instant::now());
@@ -2427,17 +2392,12 @@ pub fn perf_dock(
                 .entry(r.id)
                 .or_default()
                 .push(ms_to_core_pct(r.perf.source_ms + r.perf.composite_ms, fps) + helper);
-            let helper_gpu: f32 = r
-                .perf
-                .pids
-                .iter()
-                .filter_map(|p| sys.per_pid.get(p))
-                .filter_map(|p| p.gpu)
-                .sum();
             st.gpu
                 .entry(r.id)
                 .or_default()
-                .push(r.perf.gpu_ms.map(|g| g * fps / 10.0).unwrap_or(0.0) + helper_gpu);
+                // Measured compositing time only. A helper process's Windows counter used to be added
+                // here: a different unit, and often a far larger number.
+                .push(r.perf.gpu_ms.map(|g| g * fps / 10.0).unwrap_or(0.0));
         }
         for (label, pid) in outputs {
             st.proc_cpu
@@ -2477,481 +2437,85 @@ pub fn perf_dock(
         );
         st.total_cpu.push(cpu);
         st.total_gpu.push(gpu);
+        let own = ease(
+            &st.own_gpu,
+            status.gpu_busy_ms_per_s.map_or(0.0, gpu_busy_percent),
+        );
+        st.own_gpu.push(own);
     }
-    // Header: title, sort and scene filter on one wrapping row.
-    ui.horizontal_wrapped(|ui| {
-        if !theme::is_in_dock() {
-            stat_header(ui, "Performance Monitor");
-        }
-        ui.toggle_value(
-            &mut st.sort_by_cost,
-            RichText::new("Sort by cost").color(theme::muted()),
-        );
-        crate::widgets::tip(
-            ui.checkbox(
-                &mut cfg.perf_current_scene_only,
-                RichText::new("Current scene only").color(theme::muted()),
-            ),
-            "Current scene only",
-        );
-    });
-    let own = smooth.get("perf_own", sys.own.cpu);
-    let own_pct = own / sys.cores.max(1) as f32;
+    let cores = sys.cores.max(1) as f32;
+    let own_pct = smooth.get("perf_own", sys.own.cpu) / cores;
     let gpu_now = sys.gpu.map(|g| smooth.get("perf_gpu", g));
-    // One graph with both lines, a legend with the live numbers, labelled gridlines and time ends.
-    let r = labelled_graph(
-        ui,
-        &st.total_cpu,
-        gpu_now.map(|_| &st.total_gpu),
-        sys.cores.max(1) as f32,
-        own_pct,
-        gpu_now,
-    );
-    r.on_hover_text("Task Manager and RTSS show the CPU figure as a share of all cores. A program using several cores can pass 100% of one core: 200% means two cores' worth of work.");
-    ui.label(
-        RichText::new(format!("CPU {own_pct:.1}% of all cores = {own:.0}% of one core. GPU is the busiest engine on this system."))
-            .font(theme::font_ui(theme::TYPE_MICRO))
-            .color(theme::faint()),
-    );
-    if let Some(line) = gpu_engines_line(&sys.own_gpu_engines) {
-        ui.add(
-            egui::Label::new(
-                RichText::new(format!("GPU engines: {line}"))
-                    .font(theme::font_ui(theme::TYPE_MICRO))
-                    .color(theme::faint()),
-            )
-            .truncate(),
-        )
-        .on_hover_text(GPU_ENGINES_HINT);
+    let busy = status
+        .gpu_busy_ms_per_s
+        .map(|ms| gpu_busy_percent(smooth.get("perf_gpu_busy", ms)));
+    let encoder = sys.gpu_encoder.map(|e| smooth.get("perf_encoder", e));
+    if !theme::is_in_dock() {
+        stat_header(ui, "Performance Monitor");
     }
-    ui.add_space(theme::SPACE_S);
-    let mut order: Vec<&PerfRow> = rows.iter().collect();
-    if st.sort_by_cost {
-        let cost = |r: &PerfRow| r.perf.source_ms + r.perf.composite_ms;
-        order.sort_by(|a, b| cost(b).total_cmp(&cost(a)));
-    }
-    perf_cards(ui, st, &order, outputs, sys, smooth, ui.available_width());
-}
-
-/// CPU and GPU history in one chart: gridlines labelled in percent, "60 s ago" and "now" under the
-/// ends, and the latest values written at the right edge of each line.
-fn labelled_graph(
-    ui: &mut egui::Ui,
-    cpu: &History,
-    gpu: Option<&History>,
-    cores: f32,
-    cpu_now: f32,
-    gpu_now: Option<f32>,
-) -> egui::Response {
-    let cpu_col = theme::accent();
-    let gpu_col = theme::ok();
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-        let mut first = true;
-        let mut key = |ui: &mut egui::Ui, col: Color32, text: String| {
-            if !first {
-                ui.add_space(theme::SPACE_S);
-            }
-            first = false;
-            let (dot, _) = ui.allocate_exact_size(Vec2::new(6.0, 6.0), Sense::hover());
-            ui.painter().circle_filled(dot.center(), 3.0, col);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(text)
-                        .font(theme::font_mono(theme::TYPE_MICRO))
-                        .color(theme::muted()),
-                )
-                .truncate(),
-            );
-        };
-        key(ui, cpu_col, format!("Ferrous Studio CPU {cpu_now:.1}%"));
-        match gpu_now {
-            Some(g) => key(ui, gpu_col, format!("System GPU {g:.0}%")),
-            None => {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new("System GPU: n/a")
-                            .font(theme::font_mono(theme::TYPE_MICRO))
-                            .color(theme::muted()),
-                    )
-                    .truncate(),
-                );
-            }
-        }
-    });
-    let height = 92.0;
-    let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width().max(80.0), height),
-        Sense::hover(),
-    );
-    let p = ui.painter_at(rect);
-    // 64 pt of gutter on the right holds the axis labels and the two end-of-line values.
-    let plot = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + theme::SPACE_S, rect.top() + theme::SPACE_S),
-        egui::pos2(rect.right() - 64.0, rect.bottom() - 16.0),
-    );
-    p.rect_filled(plot, theme::radius_control(), theme::bg());
-    // Both lines on one percent scale: CPU as a share of all cores, GPU as reported.
-    let cpu_pts: Vec<f32> = cpu.0.iter().map(|v| v / cores).collect();
-    let gpu_pts: Vec<f32> = gpu
-        .map(|g| g.0.iter().copied().collect())
-        .unwrap_or_default();
-    let peak = cpu_pts
+    let mut list: Vec<view::Cost> = rows
         .iter()
-        .chain(gpu_pts.iter())
-        .copied()
-        .fold(0.0, f32::max)
-        * 1.2;
-    let top = [25.0_f32, 50.0, 100.0]
-        .into_iter()
-        .find(|t| *t >= peak)
-        .unwrap_or(100.0);
-    // Three horizontal hairlines only; no vertical rules.
-    for frac in [0.0, 0.5, 1.0] {
-        let y = plot.bottom() - frac * plot.height();
-        p.line_segment(
-            [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
-            Stroke::new(1.0, theme::border().linear_multiply(0.6)),
-        );
-    }
-    let n = HISTORY_LEN as f32;
-    let line = |vals: &[f32], col: Color32| -> Option<Pos2> {
-        if vals.len() < 2 {
-            return None;
-        }
-        let start = HISTORY_LEN - vals.len();
-        let pts: Vec<Pos2> = vals
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                egui::pos2(
-                    plot.left() + (start + i) as f32 / (n - 1.0) * plot.width(),
-                    plot.bottom() - (v / top).clamp(0.0, 1.0) * plot.height(),
-                )
-            })
-            .collect();
-        let end = *pts.last()?;
-        p.add(Shape::line(pts, Stroke::new(1.5, col)));
-        p.circle_filled(end, 3.0, col);
-        Some(end)
-    };
-    let cpu_end = line(&cpu_pts, cpu_col);
-    let gpu_end = line(&gpu_pts, gpu_col);
-    // Value labels at the line ends; nudged apart if the two would overlap.
-    let (mut cy, mut gy) = (cpu_end.map(|e| e.y), gpu_end.map(|e| e.y));
-    if let (Some(a), Some(b)) = (cy, gy) {
-        if (a - b).abs() < 12.0 {
-            let mid = (a + b) / 2.0;
-            let (up, down) = (mid - 6.0, mid + 6.0);
-            if a < b {
-                cy = Some(up);
-                gy = Some(down)
-            } else {
-                cy = Some(down);
-                gy = Some(up)
+        .map(|r| {
+            let helpers: Vec<_> = r
+                .perf
+                .pids
+                .iter()
+                .filter_map(|p| sys.per_pid.get(p))
+                .collect();
+            view::Cost {
+                row: r,
+                capture: smooth.get(&format!("s{}", r.id), r.perf.source_ms),
+                drawing: smooth.get(&format!("c{}", r.id), r.perf.composite_ms),
+                gpu: r.perf.gpu_ms,
+                helper: (!helpers.is_empty()).then(|| {
+                    let cpu = helpers.iter().map(|p| p.cpu).sum();
+                    (cpu, helpers.iter().map(|p| p.mem_bytes).sum())
+                }),
             }
+        })
+        .collect();
+    if st.sort_by_cost {
+        list.sort_by(|a, b| (b.capture + b.drawing).total_cmp(&(a.capture + a.drawing)));
+    }
+    let helpers: Vec<(String, f32, u64)> = outputs
+        .iter()
+        .map(|(name, pid)| {
+            let p = sys.per_pid.get(pid).copied().unwrap_or_default();
+            (name.clone(), smooth.get(name, p.cpu), p.mem_bytes)
+        })
+        .collect();
+    egui::ScrollArea::vertical().id_salt("perf_scroll").show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 12.0;
+        view::figures(ui, busy, gpu_now, encoder, own_pct);
+        let of = |h: &History, by: f32| h.0.iter().map(|v| v / by).collect();
+        let mut lines = vec![view::Line {
+            name: "Ferrous GPU",
+            ink: theme::ok(),
+            values: of(&st.own_gpu, 1.0),
+        }];
+        if gpu_now.is_some() {
+            lines.push(view::Line {
+                name: "Whole card",
+                ink: theme::hue::cyan(),
+                values: of(&st.total_gpu, 1.0),
+            });
         }
-    }
-    // Scale labels on the gridlines, right-aligned to the plot's edge and centred on the line.
-    for frac in [0.0, 0.5, 1.0] {
-        let y = plot.bottom() - frac * plot.height();
-        p.text(
-            egui::pos2(plot.right() - theme::SPACE_XS, y),
-            egui::Align2::RIGHT_CENTER,
-            format!("{:.0}%", top * frac),
-            theme::font_mono(theme::TYPE_MICRO),
-            theme::muted(),
-        );
-    }
-    if let Some(y) = cy {
-        p.text(
-            egui::pos2(plot.right() + theme::SPACE_S, y),
-            egui::Align2::LEFT_CENTER,
-            format!("CPU {cpu_now:.0}%"),
-            theme::font_mono(theme::TYPE_MICRO),
-            cpu_col,
-        );
-    }
-    if let (Some(y), Some(g)) = (gy, gpu_now) {
-        p.text(
-            egui::pos2(plot.right() + theme::SPACE_S, y),
-            egui::Align2::LEFT_CENTER,
-            format!("GPU {g:.0}%"),
-            theme::font_mono(theme::TYPE_MICRO),
-            gpu_col,
-        );
-    }
-    p.text(
-        egui::pos2(plot.left(), rect.bottom() - 1.0),
-        egui::Align2::LEFT_BOTTOM,
-        "60 s ago",
-        theme::font_mono(theme::TYPE_MICRO),
-        theme::muted(),
-    );
-    p.text(
-        egui::pos2(plot.right(), rect.bottom() - 1.0),
-        egui::Align2::RIGHT_BOTTOM,
-        "now",
-        theme::font_mono(theme::TYPE_MICRO),
-        theme::muted(),
-    );
-    resp
-}
-
-type Card<'a> = Box<dyn FnOnce(&mut egui::Ui, &mut Smooth) + 'a>;
-
-/// One card per source or output: name and total cost on top, then labelled figures in three
-/// columns, then its history graphs with their own captions. Cards flow into columns in a wide dock.
-fn perf_cards(
-    ui: &mut egui::Ui,
-    st: &PerfState,
-    order: &[&PerfRow],
-    outputs: &[(String, u32)],
-    sys: &Snapshot,
-    smooth: &mut Smooth,
-    width: f32,
-) {
-    let cols = ((width + 8.0) / 330.0).floor().clamp(1.0, 4.0) as usize;
-    let card_w = (width - 8.0 * (cols as f32 - 1.0) - 14.0) / cols as f32;
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("Per source, ms per frame")
-                .font(theme::font_ui(theme::TYPE_MICRO))
-                .color(theme::muted()),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                RichText::new(if st.sort_by_cost {
-                    "sorted by cost"
-                } else {
-                    "scene order"
-                })
-                .font(theme::font_ui(theme::TYPE_MICRO))
-                .color(theme::muted()),
-            );
+        lines.push(view::Line {
+            name: "Ferrous CPU",
+            ink: theme::accent(),
+            values: of(&st.total_cpu, cores),
         });
+        view::last_minute(ui, &lines, 130.0);
+        view::costs(ui, st, &list, &mut cfg.perf_current_scene_only, fps);
+        view::helpers(ui, st, &helpers);
+        let windows = gpu_engines_line(&sys.own_gpu_engines)
+            .map(|l| format!("Windows' own counter for this app right now: {l}\n\n{GPU_ENGINES_HINT}"));
+        view::tip(
+            ui,
+            "These are Ferrous Studio's own measurements. Task Manager can show far higher numbers for this app than the graphics card is really doing.",
+            windows.as_deref(),
+        );
     });
-    let figure = |ui: &mut egui::Ui, label: &str, value: String, level: Level, normal: Color32| {
-        // A stage cell is three across a 330 pt card, so there is no room for a word: the label
-        // takes the one-glyph cue and the word goes on hover and in the accessible name.
-        let shown = match level.glyph() {
-            Some(glyph) => format!("{label} {glyph}"),
-            None => label.to_string(),
-        };
-        ui.vertical_centered(|ui| {
-            ui.spacing_mut().item_spacing.y = theme::SPACE_XS;
-            let name = ui.label(
-                RichText::new(&shown)
-                    .font(theme::font_ui(theme::TYPE_MICRO))
-                    .color(theme::faint()),
-            );
-            if let Some(word) = level.word() {
-                let spoken = figure_name(label, level);
-                name.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::Role::Label, true, spoken.clone())
-                });
-                name.on_hover_text(format!("{word}: past this stage's time threshold."));
-            }
-            // Tabular figures for the numbers, body ink for words ("CPU path").
-            let font = if starts_numeric(&value) {
-                theme::font_mono(theme::TYPE_BODY)
-            } else {
-                theme::font_ui(theme::TYPE_BODY)
-            };
-            ui.label(RichText::new(value).font(font).color(level.ink(normal)));
-        });
-    };
-    let hist =
-        |ui: &mut egui::Ui, caption: &str, h: Option<&History>, max: f32, col: Color32, w: f32| {
-            if let Some(h) = h {
-                ui.label(
-                    RichText::new(caption)
-                        .font(theme::font_ui(theme::TYPE_MICRO))
-                        .color(theme::faint()),
-                );
-                sparkline(ui, h, max, col, Vec2::new(w, 18.0));
-            }
-        };
-    dock_scroll(ui);
-    egui::ScrollArea::vertical()
-        .id_salt("perf_scroll")
-        .show(ui, |ui| {
-            let mut cards: Vec<Card<'_>> = Vec::new();
-            for r in order {
-                let r: &PerfRow = r;
-                cards.push(Box::new(move |ui, smooth| {
-                    let src = smooth.get(&format!("s{}", r.id), r.perf.source_ms);
-                    let comp = smooth.get(&format!("c{}", r.id), r.perf.composite_ms);
-                    let total = src + comp;
-                    let total_level = Level::of(total, 6.0, 14.0);
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Label::new(RichText::new(&r.name).strong()).truncate());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(perf_total_text(total, total_level))
-                                    .color(total_level.ink(theme::text())),
-                            );
-                        });
-                    });
-                    ui.label(
-                        RichText::new(format!("{} · {}", r.kind, r.scene))
-                            .font(theme::font_ui(theme::TYPE_MICRO))
-                            .color(theme::faint()),
-                    );
-                    ui.columns(3, |c| {
-                        figure(
-                            &mut c[0],
-                            "Capture",
-                            format!("{src:.2}"),
-                            Level::of(src, 4.0, 10.0),
-                            theme::text(),
-                        );
-                        figure(
-                            &mut c[1],
-                            "Compositing",
-                            format!("{comp:.2}"),
-                            Level::of(comp, 4.0, 10.0),
-                            theme::text(),
-                        );
-                        match r.perf.gpu_ms {
-                            Some(ms) => figure(
-                                &mut c[2],
-                                "GPU est.",
-                                format!("{:.3}", smooth.get(&format!("g{}", r.id), ms)),
-                                Level::Normal,
-                                theme::text(),
-                            ),
-                            None => figure(
-                                &mut c[2],
-                                "GPU",
-                                "CPU path".into(),
-                                Level::Normal,
-                                theme::muted(),
-                            ),
-                        }
-                    });
-                    let helpers: Vec<_> = r
-                        .perf
-                        .pids
-                        .iter()
-                        .filter_map(|p| sys.per_pid.get(p))
-                        .collect();
-                    if !helpers.is_empty() {
-                        let c: f32 = helpers.iter().map(|p| p.cpu).sum();
-                        let m: u64 = helpers.iter().map(|p| p.mem_bytes).sum();
-                        ui.label(
-                            RichText::new(format!(
-                                "Helper process: {:.0}% of a core · {}",
-                                smooth.get(&format!("h{}", r.id), c),
-                                fmt_bytes(m)
-                            ))
-                            .font(theme::font_ui(theme::TYPE_MICRO))
-                            .color(theme::faint()),
-                        );
-                    }
-                    let w = ui.available_width();
-                    hist(
-                        ui,
-                        "CPU, last 60 s (% of a core)",
-                        st.cpu.get(&r.id),
-                        10.0,
-                        theme::accent(),
-                        w,
-                    );
-                    hist(
-                        ui,
-                        "GPU, last 60 s",
-                        st.gpu.get(&r.id),
-                        10.0,
-                        theme::ok(),
-                        w,
-                    );
-                }));
-            }
-            for (label, pid) in outputs {
-                let p = sys.per_pid.get(pid).copied().unwrap_or_default();
-                cards.push(Box::new(move |ui, smooth| {
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Label::new(RichText::new(label).strong()).truncate());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(format!(
-                                "{:.0}% of a core",
-                                smooth.get(label, p.cpu)
-                            )));
-                        });
-                    });
-                    ui.label(
-                        RichText::new("output · FFmpeg")
-                            .font(theme::font_ui(theme::TYPE_MICRO))
-                            .color(theme::faint()),
-                    );
-                    ui.columns(3, |c| {
-                        figure(
-                            &mut c[0],
-                            "CPU",
-                            format!("{:.0}%", p.cpu),
-                            Level::Normal,
-                            theme::text(),
-                        );
-                        figure(
-                            &mut c[1],
-                            "GPU",
-                            p.gpu
-                                .map(|g| format!("{g:.0}%"))
-                                .unwrap_or_else(|| "-".into()),
-                            Level::Normal,
-                            theme::text(),
-                        );
-                        figure(
-                            &mut c[2],
-                            "Memory",
-                            fmt_bytes(p.mem_bytes),
-                            Level::Normal,
-                            theme::text(),
-                        );
-                    });
-                    let w = ui.available_width();
-                    hist(
-                        ui,
-                        "CPU, last 60 s (% of a core)",
-                        st.proc_cpu.get(label),
-                        100.0,
-                        theme::accent(),
-                        w,
-                    );
-                }));
-            }
-            let mut it = cards.into_iter();
-            loop {
-                let row: Vec<_> = it.by_ref().take(cols).collect();
-                if row.is_empty() {
-                    break;
-                }
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-                    for card in row {
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(card_w, 0.0),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                egui::Frame::new()
-                                    .fill(theme::surface())
-                                    .corner_radius(theme::radius_card() as u8)
-                                    .inner_margin(egui::Margin::symmetric(
-                                        theme::SPACE_M as i8,
-                                        theme::SPACE_S as i8,
-                                    ))
-                                    .show(ui, |ui| {
-                                        ui.set_width(card_w - 2.0 * theme::SPACE_M);
-                                        card(ui, smooth);
-                                    });
-                            },
-                        );
-                    }
-                });
-                ui.add_space(theme::SPACE_S);
-            }
-        });
 }
 
 // ------------------------------------------------------------ multiview live grid
@@ -3423,6 +2987,25 @@ pub mod multiview {
     /// is not claimed (`MULTIVIEW-DESIGN.md` 9.6 item 5).
     pub fn dock_visible(open: bool, minimised: bool, on_screen: bool) -> bool {
         open && !minimised && on_screen
+    }
+
+    /// Where each tile's picture is on the engine's one sheet texture, when it has one to show.
+    pub fn live_pictures(
+        engine: &Engine,
+        view: &MultiviewView,
+    ) -> Option<(egui::TextureId, Vec<(usize, Rect)>)> {
+        let applied = engine.multiview_grid();
+        let status = engine.multiview_status();
+        let picture = tile_picture(view, applied.as_ref(), &status);
+        let (texture, _, cells) = picture.live_sheet()?;
+        let at = |c: &SheetCell| {
+            let [u0, v0, u1, v1] = c.uv;
+            Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1, v1))
+        };
+        Some((
+            texture,
+            cells.iter().map(|c| (c.index as usize, at(c))).collect(),
+        ))
     }
 
     /// Draws the dock from what it is given: the shell's [`MultiviewView`] and what the engine
@@ -4417,74 +4000,63 @@ mod tests {
         assert_eq!(gpu_engines_line(&e).as_deref(), Some("3D 0% · Copy 0%"));
     }
 
-    /// The two GPU rows, in order: the driver's whole-GPU number (the one the budget trusts) stays
-    /// first and unchanged; the OS per-engine figure sits beside it and says it is scheduled time.
-    /// A missing counter is "unknown", not a fabricated 0.
+    /// Ferrous's own work first, then the whole card, each saying whose load it is.
     #[test]
-    fn the_gpu_rows_keep_the_trustworthy_number_first() {
-        let rows = gpu_rows(Some(3.0), Some(35.0));
-        assert_eq!(rows.len(), 2, "one row per number, no extra column");
-        match &rows[0] {
-            Stat::Bar(label, value, caption, frac, _, _) => {
-                assert_eq!(label, "GPU");
-                assert_eq!(value, "3%", "the existing whole-GPU value is unchanged");
-                assert_eq!(caption, "busiest engine");
-                assert!((frac - 0.03).abs() < 1e-6);
-            }
-            _ => panic!("the first GPU row must stay the existing bar"),
-        }
-        match &rows[1] {
-            Stat::Hinted(inner, hint) => {
-                assert!(hint.contains("scheduling time, not utilisation"), "{hint}");
-                assert!(hint.contains("nvidia-smi"), "{hint}");
-                match inner.as_ref() {
-                    Stat::Pair(label, value, note) => {
-                        assert_eq!(label, "GPU (OS engine)");
-                        assert_eq!(value.text(), "35 %");
-                        assert_eq!(note.as_deref(), Some("scheduling time, not utilisation"));
-                    }
-                    _ => panic!("the OS row must be a pair"),
-                }
-            }
-            _ => panic!("the OS row must carry its hover"),
-        }
-
-        // No counter (not Windows, or PDH missing): say unknown; 0 would be a claim about the app.
-        let unknown = gpu_rows(None, None);
-        assert_eq!(unknown.len(), 2);
-        match &unknown[1] {
+    fn the_gpu_rows_say_whose_load_each_number_is() {
+        let rows = gpu_rows(Some(2.2), Some(97.0), Some(12.0));
+        let inner = |s: &Stat| match s {
             Stat::Hinted(inner, _) => match inner.as_ref() {
-                Stat::Pair(_, value, note) => {
-                    assert_eq!(value.text(), "unknown");
-                    assert_eq!(note.as_deref(), Some("OS engine counter unavailable"));
-                }
-                _ => panic!("the OS row must be a pair"),
+                Stat::Bar(l, v, c, _, _, level) => (l.clone(), v.clone(), c.clone(), Some(*level)),
+                Stat::Pair(l, v, n) => (
+                    l.clone(),
+                    v.text().to_owned(),
+                    n.clone().unwrap_or_default(),
+                    None,
+                ),
+                _ => panic!("a GPU row is a bar or a pair"),
             },
-            _ => panic!("the OS row must carry its hover"),
+            _ => panic!("every GPU row explains itself on hover"),
+        };
+        let got: Vec<_> = rows.iter().map(inner).collect();
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0].0, "Ferrous GPU work");
+        assert_eq!(got[0].1, "0.2%");
+        assert_eq!(got[0].2, "2 ms a second");
+        assert_eq!(got[1].0, "Graphics card");
+        assert_eq!((got[1].1.as_str(), got[1].2.as_str()), ("97%", "all apps"));
+        // A game filling the card is normal, not Ferrous being in trouble.
+        assert_eq!(got[1].3, Some(Level::Normal));
+        assert_eq!(
+            (got[2].0.as_str(), got[2].1.as_str()),
+            ("Video encoder", "12%")
+        );
+    }
+
+    /// A figure nobody measured is a dash with the reason: never 0, and never Windows' counter instead.
+    #[test]
+    fn a_missing_gpu_figure_says_so() {
+        let rows = gpu_rows(None, None, None);
+        assert_eq!(rows.len(), 2, "no encoder row without a reading");
+        for row in &rows {
+            let Stat::Hinted(inner, _) = row else {
+                panic!("a GPU row explains itself on hover")
+            };
+            let Stat::Pair(_, value, why) = inner.as_ref() else {
+                panic!("a missing figure has no bar")
+            };
+            assert_eq!(value.text(), "\u{2013}");
+            assert!(why.is_some());
         }
     }
 
-    /// The dock's OS figure is the sysmon's per-process busiest engine. Feed the real parser a
-    /// synthetic counter instance of the shape Windows publishes (Task Manager's source).
     #[test]
-    fn the_os_engine_row_reads_a_synthetic_counter_instance() {
-        let pid = std::process::id();
-        let (per_pid, _) = ferrous_sysmon::aggregate_gpu(&[(
-            format!("pid_{pid}_luid_0x00000000_0x0000C5A7_phys_0_eng_0_engtype_3D"),
-            43.0,
-        )]);
-        let own = per_pid[&pid];
-        assert_eq!(own, 43.0);
-        assert_eq!(gpu_os_engine_text(Some(own)).0, "43 %");
-        // Another process's instance must not become ours.
-        let (other, _) = ferrous_sysmon::aggregate_gpu(&[(
-            format!(
-                "pid_{}_luid_0x00000000_0x0000C5A7_phys_0_eng_0_engtype_3D",
-                pid.wrapping_add(1)
-            ),
-            99.0,
-        )]);
-        assert!(!other.contains_key(&pid));
+    fn an_output_names_who_encodes_it() {
+        let mut o = ferrous_engine::OutputStatus::default();
+        assert_eq!(encoder_path(&o), None, "nothing is encoding");
+        o.active = true;
+        assert_eq!(encoder_path(&o), Some(("FFmpeg", false)));
+        o.zero_copy = true;
+        assert_eq!(encoder_path(&o), Some(("Ferrous, on the GPU", true)));
     }
 
     #[test]
@@ -5293,8 +4865,6 @@ mod tests {
             stat_sentence("CPU", "82.0%", Some("82% of one core · high")),
             "CPU: 82.0%, 82% of one core · high"
         );
-        assert_eq!(figure_name("Capture", Level::High), "Capture, high");
-        assert_eq!(figure_name("Capture", Level::Normal), "Capture");
     }
 
     /// The GPUs's problem rows say what is wrong instead of only going red.
@@ -5324,8 +4894,7 @@ mod tests {
         assert_eq!(audio_buffer_level(50.1), Level::High);
     }
 
-    /// A performance card names its threshold state; the tight stage cell takes the glyph (the word
-    /// is its hover and accessible name).
+    /// A source's cost names its threshold state in words.
     #[test]
     fn performance_cards_say_high() {
         assert_eq!(perf_total_text(5.5, Level::Normal), "5.50 ms total");
@@ -5334,9 +4903,6 @@ mod tests {
             perf_total_text(20.0, Level::Over),
             "20.00 ms total · very high"
         );
-        assert_eq!(Level::High.glyph(), Some("!"));
-        assert_eq!(Level::Over.glyph(), Some("!"));
-        assert_eq!(Level::Normal.glyph(), None);
     }
 
     /// The Stats/Performance owned input is rebuilt once per sampling period, not per frame: the
@@ -5418,6 +4984,7 @@ mod tests {
             receivers: &[],
             remote_clients: None,
             fps_target: 30,
+            gpu_priority: false,
         };
         let mut cfg = UiSettings::default();
         let mut smooth = Smooth::default();

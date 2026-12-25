@@ -34,6 +34,46 @@ fn settings_path() -> std::path::PathBuf {
     ferrous_core::paths::config_dir().join("tiktok.json")
 }
 
+/// The app's fonts, icons and colour, for the docks the TikTok crate draws.
+fn look() -> ferrous_tiktok::Look {
+    use crate::icons::Icon as App;
+    use ferrous_tiktok::{Icon, Look};
+    Look {
+        text: crate::fonts::family(crate::fonts::UI),
+        strong: crate::fonts::family(crate::fonts::DISPLAY),
+        numbers: crate::fonts::family(crate::fonts::NUMBERS),
+        base: crate::theme::surface(),
+        card: crate::theme::card_fill(),
+        field: crate::theme::well(),
+        accent: crate::theme::accent(),
+        on_accent: crate::theme::on_accent(),
+        icon: |icon| {
+            match icon {
+                Icon::Heart => App::Heart,
+                Icon::Follower => App::UserPlus,
+                Icon::Share => App::Share,
+                Icon::Crown => App::Crown,
+                Icon::Reply => App::Question,
+                Icon::Menu => App::Dots,
+                Icon::Done => App::Thanks,
+                Icon::Close => App::Close,
+                Icon::Chat => App::Chat,
+                Icon::Warn => App::Warn,
+                Icon::Down => App::ArrowDown,
+                Icon::Bell => App::Alerts,
+                Icon::Camera => App::Monitor,
+                Icon::External => App::External,
+                Icon::Stream => App::Broadcast,
+                Icon::Stop => App::Square,
+                Icon::Search => App::Search,
+                Icon::Ok => App::Check,
+                Icon::Retry => App::Redo,
+            }
+            .glyph()
+        },
+    }
+}
+
 fn chat_settings_path() -> std::path::PathBuf {
     ferrous_core::paths::config_dir().join("tiktok-chat.json")
 }
@@ -77,13 +117,16 @@ impl TikTok {
             ..Default::default()
         };
         let chat_saved = std::fs::read_to_string(chat_settings_path()).unwrap_or_default();
-        let chat = LiveChat::new(
+        let mut chat = LiveChat::new(
             ctx.clone(),
             handle.clone(),
             serde_json::from_str::<ChatSettings>(&chat_saved).unwrap_or_default(),
         );
+        chat.look = look();
+        let mut dock = TikTokDock::new(ctx.clone(), handle, store, settings, cfg);
+        dock.look = look();
         Some(Self {
-            dock: TikTokDock::new(ctx.clone(), handle, store, settings, cfg),
+            dock,
             chat,
             chat_saved,
             pending: false,

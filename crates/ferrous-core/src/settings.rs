@@ -1195,6 +1195,11 @@ pub struct UiSettings {
     /// One-time layout updates already applied to `layout` (1: the
     /// Properties dock closed when properties moved to the right-click menu).
     pub layout_rev: u32,
+    /// Use the stacked layout while the window is taller than it is wide (a monitor on its side).
+    /// `None` until the user has answered the offer.
+    pub tall_layout: Option<bool>,
+    /// Ask before a running stream is stopped by a click or a hotkey.
+    pub confirm_stop: bool,
     /// Interface style id (`graphite`, `glass` or `broadcast`). Old ids are mapped to one of these
     /// on load and written back, so a stale `thunderhead` can never linger in a profile.
     pub theme: String,
@@ -1277,6 +1282,8 @@ impl Default for UiSettings {
             vertical_preview_detail: 0,
             preview_slow_when_inactive: true,
             layout_rev: 0,
+            tall_layout: None,
+            confirm_stop: true,
             theme: "graphite".into(),
             glass: 2,
             motion: 0,

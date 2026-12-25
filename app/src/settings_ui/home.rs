@@ -233,11 +233,11 @@ pub(super) fn home_cards(draft: &Settings, facts: &HardwareFacts) -> Vec<HomeCar
 /// affordance is a normal button (centred label, 12 pt inset); it returns true when clicked.
 pub(super) fn home_card(ui: &mut egui::Ui, card: &HomeCard, width: f32) -> bool {
     let mut open = false;
-    theme::card().show(ui, |ui| {
+    crate::kit::card(ui, |ui| {
         // The Grid cell that holds a card is a horizontal parent; without our own vertical, every
         // row would be laid out side by side.
         ui.vertical(|ui| {
-            ui.set_width((width - theme::SPACE_M * 2.0).max(120.0));
+            ui.set_width((width - 28.0).max(120.0));
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = theme::SPACE_S;
                 ui.label(
@@ -304,9 +304,12 @@ pub(super) fn home_card(ui: &mut egui::Ui, card: &HomeCard, width: f32) -> bool 
 /// reflows the row.
 pub(super) fn preset_card(ui: &mut egui::Ui, preset: &presets::Preset, width: f32) -> bool {
     let mut clicked = false;
-    theme::card().show(ui, |ui| {
+    let top = egui::Layout::top_down(egui::Align::Min);
+    ui.allocate_ui_with_layout(egui::vec2(width, 0.0), top, |ui| {
+    ui.set_width(width);
+    crate::kit::card(ui, |ui| {
         ui.vertical(|ui| {
-            ui.set_width((width - theme::SPACE_M * 2.0).max(120.0));
+            ui.set_width((width - 28.0).max(120.0));
             ui.label(
                 RichText::new(preset.name)
                     .font(theme::font_display(theme::TYPE_BODY))
@@ -342,6 +345,7 @@ pub(super) fn preset_card(ui: &mut egui::Ui, preset: &presets::Preset, width: f3
             }
         });
     });
+    });
     clicked
 }
 
@@ -376,7 +380,6 @@ impl SettingsWindow {
             });
         if let Some(page) = open_page {
             self.tab = page;
-            self.sub = 0;
         }
         ui.add_space(theme::SPACE_L);
         self.home_presets(ui);
@@ -438,12 +441,7 @@ impl SettingsWindow {
     /// The presets row below the Home cards. A preset writes its declared fields into the draft
     /// only; the pending panel and Apply still decide when anything is saved.
     pub(super) fn home_presets(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            RichText::new("QUICK PRESETS")
-                .font(theme::font_ui(theme::TYPE_MICRO))
-                .color(theme::faint()),
-        );
-        ui.add_space(theme::SPACE_XS);
+        title(ui, "Quick presets");
         let width = ui.available_width();
         let gap = theme::SPACE_S;
         let count = presets::all().len().max(1);

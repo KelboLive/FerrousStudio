@@ -201,11 +201,9 @@ pub(super) fn open_folder(path: &std::path::Path) {
 
 /// What sits in an action row's 20 pt icon gutter.
 #[derive(Clone, Copy)]
-pub(super) enum Lead<'a> {
+pub(super) enum Lead {
     /// A vector icon, in the ink the caller means (red for the record dot).
     Icon(Icon, Color32),
-    /// A text glyph, for the two footer rows that have no vector icon.
-    Glyph(&'a str),
     /// Nothing: the label still starts after the gutter, so the column holds.
     None,
 }
@@ -215,8 +213,21 @@ pub(super) enum Lead<'a> {
 /// 20 pt gutter and the label 8 pt after it, disabled ink at 40 %.
 pub(super) fn secondary_action(
     ui: &mut egui::Ui,
-    lead: Lead<'_>,
+    lead: Lead,
     label: &str,
+    selected: bool,
+    enabled: bool,
+    size: Vec2,
+) -> egui::Response {
+    secondary_action_with(ui, lead, label, "", selected, enabled, size)
+}
+
+/// [`secondary_action`] with a short value at its right end (a running time).
+pub(super) fn secondary_action_with(
+    ui: &mut egui::Ui,
+    lead: Lead,
+    label: &str,
+    trail: &str,
     selected: bool,
     enabled: bool,
     size: Vec2,
@@ -251,52 +262,48 @@ pub(super) fn secondary_action(
     let p = ui.painter();
     p.rect_filled(rect, radius, fill);
     // One separator per surface: selected rows carry the rail instead of a border.
-    if !selected {
-        p.rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.0, theme::line_soft()),
-            StrokeKind::Inside,
-        );
-    } else {
+    if selected {
         theme::selection_rail(p, rect, radius, theme::accent());
     }
+    theme::raise(p, rect, radius);
     if resp.has_focus() {
         p.rect_stroke(rect, radius, theme::focus_ring(), StrokeKind::Inside);
     }
+    // In a narrow dock the padding gives way first, then the label shrinks a step and at last ends
+    // in "…" (see `fitted_label`). It never runs past the button's edge.
+    let pad = ((rect.width() - 120.0) / 4.0).clamp(theme::SPACE_XS, theme::SPACE_M);
+    let text_left = rect.left() + pad + theme::icon_column() + pad.min(theme::SPACE_S);
+    let mut room = rect.right() - pad - text_left;
+    if !trail.is_empty() {
+        let galley = p.layout_no_wrap(trail.to_owned(), theme::font_display(theme::TYPE_BODY), ink);
+        let at = egui::pos2(
+            rect.right() - pad - galley.size().x,
+            rect.center().y - galley.size().y / 2.0,
+        );
+        room -= galley.size().x + theme::SPACE_S;
+        p.galley(at, galley, ink);
+    }
     let gutter = Rect::from_min_size(
-        egui::pos2(rect.left() + theme::SPACE_M, rect.top()),
+        egui::pos2(rect.left() + pad, rect.top()),
         Vec2::new(theme::icon_column(), size.y),
     );
     match lead {
         Lead::Icon(icon, tint) => icons::paint(
             p,
-            Rect::from_center_size(gutter.center(), Vec2::splat(14.0)),
+            Rect::from_center_size(gutter.center(), Vec2::splat(18.0)),
             icon,
             if enabled { tint } else { theme::disabled(tint) },
-            1.7,
         ),
-        Lead::Glyph(glyph) => {
-            p.text(
-                gutter.center(),
-                Align2::CENTER_CENTER,
-                glyph,
-                theme::font_ui(theme::TYPE_BODY),
-                ink,
-            );
-        }
         Lead::None => {}
     }
-    p.text(
-        egui::pos2(
-            rect.left() + theme::SPACE_M + theme::icon_column() + theme::SPACE_S,
-            rect.center().y,
-        ),
-        Align2::LEFT_CENTER,
-        label,
-        theme::font_ui(theme::TYPE_BODY),
+    let galley = widgets::fitted_label(p, label, room.max(1.0), ink);
+    let cut = galley.text() != label;
+    p.galley(
+        egui::pos2(text_left, rect.center().y - galley.size().y / 2.0),
+        galley,
         ink,
     );
+    let resp = if cut { resp.on_hover_text(label) } else { resp };
     if hover {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -432,6 +439,7 @@ pub(super) fn fit_rotated(t: &Transform, src_w: u32, src_h: u32, cw: f32, ch: f3
 /// [`ferrous_core::VerticalPlacement`] (created from the automatic layout on first use) and leaves
 /// `SceneItem.visible` alone; landscape is the item's own visible flag and leaves the vertical
 /// placement alone. Returns whether a value was toggled.
+#[cfg(test)]
 pub(super) fn toggle_source_visibility(
     scenes: &mut SceneCollection,
     edit_scene: usize,

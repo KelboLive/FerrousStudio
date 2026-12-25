@@ -61,24 +61,25 @@ pub struct Palette {
 pub static PALETTES: &[Palette] = &[
     Palette {
         id: "graphite",
-        name: "Graphite",
-        tagline: "neutral, crisp and quiet",
+        name: "Ferrous",
+        tagline: "clean, solid panels and one clear accent",
         shell: Shell::Graphite,
-        bg: rgb(0x08090c),
-        panel: rgb(0x101318),
-        surface: rgb(0x191e26),
-        border: rgb(0x242b36),
-        text: rgb(0xe9edf4),
-        muted: rgb(0x8b95a7),
-        // AA (4.5:1) against surface #191e26 after the a11y audit: #5d6879 was 2.97:1.
-        faint: rgb(0x7c89a0),
-        accent: rgb(0x6aa7ff),
-        accent2: rgb(0xa78bfa),
-        on_accent: rgb(0x07101f),
+        bg: rgb(0x0e0f13),
+        panel: rgb(0x1a1c22),
+        surface: rgb(0x272a32),
+        border: rgb(0x434857),
+        text: rgb(0xf4f5f8),
+        // Secondary ink is most of what a dock shows: 7:1 on surface #272a32.
+        muted: rgb(0xb3b8c4),
+        // 5.6:1 on surface #272a32.
+        faint: rgb(0x9ca2b0),
+        accent: rgb(0x8fa3ff),
+        accent2: rgb(0xb592ff),
+        on_accent: rgb(0x0c1130),
         blobs: &[],
-        radius: 10.0,
-        radius_sm: 6.0,
-        tab: 34.0,
+        radius: 14.0,
+        radius_sm: 10.0,
+        tab: 40.0,
         pad: 12.0,
     },
     Palette {
@@ -314,10 +315,10 @@ pub const SPACE_L: f32 = 16.0;
 pub const SPACE_XL: f32 = 24.0;
 
 /// Every clickable row/button at normal density.
-pub const CONTROL_HEIGHT: f32 = 28.0;
+pub const CONTROL_HEIGHT: f32 = 32.0;
 
 /// The same row when a dock is short (Controls' `controls_compact`).
-pub const CONTROL_HEIGHT_COMPACT: f32 = 24.0;
+pub const CONTROL_HEIGHT_COMPACT: f32 = 28.0;
 
 /// The gap between stacked rows inside one group: the one rhythm step below the
 /// scale (two 28 pt rows plus 6 read as one block where 8 would not).
@@ -360,14 +361,9 @@ pub const fn line_height_micro() -> f32 {
     18.0
 }
 
-/// Edge of a mute/solo/monitor key on a mixer strip: the design's 20 pt key.
-///
-/// Hoisted from `mixer::TOGGLE` at the mixer lane's request (`docs/UI-POLISH-MIXER.md`), which is
-/// the strip's header control row and its minimum-width arithmetic. It happens to equal
-/// [`icon_column`], but the two are separate metrics (a key vs. an action's gutter) and may move
-/// independently.
+/// Height of a mute/monitor/menu key on a mixer strip.
 pub const fn strip_key() -> f32 {
-    20.0
+    24.0
 }
 
 /// The top chrome bar's height, in points.
@@ -408,13 +404,15 @@ pub fn radius_panel() -> f32 {
 // The type ramp, in points. Integers only: a fractional size silently renders
 // nothing on some backends, so the shared language does not use one.
 /// Units, ids, timestamps, captions, section labels.
-pub const TYPE_MICRO: f32 = 11.0;
+pub const TYPE_MICRO: f32 = 12.0;
 /// Body text, buttons, menu items.
-pub const TYPE_BODY: f32 = 12.0;
+pub const TYPE_BODY: f32 = 14.0;
 /// Section titles, the app title, card titles.
-pub const TYPE_TITLE: f32 = 13.0;
+pub const TYPE_TITLE: f32 = 15.0;
 /// Dialog and page titles.
-pub const TYPE_DIALOG: f32 = 15.0;
+pub const TYPE_DIALOG: f32 = 18.0;
+/// The large figures of the Performance panel.
+pub const TYPE_FIGURE: f32 = 22.0;
 
 /// Dock tab header height.
 pub fn tab_height() -> f32 {
@@ -494,6 +492,49 @@ pub fn selected_fill() -> Color32 {
     surface().lerp_to_gamma(accent(), 0.14)
 }
 
+/// The light along a raised control's top edge. One hairline instead of a shadow: it costs a single
+/// line and reads at any size.
+pub fn raise(painter: &egui::Painter, rect: egui::Rect, radius: f32) {
+    if glassy() || high_contrast() {
+        return;
+    }
+    painter.hline(
+        (rect.left() + radius)..=(rect.right() - radius),
+        rect.top() + 0.5,
+        Stroke::new(1.0, Color32::from_white_alpha(18)),
+    );
+}
+
+/// The colours that tell sources, channels and docks apart. Never a status: those are
+/// [`ok`], [`warn`] and [`live`].
+pub mod hue {
+    use super::{rgb, Color32};
+    pub fn blue() -> Color32 {
+        rgb(0x7fa8ff)
+    }
+    pub fn cyan() -> Color32 {
+        rgb(0x33cbe8)
+    }
+    pub fn teal() -> Color32 {
+        rgb(0x4fd6c4)
+    }
+    pub fn violet() -> Color32 {
+        rgb(0xb592ff)
+    }
+    pub fn pink() -> Color32 {
+        rgb(0xff7a96)
+    }
+    pub fn amber() -> Color32 {
+        rgb(0xf7b955)
+    }
+    pub fn green() -> Color32 {
+        rgb(0x46d992)
+    }
+    pub fn grey() -> Color32 {
+        rgb(0xa9aebb)
+    }
+}
+
 /// The keyboard focus ring: 2 pt accent at 60 %, 3 pt in high contrast (where
 /// a thin translucent ring is not enough to follow).
 pub fn focus_ring() -> Stroke {
@@ -512,6 +553,10 @@ pub fn disabled(c: Color32) -> Color32 {
 /// inside `rect`, with the row's own left corner radius, so it never changes the
 /// layout.
 pub fn selection_rail(painter: &egui::Painter, rect: egui::Rect, radius: f32, color: Color32) {
+    // The Ferrous style marks a selection by its fill alone; high contrast needs the rail as well.
+    if p().shell == Shell::Graphite && !high_contrast() {
+        return;
+    }
     let rail = egui::Rect::from_min_max(
         rect.left_top(),
         egui::pos2(rect.left() + SELECTED_RAIL, rect.bottom()),
@@ -606,174 +651,38 @@ pub fn font_ui(size: f32) -> egui::FontId {
     crate::fonts::font(size, crate::fonts::UI)
 }
 
-/// The rail's decorative icons. They are painted as paths on a 16 x 16 grid, not
-/// Unicode glyphs: a fallback font's `⚙`/`▶`/`⌂` has a different weight and
-/// baseline on every machine, while these scale with the target rect and take the
-/// exact ink the caller asks for. Decorative means no widget info: the row's
-/// label is the accessible name.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-pub enum SettingsIcon {
-    Home,
-    Sliders,
-    Broadcast,
-    Record,
-    Monitor,
-    Speaker,
-    Keyboard,
-    Link,
-    Wrench,
-}
-
-/// Paints `icon` centred in `rect`. `width` is the stroke weight in 16-grid units
-/// (1.7 is the rail's weight). Shapes are authored on the 16 x 16 grid, so the
-/// icon is crisp at every UI scale and DPI.
-pub fn paint_settings_icon(
-    painter: &egui::Painter,
-    rect: egui::Rect,
-    icon: SettingsIcon,
-    color: Color32,
-    width: f32,
-) {
-    let side = rect.width().min(rect.height());
-    if side <= 0.5 {
-        return;
-    }
-    let scale = side / 16.0;
-    let stroke = Stroke {
-        width: (width * scale).clamp(1.0, 3.0),
-        color,
-    };
-    let pt = |x: f32, y: f32| rect.center() + egui::vec2((x - 8.0) * scale, (y - 8.0) * scale);
-    let line = |a: (f32, f32), b: (f32, f32)| {
-        painter.line_segment([pt(a.0, a.1), pt(b.0, b.1)], stroke);
-    };
-    let poly = |points: &[(f32, f32)], closed: bool| {
-        let points: Vec<egui::Pos2> = points.iter().map(|&(x, y)| pt(x, y)).collect();
-        if closed {
-            painter.add(egui::Shape::closed_line(points, stroke));
-        } else {
-            painter.add(egui::Shape::line(points, stroke));
-        }
-    };
-    let circle = |centre: (f32, f32), radius: f32, filled: bool| {
-        if filled {
-            painter.circle_filled(pt(centre.0, centre.1), radius * scale, color);
-        } else {
-            painter.circle_stroke(pt(centre.0, centre.1), radius * scale, stroke);
-        }
-    };
-    let rrect = |x0: f32, y0: f32, x1: f32, y1: f32, radius: f32| {
-        let rect = egui::Rect::from_min_max(pt(x0, y0), pt(x1, y1));
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same((radius * scale).clamp(0.0, 255.0) as u8),
-            stroke,
-            egui::StrokeKind::Inside,
-        );
-    };
-    let arc = |cx: f32, cy: f32, radius: f32, a0: f32, a1: f32| {
-        let steps = (((a1 - a0).abs() / 12.0).ceil() as usize).max(4);
-        let points: Vec<egui::Pos2> = (0..=steps)
-            .map(|i| {
-                let t = i as f32 / steps as f32;
-                let a = (a0 + (a1 - a0) * t).to_radians();
-                pt(cx + radius * a.cos(), cy + radius * a.sin())
-            })
-            .collect();
-        painter.add(egui::Shape::line(points, stroke));
-    };
-
-    match icon {
-        SettingsIcon::Home => {
-            poly(&[(3.0, 8.0), (8.0, 3.2), (13.0, 8.0)], false);
-            poly(
-                &[
-                    (4.6, 8.0),
-                    (4.6, 13.0),
-                    (6.8, 13.0),
-                    (6.8, 10.2),
-                    (9.2, 10.2),
-                    (9.2, 13.0),
-                    (11.4, 13.0),
-                    (11.4, 8.0),
-                ],
-                false,
-            );
-        }
-        SettingsIcon::Sliders => {
-            for (y, knob) in [(4.5, 6.0), (8.0, 10.0), (11.5, 5.0)] {
-                line((2.8, y), (13.2, y));
-                circle((knob, y), 1.5, true);
-            }
-        }
-        SettingsIcon::Broadcast => {
-            circle((8.0, 8.0), 1.5, true);
-            arc(8.0, 8.0, 3.6, -55.0, 55.0);
-            arc(8.0, 8.0, 3.6, 125.0, 235.0);
-            arc(8.0, 8.0, 6.2, -50.0, 50.0);
-            arc(8.0, 8.0, 6.2, 130.0, 230.0);
-        }
-        SettingsIcon::Record => {
-            circle((8.0, 8.0), 4.5, true);
-        }
-        SettingsIcon::Monitor => {
-            rrect(2.0, 3.2, 14.0, 11.2, 1.4);
-            line((8.0, 11.2), (8.0, 13.6));
-            line((5.4, 13.6), (10.6, 13.6));
-        }
-        SettingsIcon::Speaker => {
-            rrect(2.4, 5.4, 5.6, 10.6, 1.0);
-            poly(&[(5.6, 5.4), (9.2, 3.2), (9.2, 12.8), (5.6, 10.6)], true);
-            arc(10.0, 8.0, 2.8, -55.0, 55.0);
-            arc(10.0, 8.0, 5.0, -52.0, 52.0);
-        }
-        SettingsIcon::Keyboard => {
-            rrect(1.8, 4.4, 14.2, 11.6, 1.4);
-            for x in [3.4, 5.4, 7.4, 9.4, 11.4] {
-                line((x, 6.6), (x + 1.0, 6.6));
-            }
-            for x in [3.4, 5.4, 7.4, 9.4, 11.4] {
-                line((x, 8.4), (x + 1.0, 8.4));
-            }
-            line((4.8, 10.0), (11.2, 10.0));
-        }
-        SettingsIcon::Link => {
-            circle((5.8, 10.2), 3.0, false);
-            circle((10.2, 5.8), 3.0, false);
-            line((7.4, 8.6), (8.6, 7.4));
-        }
-        SettingsIcon::Wrench => {
-            line((4.2, 12.4), (9.6, 7.0));
-            arc(11.6, 4.4, 3.2, 28.0, 300.0);
-            line((9.6, 7.0), (11.0, 5.6));
-        }
+/// A section heading as this style writes it: as given, or in capitals in Broadcast.
+pub fn header_case(name: &str) -> String {
+    if uppercase_headers() {
+        name.to_uppercase()
+    } else {
+        name.to_string()
     }
 }
 
-/// Small section label (micro, uppercase, faint) used above groups of settings
-/// and rows. Uppercase in every style: it is what separates sections.
+/// Small section label (micro, faint) used above groups of settings and rows.
 pub fn label(ui: &mut egui::Ui, name: &str) {
     // Broadcast labels read white on near-black; the other styles use the
     // faint tertiary ink from the concept's `.label` rule.
     let color = if uppercase_headers() { text() } else { faint() };
     ui.label(
-        egui::RichText::new(name.to_uppercase())
+        egui::RichText::new(header_case(name))
             .font(font_ui(TYPE_MICRO))
             .color(color),
     );
 }
 
 pub fn live() -> Color32 {
-    rgb(0xe5484d)
+    rgb(0xff5347)
 }
 pub fn rec() -> Color32 {
-    rgb(0xe5484d)
+    rgb(0xff5347)
 }
 pub fn ok() -> Color32 {
-    rgb(0x46c97a)
+    rgb(0x46d992)
 }
 pub fn warn() -> Color32 {
-    rgb(0xf2c04a)
+    rgb(0xf7c95a)
 }
 
 // The mixer meter's traffic-light ramp. These are *fills*, never text: the Qt shell's
@@ -803,6 +712,10 @@ pub fn peak_hold_tick() -> Color32 {
 pub fn chrome() -> Color32 {
     if glassy() {
         Color32::from_rgba_unmultiplied(255, 255, 255, 7)
+    } else if p().shell == Shell::Graphite {
+        // One continuous surface: the bars, the docks and the gaps between them are the same
+        // panel, divided by hairlines. Only the picture area is darker.
+        panel()
     } else {
         bg()
     }
@@ -831,9 +744,14 @@ fn floating_fill() -> Color32 {
     }
 }
 
-/// `c` made see-through on glass themes (opaque on flat ones).
+/// A quiet wash of `c` at strength `a`, for a badge's background. Glass themes make it see-through;
+/// flat ones mix it into the panel colour, so ink in `c`'s own hue still reads on top of it.
 pub fn tint(c: Color32, a: f32) -> Color32 {
-    glass_alpha(c, a)
+    if glassy() {
+        c.gamma_multiply(a)
+    } else {
+        panel().lerp_to_gamma(c, a)
+    }
 }
 
 fn glass_alpha(c: Color32, a: f32) -> Color32 {
@@ -861,7 +779,12 @@ pub fn apply(ctx: &egui::Context) {
     let mut v = Visuals::dark();
     let r = radius_control() as u8;
     v.panel_fill = glass_alpha(panel(), 0.5);
-    v.window_fill = glass_alpha(panel(), 0.92);
+    // Menus and dialogs sit above the panels, so they are a step lighter.
+    v.window_fill = if glassy() {
+        glass_alpha(panel(), 0.92)
+    } else {
+        panel().lerp_to_gamma(surface(), 0.7)
+    };
     v.extreme_bg_color = glass_alpha(bg(), 0.7);
     v.faint_bg_color = glass_alpha(surface(), 0.6);
     v.override_text_color = Some(text());
@@ -893,7 +816,8 @@ pub fn apply(ctx: &egui::Context) {
     // Text used to inherit egui's grey; making it explicit is most of the
     // "no more bland grey text" change.
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, text());
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, line_soft());
+    // A control at rest is its fill, with no outline around it.
+    v.widgets.inactive.bg_stroke = Stroke::NONE;
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, text());
     v.widgets.hovered.fg_stroke = Stroke::new(1.0, text());
     v.widgets.active.fg_stroke = Stroke::new(1.0, text());
@@ -902,9 +826,11 @@ pub fn apply(ctx: &egui::Context) {
     // pressed = 2 % below hover. The hairline never changes, so hover is a fill
     // change only and accent stays reserved for focus and selection.
     v.widgets.inactive.weak_bg_fill = control_fill();
-    v.widgets.inactive.bg_fill = control_fill();
+    // Checkboxes, radio buttons and slider tracks: plain enough to see on a panel, a card and a
+    // window alike, ticked or not.
+    v.widgets.inactive.bg_fill = surface().lerp_to_gamma(muted(), 0.34);
     v.widgets.hovered.weak_bg_fill = hover_fill();
-    v.widgets.hovered.bg_fill = hover_fill();
+    v.widgets.hovered.bg_fill = surface().lerp_to_gamma(muted(), 0.5);
     v.widgets.open.weak_bg_fill = hover_fill();
     v.widgets.open.bg_fill = hover_fill();
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, line_soft());
@@ -933,10 +859,13 @@ pub fn apply(ctx: &egui::Context) {
         // below" when a dock's last row is cut at its edge. VisibleWhenNeeded still means no bar
         // when everything fits.
         s.spacing.scroll.dormant_background_opacity = 0.10;
-        s.spacing.scroll.dormant_handle_opacity = 1.0;
+        // Visible, but not the brightest thing in the dock: full strength was a white bar.
+        s.spacing.scroll.dormant_handle_opacity = 0.30;
+        // The thumb gets room of its own: floating over the content it covered right-aligned units.
+        s.spacing.scroll.floating_allocated_width = 10.0;
         s.animation_time = if calm() { 0.0 } else { 0.12 };
 
-        // One type ramp for the whole app: 11 / 12 / 13 / 15, integers only.
+        // One type ramp for the whole app: 12 / 14 / 15 / 18, integers only.
         s.text_styles.clear();
         for (style, font) in [
             (egui::TextStyle::Small, font_ui(TYPE_MICRO)),
@@ -1192,24 +1121,34 @@ pub fn gradient_rect(
     });
 }
 
-/// A rounded rectangle filled with a linear gradient at `angle`, in the CSS
-/// convention (0 points up, 90 right, 135 down-right). Primary buttons use 135
-/// to match the concept's `linear-gradient(135deg, accent, accent2)`.
-pub fn gradient_rect_angled(
+/// A rounded rectangle filled with a top-to-bottom gradient.
+pub fn gradient_down(
     paint: &egui::Painter,
     rect: egui::Rect,
-    c1: Color32,
-    c2: Color32,
+    top: Color32,
+    bottom: Color32,
     radius: f32,
-    angle: f32,
 ) {
-    let rad = angle.to_radians();
-    let dir = egui::vec2(rad.sin(), -rad.cos());
-    let span = (dir.x * rect.width() + dir.y * rect.height()).max(1.0);
+    let height = rect.height().max(1.0);
     rounded_gradient(paint, rect, radius, |p| {
-        let t = (0.5 + (p - rect.center()).dot(dir) / span).clamp(0.0, 1.0);
-        c1.lerp_to_gamma(c2, t)
+        top.lerp_to_gamma(bottom, ((p.y - rect.top()) / height).clamp(0.0, 1.0))
     });
+}
+
+/// A card standing on a dock body (a mixer strip, a stat tile).
+pub fn card_fill() -> Color32 {
+    if glassy() || high_contrast() {
+        return bg();
+    }
+    panel().lerp_to_gamma(surface(), 0.62)
+}
+
+/// The dark well a meter, track or switch is cut into.
+pub fn well() -> Color32 {
+    if glassy() || high_contrast() {
+        return bg();
+    }
+    bg().lerp_to_gamma(panel(), 0.18)
 }
 
 /// Applies the chosen style when it changes. Cheap enough to call every frame.
@@ -1232,19 +1171,15 @@ pub fn sync(ctx: &egui::Context, id: &str, glass: u8, motion: u8) {
 mod tests {
     use super::*;
 
-    /// The radius and padding scale is one language: every shell uses the same
-    /// geometry, so a per-shell radius cannot creep back in unnoticed.
+    /// Every style keeps the same proportions: controls rounder than nothing and tighter than
+    /// cards, one dock padding, and headers tall enough for their tools.
     #[test]
-    fn the_geometry_scale_is_the_same_in_every_shell() {
+    fn the_geometry_scale_holds_in_every_style() {
         for p in PALETTES {
-            assert_eq!(p.radius, radius_card(), "{} card radius", p.id);
-            assert_eq!(p.radius_sm, radius_control(), "{} control radius", p.id);
-            assert_eq!(p.tab, 34.0, "{} tab height", p.id);
+            assert!(p.radius_sm < p.radius, "{} control radius", p.id);
+            assert!((34.0..=40.0).contains(&p.tab), "{} tab height", p.id);
             assert_eq!(p.pad, 12.0, "{} dock padding", p.id);
         }
-        assert_eq!(radius_card(), 10.0);
-        assert_eq!(radius_control(), 6.0);
-        assert_eq!(radius_panel(), 14.0);
     }
 
     /// The spacing tokens are the documented scale, in order, and the two fixed
@@ -1256,8 +1191,8 @@ mod tests {
             [4.0, 8.0, 12.0, 16.0, 24.0]
         );
         assert!(row_gap() > 0.0 && row_gap() < SPACE_S, "the 6 pt row gap");
-        assert_eq!(control_height(), 28.0);
-        assert_eq!(control_height_compact(), 24.0);
+        assert_eq!(control_height(), 32.0);
+        assert_eq!(control_height_compact(), 28.0);
         assert!(control_height_compact() < control_height());
         assert_eq!(icon_column(), 20.0);
         assert_eq!(gap(), SPACE_S);
@@ -1271,7 +1206,7 @@ mod tests {
     fn the_hoisted_lane_metrics_are_defined_once() {
         assert_eq!(LABEL_W, 168.0);
         assert_eq!(line_height_micro(), 18.0);
-        assert_eq!(strip_key(), 20.0);
+        assert_eq!(strip_key(), 24.0);
     }
 
     /// The type ramp is integers only (a fractional size renders nothing on some
@@ -1279,7 +1214,7 @@ mod tests {
     #[test]
     fn the_type_ramp_is_integers_only() {
         let ramp = [TYPE_MICRO, TYPE_BODY, TYPE_TITLE, TYPE_DIALOG];
-        assert_eq!(ramp, [11.0, 12.0, 13.0, 15.0]);
+        assert_eq!(ramp, [12.0, 14.0, 15.0, 18.0]);
         for size in ramp {
             assert_eq!(size.fract(), 0.0, "{size} is not an integer size");
         }

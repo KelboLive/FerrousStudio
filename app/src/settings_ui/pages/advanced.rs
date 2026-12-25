@@ -1,167 +1,201 @@
-// Moved verbatim from settings_ui.rs (APP-SPLIT-PLAN-2, commit 2).
 use super::*;
+use crate::icons::Icon;
+use crate::kit;
 
 impl SettingsWindow {
+    /// Returns whether the encoders should be tested again.
     pub(in crate::settings_ui) fn advanced_tab(
         &mut self,
         ui: &mut egui::Ui,
         probe: &ProbeState,
     ) -> bool {
         let focus = self.pending_field_path();
-        let mut reprobe = false;
-        egui::Grid::new("adv")
-            .num_columns(2)
-            .spacing([theme::SPACE_L, theme::SPACE_S])
-            .show(ui, |ui| {
-                focus_row_label(ui, "ffmpeg_path", "FFmpeg path", focus.as_deref());
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.draft.ffmpeg_path)
-                            .hint_text("auto: next to Ferrous Studio.exe, then PATH")
-                            .desired_width(330.0),
-                    )
-                    .accessible_name("FFmpeg path");
-                    if button(
-                        ui,
-                        "Browse…",
-                        Btn::Secondary,
-                        true,
-                        theme::control_height_compact(),
-                        None,
-                    ) {
-                        if let Some(f) = rfd::FileDialog::new()
-                            .add_filter("ffmpeg", &["exe"])
-                            .pick_file()
-                        {
-                            self.draft.ffmpeg_path = f.display().to_string();
-                        }
-                    }
-                });
-                ui.end_row();
-            });
-        section(ui, "Remote control (obs-websocket compatible)");
+        let focus = focus.as_deref();
+        let mut again = false;
+        title(ui, "Remote control");
         let r = &mut self.draft.remote;
-        let remote_enabled = crate::widgets::tip(
-            ui.checkbox(&mut r.enabled, "Enable remote control server")
-                .accessible_name("Enable remote control server"),
-            "Enable remote control server",
-        );
-        focus_mark(ui, remote_enabled, "remote.enabled", focus.as_deref());
-        ui.add_space(theme::SPACE_S);
-        egui::Grid::new("adv_remote")
-            .num_columns(2)
-            .spacing([theme::SPACE_L, theme::SPACE_S])
-            .show(ui, |ui| {
-                focus_row_label(ui, "remote.port", "Port", focus.as_deref());
-                ui.add(DragValue::new(&mut r.port).range(1024..=65535))
-                    .accessible_name("Remote port");
-                ui.end_row();
-                focus_row_label(ui, "remote.password", "Password", focus.as_deref());
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-                    ui.add(
-                        egui::TextEdit::singleline(&mut r.password)
-                            .password(!self.show_key)
-                            .desired_width(160.0),
-                    )
-                    .accessible_name("Remote password");
-                    ui.toggle_value(&mut self.show_key, "Show")
-                        .accessible_name("Show remote password");
-                });
-                ui.end_row();
-            });
-        let allow_network = crate::widgets::tip(
-            ui.checkbox(&mut r.allow_network, "Let other PCs on my network connect")
-                .accessible_name("Allow remote control from the network"),
-            "Let other PCs on my network connect",
-        );
-        focus_mark(ui, allow_network, "remote.allow_network", focus.as_deref());
-        if r.enabled && r.allow_network && r.password.is_empty() {
-            ui.colored_label(
-                theme::warn(),
-                "Set a password: other PCs can't connect without one.",
+        card(ui, |ui| {
+            let what = "Works with Stream Deck, Touch Portal, Streamer.bot, TikFinity and anything made for OBS";
+            flag(
+                ui,
+                "remote.enabled",
+                "Let apps control Ferrous Studio",
+                what,
+                focus,
+                &mut r.enabled,
             );
-        } else if r.enabled && !r.allow_network && r.password.is_empty() {
-            ui.label(
-                RichText::new("Only apps on this PC can connect.")
-                    .font(theme::font_ui(theme::TYPE_MICRO))
-                    .color(theme::muted()),
+            let what = if r.allow_network {
+                "Any PC on your network with the password"
+            } else {
+                "Off: only apps on this PC can connect"
+            };
+            flag(
+                ui,
+                "remote.allow_network",
+                "Also from other PCs",
+                what,
+                focus,
+                &mut r.allow_network,
             );
-        }
-        ui.label(
-            RichText::new("Works with tools built for OBS WebSocket 5: Stream Deck, Touch Portal, Streamer.bot, TikFinity and others.")
-                .font(theme::font_ui(theme::TYPE_MICRO))
-                .color(theme::muted()),
-        );
-        section(ui, "Plugins");
-        let plugins = ferrous_plugins::list();
-        if plugins.is_empty() {
-            ui.label(
-                RichText::new(
-                    "No plugins installed. Put plugin DLLs in %APPDATA%\\Ferrous Studio\\plugins.",
-                )
-                .font(theme::font_ui(theme::TYPE_MICRO))
-                .color(theme::muted()),
+            let missing = r.enabled && r.allow_network && r.password.is_empty();
+            let (what, ink) = if missing {
+                ("Set one: other PCs can't connect without it", theme::warn())
+            } else {
+                ("", theme::muted())
+            };
+            row_with(
+                ui,
+                None,
+                "remote.password",
+                "Password",
+                what,
+                ink,
+                focus,
+                |ui| {
+                    super::stream::show_button(ui, &mut self.show_key, "Show remote password");
+                    text(
+                        ui,
+                        "Remote password",
+                        &mut r.password,
+                        "",
+                        200.0,
+                        !self.show_key,
+                    );
+                },
             );
-        }
-        for (id, name, kind) in plugins {
-            ui.label(format!("{name}  ({id}, {kind:?})"));
-        }
-        section(ui, "Encoders on this PC");
-        if button(
-            ui,
-            "Re-scan",
-            Btn::Ghost,
-            true,
-            theme::control_height_compact(),
-            None,
-        ) {
-            reprobe = true;
-        }
-        ui.add_space(theme::SPACE_XS);
-        match probe {
+            row(
+                ui,
+                "remote.port",
+                "Port",
+                "4455 is what apps made for OBS look for",
+                focus,
+                |ui| {
+                    number(ui, "Remote port", &mut r.port, 1024..=65535, "");
+                },
+            );
+        });
+
+        title(ui, "Encoders on this PC");
+        card(ui, |ui| match probe {
             ProbeState::Running => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Testing encoders…");
-                });
+                row(
+                    ui,
+                    "",
+                    "Testing them now",
+                    "Each one encodes a short clip",
+                    None,
+                    |ui| {
+                        ui.spinner();
+                    },
+                );
             }
             ProbeState::Failed(e) => {
-                ui.colored_label(theme::live(), e);
+                row_with(
+                    ui,
+                    None,
+                    "",
+                    "The test didn't run",
+                    e,
+                    theme::warn(),
+                    None,
+                    |ui| {
+                        again = kit::button(ui, Some(Icon::Redo), "Test again").clicked();
+                    },
+                );
             }
             ProbeState::Done(p) => {
-                ui.label(
-                    RichText::new(&p.ffmpeg_version)
-                        .font(theme::font_ui(theme::TYPE_MICRO))
-                        .color(theme::muted()),
-                );
                 for e in &p.working {
-                    ui.label(RichText::new(format!("✔ {}", e.display_name())).color(theme::ok()));
+                    let what = if e.vendor.is_hardware() {
+                        "On the graphics card"
+                    } else {
+                        "On the processor"
+                    };
+                    row(ui, "", &e.display_name(), what, None, |ui| {
+                        verdict(ui, true)
+                    });
                 }
                 for (e, why) in &p.failed {
-                    ui.label(
-                        RichText::new(format!("✖ {}", e.display_name())).color(theme::muted()),
-                    )
+                    let short = if e.vendor.is_hardware() {
+                        "Not on this graphics card, or its driver is too old"
+                    } else {
+                        "Didn't pass the test"
+                    };
+                    row(ui, "", &e.display_name(), short, None, |ui| {
+                        verdict(ui, false)
+                    })
                     .on_hover_text(why);
                 }
+                let known = |n: &str| {
+                    p.working.iter().any(|w| w.name == n) || p.failed.iter().any(|f| f.0.name == n)
+                };
                 let missing: Vec<_> = catalog::ENCODERS
                     .iter()
-                    .filter(|e| {
-                        !p.working.iter().any(|w| w.name == e.name)
-                            && !p.failed.iter().any(|(f, _)| f.name == e.name)
-                    })
+                    .filter(|e| !known(e.name))
                     .map(|e| e.name)
                     .collect();
-                if !missing.is_empty() {
-                    ui.label(
-                        RichText::new(format!("Not in this FFmpeg build: {}", missing.join(", ")))
-                            .font(theme::font_ui(theme::TYPE_MICRO))
-                            .color(theme::muted()),
-                    );
-                }
+                let what = if missing.is_empty() {
+                    String::new()
+                } else {
+                    format!("Not in this FFmpeg: {}", missing.join(", "))
+                };
+                row(ui, "", "New graphics card or driver?", &what, None, |ui| {
+                    again = kit::button(ui, Some(Icon::Redo), "Test again").clicked();
+                });
             }
-        }
-        reprobe
+        });
+
+        title(ui, "Files");
+        card(ui, |ui| {
+            let version = match probe {
+                ProbeState::Done(p) => p.ffmpeg_version.clone(),
+                _ => "Writes recordings and sends streams".into(),
+            };
+            row(ui, "ffmpeg_path", "FFmpeg", &version, focus, |ui| {
+                if kit::button(ui, Some(Icon::Folder), "Browse").clicked() {
+                    if let Some(f) = rfd::FileDialog::new()
+                        .add_filter("ffmpeg", &["exe"])
+                        .pick_file()
+                    {
+                        self.draft.ffmpeg_path = f.display().to_string();
+                    }
+                }
+                text(
+                    ui,
+                    "FFmpeg path",
+                    &mut self.draft.ffmpeg_path,
+                    "Built in",
+                    260.0,
+                    false,
+                );
+            });
+            let plugins = ferrous_plugins::list();
+            let what = if plugins.is_empty() {
+                "None yet. Put them in %APPDATA%\\Ferrous Studio\\plugins".to_owned()
+            } else {
+                plugins
+                    .iter()
+                    .map(|p| p.1.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            row(ui, "", "Plugins", &what, None, |ui| {
+                ui.label(plugins.len().to_string());
+            });
+        });
+        again
     }
+}
+
+fn verdict(ui: &mut egui::Ui, works: bool) {
+    let (icon, words, ink) = if works {
+        (Icon::Check, "Working", theme::ok())
+    } else {
+        (Icon::Minus, "Not available", theme::muted())
+    };
+    let words = format!("{}  {words}", icon.glyph());
+    ui.label(
+        RichText::new(words)
+            .font(theme::font_display(theme::TYPE_BODY))
+            .color(ink),
+    );
 }

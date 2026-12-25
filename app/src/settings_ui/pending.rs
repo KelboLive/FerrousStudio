@@ -16,7 +16,7 @@ impl SettingsWindow {
         let mut revert_all = false;
         let mut jump: Option<String> = None;
 
-        theme::card().show(ui, |ui| {
+        crate::kit::card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = theme::SPACE_S;
                 ui.label(
@@ -140,7 +140,6 @@ impl SettingsWindow {
                 })
                 .unwrap_or_else(|| "general".to_string());
             self.tab = Tab::from_key(&tab);
-            self.sub = self.tab.section_for_path(&path).unwrap_or(0);
             self.search.clear();
             if let Some(field) = field {
                 self.pending_field = Some((field.key_path.clone(), Instant::now()));

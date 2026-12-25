@@ -15,7 +15,12 @@ pub(super) struct Toast {
 pub(super) enum ToastAction {
     Undo,
     Fix(crate::preflight::Fix),
-    Open { label: String, url: String },
+    Open {
+        label: String,
+        url: String,
+    },
+    /// Switch to the stacked layout for a tall window.
+    TallLayout,
 }
 
 impl FerrousApp {
@@ -33,6 +38,17 @@ impl FerrousApp {
     }
 
     /// A message with a button that opens a page (the update check).
+    /// The window is on a monitor turned on its side: offers the layout made for it.
+    pub(super) fn toast_tall_layout(&mut self) {
+        self.toasts.push(Toast {
+            text: "This looks like a vertical monitor. There is a layout made for it, with everything stacked at full width. You can also find it under Docks, Layout presets.".into(),
+            detail: None,
+            error: false,
+            action: Some(ToastAction::TallLayout),
+            at: Instant::now(),
+        });
+    }
+
     pub(super) fn toast_open(&mut self, text: impl Into<String>, label: String, url: String) {
         let text = text.into();
         self.toasts.retain(|t| t.text != text || t.action.is_some());

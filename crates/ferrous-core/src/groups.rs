@@ -245,6 +245,14 @@ impl Scene {
             .collect()
     }
 
+    /// [`Self::group_states`] for the item at `at` alone.
+    pub fn group_state(&self, at: usize) -> GroupState {
+        match self.items.get(at).and_then(|i| i.parent) {
+            None => GroupState::NONE,
+            Some(_) => self.group_states()[at],
+        }
+    }
+
     /// The items to draw, in draw order, with what their groups do to them: groups expand in place
     /// into their members (list order) and are never yielded themselves, and the members of a
     /// hidden group, or of a group inside a hidden group, are not yielded at all. A member's **own**
@@ -308,8 +316,8 @@ impl Scene {
 
     /// [`Scene::vertical_layout`] for an item that may be in a group. A member follows its group
     /// on the vertical canvas: its main-canvas placement composed through its groups, then
-    /// auto-fitted like any item without a vertical placement. (An explicit vertical placement on a
-    /// member or a group is refused by validation, so there is nothing to disagree with.)
+    /// auto-fitted like any item without a vertical placement. A member with its own vertical
+    /// placement keeps it (a group itself has none: it has no picture to place).
     pub fn vertical_layout_in(
         &self,
         item: &SceneItem,
@@ -317,7 +325,9 @@ impl Scene {
         canvas: (u32, u32),
         main: (u32, u32),
     ) -> (Transform, bool) {
-        if !state.grouped {
+        // A member placed by hand on the vertical canvas stays where it was put: that canvas is its
+        // own layout, and grouping for the main one must not undo it.
+        if !state.grouped || self.vertical.iter().any(|p| p.item_id == item.id) {
             return self.vertical_layout(item, canvas, main);
         }
         let t = state.map.apply(&item.transform);
@@ -375,6 +385,12 @@ fn group_restrictions(item: &SceneItem) -> Result<(), String> {
         return reason(
             "transform.rotation",
             "a group cannot rotate in this version (position and uniform scale only)".into(),
+        );
+    }
+    if t.flip_x || t.flip_y {
+        return reason(
+            "transform.flip_x/flip_y",
+            "a group has no picture to flip; flip its members".into(),
         );
     }
     if !near(t.opacity, 1.0) {
@@ -451,8 +467,8 @@ impl SceneCollection {
 
     /// Fixes group links a document cannot honour, returning one note per fix: a `parent` that is
     /// missing, is itself, is not a group item of the same scene, or sits on a cycle or deeper than
-    /// [`MAX_GROUP_DEPTH`] becomes top level (the item is kept); a vertical placement of a group or
-    /// a member is dropped (members follow their group on the vertical canvas). Never removes an
+    /// [`MAX_GROUP_DEPTH`] becomes top level (the item is kept); a vertical placement of a group is
+    /// dropped (a group has no picture to place). Never removes an
     /// item, never invents one.
     pub fn repair_groups(&mut self) -> Vec<String> {
         let mut notes = Vec::new();
@@ -500,14 +516,14 @@ impl SceneCollection {
             let grouped: Vec<u64> = scene
                 .items
                 .iter()
-                .filter(|i| i.parent.is_some() || is_group(i))
+                .filter(|i| is_group(i))
                 .map(|i| i.id)
                 .collect();
             let before = scene.vertical.len();
             scene.vertical.retain(|p| !grouped.contains(&p.item_id));
             if scene.vertical.len() != before {
                 notes.push(format!(
-                    "scenes[{si}]: dropped {} vertical placement(s) of groups or members",
+                    "scenes[{si}]: dropped {} vertical placement(s) of groups",
                     before - scene.vertical.len()
                 ));
             }
@@ -520,7 +536,7 @@ impl SceneCollection {
     ///
     /// Structure: every `parent` is a group item of the same scene, no chain loops or is deeper than
     /// [`MAX_GROUP_DEPTH`]. Restrictions: a group is position + uniform scale only (see the module
-    /// documentation). Vertical placements may not name a group or a member, and a clone may not
+    /// documentation). Vertical placements may not name a group, and a clone may not
     /// point at a group.
     pub fn validate_groups(&self) -> Result<(), String> {
         let any = self
@@ -603,10 +619,10 @@ impl SceneCollection {
             }
             for p in &scene.vertical {
                 if let Some(item) = by_id.get(&p.item_id) {
-                    if item.parent.is_some() || is_group(item) {
+                    if is_group(item) {
                         return Err(format!(
-                            "{}: vertical placement: a group and its members follow the group on \
-                             the vertical canvas; remove the placement",
+                            "{}: vertical placement: a group has no picture to place; place its \
+                             members",
                             at(item)
                         ));
                     }
@@ -721,10 +737,158 @@ impl SceneCollection {
             scene.items[ii].transform = new_state.map.unapply(&absolute);
         }
         scene.items[ii].parent = parent;
-        // Members follow their group on the vertical canvas; a stale placement would be refused.
-        scene.vertical.retain(|p| p.item_id != id);
         self.sync_schema_version();
         Ok(())
+    }
+
+    /// `ids` without the ones that already come along inside another of them, in list order.
+    pub fn outermost(&self, scene: usize, ids: &[u64]) -> Vec<u64> {
+        let Some(scene) = self.scenes.get(scene) else {
+            return Vec::new();
+        };
+        let parent: HashMap<u64, Option<u64>> =
+            scene.items.iter().map(|i| (i.id, i.parent)).collect();
+        let inside = |id: u64| {
+            let mut at = parent.get(&id).copied().flatten();
+            for _ in 0..MAX_GROUP_DEPTH {
+                match at {
+                    Some(p) if ids.contains(&p) => return true,
+                    Some(p) => at = parent.get(&p).copied().flatten(),
+                    None => break,
+                }
+            }
+            false
+        };
+        scene
+            .items
+            .iter()
+            .map(|i| i.id)
+            .filter(|id| ids.contains(id) && !inside(*id))
+            .collect()
+    }
+
+    /// The members of `parent` (`None`: the top level) in draw order, the back one first.
+    pub fn siblings(&self, scene: usize, parent: Option<u64>) -> Vec<u64> {
+        self.scenes.get(scene).map_or(Vec::new(), |s| {
+            s.items
+                .iter()
+                .filter(|i| i.parent == parent)
+                .map(|i| i.id)
+                .collect()
+        })
+    }
+
+    /// Puts `ids` together into `parent`, directly in front of its member `behind` (`None`: at the
+    /// very back), keeping their order and where they appear on the canvas. All or nothing.
+    pub fn place_items(
+        &mut self,
+        scene: usize,
+        ids: &[u64],
+        parent: Option<u64>,
+        behind: Option<u64>,
+    ) -> Result<(), String> {
+        let ids = self.outermost(scene, ids);
+        if ids.is_empty() {
+            return Ok(());
+        }
+        // The nearest member behind the gap that is not itself moving.
+        let order = self.siblings(scene, parent);
+        let behind = behind.and_then(|b| {
+            let at = order.iter().position(|i| *i == b)?;
+            order[..=at]
+                .iter()
+                .rev()
+                .find(|i| !ids.contains(i))
+                .copied()
+        });
+        let mut trial = self.clone();
+        for id in &ids {
+            let same = trial.scenes[scene]
+                .items
+                .iter()
+                .any(|i| i.id == *id && i.parent == parent);
+            if !same {
+                trial.set_parent(*id, parent, true)?;
+            }
+        }
+        let items = &mut trial.scenes[scene].items;
+        let mut moved = Vec::with_capacity(ids.len());
+        for id in &ids {
+            if let Some(at) = items.iter().position(|i| i.id == *id) {
+                moved.push(items.remove(at));
+            }
+        }
+        let at = match behind {
+            Some(b) => items.iter().position(|i| i.id == b).map_or(0, |i| i + 1),
+            None => items
+                .iter()
+                .position(|i| i.parent == parent)
+                .unwrap_or(items.len()),
+        };
+        items.splice(at..at, moved);
+        *self = trial;
+        Ok(())
+    }
+
+    /// Makes a group of `ids` where the front one was. Nothing moves on either canvas. Returns the
+    /// group's id.
+    pub fn group_items(&mut self, scene: usize, ids: &[u64]) -> Result<u64, String> {
+        let ids = self.outermost(scene, ids);
+        let Some(front) = ids.last().copied() else {
+            return Err("nothing is selected".into());
+        };
+        let parent_of = |id: u64| {
+            self.scenes[scene]
+                .items
+                .iter()
+                .find(|i| i.id == id)
+                .and_then(|i| i.parent)
+        };
+        // Sources from different groups meet at the top level.
+        let parent = parent_of(front).filter(|p| ids.iter().all(|i| parent_of(*i) == Some(*p)));
+        let mut trial = self.clone();
+        let taken = |n: &str| self.scenes[scene].items.iter().any(|i| i.name == n);
+        let name = std::iter::once("Group".to_string())
+            .chain((2..).map(|k| format!("Group {k}")))
+            .find(|n| !taken(n))
+            .unwrap_or_default();
+        let group = trial.add_item_to(scene, name, SourceConfig::Group);
+        // Where the front source stands, seen from the group's own level.
+        let order = trial.siblings(scene, parent);
+        let mut top = front;
+        while let Some(p) = parent_of(top).filter(|_| !order.contains(&top)) {
+            top = p;
+        }
+        trial.place_items(scene, &[group], parent, Some(top))?;
+        trial.place_items(scene, &ids, Some(group), None)?;
+        trial.sync_schema_version();
+        *self = trial;
+        Ok(group)
+    }
+
+    /// Takes a group apart: its members stay where they are, in its place in the list. Returns
+    /// them.
+    pub fn ungroup(&mut self, group: u64) -> Result<Vec<u64>, String> {
+        let (scene, at) = self
+            .locate(group)
+            .ok_or_else(|| format!("source id {group} was not found"))?;
+        let item = &self.scenes[scene].items[at];
+        if !is_group(item) {
+            return Err(format!("\"{}\" is not a group", item.name));
+        }
+        let (parent, visible) = (item.parent, item.visible);
+        let members = self.siblings(scene, Some(group));
+        let mut trial = self.clone();
+        trial.place_items(scene, &members, parent, Some(group))?;
+        for i in &mut trial.scenes[scene].items {
+            // A hidden group must not flash its members onto the stream.
+            if members.contains(&i.id) {
+                i.visible &= visible;
+            }
+        }
+        trial.remove_item(group);
+        *self = trial;
+        Ok(members)
     }
 
     /// Removes `id`; a group takes its members (and theirs) with it, as in OBS. Returns every id
@@ -1136,7 +1300,7 @@ mod tests {
             .contains("clone cannot show a group"));
         c.scenes[0].items.retain(|i| i.id != clone);
         c.scenes[0].vertical.push(crate::scene::VerticalPlacement {
-            item_id: a,
+            item_id: group,
             visible: true,
             transform: Transform::default(),
         });
@@ -1150,6 +1314,112 @@ mod tests {
             c.duplicate_item(0, group).is_none(),
             "a group is not duplicated as a clone"
         );
+    }
+
+    /// (id, where it appears) for every item that is not a group, in draw order.
+    fn seen(c: &SceneCollection) -> Vec<(u64, Transform)> {
+        c.scenes[0]
+            .walk()
+            .map(|(i, g)| (i.id, g.map.apply(&i.transform)))
+            .collect()
+    }
+
+    fn row(n: usize) -> (SceneCollection, Vec<u64>) {
+        let mut c = SceneCollection::default();
+        c.scenes[0].items.clear();
+        let ids = (0..n)
+            .map(|k| {
+                let id = c.add_item_to(0, format!("s{k}"), color());
+                c.scenes[0].items[k].transform.x = 10.0 * k as f32;
+                id
+            })
+            .collect();
+        (c, ids)
+    }
+
+    #[test]
+    fn grouping_and_ungrouping_change_nothing_on_screen() {
+        let (mut c, ids) = row(4);
+        c.scenes[0]
+            .vertical_placement_mut(ids[2], (1080, 1920), (1920, 1080))
+            .unwrap()
+            .transform
+            .x = 77.0;
+        let before = seen(&c);
+        // Next to each other, so the order stays too.
+        let g = c.group_items(0, &[ids[2], ids[1]]).unwrap();
+        assert!(c.validate_groups().is_ok());
+        assert_eq!(seen(&c), before);
+        assert_eq!(c.siblings(0, None), vec![ids[0], g, ids[3]]);
+        assert_eq!(c.siblings(0, Some(g)), vec![ids[1], ids[2]]);
+        // Moved and scaled as one, then taken apart where it now is.
+        let item = c.scenes[0].items.iter_mut().find(|i| i.id == g).unwrap();
+        (
+            item.transform.x,
+            item.transform.scale_x,
+            item.transform.scale_y,
+        ) = (100.0, 2.0, 2.0);
+        let moved = seen(&c);
+        assert_eq!(c.ungroup(g).unwrap(), vec![ids[1], ids[2]]);
+        assert_eq!(seen(&c), moved);
+        assert_eq!(c.siblings(0, None), ids);
+        assert_eq!(c.scenes[0].vertical[0].transform.x, 77.0, "kept throughout");
+        assert_eq!(c.schema_version, 1);
+    }
+
+    #[test]
+    fn a_group_goes_where_its_front_source_was() {
+        let (mut c, ids) = row(4);
+        let g = c.group_items(0, &[ids[0], ids[2]]).unwrap();
+        assert_eq!(c.siblings(0, None), vec![ids[1], g, ids[3]]);
+        // A group with a loose source: a group in a group.
+        let outer = c.group_items(0, &[g, ids[3], ids[0]]).unwrap();
+        assert_eq!(c.siblings(0, None), vec![ids[1], outer]);
+        assert_eq!(c.siblings(0, Some(outer)), vec![g, ids[3]]);
+        assert_eq!(c.siblings(0, Some(g)), vec![ids[0], ids[2]]);
+        // Members of one group make a group inside it.
+        let inner = c.group_items(0, &[ids[0], ids[2]]).unwrap();
+        assert_eq!(c.siblings(0, Some(g)), vec![inner]);
+        assert!(c.validate_groups().is_ok());
+    }
+
+    #[test]
+    fn sources_move_together_in_the_list_and_into_groups() {
+        let (mut c, ids) = row(5);
+        c.place_items(0, &[ids[3], ids[0]], None, Some(ids[1]))
+            .unwrap();
+        assert_eq!(
+            c.siblings(0, None),
+            vec![ids[1], ids[0], ids[3], ids[2], ids[4]]
+        );
+        c.place_items(0, &[ids[4]], None, None).unwrap();
+        assert_eq!(c.siblings(0, None)[0], ids[4]);
+        // Dropped right in front of itself: nothing happens.
+        let before = c.clone();
+        c.place_items(0, &[ids[0]], None, Some(ids[0])).unwrap();
+        assert_eq!(c, before);
+        let g = c.group_items(0, &[ids[1]]).unwrap();
+        c.place_items(0, &[ids[2], ids[3]], Some(g), Some(ids[1]))
+            .unwrap();
+        assert_eq!(c.siblings(0, Some(g)), vec![ids[1], ids[3], ids[2]]);
+        // A group cannot go inside itself, and a refusal leaves everything alone.
+        let before = c.clone();
+        assert!(c.place_items(0, &[ids[4], g], Some(g), None).is_err());
+        assert_eq!(c, before);
+    }
+
+    #[test]
+    fn taking_a_hidden_group_apart_keeps_its_members_hidden() {
+        let (mut c, ids) = row(2);
+        let g = c.group_items(0, &ids).unwrap();
+        c.scenes[0]
+            .items
+            .iter_mut()
+            .find(|i| i.id == g)
+            .unwrap()
+            .visible = false;
+        c.ungroup(g).unwrap();
+        assert!(c.scenes[0].items.iter().all(|i| !i.visible));
     }
 
     #[test]
@@ -1172,6 +1442,15 @@ mod tests {
         let composed = states[k(a)].map.apply(&m.transform);
         assert_eq!(vt, crate::scene::auto_vertical(&composed, canvas, main));
         assert!(visible);
+        // Its first edit there starts from that, and from then on the place is its own.
+        let at = k(a);
+        let p = c.scenes[0].vertical_placement_mut(a, canvas, main).unwrap();
+        assert_eq!(p.transform, vt);
+        p.transform.x = 5.0;
+        let scene = &c.scenes[0];
+        let got = scene.vertical_layout_in(&scene.items[at], &states[at], canvas, main);
+        assert_eq!(got.0.x, 5.0);
+        assert!(c.validate_groups().is_ok());
     }
 
     #[test]

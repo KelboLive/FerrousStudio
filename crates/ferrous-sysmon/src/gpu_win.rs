@@ -11,7 +11,6 @@ use windows::Win32::System::Performance::{
 };
 
 pub struct GpuSample {
-    pub total: f32,
     pub per_pid: HashMap<u32, f32>,
     /// Ferrous's own use per engine type ("3D", "Copy", ...), busiest queue of each type.
     pub own_engines: HashMap<String, f32>,
@@ -208,7 +207,7 @@ impl GpuCounters {
                 let mut top: Vec<_> = engines.iter().filter(|(_, v)| *v > 1.0).collect();
                 top.sort_by(|a, b| b.1.total_cmp(&a.1));
                 log::debug!(
-                    "GPU reads {total:.0}% (main adapter {main:?}); own engines {own_engines:?}; busiest engine instances: {:?}",
+                    "Windows GPU counter reads {total:.0}% (main adapter {main:?}); own engines {own_engines:?}; busiest engine instances: {:?}",
                     top.into_iter().take(6).collect::<Vec<_>>()
                 );
             }
@@ -225,7 +224,6 @@ impl GpuCounters {
             self.scratch.memory = memory_v;
             self.scratch.adapters = adapters_v;
             Some(GpuSample {
-                total,
                 per_pid,
                 own_engines,
                 vram_total,

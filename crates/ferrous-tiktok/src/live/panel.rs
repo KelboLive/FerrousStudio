@@ -1,5 +1,5 @@
-//! The TikTok LIVE Chat dock: the room's chat with gifts, follows and shares mixed in, above a
-//! row of live numbers (viewers, likes, follows, shares, diamonds) and a viewer graph.
+//! The TikTok LIVE Chat dock: what the room is doing now, who to thank, and the chat. This file
+//! keeps the numbers and the feed; `view` draws them.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{mpsc, Arc};
@@ -10,6 +10,13 @@ use serde::{Deserialize, Serialize};
 
 use super::{Event, GiftInfo, LiveRoom, Viewer};
 
+mod paint;
+mod roll;
+mod view;
+
+use crate::look::{Icon, Look};
+use view::{Rows, View};
+
 /// Diamonds the streamer receives per US dollar is not published; creators commonly see about half
 /// a cent per diamond. Shown only as a rough "≈" figure, and can be turned off.
 pub const USD_PER_DIAMOND: f64 = 0.005;
@@ -17,12 +24,22 @@ const FEED_MAX: usize = 400;
 /// Viewer samples kept for the graph (one every 10 s = 1 hour).
 const GRAPH_MAX: usize = 360;
 /// Gift pictures kept as textures, and failed URLs remembered, before the oldest is evicted.
-const TEXTURES_MAX: usize = 256;
+const TEXTURES_MAX: usize = 384;
 const FAILED_MAX: usize = 512;
 /// Gift-image downloads running at once.
 const DOWNLOADS_MAX: usize = 4;
 /// A gift picture is a small sticker; anything larger is not worth decoding on the chat runtime.
 const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+/// Side of a kept picture, in pixels: rows and badges, and the big gift that fills the top.
+const PICTURE_PX: u32 = 96;
+const LARGE_PX: u32 = 320;
+/// Gifts still to be thanked, and gifts marked on the graph.
+const THANKS_MAX: usize = 100;
+const PINS_MAX: usize = 60;
+/// Viewers remembered as having written before, for the "New here" mark.
+const KNOWN_MAX: usize = 20_000;
+/// How long a big gift holds the top before it joins the ones still to be thanked.
+const TAKEOVER: Duration = Duration::from_secs(20);
 /// Rows are laid out a little beyond the viewport so fast wheel scrolling doesn't expose blank space
 /// before the next frame catches up.
 const FEED_OVERSCAN: f32 = 160.0;
@@ -38,10 +55,10 @@ pub struct ChatSettings {
     pub username: String,
     /// Which part of the feed is shown.
     pub tab: Tab,
-    /// The Activity tab also lists joins / likes.
+    /// "Everything" also lists joins / likes.
     pub show_joins: bool,
     pub show_likes: bool,
-    /// Show "≈ $" next to diamond values.
+    /// Show what the diamonds are worth in dollars.
     pub show_usd: bool,
     /// US dollars per diamond for that figure (creators commonly see about half a cent).
     pub usd_per_diamond: f64,
@@ -52,6 +69,10 @@ pub struct ChatSettings {
     pub repost_reminder: bool,
     /// Minutes before "Remind me later" shows the card again.
     pub repost_delay_min: u32,
+    /// Diamonds from which a gift takes over the top of the dock; 0 never does.
+    pub big_gift: u32,
+    /// Hearts float up as likes come in.
+    pub hearts: bool,
 }
 
 impl Default for ChatSettings {
@@ -67,6 +88,8 @@ impl Default for ChatSettings {
             text_scale: 1.0,
             repost_reminder: true,
             repost_delay_min: 10,
+            big_gift: 500,
+            hearts: true,
         }
     }
 }
@@ -86,9 +109,12 @@ struct Repost {
 pub enum Tab {
     #[default]
     All,
-    Chat,
+    // The names before the redesign, so a saved choice still loads.
+    #[serde(alias = "Chat")]
+    Questions,
     Gifts,
-    Activity,
+    #[serde(alias = "Activity")]
+    Mods,
 }
 
 /// The size steps offered in the right-click menu.
@@ -99,6 +125,11 @@ enum Kind {
         viewer: Viewer,
         text: String,
         mention: bool,
+        /// Asks something; `answered` once the streamer has clicked it away.
+        question: bool,
+        answered: bool,
+        /// Their first message in this LIVE, and not a follower yet.
+        new_here: bool,
     },
     Gift {
         viewer: Viewer,
@@ -135,8 +166,45 @@ struct Stats {
     shares: u32,
     diamonds: u64,
     gifts: u32,
-    /// Diamonds per viewer id, for the top gifter.
-    gifters: HashMap<i64, (String, u64)>,
+    /// Diamonds per viewer, for the supporters.
+    gifters: HashMap<i64, (Viewer, u64)>,
+}
+
+/// A gift the streamer has not said thanks for yet.
+#[derive(Clone)]
+struct Thanks {
+    viewer: Viewer,
+    gift: GiftInfo,
+    count: u32,
+}
+
+impl Thanks {
+    fn diamonds(&self) -> u64 {
+        u64::from(self.gift.diamonds) * u64::from(self.count)
+    }
+}
+
+/// A gift on the viewer graph: which sample it came with.
+struct Pin {
+    sample: u64,
+    gift: GiftInfo,
+    diamonds: u64,
+}
+
+/// Whether a message asks something. Deliberately simple: a question mark, or a sentence that
+/// starts like a question.
+fn asks(text: &str) -> bool {
+    if text.contains('?') || text.contains('\u{ff1f}') || text.contains('\u{61f}') {
+        // Not "???" or a link with a query.
+        return text.chars().any(char::is_alphabetic) && !text.contains("://");
+    }
+    let mut words = text.split_whitespace();
+    let first = words.next().unwrap_or_default().to_ascii_lowercase();
+    const ASKING: [&str; 21] = [
+        "how", "what", "whats", "what's", "why", "when", "where", "who", "which", "can", "could",
+        "do", "does", "did", "is", "are", "will", "would", "should", "have", "has",
+    ];
+    ASKING.contains(&first.as_str()) && words.count() >= 2
 }
 
 /// Whether the current tab shows this kind of item.
@@ -146,11 +214,9 @@ fn shows(settings: &ChatSettings, kind: &Kind) -> bool {
         (Tab::All, Kind::Join(_)) => settings.show_joins,
         (Tab::All, Kind::Like { .. }) => settings.show_likes,
         (Tab::All, _) => true,
-        (Tab::Chat, Kind::Chat { .. }) => true,
+        (Tab::Questions, Kind::Chat { question, .. }) => *question,
         (Tab::Gifts, Kind::Gift { .. }) => true,
-        (Tab::Activity, Kind::Follow(_) | Kind::Share(_)) => true,
-        (Tab::Activity, Kind::Join(_)) => settings.show_joins,
-        (Tab::Activity, Kind::Like { .. }) => settings.show_likes,
+        (Tab::Mods, Kind::Chat { viewer, .. }) => viewer.moderator,
         _ => false,
     }
 }
@@ -195,96 +261,6 @@ impl VisibleFeed {
     }
 }
 
-/// What the number-tile text was built from. Numbers only change on events; the graph revision
-/// changes when a viewer sample is added.
-#[derive(Clone, Copy, PartialEq)]
-struct TileKey {
-    viewers: u64,
-    peak: u64,
-    likes: u64,
-    follows: u32,
-    shares: u32,
-    diamonds: u64,
-    gifts: u32,
-    show_usd: bool,
-    usd_bits: u64,
-    graph_rev: u64,
-}
-
-/// Formatted number-tile labels, rebuilt only when their numbers/settings change.
-#[derive(Default)]
-struct TileText {
-    key: Option<TileKey>,
-    watching: String,
-    /// Prefix of the trend line (symbol, change and "in 5 min ·") and whether it is up.
-    trend: Option<(String, bool)>,
-    peak: String,
-    diamonds: String,
-    usd: Option<String>,
-    gifts: String,
-    likes: String,
-    follows: String,
-    shares: String,
-    top_gifter: Option<String>,
-}
-
-impl TileText {
-    fn refresh(
-        &mut self,
-        stats: &Stats,
-        settings: &ChatSettings,
-        graph: &VecDeque<u64>,
-        graph_rev: u64,
-    ) {
-        let key = TileKey {
-            viewers: stats.viewers,
-            peak: stats.peak,
-            likes: stats.likes,
-            follows: stats.follows,
-            shares: stats.shares,
-            diamonds: stats.diamonds,
-            gifts: stats.gifts,
-            show_usd: settings.show_usd,
-            usd_bits: settings.usd_per_diamond.to_bits(),
-            graph_rev,
-        };
-        if self.key == Some(key) {
-            return;
-        }
-        self.key = Some(key);
-        self.watching = group(stats.viewers);
-        self.peak = format!("peak {}", group(stats.peak));
-        self.diamonds = group(stats.diamonds);
-        self.usd = (settings.show_usd && stats.diamonds > 0).then(|| {
-            format!(
-                "≈ ${:.2} USD",
-                stats.diamonds as f64 * settings.usd_per_diamond
-            )
-        });
-        self.gifts = format!("{} gifts", stats.gifts);
-        self.likes = format!("❤ {}", compact(stats.likes));
-        self.follows = format!("➕ {}", stats.follows);
-        self.shares = format!("↗ {}", stats.shares);
-        self.top_gifter = stats
-            .gifters
-            .values()
-            .max_by_key(|(_, d)| *d)
-            .map(|(name, _)| format!("👑 {name}"));
-        let trend = graph
-            .len()
-            .checked_sub(31)
-            .map(|i| graph[i])
-            .or(graph.front().copied())
-            .map(|then| stats.viewers as i64 - then as i64);
-        self.trend = trend.filter(|d| *d != 0).map(|d| {
-            (
-                format!("{} {} in 5 min · ", if d > 0 { "▲" } else { "▼" }, d.abs()),
-                d > 0,
-            )
-        });
-    }
-}
-
 #[derive(PartialEq)]
 enum State {
     Off,
@@ -306,6 +282,8 @@ struct Pictures {
     failed_order: VecDeque<String>,
     tx: mpsc::Sender<(String, Option<egui::ColorImage>)>,
     rx: mpsc::Receiver<(String, Option<egui::ColorImage>)>,
+    /// Asked for while drawing, fetched after.
+    wanted: std::cell::RefCell<Vec<String>>,
     http: reqwest::Client,
     /// At most a few gift images are fetched and decoded at once.
     downloads: Arc<tokio::sync::Semaphore>,
@@ -321,6 +299,7 @@ impl Pictures {
             failed_order: VecDeque::new(),
             tx,
             rx,
+            wanted: Default::default(),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
                 .connect_timeout(Duration::from_secs(5))
@@ -406,19 +385,15 @@ impl Pictures {
                     return None;
                 }
                 // Decoding is CPU work; it must not run on the single chat/network runtime thread.
-                tokio::task::spawn_blocking(move || {
-                    let rgba = image::load_from_memory(&bytes)
-                        .ok()?
-                        .thumbnail(64, 64)
-                        .to_rgba8();
-                    Some(egui::ColorImage::from_rgba_unmultiplied(
-                        [rgba.width() as usize, rgba.height() as usize],
-                        rgba.as_raw(),
-                    ))
-                })
-                .await
-                .ok()
-                .flatten()
+                let side = if url.ends_with(LARGE) {
+                    LARGE_PX
+                } else {
+                    PICTURE_PX
+                };
+                tokio::task::spawn_blocking(move || shrink(&bytes, side))
+                    .await
+                    .ok()
+                    .flatten()
             }
             .await;
             let _ = tx.send((url, img));
@@ -427,13 +402,44 @@ impl Pictures {
         None
     }
 
-    /// `Some(Some(tex))` loaded, `Some(None)` loading or failed, `None` never asked for.
-    fn cached(&self, url: &str) -> Option<Option<egui::TextureHandle>> {
-        self.textures.get(url).cloned()
+    /// The picture at `url` if it is here; otherwise it is on its way for a later frame. `large`
+    /// is a second, sharper copy for when a gift is shown big.
+    fn show(&self, url: &str, large: bool) -> Option<egui::TextureHandle> {
+        if url.is_empty() {
+            return None;
+        }
+        let key = if large {
+            format!("{url}{LARGE}")
+        } else {
+            url.to_string()
+        };
+        match self.textures.get(&key) {
+            Some(Some(t)) => return Some(t.clone()),
+            Some(None) => {}
+            None if self.failed.contains(&key) => {}
+            None => {
+                let mut wanted = self.wanted.borrow_mut();
+                if wanted.len() < 8 && !wanted.contains(&key) {
+                    wanted.push(key);
+                }
+            }
+        }
+        // The small one stands in while the large one loads.
+        if large {
+            self.show(url, false)
+        } else {
+            None
+        }
     }
 
-    fn failed(&self, url: &str) -> bool {
-        url.is_empty() || self.failed.contains(url)
+    /// Starts the downloads drawing asked for.
+    fn fetch_wanted(&mut self, ctx: &egui::Context, rt: &tokio::runtime::Handle) {
+        let wanted = std::mem::take(self.wanted.get_mut());
+        for url in wanted {
+            if self.needs(&url) {
+                self.get(ctx, rt, &url);
+            }
+        }
     }
 
     fn receive(&mut self, ctx: &egui::Context) {
@@ -446,15 +452,29 @@ impl Pictures {
                 self.note_failed(url.clone());
             }
             let tex = img.map(|i| {
-                ctx.load_texture(
-                    format!("tiktok-gift:{url}"),
-                    i,
-                    egui::TextureOptions::LINEAR,
-                )
+                ctx.load_texture(format!("tiktok:{url}"), i, egui::TextureOptions::LINEAR)
             });
             self.textures.insert(url, tex);
         }
     }
+}
+
+/// Marks the sharper copy of a picture. A fragment: it names the texture and never leaves the PC.
+const LARGE: &str = "#large";
+
+/// A downloaded picture at the size it is kept in; never enlarged.
+fn shrink(bytes: &[u8], side: u32) -> Option<egui::ColorImage> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let img = if img.width().max(img.height()) > side {
+        img.resize(side, side, image::imageops::FilterType::CatmullRom)
+    } else {
+        img
+    };
+    let rgba = img.to_rgba8();
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        rgba.as_raw(),
+    ))
 }
 
 pub struct LiveChat {
@@ -476,17 +496,24 @@ pub struct LiveChat {
     /// The width and text scale the stored row heights were measured with.
     feed_width: f32,
     feed_scale: f32,
-    /// Whether the gift rows were measured with the ≈ $ text shown.
-    feed_usd: bool,
     stats: Stats,
     graph: VecDeque<u64>,
-    graph_rev: u64,
+    /// Samples taken since the LIVE was joined, the ones the graph has dropped included.
+    samples: u64,
+    pins: VecDeque<Pin>,
+    thanks: VecDeque<Thanks>,
+    /// Big gifts waiting for the top, the current one first, and since when it has been there.
+    big: VecDeque<Thanks>,
+    big_since: Option<Instant>,
+    /// Who has written in this LIVE.
+    known: std::collections::HashSet<i64>,
+    joins: VecDeque<(Instant, Viewer)>,
+    likes: VecDeque<(Instant, u32)>,
+    view: View,
+    /// The app's fonts and icons.
+    pub look: Look,
     last_sample: Instant,
     pictures: Pictures,
-    /// Formatted number-tile labels, refreshed only when the numbers change.
-    tile_text: TileText,
-    /// Scratch buffer for the viewer sparkline, reused every frame.
-    spark_pts: Vec<egui::Pos2>,
     /// When the room was joined, for the LIVE timer.
     live_since: Option<Instant>,
     /// Follow ease: the feed glides to the newest message (S-curve) unless the person scrolled up.
@@ -504,7 +531,6 @@ pub struct LiveChat {
 
 impl LiveChat {
     pub fn new(ctx: egui::Context, rt: tokio::runtime::Handle, settings: ChatSettings) -> Self {
-        let feed_usd = settings.show_usd;
         Self {
             settings,
             rt,
@@ -519,14 +545,20 @@ impl LiveChat {
             row_heights: Vec::new(),
             feed_width: -1.0,
             feed_scale: -1.0,
-            feed_usd,
             stats: Stats::default(),
             graph: VecDeque::new(),
-            graph_rev: 0,
+            samples: 0,
+            pins: VecDeque::new(),
+            thanks: VecDeque::new(),
+            big: VecDeque::new(),
+            big_since: None,
+            known: Default::default(),
+            joins: VecDeque::new(),
+            likes: VecDeque::new(),
+            view: View::default(),
+            look: Look::default(),
             last_sample: Instant::now(),
             pictures: Pictures::new(),
-            tile_text: TileText::default(),
-            spark_pts: Vec::new(),
             live_since: None,
             follow: true,
             shown_offset: 0.0,
@@ -565,8 +597,15 @@ impl LiveChat {
         self.row_heights.clear();
         self.stats = Stats::default();
         self.graph.clear();
-        self.graph_rev = self.graph_rev.wrapping_add(1);
-        self.tile_text.key = None;
+        self.samples = 0;
+        self.pins.clear();
+        self.thanks.clear();
+        self.big.clear();
+        self.big_since = None;
+        self.known.clear();
+        self.joins.clear();
+        self.likes.clear();
+        self.view = View::default();
         self.pictures.clear();
         self.live_since = None;
         self.state = State::Connecting;
@@ -596,7 +635,7 @@ impl LiveChat {
                 self.graph.pop_front();
             }
             self.graph.push_back(self.stats.viewers);
-            self.graph_rev = self.graph_rev.wrapping_add(1);
+            self.samples += 1;
         }
     }
 
@@ -646,10 +685,18 @@ impl LiveChat {
             Event::Chat { viewer, text } => {
                 let mention =
                     !self.mention.is_empty() && text.to_ascii_lowercase().contains(&self.mention);
+                let first = !self.known.contains(&viewer.id);
+                if first && self.known.len() < KNOWN_MAX {
+                    self.known.insert(viewer.id);
+                }
+                let question = !viewer.moderator && asks(&text);
                 self.push(Kind::Chat {
+                    new_here: first && !viewer.follower && !viewer.moderator,
                     viewer,
                     text,
                     mention,
+                    question,
+                    answered: false,
                 });
             }
             Event::Gift {
@@ -668,8 +715,13 @@ impl LiveChat {
                         .stats
                         .gifters
                         .entry(viewer.id)
-                        .or_insert_with(|| (viewer.display().to_string(), 0));
+                        .or_insert_with(|| (viewer.clone(), 0));
                     entry.1 += value;
+                    self.received(Thanks {
+                        viewer: viewer.clone(),
+                        gift: gift.clone(),
+                        count,
+                    });
                 }
                 // A running combo updates its own line instead of adding one per tap.
                 let open = self
@@ -718,9 +770,14 @@ impl LiveChat {
                 } else {
                     self.stats.likes + u64::from(count)
                 };
+                self.likes.push_back((Instant::now(), count));
+                self.view.like(self.settings.hearts && self.animate);
                 self.push(Kind::Like { viewer, count });
             }
-            Event::Join { viewer } => self.push(Kind::Join(viewer)),
+            Event::Join { viewer } => {
+                self.joins.push_back((Instant::now(), viewer.clone()));
+                self.push(Kind::Join(viewer));
+            }
             Event::Follow { viewer } => {
                 self.stats.follows += 1;
                 self.push(Kind::Follow(viewer));
@@ -736,12 +793,99 @@ impl LiveChat {
         }
     }
 
+    /// A finished gift: to be thanked, marked on the graph, and on top of everything if it is big.
+    fn received(&mut self, t: Thanks) {
+        let diamonds = t.diamonds();
+        self.view.gift(diamonds);
+        self.pins.push_back(Pin {
+            sample: self.samples,
+            gift: t.gift.clone(),
+            diamonds,
+        });
+        if self.pins.len() > PINS_MAX {
+            self.pins.pop_front();
+        }
+        let big = self.settings.big_gift;
+        if big > 0 && diamonds >= u64::from(big) {
+            self.big.push_back(t.clone());
+        }
+        // More of the same from the same person is one thank-you.
+        let same = self
+            .thanks
+            .iter_mut()
+            .find(|q| q.viewer.id == t.viewer.id && q.gift.id == t.gift.id);
+        match same {
+            Some(q) => q.count += t.count,
+            None => {
+                self.thanks.push_back(t);
+                if self.thanks.len() > THANKS_MAX {
+                    // The least of them is the one that can go unsaid.
+                    let least = (0..self.thanks.len()).min_by_key(|i| self.thanks[*i].diamonds());
+                    self.thanks.remove(least.unwrap_or(0));
+                }
+            }
+        }
+    }
+
+    /// Thanks said for `viewer`'s `gift`.
+    fn thanked(&mut self, viewer: i64, gift: i32) {
+        self.thanks
+            .retain(|t| t.viewer.id != viewer || t.gift.id != gift);
+    }
+
+    /// The big gift on top now, moving on to the next one when its time is up.
+    fn on_top(&mut self) -> Option<(Thanks, Duration)> {
+        let first = self.big.front()?.clone();
+        let since = *self.big_since.get_or_insert_with(Instant::now);
+        if since.elapsed() < TAKEOVER {
+            return Some((first, since.elapsed()));
+        }
+        self.next_big();
+        let next = self.big.front()?.clone();
+        self.big_since = Some(Instant::now());
+        Some((next, Duration::ZERO))
+    }
+
+    fn next_big(&mut self) {
+        self.big.pop_front();
+        self.big_since = None;
+    }
+
+    /// Viewers now against five minutes ago (or since the start, before that).
+    fn trend(&self) -> Option<i64> {
+        let then = self
+            .graph
+            .len()
+            .checked_sub(31)
+            .map(|i| self.graph[i])
+            .or(self.graph.front().copied())?;
+        Some(self.stats.viewers as i64 - then as i64).filter(|d| *d != 0)
+    }
+
+    fn open_questions(&self) -> usize {
+        let open = |i: &&Item| {
+            matches!(
+                i.kind,
+                Kind::Chat {
+                    question: true,
+                    answered: false,
+                    ..
+                }
+            )
+        };
+        self.feed.iter().filter(open).count()
+    }
+
+    fn dollars(&self, diamonds: u64) -> f64 {
+        diamonds as f64 * self.settings.usd_per_diamond
+    }
+
     /// The dock. `account` is the account signed in to the TikTok LIVE dock, if any.
     pub fn ui(&mut self, ui: &mut egui::Ui, account: Option<&str>) {
         // Everything below is sized from the width it is given, so give it the width that is actually
         // visible: the dock can report more room than its clip edge shows (tiles, tabs and text ran
-        // off the right side). A small right margin keeps rounded tiles off the border.
-        let visible = ui.clip_rect().right() - ui.cursor().left() - 8.0;
+        // off the right side).
+        let visible = ui.clip_rect().right() - ui.cursor().left();
         let width = ui.available_width().min(visible).max(120.0);
         // The dock's room is fixed by the window, not by what the content asks for, so the panel is built
         // inside exactly that rectangle: it follows the dock when it grows or shrinks (both ways), and
@@ -757,429 +901,54 @@ impl LiveChat {
         );
         inner.set_clip_rect(room.intersect(ui.clip_rect()));
         inner.set_width(width);
-        self.ui_inner(&mut inner, account);
+        self.draw(&mut inner, account);
         // Hand back the room that was used, so the card around the panel keeps its size.
         ui.allocate_rect(room, egui::Sense::hover());
     }
 
-    fn ui_inner(&mut self, ui: &mut egui::Ui, account: Option<&str>) {
-        let whole = ui.available_rect_before_wrap();
-        let bg = ui.interact(
-            whole,
-            ui.scope_id().with("tiktok-chat-bg"),
-            egui::Sense::click(),
-        );
-        ui.spacing_mut().item_spacing.y = 8.0;
-        self.header_ui(ui, account);
-        self.repost_ui(ui);
-        let tiles_top = ui.cursor().top();
-        self.tiles_ui(ui);
-        let tiles = egui::Rect::from_min_max(
-            egui::pos2(whole.left(), tiles_top),
-            egui::pos2(whole.right(), ui.cursor().top()),
-        );
-        self.tabs_ui(ui);
-        let feed_top = ui.cursor().top();
-        self.feed_ui(ui);
-        let feed = egui::Rect::from_min_max(egui::pos2(whole.left(), feed_top), whole.max);
-
-        // Ctrl + wheel over the tiles or the chat resizes that part.
-        let (zoom, pointer) = ui.input(|i| (i.zoom_delta(), i.pointer.hover_pos()));
-        if zoom != 1.0 {
-            if let Some(p) = pointer {
-                if tiles.contains(p) {
-                    self.settings.tile_scale = (self.settings.tile_scale * zoom).clamp(0.7, 1.8);
-                } else if feed.contains(p) {
-                    self.settings.text_scale = (self.settings.text_scale * zoom).clamp(0.7, 1.8);
-                }
-            }
-        }
-        let on_tiles = pointer.is_some_and(|p| tiles.contains(p));
-        bg.context_menu(|ui| self.menu_ui(ui, on_tiles));
-    }
-
-    fn menu_ui(&mut self, ui: &mut egui::Ui, tiles_first: bool) {
-        let st = &mut self.settings;
-        let row = |ui: &mut egui::Ui, label: &str, value: &mut f32| {
-            ui.label(RichText::new(label).small().weak());
-            ui.horizontal(|ui| {
-                for (name, v) in SIZES {
-                    let on = (*value - v).abs() < 0.04;
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(name).size(11.0 * v.sqrt()))
-                                .selected(on)
-                                .min_size(egui::vec2(34.0, 24.0)),
-                        )
-                        .clicked()
-                    {
-                        *value = v;
-                    }
-                }
-            });
-        };
-        if tiles_first {
-            row(ui, "▦ Number tiles", &mut st.tile_scale);
-            row(ui, "💬 Chat text", &mut st.text_scale);
-        } else {
-            row(ui, "💬 Chat text", &mut st.text_scale);
-            row(ui, "▦ Number tiles", &mut st.tile_scale);
-        }
-        ui.label(
-            RichText::new("Ctrl + scroll over either to fine-tune")
-                .small()
-                .weak(),
-        );
-        if ui.button("⟲ Reset sizes").clicked() {
-            st.tile_scale = 1.0;
-            st.text_scale = 1.0;
-        }
-        ui.separator();
-        ui.checkbox(&mut st.show_joins, "Show joins");
-        ui.checkbox(&mut st.show_likes, "Show likes");
-        ui.checkbox(&mut st.show_usd, "Show ≈ $ values");
-        ui.checkbox(&mut st.repost_reminder, "Remind me to Repost my LIVE").on_hover_text("Reposting (TikTok app → share arrow → Repost) is what push-notifies your followers.");
-        if st.repost_reminder {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Remind again after").small());
-                for m in [5u32, 10, 15, 30] {
-                    if ui
-                        .selectable_label(st.repost_delay_min == m, format!("{m} min"))
-                        .clicked()
-                    {
-                        st.repost_delay_min = m;
-                    }
-                }
-            });
-        }
-        if st.show_usd {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("$ per diamond").small());
-                ui.add(egui::DragValue::new(&mut st.usd_per_diamond).range(0.0..=0.05).speed(0.0001).max_decimals(4))
-                    .on_hover_text("TikTok doesn't publish the rate. About $0.005 is commonly reported; use your own from your TikTok earnings.");
-            });
-        }
-        if self.room.is_some() && ui.button("Disconnect").clicked() {
-            self.disconnect();
-            ui.close();
-        }
-    }
-
-    fn header_ui(&mut self, ui: &mut egui::Ui, account: Option<&str>) {
-        let default_user = if self.settings.username.trim().is_empty() {
-            account.unwrap_or("").to_string()
-        } else {
-            self.settings.username.clone()
-        };
-        ui.horizontal(|ui| match &self.state {
-            State::Off => {
-                ui.label("@");
-                let hint = account
-                    .map(|a| format!("{a} (signed in)"))
-                    .unwrap_or_else(|| "tiktok handle".into());
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.settings.username)
-                        .hint_text(hint)
-                        .desired_width(140.0),
-                );
-                if ui
-                    .add_enabled(
-                        !default_user.trim().is_empty(),
-                        egui::Button::new("Connect").corner_radius(99),
-                    )
-                    .clicked()
-                {
-                    self.connect(&default_user);
-                }
-            }
-            state => {
-                let (fill, text) = match state {
-                    State::Live => (
-                        RED,
-                        format!(
-                            "● LIVE {}",
-                            self.live_since
-                                .map(|t| clock(t.elapsed()))
-                                .unwrap_or_default()
-                        ),
-                    ),
-                    State::Waiting => (AMBER_DARK, "Waiting to go LIVE".to_string()),
-                    State::Connecting => (AMBER_DARK, "Connecting…".to_string()),
-                    State::Retrying(n, at) => (
-                        AMBER_DARK,
-                        format!(
-                            "Reconnecting in {} s ({n})",
-                            at.saturating_duration_since(Instant::now()).as_secs()
-                        ),
-                    ),
-                    State::Problem(_) => (Color32::from_rgb(120, 30, 30), "Problem".to_string()),
-                    State::Off => unreachable!(),
-                };
-                pill_label(ui, &text, fill, Color32::WHITE);
-                ui.label(RichText::new(format!("@{}", self.watching)).strong());
-                if let State::Problem(why) = state {
-                    ui.label(
-                        RichText::new(why)
-                            .small()
-                            .color(Color32::from_rgb(240, 130, 130)),
-                    );
-                }
-                ui.ctx().request_repaint_after(Duration::from_secs(1));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(
-                            egui::Button::new("⏏")
-                                .corner_radius(99)
-                                .min_size(egui::vec2(26.0, 26.0)),
-                        )
-                        .on_hover_text("Disconnect")
-                        .clicked()
-                    {
-                        self.disconnect();
-                    }
-                });
-            }
-        });
-    }
-
-    fn tiles_ui(&mut self, ui: &mut egui::Ui) {
-        let k = self.settings.tile_scale;
-        self.tile_text
-            .refresh(&self.stats, &self.settings, &self.graph, self.graph_rev);
-        let t = &self.tile_text;
-        let graph = &self.graph;
-        let spark_pts = &mut self.spark_pts;
-        let gap = 8.0;
-        let w = ui.available_width();
-        let left_w = ((w - gap) * 0.575).floor();
-        let right_w = w - gap - left_w;
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            tile(ui, left_w, TILE, "Watching now: viewers in your LIVE right now, with the 5-minute trend and the peak", |ui| {
-                ui.label(RichText::new("👁 Watching now").size(11.0 * k).color(MUTED));
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&t.watching).size(30.0 * k).strong().color(TEXT));
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0 * k), egui::Sense::hover());
-                    sparkline(ui, rect, graph, spark_pts);
-                });
-                let mut line = egui::text::LayoutJob::default();
-                if let Some((prefix, up)) = &t.trend {
-                    let col = if *up { GREEN } else { Color32::from_rgb(240, 130, 130) };
-                    line.append(prefix, 0.0, egui::TextFormat::simple(egui::FontId::proportional(11.0 * k), col));
-                }
-                line.append(&t.peak, 0.0, egui::TextFormat::simple(egui::FontId::proportional(11.0 * k), MUTED));
-                ui.label(line);
-            });
-            tile(ui, right_w, GOLD_BG, "Diamonds: the value of gifts received this LIVE, with the estimated USD and the gift count", |ui| {
-                ui.label(RichText::new("💎 Diamonds").size(11.0 * k).color(AMBER_DARK.gamma_multiply(1.6)));
-                ui.label(RichText::new(&t.diamonds).size(24.0 * k).strong().color(GOLD));
-                if let Some(usd) = &t.usd {
-                    ui.label(RichText::new(usd).size(14.0 * k).strong().color(TEXT));
-                }
-                ui.label(RichText::new(&t.gifts).size(11.0 * k).color(MUTED));
-            });
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            chip(
-                ui,
-                &t.likes,
-                k,
-                "Likes: hearts tapped on your LIVE this session",
-            );
-            chip(ui, &t.follows, k, "New followers gained during this LIVE");
-            chip(ui, &t.shares, k, "Shares: times viewers shared your LIVE");
-            if let Some(top) = &t.top_gifter {
-                chip(
-                    ui,
-                    top,
-                    k,
-                    "Top gifter: the viewer who has sent the most diamonds this LIVE",
-                );
-            }
-        });
-    }
-
-    /// The "Repost your LIVE" reminder. Reposting is a TikTok app feature that push-notifies followers and
-    /// has no API, so this just walks the person through it once per LIVE.
-    fn repost_ui(&mut self, ui: &mut egui::Ui) {
-        if !self.settings.repost_reminder || self.state != State::Live {
-            return;
-        }
-        let now = Instant::now();
-        if self.repost.session != self.live_since {
-            self.repost = Repost {
-                session: self.live_since,
-                done: false,
-                show_at: Some(now),
-                confirmed_at: None,
-            };
-        }
-        if let Some(at) = self.repost.confirmed_at {
-            if at.elapsed() < Duration::from_secs(6) {
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(22, 48, 31))
-                    .corner_radius(10)
-                    .inner_margin(egui::Margin::symmetric(10, 7))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new("✔ Reposted. The reminder stays hidden for this LIVE.")
-                                .small()
-                                .color(Color32::from_rgb(191, 233, 199)),
-                        );
-                    });
-                ui.ctx().request_repaint_after(Duration::from_secs(1));
-            }
-            return;
-        }
-        if self.repost.done {
-            return;
-        }
-        let show_at = self.repost.show_at.unwrap_or(now);
-        if now < show_at {
-            ui.ctx().request_repaint_after(show_at - now);
-            return;
-        }
-        let mut done = false;
-        let mut later = false;
-        let mut dismiss = false;
-        egui::Frame::new().fill(Color32::from_rgb(42, 23, 69)).stroke(egui::Stroke::new(1.0, Color32::from_rgb(139, 79, 196))).corner_radius(10).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("🔔 Repost your LIVE").strong().color(Color32::WHITE));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("✕").on_hover_text("Hide for this LIVE").clicked() {
-                        dismiss = true;
-                    }
-                });
-            });
-            ui.label(RichText::new("Reposting sends your followers a push notification. TikTok only lets you do it in its app on your phone.").small().color(Color32::from_rgb(201, 184, 220)));
-            ui.add_space(2.0);
-            for (n, t) in [("1", "Tap the share arrow, bottom right"), ("2", "Tap Repost (the yellow button)")] {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(n).small().strong().color(Color32::WHITE).background_color(Color32::from_rgb(122, 47, 181)));
-                    ui.label(RichText::new(t).small().color(TEXT));
-                });
-            }
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                if ui.add(egui::Button::new(RichText::new("✔ I reposted").color(Color32::WHITE)).fill(Color32::from_rgb(122, 47, 181)).corner_radius(99)).clicked() {
-                    done = true;
-                }
-                if ui.add(egui::Button::new(format!("Remind me in {} min", self.settings.repost_delay_min.max(1))).corner_radius(99)).clicked() {
-                    later = true;
-                }
-            });
-        });
-        if done {
-            self.repost.done = true;
-            self.repost.confirmed_at = Some(now);
-        } else if dismiss {
-            self.repost.done = true;
-        } else if later {
-            self.repost.show_at = Some(
-                now + Duration::from_secs(u64::from(self.settings.repost_delay_min.max(1)) * 60),
-            );
-        }
-    }
-
-    fn tabs_ui(&mut self, ui: &mut egui::Ui) {
-        let gifts = self
-            .feed
-            .iter()
-            .filter(|i| matches!(i.kind, Kind::Gift { .. }))
-            .count();
-        let accent = ui.visuals().selection.bg_fill;
-        egui::Frame::new()
-            .fill(TILE)
-            .corner_radius(10)
-            .inner_margin(egui::Margin::same(3))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let w = (ui.available_width() - 3.0 * 4.0) / 4.0;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for (tab, name) in [
-                        (Tab::All, "All".to_string()),
-                        (Tab::Chat, "Chat".into()),
-                        (
-                            Tab::Gifts,
-                            if gifts > 0 {
-                                format!("Gifts {gifts}")
-                            } else {
-                                "Gifts".into()
-                            },
-                        ),
-                        (Tab::Activity, "Activity".into()),
-                    ] {
-                        let on = self.settings.tab == tab;
-                        let b = egui::Button::new(RichText::new(name).size(12.0).color(if on {
-                            Color32::WHITE
-                        } else {
-                            MUTED
-                        }))
-                        .fill(if on { accent } else { Color32::TRANSPARENT })
-                        .stroke(egui::Stroke::NONE)
-                        .corner_radius(8)
-                        .min_size(egui::vec2(w, 24.0));
-                        if ui.add(b).clicked() && !on {
-                            self.settings.tab = tab;
-                            self.follow = true;
-                            self.unseen = 0;
-                        }
-                    }
-                });
-            });
-    }
-
-    fn feed_ui(&mut self, ui: &mut egui::Ui) {
+    /// The chat inside `rect`, following the newest message until it is scrolled up.
+    fn feed_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        pad: f32,
+        view: &mut View,
+        m: &mut paint::Motion,
+    ) {
+        let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(rect));
         self.visible
             .refresh(&self.feed, &self.settings, self.feed_rev);
-        if self.feed.len() < 2
-            && self
-                .visible
-                .indices
-                .iter()
-                .all(|&i| matches!(self.feed[i].kind, Kind::Note(_)))
+        if self
+            .visible
+            .indices
+            .iter()
+            .all(|&i| matches!(self.feed[i].kind, Kind::Note(_)))
         {
-            ui.label(RichText::new(match self.state {
-                State::Off => "Connect to see your LIVE's chat, gifts and follows here. It connects by itself when you go live on TikTok from Ferrous Studio.",
-                _ => "Nothing yet: chat, gifts and follows appear here as they happen.",
-            }).small().weak());
+            let text = match self.settings.tab {
+                Tab::All => "Chat, gifts and follows appear here as they happen.",
+                Tab::Questions => "Questions from chat collect here until you mark them answered.",
+                Tab::Gifts => "No gifts yet.",
+                Tab::Mods => "Nothing from your moderators yet.",
+            };
+            let font = self.look.text(14.0 * self.settings.text_scale);
+            let g = ui
+                .painter()
+                .layout(text.into(), font, paint::SUB, rect.width() - 2.0 * pad);
+            ui.painter()
+                .galley(rect.min + egui::vec2(pad, 8.0), g, paint::SUB);
             return;
         }
-        let ctx = ui.ctx().clone();
-        // Fill the newest gift pictures first, a few per frame. Requesting every URL in a 400-item
-        // feed at once queued hundreds of download tasks on the single chat runtime.
-        let mut budget = 8;
-        for &i in self.visible.indices.iter().rev() {
-            if budget == 0 {
-                break;
-            }
-            if let Kind::Gift { gift, .. } = &self.feed[i].kind {
-                if self.pictures.needs(&gift.image_url) {
-                    self.pictures.get(&ctx, &self.rt, &gift.image_url);
-                    budget -= 1;
-                }
-            }
-        }
         let now = Instant::now();
-        let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.05);
-        self.last_frame = now;
+        let dt = view.dt;
         let k = self.settings.text_scale;
         let animate = self.animate;
         let width = ui.available_width();
 
-        // Row heights depend on the available width, the text scale and whether the gift lines show
-        // their USD value. When any of those change, let the rendered window re-measure everything.
-        if (self.feed_width - width).abs() > 0.5
-            || (self.feed_scale - k).abs() > 0.001
-            || self.feed_usd != self.settings.show_usd
-        {
+        // Row heights depend on the width and the text scale. When either changes, let the rendered
+        // window measure everything again.
+        if (self.feed_width - width).abs() > 0.5 || (self.feed_scale - k).abs() > 0.001 {
             self.feed_width = width;
             self.feed_scale = k;
-            self.feed_usd = self.settings.show_usd;
             for item in &mut self.feed {
                 item.height = None;
             }
@@ -1197,32 +966,43 @@ impl LiveChat {
             );
         }
 
-        let feed_rect = ui.available_rect_before_wrap();
+        // The top opening or closing moves the chat's upper edge: what is being read stays put.
+        if !self.follow && view.grew != 0.0 {
+            self.shown_offset = (self.shown_offset + view.grew).max(0.0);
+        }
+        let hold = self.follow || view.grew != 0.0;
         let mut area = egui::ScrollArea::vertical()
             .id_salt("tiktok-feed")
             .auto_shrink([false, false])
             .max_height(ui.available_height().max(96.0));
-        if self.follow {
+        if hold {
             area = area.vertical_scroll_offset(self.shown_offset);
         }
-        let spacing = 6.0 * k;
+        let spacing = 13.0 * k;
         let visible = &self.visible.indices;
         let heights = &self.row_heights;
-        let pictures = &self.pictures;
-        let settings = &self.settings;
+        let rows = Rows {
+            look: &self.look,
+            pictures: &self.pictures,
+            gifters: &self.stats.gifters,
+            big: self.settings.big_gift,
+            k,
+            pad,
+        };
         let feed = &mut self.feed;
         // Only the rows around the viewport are laid out; rows above and below it become spacers
         // sized from cached/measured heights (or a rough estimate the first time). That keeps the
         // per-frame cost flat instead of laying out all 400 rows, while the content size still
         // covers every message so the scrollbar can reach them all.
         let out = area.show_viewport(ui, |ui, viewport| {
-            scale_fonts(ui, k);
             ui.spacing_mut().item_spacing.y = spacing;
             let (first, last, above) =
                 feed_window(heights, spacing, viewport.y_range(), FEED_OVERSCAN);
             let last = last.min(first.saturating_add(FEED_WINDOW_MAX));
-            if above > 0.0 {
-                ui.add_space(above);
+            // A chat that does not fill the dock yet starts at the bottom.
+            let short = (viewport.height() - stack_height(heights, spacing) - 15.0 * k).max(0.0);
+            if above + short > 0.0 {
+                ui.add_space(above + short);
             }
             let view = ui.clip_rect();
             for &i in &visible[first..last] {
@@ -1233,10 +1013,10 @@ impl LiveChat {
                     1.0
                 };
                 let top = ui.cursor().top();
-                let edge = ((top - view.top() + 12.0) / 48.0).clamp(0.0, 1.0);
+                let edge = ((top - view.top() + 16.0) / 28.0).clamp(0.0, 1.0);
                 let row = ui.scope(|ui| {
                     ui.multiply_opacity(born * (0.15 + 0.85 * ease(edge)));
-                    LiveChat::item_ui(pictures, settings, ui, &feed[i].kind, k);
+                    rows.row(ui, &mut feed[i].kind);
                 });
                 feed[i].height = Some(row.response.rect.height());
                 if born < 1.0 {
@@ -1249,10 +1029,19 @@ impl LiveChat {
             if below > 0.0 {
                 ui.add_space(below);
             }
+            ui.add_space(2.0 * k);
         });
         let max = (out.content_size.y - out.inner_rect.height()).max(0.0);
+        // Shrinking the top is worth it only when there is more chat to show for it.
+        view.long =
+            out.content_size.y > out.inner_rect.height() + 460.0 || (view.long && max > 0.0);
+        m.moving |= view.grew != 0.0;
         // Following the newest message: glide there on an S-curve (an eased target, then a damped
         // spring), so arrivals never jump. Scrolling up stops it; scrolling back to the end resumes.
+        let at = out.state.clamped_offset().y;
+        if !self.follow {
+            self.shown_offset = at;
+        }
         if self.follow {
             if (out.state.clamped_offset().y - self.shown_offset).abs() > 1.5
                 && out.state.clamped_offset().y < max - 4.0
@@ -1282,25 +1071,25 @@ impl LiveChat {
                 self.shown_offset = max;
             }
         }
-        if self.unseen > 0 {
-            let pos = egui::pos2(feed_rect.center().x, feed_rect.bottom() - 18.0);
-            let accent = ui.visuals().selection.bg_fill;
-            let r = egui::Area::new(ui.scope_id().with("tiktok-unseen"))
-                .fixed_pos(pos)
-                .pivot(egui::Align2::CENTER_CENTER)
-                .order(egui::Order::Foreground)
-                .show(ui.ctx(), |ui| {
-                    ui.add(
-                        egui::Button::new(
-                            RichText::new(format!("↓ {} new", self.unseen))
-                                .color(Color32::WHITE)
-                                .small(),
-                        )
-                        .fill(accent)
-                        .corner_radius(99),
-                    )
-                });
-            if r.inner.clicked() {
+        if !self.follow {
+            let words = match self.unseen {
+                0 => "Newest".to_owned(),
+                n => format!("{} new", group(n as u64)),
+            };
+            let size = 14.0 * k.min(1.2);
+            let w = paint::button_width(ui.painter(), &self.look, &words, true, size);
+            let at = egui::pos2(rect.center().x, rect.bottom() - 24.0);
+            let r = egui::Rect::from_center_size(at, egui::vec2(w, size * 2.4));
+            let b = paint::Button {
+                text: &words,
+                icon: Some(Icon::Down),
+                size,
+                fill: paint::PINK,
+                ink: paint::ON_PINK,
+                radius: r.height() / 2.0,
+            };
+            let id = ui.scope_id().with("tiktok-unseen");
+            if paint::button(ui, ui.painter(), &self.look, id, r, b).clicked() {
                 self.follow = true;
                 self.unseen = 0;
                 self.shown_offset = out.state.clamped_offset().y;
@@ -1308,183 +1097,7 @@ impl LiveChat {
             }
         }
     }
-
-    fn item_ui(
-        pictures: &Pictures,
-        settings: &ChatSettings,
-        ui: &mut egui::Ui,
-        kind: &Kind,
-        k: f32,
-    ) {
-        match kind {
-            Kind::Chat {
-                viewer,
-                text,
-                mention,
-            } => {
-                let frame = egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(6, 3))
-                    .corner_radius(8);
-                let frame = if *mention { frame.fill(MENTION) } else { frame };
-                frame.show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        let col = if viewer.moderator {
-                            MOD
-                        } else {
-                            name_color(viewer.id)
-                        };
-                        let mut name = String::new();
-                        if viewer.moderator {
-                            name.push_str("🛡 ");
-                        }
-                        name.push_str(viewer.display());
-                        if viewer.subscriber {
-                            name.push_str(" ⭐");
-                        }
-                        ui.label(RichText::new(name).strong().color(col))
-                            .on_hover_text(format!(
-                                "@{}{}",
-                                viewer.handle,
-                                if viewer.gift_giver {
-                                    " · has sent you gifts"
-                                } else {
-                                    ""
-                                }
-                            ));
-                        ui.label(RichText::new(text).color(TEXT));
-                    });
-                });
-            }
-            Kind::Gift {
-                viewer,
-                gift,
-                count,
-                done,
-                ..
-            } => {
-                let pic = 44.0 * k;
-                egui::Frame::new()
-                    .fill(TILE)
-                    .corner_radius(12)
-                    .inner_margin(egui::Margin::same(8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            let (rect, _) =
-                                ui.allocate_exact_size(egui::vec2(pic, pic), egui::Sense::hover());
-                            ui.painter().rect_filled(rect, 10.0, GOLD_BG);
-                            match pictures.cached(&gift.image_url) {
-                                Some(Some(t)) => {
-                                    egui::Image::new(&t).paint_at(ui, rect.shrink(4.0));
-                                }
-                                _ if pictures.failed(&gift.image_url) => {
-                                    let short: String = gift.name.chars().take(6).collect();
-                                    ui.painter().text(
-                                        rect.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        short,
-                                        egui::FontId::proportional(10.0 * k),
-                                        GOLD,
-                                    );
-                                }
-                                _ => {
-                                    egui::Spinner::new().size(14.0).paint_at(
-                                        ui,
-                                        egui::Rect::from_center_size(
-                                            rect.center(),
-                                            egui::vec2(14.0, 14.0),
-                                        ),
-                                    );
-                                }
-                            }
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    ui.label(RichText::new(viewer.display()).strong().color(TEXT));
-                                    ui.label(RichText::new("sent").color(MUTED));
-                                    ui.label(
-                                        RichText::new(if gift.name.is_empty() {
-                                            format!("gift #{}", gift.id)
-                                        } else {
-                                            gift.name.clone()
-                                        })
-                                        .color(TEXT),
-                                    );
-                                });
-                                let total = u64::from(gift.diamonds) * u64::from(*count);
-                                let mut v = format!("{} 💎", group(total));
-                                if let Some(usd) = usd(settings, total) {
-                                    v.push_str(&format!(" · {usd}"));
-                                }
-                                if !done {
-                                    v.push_str(" · combo…");
-                                }
-                                ui.label(RichText::new(v).small().color(GOLD));
-                            });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        RichText::new(format!("×{count}"))
-                                            .size(18.0 * k)
-                                            .strong()
-                                            .color(GOLD),
-                                    );
-                                },
-                            );
-                        });
-                    });
-            }
-            Kind::Follow(v) => {
-                ui.label(
-                    RichText::new(format!("➕ {} followed", v.display()))
-                        .small()
-                        .color(GREEN),
-                );
-            }
-            Kind::Share(v) => {
-                ui.label(
-                    RichText::new(format!("↗ {} shared your LIVE", v.display()))
-                        .small()
-                        .color(BLUE),
-                );
-            }
-            Kind::Join(v) => {
-                ui.label(
-                    RichText::new(format!("{} joined", v.display()))
-                        .small()
-                        .color(MUTED),
-                );
-            }
-            Kind::Like { viewer, count } => {
-                ui.label(
-                    RichText::new(format!("❤ {} liked ×{count}", viewer.display()))
-                        .small()
-                        .color(PINK),
-                );
-            }
-            Kind::Note(n) => {
-                ui.label(RichText::new(n).small().italics().color(MUTED));
-            }
-        }
-    }
 }
-
-const TEXT: Color32 = Color32::from_rgb(236, 235, 245);
-const MUTED: Color32 = Color32::from_rgb(138, 136, 160);
-const TILE: Color32 = Color32::from_rgb(27, 26, 36);
-const GOLD: Color32 = Color32::from_rgb(250, 199, 117);
-const GOLD_BG: Color32 = Color32::from_rgb(42, 32, 19);
-const AMBER_DARK: Color32 = Color32::from_rgb(133, 79, 11);
-const RED: Color32 = Color32::from_rgb(226, 75, 74);
-const GREEN: Color32 = Color32::from_rgb(93, 202, 165);
-const BLUE: Color32 = Color32::from_rgb(133, 183, 235);
-const PINK: Color32 = Color32::from_rgb(237, 147, 177);
-const MOD: Color32 = Color32::from_rgb(133, 183, 235);
-const MENTION: Color32 = Color32::from_rgb(38, 33, 92);
 
 fn name_color(id: i64) -> Color32 {
     const NAMES: [Color32; 6] = [
@@ -1503,24 +1116,34 @@ fn ease(x: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
-fn usd(settings: &ChatSettings, diamonds: u64) -> Option<String> {
-    (settings.show_usd && diamonds > 0)
-        .then(|| format!("≈ ${:.2}", diamonds as f64 * settings.usd_per_diamond))
-}
-
 /// Rough height for a feed row that has not been laid out yet. Only rows outside the rendered window
 /// use it; a row's measured height replaces it the first time the row is rendered.
 fn estimate_row_height(kind: &Kind, k: f32, width: f32) -> f32 {
-    let line = 18.0 * k;
     match kind {
-        Kind::Chat { viewer, text, .. } => {
-            let chars = viewer.display().chars().count() + text.chars().count() + 2;
-            let usable = (width - 12.0).max(1.0);
-            let lines = (chars as f32 * 7.0 * k / usable).ceil().max(1.0);
-            lines * line + 6.0
+        Kind::Chat {
+            text,
+            question,
+            answered,
+            mention,
+            ..
+        } => {
+            let usable = (width - 76.0 * k).max(40.0);
+            let lines = (text.chars().count() as f32 * 7.6 * k / usable)
+                .ceil()
+                .max(1.0);
+            let card = if (*question && !*answered) || *mention {
+                18.0
+            } else {
+                0.0
+            };
+            (18.0 + lines * 19.0 + card) * k
         }
-        Kind::Gift { .. } => (44.0 * k).max(line * 3.0) + 16.0,
-        _ => line + 2.0,
+        Kind::Gift { gift, count, .. } if u64::from(gift.diamonds) * u64::from(*count) >= 500 => {
+            84.0 * k
+        }
+        Kind::Gift { .. } => 38.0 * k,
+        Kind::Follow(_) | Kind::Share(_) => 36.0 * k,
+        _ => 16.0 * k,
     }
 }
 
@@ -1567,93 +1190,6 @@ fn feed_window(
         last += 1;
     }
     (first, last, top)
-}
-
-fn tile(ui: &mut egui::Ui, width: f32, fill: Color32, tip: &str, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new()
-        .fill(fill)
-        .corner_radius(12)
-        .inner_margin(egui::Margin::symmetric(12, 10))
-        .show(ui, |ui| {
-            ui.set_width(width - 24.0);
-            // The tiles sit in a horizontal row, and a frame inherits its parent's direction: without this
-            // the lines inside flowed sideways and pushed the tile past the dock's edge.
-            ui.vertical(|ui| {
-                ui.set_width(width - 24.0);
-                ui.spacing_mut().item_spacing.y = 2.0;
-                add(ui);
-            });
-        })
-        .response
-        .on_hover_text(tip);
-}
-
-fn chip(ui: &mut egui::Ui, text: &str, k: f32, tip: &str) {
-    egui::Frame::new()
-        .fill(TILE)
-        .corner_radius(99)
-        .inner_margin(egui::Margin::symmetric(9, 3))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(12.0 * k.sqrt()).color(TEXT));
-        })
-        .response
-        .on_hover_text(tip);
-}
-
-fn pill_label(ui: &mut egui::Ui, text: &str, fill: Color32, ink: Color32) {
-    egui::Frame::new()
-        .fill(fill)
-        .corner_radius(99)
-        .inner_margin(egui::Margin::symmetric(9, 3))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).small().strong().color(ink));
-        });
-}
-
-fn sparkline(ui: &egui::Ui, rect: egui::Rect, graph: &VecDeque<u64>, pts: &mut Vec<egui::Pos2>) {
-    if graph.len() < 2 {
-        pts.clear();
-        return;
-    }
-    let max = graph.iter().copied().max().unwrap_or(1).max(1) as f32;
-    let min = graph.iter().copied().min().unwrap_or(0) as f32;
-    let span = (max - min).max(1.0);
-    let n = (graph.len() - 1) as f32;
-    pts.clear();
-    pts.reserve(graph.len());
-    pts.extend(graph.iter().enumerate().map(|(i, v)| {
-        egui::pos2(
-            rect.left() + rect.width() * i as f32 / n,
-            rect.bottom() - 2.0 - (rect.height() - 4.0) * ((*v as f32 - min) / span),
-        )
-    }));
-    let line = Color32::from_rgb(175, 169, 236);
-    let mut mesh = egui::Mesh::default();
-    let c = Color32::from_rgba_unmultiplied(127, 119, 221, 60);
-    for w in pts.windows(2) {
-        let base = mesh.vertices.len() as u32;
-        mesh.colored_vertex(w[0], c);
-        mesh.colored_vertex(w[1], c);
-        mesh.colored_vertex(egui::pos2(w[1].x, rect.bottom()), c);
-        mesh.colored_vertex(egui::pos2(w[0].x, rect.bottom()), c);
-        mesh.add_triangle(base, base + 1, base + 2);
-        mesh.add_triangle(base, base + 2, base + 3);
-    }
-    ui.painter().add(mesh);
-    // `Shape::line` takes ownership of its points, so hand it a copy and keep the scratch buffer for
-    // the next frame.
-    ui.painter()
-        .add(egui::Shape::line(pts.clone(), egui::Stroke::new(2.0, line)));
-}
-
-/// Scales every text style in this Ui (the chat's size setting).
-fn scale_fonts(ui: &mut egui::Ui, k: f32) {
-    if (k - 1.0).abs() < 0.01 {
-        return;
-    }
-    for font in ui.style_mut().text_styles.values_mut() {
-        font.size *= k;
-    }
 }
 
 /// 12400 → "12.4K".
@@ -1895,11 +1431,17 @@ mod tests {
             viewer: viewer(1),
             text: "hi".into(),
             mention: false,
+            question: false,
+            answered: false,
+            new_here: false,
         };
         let long = Kind::Chat {
             viewer: viewer(1),
             text: "a longer message ".repeat(20),
             mention: false,
+            question: false,
+            answered: false,
+            new_here: false,
         };
         let note = Kind::Note("note".into());
         let gift = Kind::Gift {
@@ -1912,14 +1454,14 @@ mod tests {
         let short_h = estimate_row_height(&short, 1.0, 240.0);
         assert!(estimate_row_height(&long, 1.0, 240.0) > short_h);
         assert!(short_h > estimate_row_height(&note, 1.0, 240.0));
-        assert!(estimate_row_height(&gift, 1.0, 240.0) > short_h);
+        assert!(estimate_row_height(&gift, 1.2, 240.0) > short_h);
         assert!(estimate_row_height(&short, 1.2, 240.0) > short_h);
     }
 
     #[test]
     fn visible_cache_rebuilds_only_when_its_stamp_changes() {
         let mut settings = ChatSettings {
-            tab: Tab::Chat,
+            tab: Tab::Questions,
             ..Default::default()
         };
         let mut feed = VecDeque::new();
@@ -1933,6 +1475,9 @@ mod tests {
                 viewer: viewer(1),
                 text: "hi".into(),
                 mention: false,
+                question: true,
+                answered: false,
+                new_here: false,
             },
             born: Instant::now(),
             height: None,
@@ -1957,6 +1502,9 @@ mod tests {
                 viewer: viewer(3),
                 text: "again".into(),
                 mention: false,
+                question: true,
+                answered: false,
+                new_here: false,
             },
             born: Instant::now(),
             height: None,
@@ -1969,5 +1517,172 @@ mod tests {
         settings.tab = Tab::All;
         visible.refresh(&feed, &settings, 1);
         assert_eq!(visible.indices, vec![0, 1, 2, 3]);
+    }
+
+    fn gift(id: i32, diamonds: u32) -> GiftInfo {
+        GiftInfo {
+            id,
+            name: format!("Gift {id}"),
+            image_url: String::new(),
+            diamonds,
+        }
+    }
+
+    fn send(c: &mut LiveChat, from: i64, gift: GiftInfo, count: u32) {
+        let group_id = c.feed_rev;
+        c.apply(Event::Gift {
+            viewer: viewer(from),
+            gift,
+            count,
+            streak_done: true,
+            group_id,
+        });
+    }
+
+    #[test]
+    fn gifts_queue_up_to_be_thanked_and_big_ones_take_the_top() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut c = chat(&rt);
+        send(&mut c, 1, gift(1, 1), 5);
+        send(&mut c, 2, gift(1, 1), 1);
+        send(&mut c, 1, gift(1, 1), 3);
+        // More of the same from the same person is one thank-you.
+        assert_eq!((c.thanks.len(), c.thanks[0].count), (2, 8));
+        assert!(c.on_top().is_none());
+        send(&mut c, 3, gift(2, 1000), 2);
+        send(&mut c, 4, gift(3, 500), 1);
+        assert_eq!(c.on_top().unwrap().0.viewer.id, 3);
+        c.thanked(3, 2);
+        c.next_big();
+        assert_eq!(c.on_top().unwrap().0.viewer.id, 4);
+        // Its time runs out: it leaves the top but still waits to be thanked.
+        c.big_since = Some(Instant::now() - TAKEOVER);
+        assert!(c.on_top().is_none());
+        assert_eq!(
+            c.thanks.iter().map(|t| t.viewer.id).collect::<Vec<_>>(),
+            [1, 2, 4]
+        );
+        for i in 0..(THANKS_MAX as i64 + 20) {
+            send(&mut c, 100 + i, gift(1, 1), 1);
+        }
+        assert_eq!(c.thanks.len(), THANKS_MAX);
+        assert!(c.thanks.iter().any(|t| t.diamonds() == 500));
+        assert!(c.pins.len() <= PINS_MAX);
+    }
+
+    #[test]
+    fn questions_are_found_and_leave_when_answered() {
+        for (text, is) in [
+            ("what keyboard is that?", true),
+            ("how long have you been live", true),
+            ("???", false),
+            ("see https://x.y/?a=1", false),
+            ("clean clip holy", false),
+            ("what", false),
+            ("\u{ff1f}\u{4f60}\u{597d}", true),
+        ] {
+            assert_eq!(asks(text), is, "{text}");
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut c = chat(&rt);
+        for id in [1, 1, 2] {
+            c.apply(Event::Chat {
+                viewer: viewer(id),
+                text: "which game is this?".into(),
+            });
+        }
+        assert_eq!(c.open_questions(), 3);
+        let new: Vec<bool> = c
+            .feed
+            .iter()
+            .map(|i| matches!(i.kind, Kind::Chat { new_here: true, .. }))
+            .collect();
+        assert_eq!(new, [true, false, true], "only a first message is new here");
+        if let Kind::Chat { answered, .. } = &mut c.feed[0].kind {
+            *answered = true;
+        }
+        assert_eq!(c.open_questions(), 2);
+    }
+
+    #[test]
+    fn a_choice_saved_before_the_redesign_still_loads() {
+        let old: ChatSettings =
+            serde_json::from_str(r#"{"tab":"Activity","tile_scale":1.2}"#).unwrap();
+        assert_eq!(
+            (old.tab, old.tile_scale, old.big_gift),
+            (Tab::Mods, 1.2, 500)
+        );
+        let old: ChatSettings = serde_json::from_str(r#"{"tab":"Chat"}"#).unwrap();
+        assert_eq!(old.tab, Tab::Questions);
+    }
+
+    /// Draws the dock at many sizes in every state: nothing may panic, and it settles.
+    #[test]
+    fn it_draws_at_any_size_in_every_state() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut c = chat(&rt);
+        let ctx = egui::Context::default();
+        let draw = |c: &mut LiveChat, w: f32, h: f32| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(w, h),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| c.ui(ui, None));
+            out.textures_delta.clear();
+        };
+        let sizes = [
+            (120.0, 90.0),
+            (260.0, 300.0),
+            (340.0, 560.0),
+            (470.0, 970.0),
+            (900.0, 400.0),
+        ];
+        for (w, h) in sizes {
+            draw(&mut c, w, h);
+        }
+        c.state = State::Live;
+        c.live_since = Some(Instant::now());
+        for i in 0..80u64 {
+            c.graph.push_back(i * 9 % 70);
+            c.samples += 1;
+        }
+        for round in 0..3 {
+            for i in 0..120 {
+                c.apply(Event::Chat {
+                    viewer: viewer(i),
+                    text: "what is this? ".repeat(i as usize % 9 + 1),
+                });
+            }
+            c.apply(Event::Follow { viewer: viewer(3) });
+            c.apply(Event::Like {
+                viewer: viewer(3),
+                count: 4,
+                room_total: 9,
+            });
+            send(&mut c, round, gift(1, 700 * round as u32 + 1), 2);
+            c.apply(Event::Viewers { now: 900, total: 0 });
+            c.follow = round != 1;
+            for (w, h) in sizes {
+                for _ in 0..3 {
+                    draw(&mut c, w, h);
+                }
+            }
+        }
+        for state in [State::Off, State::Waiting, State::Problem("why".into())] {
+            c.state = state;
+            for since in [None, Some(Instant::now())] {
+                c.live_since = since;
+                draw(&mut c, 340.0, 560.0);
+            }
+        }
     }
 }

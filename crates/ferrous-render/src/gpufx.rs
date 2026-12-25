@@ -630,9 +630,38 @@ impl Fx {
         groups
     }
 
+    /// Whether `ops` changes a picture of `size` at all: a chain of steps that do nothing draws
+    /// nothing, and [`Self::run`] hands the source back.
+    pub(crate) fn draws(&self, ops: &[GpuFilter], size: (u32, u32)) -> bool {
+        !self.groups(ops, size).is_empty()
+    }
+
+    /// A texture [`Self::run`] can finish into, for a caller that keeps the result.
+    pub(crate) fn kept_target(device: &wgpu::Device, size: (u32, u32)) -> wgpu::TextureView {
+        device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("filtered source"),
+                size: wgpu::Extent3d {
+                    width: size.0,
+                    height: size.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                usage: target_usage(),
+                view_formats: &[],
+            })
+            .create_view(&Default::default())
+    }
+
     /// Runs `ops` over `src` (size `size`), returning the final texture view and the number of
     /// passes actually drawn (fewer than `ops.len()` when steps are identity or fused). Each pass
     /// draws into a fresh or recycled target; the encoder is the caller's.
+    ///
+    /// The last pass draws into `into` when the caller wants to keep the result past this frame.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn run(
         &mut self,
         device: &wgpu::Device,
@@ -641,11 +670,12 @@ impl Fx {
         src: &wgpu::TextureView,
         size: (u32, u32),
         ops: &[GpuFilter],
+        into: Option<&wgpu::TextureView>,
     ) -> (wgpu::TextureView, u64) {
         let groups = self.groups(ops, size);
         let mut cur = src.clone();
         let mut passes = 0u64;
-        for group in &groups {
+        for (index, group) in groups.iter().enumerate() {
             let params: Vec<Params> = group.iter().map(|op| Self::params(op, size)).collect();
             let fused = FusedParams::new(&params);
             // Only the first LUT/mask in a group is bound; the grouping above guarantees every op
@@ -730,7 +760,10 @@ impl Fx {
                 lut,
                 mask,
             });
-            let (_tex, out) = self.target(device, size);
+            let out = match into {
+                Some(view) if index + 1 == groups.len() => view.clone(),
+                _ => self.target(device, size).1,
+            };
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("fx"),

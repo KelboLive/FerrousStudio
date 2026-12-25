@@ -45,6 +45,12 @@ pub(super) enum SourceAction {
     RotateCw,
     RotateCcw,
     ResetCrop,
+    CropView,
+    FlipH,
+    FlipV,
+    EditTransform,
+    Group,
+    Ungroup,
 }
 
 /// What the source menu needs to know about the item and the clipboard.
@@ -64,6 +70,10 @@ pub(super) struct MenuState {
     /// There is a source above / below this one in the layer list.
     can_raise: bool,
     can_lower: bool,
+    /// A group: it has members instead of a picture.
+    group: bool,
+    /// How many sources the menu is for.
+    many: usize,
 }
 
 /// Row colours offered by Set Color (OBS's presets).
@@ -78,7 +88,86 @@ const ROW_COLORS: [([u8; 3], &str); 8] = [
     ([90, 90, 90], "Dark"),
 ];
 
-/// A source's right-click menu (Sources list and canvas), in OBS's order.
+/// A menu entry's words with their icon in front.
+pub(super) fn menu_text(icon: Icon, text: &str) -> String {
+    format!("{}  {text}", icon.glyph())
+}
+
+/// The Transform submenu: the source's right-click menu and the bar under the picture share it.
+pub(super) fn transform_menu(ui: &mut egui::Ui) -> Option<SourceAction> {
+    use SourceAction as A;
+    let mut pick = None;
+    let mut group = |ui: &mut egui::Ui, items: &[(Icon, &str, &str, SourceAction)]| {
+        for (icon, label, keys, a) in items {
+            let button = egui::Button::new(menu_text(*icon, label)).shortcut_text(*keys);
+            if ui.add(button).clicked() {
+                pick = Some(*a);
+                ui.close();
+            }
+        }
+    };
+    ui.set_min_width(250.0);
+    group(
+        ui,
+        &[(
+            Icon::Sliders,
+            "Edit Transform\u{2026}",
+            "Ctrl+E",
+            A::EditTransform,
+        )],
+    );
+    ui.separator();
+    group(
+        ui,
+        &[
+            (Icon::Fit, "Fit to Screen", "Ctrl+F", A::FitToScreen),
+            (
+                Icon::Transform,
+                "Stretch to Screen",
+                "Ctrl+S",
+                A::StretchToScreen,
+            ),
+            (
+                Icon::Center,
+                "Center on Screen",
+                "Ctrl+D",
+                A::CenterOnScreen,
+            ),
+            (
+                Icon::Center,
+                "Center Horizontally",
+                "",
+                A::CenterHorizontally,
+            ),
+            (Icon::Center, "Center Vertically", "", A::CenterVertically),
+        ],
+    );
+    ui.separator();
+    group(
+        ui,
+        &[
+            (Icon::Redo, "Rotate 90° Clockwise", "", A::RotateCw),
+            (Icon::Undo, "Rotate 90° Counter-clockwise", "", A::RotateCcw),
+            (Icon::FlipH, "Flip Horizontally", "", A::FlipH),
+            (Icon::FlipV, "Flip Vertically", "", A::FlipV),
+        ],
+    );
+    ui.separator();
+    group(
+        ui,
+        &[
+            (Icon::Crop, "Crop", "Alt+Drag", A::CropView),
+            (Icon::Crop, "Remove Crop", "", A::ResetCrop),
+            (Icon::Close, "Reset Transform", "Ctrl+R", A::ResetTransform),
+        ],
+    );
+    pick
+}
+
+/// A source's right-click menu (Sources list and canvas).
+///
+/// The everyday actions come first and the rest is grouped into submenus, so the whole menu fits on
+/// a small screen. Remove is last, on its own.
 pub(super) fn source_menu(ui: &mut egui::Ui, m: MenuState) -> Option<SourceAction> {
     use ferrous_core::{BlendMode, ItemTransition, ItemTransitionKind, ScaleFilter};
     let pick: std::cell::Cell<Option<SourceAction>> = std::cell::Cell::new(None);
@@ -89,96 +178,209 @@ pub(super) fn source_menu(ui: &mut egui::Ui, m: MenuState) -> Option<SourceActio
             ui.close();
         }
     };
-    // Layer order is the thing people reach for most in this menu, so it is a
-    // pair of buttons at the top rather than buried three levels down.
-    ui.horizontal(|ui| {
-        let half = (230.0 - ui.spacing().item_spacing.x) / 2.0;
+    let maybe = |ui: &mut egui::Ui, on: bool, label: &str, keys: &str, a: SourceAction| {
         if ui
-            .add_enabled(
-                m.can_raise,
-                egui::Button::new("↑ Raise").min_size(Vec2::new(half, 26.0)),
-            )
-            .on_hover_text("Moves this source one layer up, in front of the one above it.")
-            .on_disabled_hover_text("This source is already at the top of the list.")
+            .add_enabled(on, egui::Button::new(label).shortcut_text(keys))
             .clicked()
         {
-            pick.set(Some(SourceAction::MoveUp));
+            pick.set(Some(a));
             ui.close();
         }
-        if ui
-            .add_enabled(
-                m.can_lower,
-                egui::Button::new("↓ Lower").min_size(Vec2::new(half, 26.0)),
-            )
-            .on_hover_text("Moves this source one layer down, behind the one below it.")
-            .on_disabled_hover_text("This source is already at the bottom of the list.")
-            .clicked()
-        {
-            pick.set(Some(SourceAction::MoveDown));
-            ui.close();
+    };
+    if m.group || m.many > 1 {
+        // What works on a group or on several at once; the rest is for one source's picture.
+        if m.many > 1 {
+            ui.label(RichText::new(format!("{} sources", m.many)).color(theme::muted()));
+            let label = menu_text(Icon::Group, "Group");
+            maybe(ui, true, &label, "Ctrl+G", SourceAction::Group);
+        } else {
+            let label = menu_text(Icon::Rename, "Rename\u{2026}");
+            maybe(ui, true, &label, "F2", SourceAction::Rename);
+            let label = menu_text(Icon::Layers, "Ungroup");
+            maybe(ui, true, &label, "Ctrl+Shift+G", SourceAction::Ungroup);
         }
-    });
+        ui.separator();
+        let (icon, label) = if m.visible {
+            (Icon::EyeOff, "Hide")
+        } else {
+            (Icon::Eye, "Show")
+        };
+        item(ui, &menu_text(icon, label), SourceAction::ToggleVisible);
+        let (icon, label) = if m.locked {
+            (Icon::Unlock, "Unlock")
+        } else {
+            (Icon::Lock, "Lock")
+        };
+        item(ui, &menu_text(icon, label), SourceAction::ToggleLock);
+        ui.separator();
+        ui.menu_button(menu_text(Icon::Transform, "Transform"), |ui| {
+            ui.set_min_width(230.0);
+            for (show, icon, label, keys, a) in [
+                (
+                    true,
+                    Icon::Sliders,
+                    "Edit Transform\u{2026}",
+                    "Ctrl+E",
+                    SourceAction::EditTransform,
+                ),
+                (
+                    m.many == 1,
+                    Icon::Fit,
+                    "Fit to Screen",
+                    "Ctrl+F",
+                    SourceAction::FitToScreen,
+                ),
+                (
+                    true,
+                    Icon::Center,
+                    "Center on Screen",
+                    "Ctrl+D",
+                    SourceAction::CenterOnScreen,
+                ),
+                (
+                    true,
+                    Icon::Center,
+                    "Center Horizontally",
+                    "",
+                    SourceAction::CenterHorizontally,
+                ),
+                (
+                    true,
+                    Icon::Center,
+                    "Center Vertically",
+                    "",
+                    SourceAction::CenterVertically,
+                ),
+            ] {
+                if show {
+                    maybe(ui, true, &menu_text(icon, label), keys, a);
+                }
+            }
+        });
+        ui.menu_button(menu_text(Icon::Layers, "Order"), |ui| {
+            for (on, label, a) in [
+                (m.can_raise, "Bring to Front", SourceAction::MoveTop),
+                (m.can_raise, "Move Up", SourceAction::MoveUp),
+                (m.can_lower, "Move Down", SourceAction::MoveDown),
+                (m.can_lower, "Send to Back", SourceAction::MoveBottom),
+            ] {
+                maybe(ui, on, label, "", a);
+            }
+        });
+        ui.separator();
+        let label = menu_text(Icon::Trash, "Remove");
+        maybe(ui, true, &label, "Del", SourceAction::Remove);
+        return pick.get();
+    }
+    maybe(
+        ui,
+        true,
+        &menu_text(Icon::Rename, "Rename\u{2026}"),
+        "F2",
+        SourceAction::Rename,
+    );
+    maybe(
+        ui,
+        true,
+        &menu_text(Icon::Group, "Put in a Group"),
+        "Ctrl+G",
+        SourceAction::Group,
+    );
+    item(
+        ui,
+        &menu_text(Icon::Filters, "Filters"),
+        SourceAction::Filters,
+    );
+    item(
+        ui,
+        &menu_text(Icon::Sliders, "Properties"),
+        SourceAction::Properties,
+    );
     ui.separator();
-    ui.menu_button("Add Source", |ui| {
-        for (i, k) in crate::add_source::Kind::BUILTIN.iter().enumerate() {
-            item(ui, &k.title(), SourceAction::AddSource(i));
+    item(
+        ui,
+        &if m.visible {
+            menu_text(Icon::EyeOff, "Hide")
+        } else {
+            menu_text(Icon::Eye, "Show")
+        },
+        SourceAction::ToggleVisible,
+    );
+    item(
+        ui,
+        &if m.locked {
+            menu_text(Icon::Unlock, "Unlock")
+        } else {
+            menu_text(Icon::Lock, "Lock")
+        },
+        SourceAction::ToggleLock,
+    );
+    ui.separator();
+    ui.menu_button(menu_text(Icon::Transform, "Transform"), |ui| {
+        if let Some(a) = transform_menu(ui) {
+            pick.set(Some(a));
+            ui.close();
         }
     });
-    ui.menu_button("Open Source Projector", |ui| {
-        item(ui, "Windowed", SourceAction::Projector);
-        ui.label(
-            RichText::new("Double-click the window for full screen on its monitor.")
-                .small()
-                .color(theme::muted()),
+    ui.menu_button(menu_text(Icon::Layers, "Order"), |ui| {
+        maybe(ui, m.can_raise, "Bring to Front", "", SourceAction::MoveTop);
+        maybe(ui, m.can_raise, "Move Up", "", SourceAction::MoveUp);
+        maybe(ui, m.can_lower, "Move Down", "", SourceAction::MoveDown);
+        maybe(
+            ui,
+            m.can_lower,
+            "Send to Back",
+            "",
+            SourceAction::MoveBottom,
         );
     });
-    item(ui, "Save Source Screenshot", SourceAction::Screenshot);
-    ui.separator();
-    ui.menu_button("Set Color", |ui| {
-        ui.horizontal(|ui| {
-            for (c, name) in ROW_COLORS {
-                let col = Color32::from_rgb(c[0], c[1], c[2]);
-                let b = egui::Button::new("")
-                    .fill(col)
-                    .min_size(Vec2::splat(20.0))
-                    .corner_radius(4)
-                    .selected(m.color == Some(c));
-                if ui.add(b).on_hover_text(name).clicked() {
-                    pick.set(Some(SourceAction::SetColor(Some(c))));
+    ui.menu_button(menu_text(Icon::Color, "Appearance"), |ui| {
+        ui.menu_button("Set Color", |ui| {
+            ui.horizontal(|ui| {
+                for (c, name) in ROW_COLORS {
+                    let col = Color32::from_rgb(c[0], c[1], c[2]);
+                    let b = egui::Button::new("")
+                        .fill(col)
+                        .min_size(Vec2::splat(20.0))
+                        .corner_radius(4)
+                        .selected(m.color == Some(c));
+                    if ui.add(b).on_hover_text(name).clicked() {
+                        pick.set(Some(SourceAction::SetColor(Some(c))));
+                        ui.close();
+                    }
+                }
+            });
+            let mut custom = m.color.unwrap_or([255, 255, 255]);
+            ui.horizontal(|ui| {
+                ui.label("Custom");
+                if ui.color_edit_button_srgb(&mut custom).changed() {
+                    pick.set(Some(SourceAction::SetColor(Some(custom))));
+                }
+            });
+            if ui
+                .add_enabled(m.color.is_some(), egui::Button::new("Reset"))
+                .clicked()
+            {
+                pick.set(Some(SourceAction::SetColor(None)));
+                ui.close();
+            }
+        });
+        ui.menu_button("Scale Filtering", |ui| {
+            for f in ScaleFilter::ALL {
+                if ui.radio(m.filter == f, f.label()).clicked() {
+                    pick.set(Some(SourceAction::ScaleFilter(f)));
                     ui.close();
                 }
             }
         });
-        let mut custom = m.color.unwrap_or([255, 255, 255]);
-        ui.horizontal(|ui| {
-            ui.label("Custom");
-            if ui.color_edit_button_srgb(&mut custom).changed() {
-                pick.set(Some(SourceAction::SetColor(Some(custom))));
+        ui.menu_button("Blending Mode", |ui| {
+            for b in BlendMode::ALL {
+                if ui.radio(m.blend == b, b.label()).clicked() {
+                    pick.set(Some(SourceAction::Blend(b)));
+                    ui.close();
+                }
             }
         });
-        if ui
-            .add_enabled(m.color.is_some(), egui::Button::new("Reset"))
-            .clicked()
-        {
-            pick.set(Some(SourceAction::SetColor(None)));
-            ui.close();
-        }
-    });
-    ui.menu_button("Scale Filtering", |ui| {
-        for f in ScaleFilter::ALL {
-            if ui.radio(m.filter == f, f.label()).clicked() {
-                pick.set(Some(SourceAction::ScaleFilter(f)));
-                ui.close();
-            }
-        }
-    });
-    ui.menu_button("Blending Mode", |ui| {
-        for b in BlendMode::ALL {
-            if ui.radio(m.blend == b, b.label()).clicked() {
-                pick.set(Some(SourceAction::Blend(b)));
-                ui.close();
-            }
-        }
     });
     let transition_menu =
         |ui: &mut egui::Ui,
@@ -219,110 +421,86 @@ pub(super) fn source_menu(ui: &mut egui::Ui, m: MenuState) -> Option<SourceActio
                 });
             });
         };
-    transition_menu(ui, "Show Transition", m.show, SourceAction::ShowTransition);
-    transition_menu(ui, "Hide Transition", m.hide, SourceAction::HideTransition);
-    ui.separator();
-    if ui
-        .add_enabled(m.has_size, egui::Button::new("Resize output (source size)"))
-        .on_hover_text("Sets the canvas to this source's size.")
-        .clicked()
-    {
-        pick.set(Some(SourceAction::ResizeOutput));
-        ui.close();
-    }
-    ui.separator();
-    ui.menu_button("Order", |ui| {
-        item(ui, "Bring to Front", SourceAction::MoveTop);
-        item(ui, "Move Up", SourceAction::MoveUp);
-        item(ui, "Move Down", SourceAction::MoveDown);
-        item(ui, "Send to Back", SourceAction::MoveBottom);
-    });
-    ui.menu_button("Transform", |ui| {
-        item(ui, "Fit to Screen", SourceAction::FitToScreen);
-        item(ui, "Stretch to Screen", SourceAction::StretchToScreen);
-        item(ui, "Center on Screen", SourceAction::CenterOnScreen);
-        item(ui, "Center Horizontally", SourceAction::CenterHorizontally);
-        item(ui, "Center Vertically", SourceAction::CenterVertically);
-        ui.separator();
-        item(ui, "Rotate 90° Clockwise", SourceAction::RotateCw);
-        item(ui, "Rotate 90° Counter-clockwise", SourceAction::RotateCcw);
-        ui.separator();
-        item(ui, "Remove Crop", SourceAction::ResetCrop);
-        item(ui, "Reset Transform", SourceAction::ResetTransform);
+    ui.menu_button(menu_text(Icon::Swap, "Show and Hide Transitions"), |ui| {
+        transition_menu(ui, "When Shown", m.show, SourceAction::ShowTransition);
+        transition_menu(ui, "When Hidden", m.hide, SourceAction::HideTransition);
     });
     ui.separator();
+    ui.menu_button(menu_text(Icon::Copy, "Copy and Paste"), |ui| {
+        maybe(ui, true, "Copy", "Ctrl+C", SourceAction::Copy);
+        maybe(
+            ui,
+            m.can_paste,
+            "Paste (Reference)",
+            "Ctrl+V",
+            SourceAction::PasteReference,
+        );
+        maybe(
+            ui,
+            m.can_paste,
+            "Paste (Duplicate)",
+            "",
+            SourceAction::PasteDuplicate,
+        );
+        ui.separator();
+        item(ui, "Copy Filters", SourceAction::CopyFilters);
+        maybe(
+            ui,
+            m.can_paste_filters,
+            "Paste Filters",
+            "",
+            SourceAction::PasteFilters,
+        );
+    });
     item(
         ui,
-        "Copy                         Ctrl+C",
-        SourceAction::Copy,
+        &menu_text(Icon::Copy, "Duplicate (as a clone)"),
+        SourceAction::Duplicate,
     );
-    let maybe = |ui: &mut egui::Ui, on: bool, label: &str, a: SourceAction| {
-        if ui.add_enabled(on, egui::Button::new(label)).clicked() {
-            pick.set(Some(a));
+    ui.menu_button(menu_text(Icon::Dots, "More"), |ui| {
+        ui.menu_button("Add Source", |ui| {
+            for (i, k) in crate::add_source::Kind::BUILTIN.iter().enumerate() {
+                item(ui, &k.title(), SourceAction::AddSource(i));
+            }
+        });
+        if ui
+            .button("Open Source Projector")
+            .on_hover_text("Double-click the window for full screen on its monitor.")
+            .clicked()
+        {
+            pick.set(Some(SourceAction::Projector));
             ui.close();
         }
-    };
-    maybe(
-        ui,
-        m.can_paste,
-        "Paste (Reference)     Ctrl+V",
-        SourceAction::PasteReference,
-    );
-    maybe(
-        ui,
-        m.can_paste,
-        "Paste (Duplicate)",
-        SourceAction::PasteDuplicate,
-    );
-    ui.separator();
-    maybe(ui, true, "Copy Filters", SourceAction::CopyFilters);
-    maybe(
-        ui,
-        m.can_paste_filters,
-        "Paste Filters",
-        SourceAction::PasteFilters,
-    );
-    ui.separator();
-    maybe(
-        ui,
-        true,
-        if m.visible { "Hide" } else { "Show" },
-        SourceAction::ToggleVisible,
-    );
-    maybe(
-        ui,
-        true,
-        if m.locked { "Unlock" } else { "Lock" },
-        SourceAction::ToggleLock,
-    );
-    maybe(ui, true, "Duplicate (as a clone)", SourceAction::Duplicate);
-    maybe(
-        ui,
-        true,
-        if m.keep_running {
-            "Allow to sleep when hidden"
-        } else {
-            "Keep running when hidden"
-        },
-        SourceAction::ToggleKeepRunning,
-    );
+        item(ui, "Save Source Screenshot", SourceAction::Screenshot);
+        item(
+            ui,
+            if m.keep_running {
+                "Allow to sleep when hidden"
+            } else {
+                "Keep running when hidden"
+            },
+            SourceAction::ToggleKeepRunning,
+        );
+        if ui
+            .add_enabled(m.has_size, egui::Button::new("Resize output (source size)"))
+            .on_hover_text("Sets the canvas to this source's size.")
+            .clicked()
+        {
+            pick.set(Some(SourceAction::ResizeOutput));
+            ui.close();
+        }
+    });
     ui.separator();
     if ui
-        .button(RichText::new("Remove                          Del").color(theme::live()))
+        .add(
+            egui::Button::new(RichText::new(menu_text(Icon::Trash, "Remove")).color(theme::live()))
+                .shortcut_text("Del"),
+        )
         .clicked()
     {
         pick.set(Some(SourceAction::Remove));
         ui.close();
     }
-    maybe(
-        ui,
-        true,
-        "Rename…                        F2",
-        SourceAction::Rename,
-    );
-    ui.separator();
-    maybe(ui, true, "Filters", SourceAction::Filters);
-    maybe(ui, true, "Properties", SourceAction::Properties);
     pick.get()
 }
 
@@ -335,6 +513,8 @@ pub(super) fn source_menu(ui: &mut egui::Ui, m: MenuState) -> Option<SourceActio
 /// inside the row's text inset, before the name.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct SourceRowLayout {
+    /// The source's icon.
+    tile: egui::Rect,
     /// The error marker's `icon_column()` gutter; `None` on a healthy row. The name starts one
     /// `SPACE_S` after it.
     marker: Option<egui::Rect>,
@@ -352,33 +532,62 @@ struct SourceRowLayout {
 ///
 /// The 8 pt gaps are the global `item_spacing.x` (`theme::SPACE_S`) the row's right-to-left layout
 /// used before this became explicit, so the eye and lock keep the x they had.
+const SOURCE_TILE: f32 = 26.0;
+const SOURCE_ROW_H: f32 = 38.0;
+
+/// The icon and colour a kind of source wears everywhere: its row, its scene's picture, the bar
+/// under the preview and Add Source.
+pub(super) fn source_look(source: &SourceConfig) -> (Icon, Color32) {
+    use theme::hue;
+    match source {
+        SourceConfig::DisplayCapture { .. } | SourceConfig::DxgiDisplayCapture { .. } => {
+            (Icon::Display, hue::cyan())
+        }
+        SourceConfig::WindowCapture { .. } => (Icon::Window, hue::blue()),
+        SourceConfig::GameCapture { .. } => (Icon::Game, hue::violet()),
+        SourceConfig::Image { .. } => (Icon::Image, hue::green()),
+        SourceConfig::Color { .. } => (Icon::Color, hue::pink()),
+        SourceConfig::TestPattern { .. } => (Icon::Pattern, hue::grey()),
+        SourceConfig::VideoDevice { .. } => (Icon::Webcam, hue::blue()),
+        SourceConfig::Text { .. } => (Icon::Text, hue::amber()),
+        SourceConfig::Scene { .. } => (Icon::Scene, theme::accent()),
+        SourceConfig::Clone { .. } => (Icon::Copy, hue::grey()),
+        SourceConfig::Group => (Icon::Group, hue::grey()),
+        SourceConfig::Browser { .. } => (Icon::Browser, hue::teal()),
+        SourceConfig::LinkReceiver { .. } => (Icon::Link, hue::teal()),
+        SourceConfig::Plugin { .. } | SourceConfig::ObsPlugin { .. } => {
+            (Icon::Puzzle, hue::amber())
+        }
+        SourceConfig::ApplicationAudio { .. } => (Icon::Speaker, hue::amber()),
+        SourceConfig::Media { .. } => (Icon::Media, hue::pink()),
+    }
+}
+
 fn source_row_layout(row: egui::Rect, slot: f32, errored: bool) -> SourceRowLayout {
     let content = row.shrink2(Vec2::new(theme::SPACE_S, 0.0));
     let gap = theme::SPACE_S;
     let top = row.center().y - slot / 2.0;
-    let lock = egui::Rect::from_min_size(
+    // The eye is at the edge, as in OBS; the lock beside it shows only on a locked source.
+    let eye = egui::Rect::from_min_size(
         egui::Pos2::new(content.right() - slot, top),
         Vec2::splat(slot),
     );
-    let eye = egui::Rect::from_min_size(
-        egui::Pos2::new(lock.left() - gap - slot, top),
-        Vec2::splat(slot),
+    let lock =
+        egui::Rect::from_min_size(egui::Pos2::new(eye.left() - slot, top), Vec2::splat(slot));
+    // Every row starts with the source's tile, so the names line up; a failed source shows its
+    // warning in the same place.
+    let tile = egui::Rect::from_min_size(
+        egui::Pos2::new(content.left(), row.center().y - SOURCE_TILE / 2.0),
+        Vec2::splat(SOURCE_TILE),
     );
-    let (marker, name_left) = if errored {
-        let gutter = theme::icon_column();
-        let marker = egui::Rect::from_min_size(
-            egui::Pos2::new(content.left(), top),
-            Vec2::new(gutter, slot),
-        );
-        (Some(marker), marker.right() + gap)
-    } else {
-        (None, content.left())
-    };
+    let marker = errored.then_some(tile);
+    let name_left = tile.right() + gap + 2.0;
     let name = egui::Rect::from_min_max(
         egui::Pos2::new(name_left, content.top()),
-        egui::Pos2::new(eye.left() - gap, content.bottom()),
+        egui::Pos2::new(lock.left() - gap, content.bottom()),
     );
     SourceRowLayout {
+        tile,
         marker,
         name,
         eye,
@@ -430,17 +639,35 @@ impl FerrousApp {
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             widgets::dock_title(ui, "Sources");
-            self.canvas_edit_switch(ui);
+            // Only a profile with two canvases has a canvas to choose.
+            if self.vertical_size().is_some() {
+                self.canvas_edit_switch(ui);
+            }
             ui.set_min_height(ui.available_height());
-            let list_h = (ui.available_height() - widgets::TOOLBAR_HEIGHT).max(30.0);
+            let in_header =
+                self.header_free && widgets::header_fits(header_bar(ui), 62.0, GRIP_W, 4);
+            let reserve = if in_header {
+                0.0
+            } else {
+                widgets::TOOLBAR_HEIGHT
+            };
+            let list_h = (ui.available_height() - reserve).max(30.0);
             egui::ScrollArea::vertical()
                 .id_salt("sources_list")
                 .max_height(list_h)
                 .min_scrolled_height(list_h)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let ids: Vec<u64> =
-                        self.edit_scene().items.iter().rev().map(|i| i.id).collect();
+                    let rows = super::source_rows::rows(self.edit_scene());
+                    let ids: Vec<u64> = rows.iter().map(|r| r.id).collect();
+                    let tree = rows.iter().any(|r| r.group.is_some());
+                    let pitch = SOURCE_ROW_H + ui.spacing().item_spacing.y;
+                    let list = Rect::from_min_size(
+                        ui.cursor().min,
+                        Vec2::new(ui.available_width(), rows.len() as f32 * pitch),
+                    );
+                    let mut click = None;
+                    let mut toggle_group = None;
                     if ids.is_empty() {
                         self.empty_sources(ui);
                     }
@@ -449,9 +676,17 @@ impl FerrousApp {
                         // marker's hover so the row explains itself, not just "error".
                         let source_error = self.engine.source_info(id).and_then(|(_, e)| e);
                         let errored = source_error.is_some();
-                        let selected = self.selected == Some(id);
+                        let line = rows[row_idx];
+                        let selected = self.is_selected(id);
+                        let dragged = self.row_drag.as_ref().is_some_and(|d| d.ids.contains(&id));
+                        let menu = self
+                            .edit_scene()
+                            .items
+                            .iter()
+                            .find(|i| i.id == id)
+                            .map(|i| self.menu_state(i, true));
+                        let group_shown = line.group.map(|_| self.shown_on(true, id));
                         let mut rename_done = None;
-                        let mut toggle_vertical = None;
                         let mut toggle_eye = None;
                         let mut open_props = false;
                         let mut menu_action = None;
@@ -459,12 +694,6 @@ impl FerrousApp {
                         // The canvas this row's eye, "(hidden)" and menu act on. The other canvas
                         // is only used to tell the eye it is hidden there too.
                         let editing_vertical = self.editing_vertical();
-                        let (clip_item, clip_filters) =
-                            (self.clip_item.is_some(), self.clip_filters.is_some());
-                        let has_size = self
-                            .engine
-                            .source_info(id)
-                            .is_some_and(|((w, h), _)| w > 0 && h > 0);
                         let vertical_vis: Vec<(u64, bool)> = self
                             .edit_scene()
                             .vertical
@@ -473,7 +702,6 @@ impl FerrousApp {
                             .collect();
                         let cur = self.edit_index();
                         let rename = &mut self.rename;
-                        let selected_slot = &mut self.selected;
                         let Some(item) = self.scenes.scenes[cur]
                             .items
                             .iter_mut()
@@ -485,17 +713,20 @@ impl FerrousApp {
                         // right (so they line up down the list whatever the name length
                         // or which toggles are showing), right-click for the source menu.
                         let row = ui
-                            .allocate_space(Vec2::new(
-                                ui.available_width(),
-                                theme::control_height(),
-                            ))
+                            .allocate_space(Vec2::new(ui.available_width(), SOURCE_ROW_H))
                             .1;
-                        let resp =
-                            ui.interact(row, egui::Id::new(("source_row", id)), Sense::click());
+                        let resp = ui.interact(
+                            row,
+                            egui::Id::new(("source_row", id)),
+                            Sense::click_and_drag(),
+                        );
                         // Visibility is per canvas: the eye reads the canvas being edited, and the
                         // other canvas only dims it with a tooltip (one icon, two canvases).
-                        let vertical_here =
-                            vertical_vis.iter().find(|(i, _)| *i == id).map(|(_, v)| *v);
+                        let vertical_here = vertical_vis
+                            .iter()
+                            .find(|(i, _)| *i == id)
+                            .map(|(_, v)| *v)
+                            .or(group_shown);
                         let vis_here = if editing_vertical {
                             vertical_here.unwrap_or(item.visible)
                         } else {
@@ -537,22 +768,34 @@ impl FerrousApp {
                                 p.rect_stroke(row, radius, theme::focus_ring(), StrokeKind::Inside);
                             }
                         }
-                        if resp.clicked() || resp.secondary_clicked() {
-                            *selected_slot = Some(id);
+                        if resp.clicked() || resp.secondary_clicked() || resp.drag_started() {
+                            click = Some((id, resp.clicked()));
+                        }
+                        if resp.drag_started() {
+                            // Filled in once the click above has settled the selection.
+                            let from = ui.input(|i| i.pointer.press_origin());
+                            self.row_drag = Some(super::source_rows::RowDrag {
+                                ids: Vec::new(),
+                                from_x: from.map_or(row.left(), |p| p.x),
+                                depth: line.depth,
+                            });
                         }
                         if resp.double_clicked() {
-                            open_props = true;
+                            match line.group {
+                                Some(_) => toggle_group = Some(id),
+                                None => open_props = true,
+                            }
                         }
                         // The rows are painted by hand, so keyboard activation is handled here: Enter
                         // selects and opens Properties, Space toggles visibility on the canvas being
                         // edited, and the arrows move between sources.
                         if resp.has_focus() {
                             if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                *selected_slot = Some(id);
+                                click = Some((id, true));
                                 open_props = true;
                             }
                             if ui.input(|i| i.key_pressed(egui::Key::Space)) {
-                                *selected_slot = Some(id);
+                                click = Some((id, true));
                                 toggle_eye = Some(id);
                             }
                             let target = if ui.input_mut(|i| {
@@ -567,7 +810,7 @@ impl FerrousApp {
                                 None
                             };
                             if let Some(t) = target {
-                                *selected_slot = Some(ids[t]);
+                                click = Some((ids[t], true));
                                 ui.memory_mut(|m| {
                                     m.request_focus(egui::Id::new(("source_row", ids[t])))
                                 });
@@ -579,7 +822,47 @@ impl FerrousApp {
                         // same x in every row whatever the name length or state; per-canvas
                         // visibility is the eye's tooltip, not a second icon.
                         let slot = theme::control_height_compact();
-                        let cols = source_row_layout(row, slot, errored);
+                        let inset = if tree { 14.0 } else { 0.0 }
+                            + line.depth as f32 * super::source_rows::INDENT;
+                        let mut inner = row;
+                        inner.min.x += inset;
+                        let cols = source_row_layout(inner, slot, errored);
+                        if let Some(open) = line.group {
+                            let r = Rect::from_center_size(
+                                Pos2::new(cols.tile.left() - 9.0, row.center().y),
+                                Vec2::new(18.0, slot),
+                            );
+                            let caret =
+                                ui.interact(r, egui::Id::new(("source_open", id)), Sense::click());
+                            let colour = if caret.hovered() {
+                                theme::text()
+                            } else {
+                                theme::muted()
+                            };
+                            let icon = if open {
+                                Icon::CaretDown
+                            } else {
+                                Icon::CaretRight
+                            };
+                            icons::paint(
+                                ui.painter(),
+                                Rect::from_center_size(r.center(), Vec2::splat(12.0)),
+                                icon,
+                                colour,
+                            );
+                            let tip = if open {
+                                "Close the group"
+                            } else {
+                                "Open the group"
+                            };
+                            caret.widget_info(|| {
+                                egui::WidgetInfo::selected(egui::Role::Button, true, open, tip)
+                            });
+                            if caret.on_hover_text(tip).clicked() {
+                                toggle_group = Some(id);
+                            }
+                        }
+                        let bright = vis_here && line.shown && !dragged;
                         let icon_at = |ui: &egui::Ui,
                                        rect: egui::Rect,
                                        key: (&'static str, u64),
@@ -594,7 +877,7 @@ impl FerrousApp {
                             if resp.hovered() {
                                 p.rect_filled(rect, radius, theme::hover_fill());
                             }
-                            let side = rect.width().min(rect.height()).min(14.0);
+                            let side = rect.width().min(rect.height()).min(17.0);
                             icons::paint(
                                 p,
                                 egui::Rect::from_center_size(rect.center(), Vec2::splat(side)),
@@ -607,7 +890,6 @@ impl FerrousApp {
                                 } else {
                                     theme::text()
                                 },
-                                1.7,
                             );
                             if resp.has_focus() {
                                 p.rect_stroke(
@@ -664,7 +946,7 @@ impl FerrousApp {
                             ui,
                             cols.eye,
                             ("source_eye", id),
-                            Icon::Eye,
+                            if vis_here { Icon::Eye } else { Icon::EyeOff },
                             vis_here,
                             vis_other == Some(false),
                             &eye_tip,
@@ -674,7 +956,17 @@ impl FerrousApp {
                         // The non-colour cue for a failed source: a warn `!` in its fixed gutter,
                         // with the engine's reason on hover. The row's accessible name carries
                         // "(error)" too, so neither the marker nor the tint is the only cue.
+                        let (kind_icon, kind_colour) = source_look(&item.source);
+                        if !errored {
+                            icons::tile(
+                                ui.painter(),
+                                cols.tile,
+                                kind_icon,
+                                if bright { kind_colour } else { theme::faint() },
+                            );
+                        }
                         if let Some(rect) = cols.marker {
+                            icons::tile(ui.painter(), rect, Icon::Warn, theme::warn());
                             ui.scope_builder(
                                 egui::UiBuilder::new()
                                     .max_rect(rect)
@@ -684,7 +976,7 @@ impl FerrousApp {
                                         egui::Label::new(
                                             RichText::new(SOURCE_ERROR_MARKER)
                                                 .font(theme::font_ui(theme::TYPE_MICRO))
-                                                .color(theme::warn()),
+                                                .color(Color32::TRANSPARENT),
                                         )
                                         .selectable(false),
                                     );
@@ -714,7 +1006,7 @@ impl FerrousApp {
                                                 .desired_width(ui.available_width()),
                                         );
                                         if !r.has_focus() && !r.lost_focus() {
-                                            r.request_focus();
+                                            super::scenes::start_rename(ui.ctx(), &r, buf);
                                         }
                                         if r.lost_focus() {
                                             let cancelled =
@@ -728,8 +1020,8 @@ impl FerrousApp {
                                         return;
                                     }
                                 }
-                                let mut text = RichText::new(&row_name);
-                                if !vis_here {
+                                let mut text = RichText::new(&item.name);
+                                if !bright {
                                     text = text.color(theme::muted());
                                 }
                                 if errored {
@@ -742,48 +1034,16 @@ impl FerrousApp {
                                 );
                             },
                         );
-                        let state = MenuState {
-                            visible: vis_here,
-                            locked: item.locked,
-                            keep_running: item.keep_running,
-                            color: item.color,
-                            filter: item.transform.scale_filter,
-                            blend: item.transform.blend,
-                            show: item.show_transition,
-                            hide: item.hide_transition,
-                            can_paste: clip_item,
-                            can_paste_filters: clip_filters,
-                            has_size,
-                            can_raise: row_idx > 0,
-                            can_lower: row_idx + 1 < ids.len(),
-                        };
-                        resp.context_menu(|ui| menu_action = source_menu(ui, state));
-                        if toggle_vertical.is_none() {
-                            toggle_vertical = toggle_eye.filter(|_| editing_vertical);
+                        if let Some(menu) = menu {
+                            let state = MenuState {
+                                visible: vis_here,
+                                ..menu
+                            };
+                            resp.context_menu(|ui| menu_action = source_menu(ui, state));
                         }
-                        let edit_scene = self.edit_index();
-                        if let Some(id) = toggle_vertical {
-                            let vertical = self.vertical_size().map(|(w, h)| (w as u32, h as u32));
-                            let (mw, mh) = self.canvas_size();
-                            super::toggle_source_visibility(
-                                &mut self.scenes,
-                                edit_scene,
-                                id,
-                                true,
-                                vertical,
-                                (mw as u32, mh as u32),
-                            );
-                        } else if let Some(id) = toggle_eye {
-                            // Landscape: the item's own visible flag, as before.
-                            let (mw, mh) = self.canvas_size();
-                            super::toggle_source_visibility(
-                                &mut self.scenes,
-                                edit_scene,
-                                id,
-                                false,
-                                None,
-                                (mw as u32, mh as u32),
-                            );
+                        if let Some(id) = toggle_eye {
+                            let on = !self.shown_on(editing_vertical, id);
+                            self.show_on(editing_vertical, id, on);
                         }
                         if let Some(name) = rename_done {
                             if !name.is_empty() {
@@ -801,6 +1061,27 @@ impl FerrousApp {
                             self.source_action(id, a, editing_vertical);
                         }
                     }
+                    if let Some((id, pressed)) = click {
+                        let held = ui.input(super::selection::click_modifiers);
+                        let (add, through) = (held.ctrl || held.command, held.shift);
+                        if pressed && through {
+                            self.select_through(&ids, id);
+                        } else if pressed && add {
+                            self.toggle_selected(id);
+                        } else if pressed || !self.is_selected(id) {
+                            self.select_only(Some(id));
+                        }
+                    }
+                    if let Some(id) = toggle_group {
+                        if let Some(i) = self.item_mut(id) {
+                            i.collapsed = !i.collapsed;
+                        }
+                    }
+                    let picked = self.selection();
+                    if let Some(d) = self.row_drag.as_mut().filter(|d| d.ids.is_empty()) {
+                        d.ids = picked;
+                    }
+                    self.drag_rows(ui, &rows, list, pitch);
                     // OBS's keys: F2 renames, Del removes, Ctrl+C / Ctrl+V copy and paste (as a reference).
                     if self.rename.is_none() && !ui.ctx().egui_wants_keyboard_input() {
                         let (f2, del, copy, paste) = ui.input(|i| {
@@ -827,13 +1108,12 @@ impl FerrousApp {
                     }
                 });
             let sel = self.selected;
-            let (can_undo, can_redo) = (self.history.can_undo(), self.history.can_redo());
-            widgets::toolbar(ui, 6, |ui, tb| {
+            let tools = |ui: &mut egui::Ui, tb: &widgets::Toolbar| {
                 if tb.icon(ui, Icon::Plus, "Add a source", true).clicked() {
                     self.open_add_source();
                 }
                 if tb
-                    .icon(ui, Icon::Minus, "Remove source", sel.is_some())
+                    .icon(ui, Icon::Trash, "Remove source", sel.is_some())
                     .clicked()
                 {
                     if let Some(id) = sel {
@@ -852,16 +1132,12 @@ impl FerrousApp {
                 {
                     self.move_selected(-1);
                 }
-                if tb.button(ui, "↶", "Undo (Ctrl+Z)", can_undo).clicked() {
-                    self.undo_edit();
-                }
-                if tb
-                    .button(ui, "↷", "Redo (Ctrl+Shift+Z)", can_redo)
-                    .clicked()
-                {
-                    self.redo_edit();
-                }
-            });
+            };
+            if in_header {
+                widgets::header_toolbar(ui, header_bar(ui), GRIP_W, 4, tools);
+            } else {
+                widgets::toolbar(ui, 4, tools);
+            }
         });
     }
 
@@ -870,6 +1146,15 @@ impl FerrousApp {
     pub(super) fn make_source(
         &mut self,
         kind: &crate::add_source::Kind,
+    ) -> Option<(String, SourceConfig)> {
+        self.new_source(kind, true)
+    }
+
+    /// [`Self::make_source`]; without `ask`, a source that needs a file starts without one.
+    pub(super) fn new_source(
+        &mut self,
+        kind: &crate::add_source::Kind,
+        ask: bool,
     ) -> Option<(String, SourceConfig)> {
         use crate::add_source::Kind;
         let (cw, ch) = self.canvas_size();
@@ -918,6 +1203,20 @@ impl FerrousApp {
                     },
                 )
             }
+            Kind::Image if !ask => (
+                "Image".into(),
+                SourceConfig::Image {
+                    path: std::path::PathBuf::new(),
+                },
+            ),
+            Kind::Media if !ask => (
+                "Media".into(),
+                SourceConfig::Media {
+                    input: String::new(),
+                    looping: true,
+                    hw_decode: true,
+                },
+            ),
             Kind::Image => {
                 let path = rfd::FileDialog::new()
                     .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "gif", "webp"])
@@ -1057,11 +1356,15 @@ impl FerrousApp {
 
     /// The state the source menu shows for `it`.
     pub(super) fn menu_state(&self, it: &ferrous_core::SceneItem, visible: bool) -> MenuState {
-        let items = &self.edit_scene().items;
-        let len = items.len();
-        let at = items.iter().position(|i| i.id == it.id);
-        // Items run back-to-front, so raising means moving towards the end.
-        let (can_raise, can_lower) = at.map_or((false, false), |i| (i + 1 < len, i > 0));
+        // Back to front, so raising means moving towards the end.
+        let order = self.scenes.siblings(self.edit_index(), it.parent);
+        let at = order.iter().position(|i| *i == it.id);
+        let (can_raise, can_lower) = at.map_or((false, false), |i| (i + 1 < order.len(), i > 0));
+        let many = if self.is_selected(it.id) {
+            self.selection().len()
+        } else {
+            1
+        };
         MenuState {
             visible,
             locked: it.locked,
@@ -1077,8 +1380,10 @@ impl FerrousApp {
                 .engine
                 .source_info(it.id)
                 .is_some_and(|((w, h), _)| w > 0 && h > 0),
-            can_raise,
-            can_lower,
+            can_raise: can_raise || many > 1,
+            can_lower: can_lower || many > 1,
+            group: matches!(it.source, SourceConfig::Group),
+            many,
         }
     }
 
@@ -1086,7 +1391,7 @@ impl FerrousApp {
     /// Carries out a choice from a source's right-click menu.
     /// `vert`: chosen on the vertical canvas, where visibility and the
     /// transform commands apply to that canvas's own layout.
-    pub(super) fn source_action(&mut self, id: u64, action: SourceAction, vert: bool) {
+    pub(super) fn source_action_one(&mut self, id: u64, action: SourceAction, vert: bool) {
         self.selected = Some(id);
         let (cw, ch) = if vert {
             self.vertical_size().unwrap_or_else(|| self.canvas_size())
@@ -1094,7 +1399,40 @@ impl FerrousApp {
             self.canvas_size()
         };
         let size = self.engine.source_info(id).map(|(s, _)| s);
+        if self.is_group(id) {
+            // A group has no picture: only what places it, and the list actions, mean anything.
+            match action {
+                SourceAction::FitToScreen
+                | SourceAction::CenterOnScreen
+                | SourceAction::CenterHorizontally
+                | SourceAction::CenterVertically => {
+                    let multi = std::mem::take(&mut self.multi);
+                    self.place_as_one(action, vert);
+                    self.multi = multi;
+                    return;
+                }
+                SourceAction::Properties
+                | SourceAction::Filters
+                | SourceAction::Duplicate
+                | SourceAction::Copy
+                | SourceAction::StretchToScreen
+                | SourceAction::ResetTransform
+                | SourceAction::RotateCw
+                | SourceAction::RotateCcw
+                | SourceAction::FlipH
+                | SourceAction::FlipV
+                | SourceAction::ResetCrop
+                | SourceAction::CropView
+                | SourceAction::ScaleFilter(_)
+                | SourceAction::Blend(_)
+                | SourceAction::ShowTransition(_)
+                | SourceAction::HideTransition(_) => return,
+                _ => {}
+            }
+        }
         match action {
+            // Handled for the whole selection before it gets here.
+            SourceAction::Group | SourceAction::Ungroup | SourceAction::EditTransform => {}
             SourceAction::Properties => self.props_win = Some(id),
             SourceAction::Filters => self.filters_win = Some(id),
             SourceAction::Rename => {
@@ -1119,46 +1457,27 @@ impl FerrousApp {
                     .item_mut(id)
                     .map(|i| i.name.clone())
                     .unwrap_or_default();
-                self.edit_scene_mut().items.retain(|i| i.id != id);
-                self.selected = None;
+                self.forget_source(id);
+                self.scenes.remove_item(id);
+                self.select_only(None);
                 self.toast_undo(format!("Removed “{name}”"));
-                if self.props_win == Some(id) {
-                    self.props_win = None;
-                }
-                if self.filters_win == Some(id) {
-                    self.filters_win = None;
-                }
             }
-            SourceAction::MoveUp => self.move_selected(1),
-            SourceAction::MoveDown => self.move_selected(-1),
+            SourceAction::MoveUp => self.step_items(&[id], 1),
+            SourceAction::MoveDown => self.step_items(&[id], -1),
             SourceAction::MoveTop | SourceAction::MoveBottom => {
-                let items = &mut self.edit_scene_mut().items;
-                if let Some(i) = items.iter().position(|it| it.id == id) {
-                    let it = items.remove(i);
-                    // Items are drawn bottom-up: the top of the list is the end.
-                    if action == SourceAction::MoveTop {
-                        items.push(it)
-                    } else {
-                        items.insert(0, it)
-                    }
-                }
-            }
-            SourceAction::ToggleVisible if vert => {
-                if let Some((w, h)) = self.vertical_size() {
-                    let (mw, mh) = self.canvas_size();
-                    if let Some(p) = self.edit_scene_mut().vertical_placement_mut(
-                        id,
-                        (w as u32, h as u32),
-                        (mw as u32, mh as u32),
-                    ) {
-                        p.visible = !p.visible;
-                    }
+                let scene = self.edit_index();
+                let parent = self.item_mut(id).and_then(|i| i.parent);
+                // Items are drawn bottom-up: the top of the list is the end.
+                let front = (action == SourceAction::MoveTop)
+                    .then(|| self.scenes.siblings(scene, parent).last().copied())
+                    .flatten();
+                if let Err(e) = self.scenes.place_items(scene, &[id], parent, front) {
+                    self.toast(e, true);
                 }
             }
             SourceAction::ToggleVisible => {
-                if let Some(i) = self.item_mut(id) {
-                    i.visible = !i.visible;
-                }
+                let on = !self.shown_on(vert, id);
+                self.show_on(vert, id, on);
             }
             SourceAction::ToggleLock => {
                 if let Some(i) = self.item_mut(id) {
@@ -1247,6 +1566,16 @@ impl FerrousApp {
                     t.rotation = (t.rotation + step).rem_euclid(360.0)
                 });
             }
+            SourceAction::FlipH => {
+                self.set_layout(vert, id, size.unwrap_or((0, 0)), |t| t.flip_x = !t.flip_x)
+            }
+            SourceAction::FlipV => {
+                self.set_layout(vert, id, size.unwrap_or((0, 0)), |t| t.flip_y = !t.flip_y)
+            }
+            SourceAction::CropView => {
+                self.selected = Some(id);
+                self.open_crop(vert);
+            }
             SourceAction::ResetCrop => {
                 self.set_layout(vert, id, size.unwrap_or((0, 0)), |t| t.crop = [0; 4])
             }
@@ -1313,18 +1642,20 @@ impl FerrousApp {
                 continue;
             };
             let title = if filters {
-                format!("Filters for '{name}'")
+                format!("Filters for {name}")
             } else {
-                format!("Properties for '{name}'")
+                format!("Properties for {name}")
             };
             let mut open = true;
-            let mut done = false;
+            // A list with its settings beside it, or one column of settings.
+            let wide =
+                if filters { 780.0_f32 } else { 440.0 }.min(ctx.content_rect().width() - 40.0);
             egui::Window::new(title)
                 .id(egui::Id::new(("source_window", filters)))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
-                .default_width(440.0)
+                .default_width(wide)
                 .show(ctx, |ui| {
                     // Sized to its contents; scrolls only when very tall.
                     let max_h = ctx.content_rect().height() * 0.75;
@@ -1332,7 +1663,7 @@ impl FerrousApp {
                         .max_height(max_h)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            ui.set_width(440.0);
+                            ui.set_width(wide);
                             self.properties_contents(
                                 ui,
                                 id,
@@ -1343,12 +1674,8 @@ impl FerrousApp {
                                 },
                             );
                         });
-                    ui.add_space(6.0);
-                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                        done = ui.button("Close").clicked();
-                    });
                 });
-            if !open || done {
+            if !open {
                 if filters {
                     self.filters_win = None
                 } else {
@@ -1359,14 +1686,7 @@ impl FerrousApp {
     }
 
     fn move_selected(&mut self, dir: i32) {
-        let Some(id) = self.selected else { return };
-        let items = &mut self.edit_scene_mut().items;
-        if let Some(i) = items.iter().position(|it| it.id == id) {
-            let j = i as i32 + dir;
-            if j >= 0 && (j as usize) < items.len() {
-                items.swap(i, j as usize);
-            }
-        }
+        self.step_items(&self.selection(), dir);
     }
 
     /// Adds a new source of `kind` to the scene being edited, as the Add
@@ -1414,78 +1734,78 @@ impl FerrousApp {
     /// The Sources list of an empty scene: big tiles for the common things.
     fn empty_sources(&mut self, ui: &mut egui::Ui) {
         use crate::add_source::Kind;
-        /// The tile's emoji: a glyph size, not a step on the text ramp.
-        const TILE_GLYPH: f32 = 20.0;
         ui.label(
             RichText::new("What do you want to show?")
                 .font(theme::font_display(theme::TYPE_TITLE))
                 .color(theme::text()),
         );
-        let tiles: [(&str, &str, Kind, &str); 6] = [
+        use theme::hue;
+        let tiles = [
             (
-                "🖥",
-                "My screen",
-                Kind::Display,
-                "Everything on your monitor.",
-            ),
-            ("🪟", "A window", Kind::Window, "One program's window."),
-            (
-                "🎮",
+                Icon::Game,
+                hue::violet(),
                 "A game",
+                "Finds and follows it",
                 Kind::Game,
-                "A game that's running (best quality for games).",
             ),
-            ("📷", "Camera", Kind::Camera, "A webcam or capture card."),
-            ("🔤", "Text", Kind::Text, "A caption or title."),
-            ("🖼", "Picture", Kind::Image, "A logo or any image file."),
+            (
+                Icon::Display,
+                hue::cyan(),
+                "My screen",
+                "Everything on it",
+                Kind::Display,
+            ),
+            (
+                Icon::Window,
+                hue::blue(),
+                "A window",
+                "One app",
+                Kind::Window,
+            ),
+            (
+                Icon::Webcam,
+                hue::blue(),
+                "Camera",
+                "Or a capture card",
+                Kind::Camera,
+            ),
+            (
+                Icon::Text,
+                hue::amber(),
+                "Text",
+                "A title or caption",
+                Kind::Text,
+            ),
+            (
+                Icon::Image,
+                hue::green(),
+                "Picture",
+                "A logo or image",
+                Kind::Image,
+            ),
         ];
-        let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+        // One under the other in a narrow dock, so the words stay whole.
+        let columns = if ui.available_width() >= 300.0 { 2 } else { 1 };
+        let gap = ui.spacing().item_spacing.x;
+        let w = (ui.available_width() - gap * (columns as f32 - 1.0)) / columns as f32;
         let mut pick = None;
-        for row in tiles.chunks(2) {
+        for row in tiles.chunks(columns) {
             ui.horizontal(|ui| {
-                for (icon, label, kind, tip) in row {
-                    // Painted by hand so the icon and the label are each centred.
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 56.0), Sense::click());
-                    let resp = resp.on_hover_text(*tip);
-                    resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::Role::Button, true, *label)
-                    });
-                    // The one hover/pressed pair; the accent is not a hover colour, so
-                    // the old accent outline is gone (one separator: the fill).
-                    let fill = if resp.is_pointer_button_down_on() {
-                        theme::pressed_fill()
-                    } else if resp.hovered() {
-                        theme::hover_fill()
-                    } else {
-                        theme::control_fill()
+                for (icon, hue, title, text, kind) in row {
+                    let look = crate::sheet::Tile {
+                        icon: *icon,
+                        hue: *hue,
+                        title,
+                        text,
+                        badge: None,
                     };
-                    let radius = theme::radius_control();
-                    let p = ui.painter();
-                    p.rect_filled(rect, radius, fill);
-                    if resp.has_focus() {
-                        p.rect_stroke(rect, radius, theme::focus_ring(), StrokeKind::Inside);
-                    }
-                    p.text(
-                        rect.center() - Vec2::new(0.0, 10.0),
-                        Align2::CENTER_CENTER,
-                        icon,
-                        egui::FontId::proportional(TILE_GLYPH),
-                        theme::text(),
-                    );
-                    p.text(
-                        rect.center() + Vec2::new(0.0, 16.0),
-                        Align2::CENTER_CENTER,
-                        label,
-                        theme::font_ui(theme::TYPE_TITLE),
-                        theme::text(),
-                    );
-                    if resp.clicked() {
+                    if crate::sheet::tile(ui, Vec2::new(w, 54.0), &look, false).clicked() {
                         pick = Some(kind.clone());
                     }
                 }
             });
         }
-        if ui.small_button("More kinds…").clicked() {
+        if crate::kit::secondary(ui, Some(Icon::Plus), "Everything else").clicked() {
             self.open_add_source();
         }
         if let Some(k) = pick {
@@ -1552,25 +1872,19 @@ mod tests {
             "the lock does not move for a marker"
         );
 
-        // Two slots, right-aligned inside the 8 pt text inset with the row's 8 pt item gap:
-        // lock at the edge, the eye one gap before it, and the name one gap before that.
+        // Two slots at the right edge, side by side: the lock, then the eye.
         let gap = theme::SPACE_S;
         assert_eq!(healthy.eye.width(), slot);
         assert_eq!(healthy.lock.width(), slot);
-        assert_eq!(errored.lock.right(), row.right() - theme::SPACE_S);
-        assert_eq!(errored.eye.right(), errored.lock.left() - gap);
-        assert_eq!(
-            errored.eye.left(),
-            row.right() - theme::SPACE_S - 2.0 * slot - gap
-        );
+        assert_eq!(errored.eye.right(), row.right() - theme::SPACE_S);
+        assert_eq!(errored.lock.right(), errored.eye.left());
 
-        // The marker sits in the 20 pt gutter at the text inset; the name starts after it.
+        // The marker takes the tile's place, so the names line up whatever the state.
         let marker = errored.marker.expect("a failed row has a marker");
-        assert_eq!(marker.left(), row.left() + theme::SPACE_S);
-        assert_eq!(marker.width(), theme::icon_column());
-        assert_eq!(healthy.name.left(), row.left() + theme::SPACE_S);
-        assert_eq!(errored.name.left(), marker.right() + gap);
-        assert_eq!(errored.name.right(), errored.eye.left() - gap);
+        assert_eq!(marker, healthy.tile);
+        assert_eq!(healthy.name, errored.name);
+        assert!(errored.name.left() > marker.right());
+        assert_eq!(errored.name.right(), errored.lock.left() - gap);
         assert!(errored.name.width() > 0.0);
     }
 }

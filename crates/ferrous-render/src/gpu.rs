@@ -2650,7 +2650,8 @@ impl SpriteKey {
 /// when the layer is rotated, or when most of the picture shows anyway (the whole picture is simpler).
 fn nv12_region(l: &Layer<'_>, cw: f32, ch: f32) -> Option<[u32; 4]> {
     let t = &l.transform;
-    if t.is_rotated() || !(t.scale_x > 0.0 && t.scale_y > 0.0) {
+    // Flipped, the visible part is on the picture's other side: use the whole picture.
+    if t.is_rotated() || t.flip_x || t.flip_y || !(t.scale_x > 0.0 && t.scale_y > 0.0) {
         return None;
     }
     let (fw, fh) = (l.frame.width & !1, l.frame.height & !1);
@@ -2715,6 +2716,9 @@ struct CachedTexture {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     size: (u32, u32),
+    /// The picture the texture holds, when it is a plan slot's (`_frame` is empty then, so the
+    /// source's pool gets its buffer back). The same picture again needs no upload.
+    content: std::sync::Weak<Vec<u8>>,
     /// Where this texture's top-left sits in the source picture. Zero except for an NV12 picture of
     /// which only the visible part was converted (see `nv12_region`).
     origin: (u32, u32),
@@ -4070,6 +4074,8 @@ struct Scratch {
     sprite_groups: Vec<Vec<(usize, wgpu::TextureView)>>,
     /// Growable buffers that had to (re)allocate: 0 on a steady frame (the counter).
     growths: u64,
+    /// Views found ready-made in the device's store, by layer.
+    ready: Vec<Option<wgpu::TextureView>>,
 }
 
 /// Takes a scratch vector for use, reserving `n` elements first and counting a growth only when it
@@ -4085,7 +4091,7 @@ fn take_scratch<T>(v: &mut Vec<T>, n: usize, growths: &mut u64) -> Vec<T> {
 }
 
 pub struct GpuCompositor {
-    device: wgpu::Device,
+    pub(crate) device: wgpu::Device,
     queue: wgpu::Queue,
     /// One per blend mode, indexed by `BlendMode as usize`.
     pipelines: Vec<wgpu::RenderPipeline>,
@@ -4119,6 +4125,14 @@ pub struct GpuCompositor {
     width: u32,
     height: u32,
     cache: HashMap<usize, CachedTexture>,
+    /// What this device has already uploaded and filtered, shared with the other canvas's
+    /// compositor (see [`crate::share`]).
+    store: crate::share::PictureStore,
+    /// Off with `FERROUS_NO_SOURCE_SHARE=1`: every compositor does all its own work every frame,
+    /// for a comparison.
+    share_sources: bool,
+    /// Source pictures sent to the GPU since the start.
+    uploads: u64,
     /// Cache keys the last preview side render used. The side render evicts only its own stale
     /// source textures, never the program's, and returns them to the spare pool for reuse.
     side_used: Vec<usize>,
@@ -4680,6 +4694,10 @@ impl GpuCompositor {
             width,
             height,
             cache: HashMap::new(),
+            store: shared_with
+                .map_or_else(crate::share::PictureStore::new, |g| g.store.for_another()),
+            share_sources: std::env::var_os("FERROUS_NO_SOURCE_SHARE").is_none(),
+            uploads: 0,
             side_used: Vec::new(),
             side_held: Vec::new(),
             side_preparing: false,
@@ -4898,7 +4916,10 @@ impl GpuCompositor {
         out.compose_width = self.width;
         out.compose_height = self.height;
         out.nv12_filter = self.nv12_kind().mode() as u8;
-        out.encoder_sessions = self.encoder_session_count() as u64;
+        #[cfg(windows)]
+        {
+            out.encoder_sessions = self.encoder_session_count() as u64;
+        }
         out.encoder_groups = self.encoder_count() as u64;
         #[cfg(windows)]
         {
@@ -5064,6 +5085,7 @@ impl GpuCompositor {
         if let Some(fx) = &self.fx {
             caches += fx.vram_bytes();
         }
+        caches += self.store.vram_bytes();
 
         // AUDIT-VRAM V1: every live source texture. This is the class the gauge used to report as 0
         // while it was the largest thing on screen (8 x 4K = 253 MB); the walk is over the layers and
@@ -5754,9 +5776,20 @@ impl GpuCompositor {
             None => arc_key,
         };
         if slot.is_some() {
-            if let Some(c) = self.cache.get(&key) {
+            if let Some(c) = self.cache.get_mut(&key) {
                 if c.size == dims {
+                    // The slot still holds this very picture (an image, or a camera slower than the
+                    // canvas): nothing to send.
+                    if self.share_sources
+                        && std::ptr::eq(c.content.as_ptr(), Arc::as_ptr(&frame.data))
+                    {
+                        return key;
+                    }
+                    c.content = Arc::downgrade(&frame.data);
                     let tex = c.texture.clone();
+                    let whole = [0, 0, dims.0, dims.1];
+                    self.store.wrote(&frame.data, whole, &tex, &c.view);
+                    self.uploads += 1;
                     self.queue.write_texture(
                         wgpu::TexelCopyTextureInfo {
                             texture: &tex,
@@ -5779,6 +5812,10 @@ impl GpuCompositor {
                     return key;
                 }
             }
+        }
+        // A slot whose source changed size: its old texture goes now, everywhere it is listed.
+        if let Some(old) = self.cache.remove(&key) {
+            self.store.forget(&old.texture);
         }
         let size = wgpu::Extent3d {
             width: frame.width,
@@ -5820,9 +5857,17 @@ impl GpuCompositor {
             },
             size,
         );
+        self.uploads += 1;
+        self.store
+            .wrote(&frame.data, [0, 0, dims.0, dims.1], &tex, &view);
         self.cache.insert(
             key,
             CachedTexture {
+                content: if slot.is_some() {
+                    Arc::downgrade(&frame.data)
+                } else {
+                    std::sync::Weak::new()
+                },
                 // A slot key is the texture, not the frame: keeping this frame's buffer alive would
                 // stop the engine's pool from reusing it, so the guard is empty for a slot.
                 _frame: if slot.is_some() {
@@ -6002,10 +6047,14 @@ impl GpuCompositor {
             self.yuv_timed_now += 1;
         }
         self.pipe.source_nv12_passes += 1;
+        self.uploads += 1;
         self.queue.submit([enc.finish()]);
+        self.store
+            .wrote(nv12, [rx, ry, rw, rh], &set.out, &set.out_view);
         self.cache.insert(
             key,
             CachedTexture {
+                content: std::sync::Weak::new(),
                 _frame: nv12.clone(),
                 texture: set.out.clone(),
                 view: set.out_view.clone(),
@@ -6382,6 +6431,19 @@ impl GpuCompositor {
             order.extend(0..layers.len());
         }
 
+        // Pictures this device has already made. A side render (a pane, a transition's two scenes)
+        // may use them, but does not keep its own results: it runs beside the program, whose
+        // textures it must not push out.
+        if !side {
+            self.store.begin_frame();
+        }
+        let mut ready = take_scratch(
+            &mut self.scratch.ready,
+            layers.len(),
+            &mut self.scratch.growths,
+        );
+        ready.resize_with(layers.len(), || None);
+
         // Layers that would draw nothing (invisible, or entirely outside the canvas) are left out
         // altogether: no upload, no NV12 conversion, no filter passes, no bind group.
         let (cw, ch) = (canvas.0 as f32, canvas.1 as f32);
@@ -6408,6 +6470,32 @@ impl GpuCompositor {
                 .then(|| nv12_region(l, cw, ch))
                 .flatten()
         }));
+        if self.share_sources {
+            for &i in &order {
+                let l = &layers[i];
+                if !layer_draws(l, canvas.0 as f32, canvas.1 as f32) {
+                    continue;
+                }
+                let picture = l.frame.identity();
+                let size = (l.frame.width, l.frame.height);
+                if !l.filters.is_empty() {
+                    // The filtered picture is all the layer needs: not even its source is uploaded.
+                    ready[i] = self.store.filtered(picture, size, l.filters);
+                } else if l.frame.gpu.is_none() {
+                    let nv12 = l.frame.src_nv12.is_some();
+                    let whole = if nv12 {
+                        [0, 0, size.0 & !1, size.1 & !1]
+                    } else {
+                        [0, 0, size.0, size.1]
+                    };
+                    let part = regions[i].unwrap_or(whole);
+                    if let Some((view, held)) = self.store.uploaded(picture, part) {
+                        ready[i] = Some(view);
+                        regions[i] = (held != whole).then_some(held);
+                    }
+                }
+            }
+        }
         let mut keys = take_scratch(
             &mut self.scratch.keys,
             layers.len(),
@@ -6419,7 +6507,8 @@ impl GpuCompositor {
                 .zip(&regions)
                 .enumerate()
                 .map(|(index, (l, region))| {
-                    layer_draws(l, cw, ch).then(|| match (l.frame.src_nv12.as_ref(), region) {
+                    let draws = ready[index].is_none() && layer_draws(l, cw, ch);
+                    draws.then(|| match (l.frame.src_nv12.as_ref(), region) {
                         (Some(nv12), Some(r)) if l.frame.gpu.is_none() => {
                             self.texture_for_nv12(l.frame, nv12, Some(*r))
                         }
@@ -6456,12 +6545,15 @@ impl GpuCompositor {
         // present even on a hit, so their textures stay for the next invalidation. A side render
         // draws a different scene, so it evicts only the textures *it* used last time (never the
         // program's) and puts them in the spare pool for its own reuse.
+        let store = &self.store;
         let evict = |cache: &mut HashMap<usize, CachedTexture>,
                      spare: &mut Vec<((u32, u32), wgpu::Texture, wgpu::TextureView)>,
                      spare_yuv: &mut Vec<YuvSet>,
                      stale: &[usize]| {
             for k in stale {
                 if let Some(c) = cache.remove(k) {
+                    // Out of the scene, the texture may be handed to another picture at any time.
+                    store.forget(&c.texture);
                     match c.yuv {
                         Some(set) => spare_yuv_push(spare_yuv, set),
                         None => spare_push(spare, c.size, c.texture, c.view),
@@ -6558,6 +6650,9 @@ impl GpuCompositor {
         );
         views.extend(order.iter().map(|&i| {
             let l = &layers[i];
+            if let Some(view) = &ready[i] {
+                return Some(view.clone());
+            }
             let src = self.view_for(keys[i]?);
             if l.filters.is_empty() {
                 return Some(src);
@@ -6571,13 +6666,27 @@ impl GpuCompositor {
                     // Identity steps are skipped and pointwise chains fuse, so the counter
                     // follows the passes actually drawn, not the number of filters configured.
                     fx.set_fusion(self.fx_fusion);
+                    let size = (l.frame.width, l.frame.height);
+                    // Kept for the next frame and the other canvas, unless this is a side render or
+                    // the chain does nothing (its result is then the source itself).
+                    let keep = !side
+                        && self.share_sources
+                        && filters_cacheable(l.filters)
+                        && fx.draws(l.filters, size);
+                    let into = keep.then(|| {
+                        self.store
+                            .make_filtered(l.frame.identity(), size, l.filters, || {
+                                Fx::kept_target(&self.device, size)
+                            })
+                    });
                     let (view, passes) = fx.run(
                         &self.device,
                         &self.queue,
                         enc,
                         &src,
-                        (l.frame.width, l.frame.height),
+                        size,
                         l.filters,
+                        into.as_ref(),
                     );
                     filter_passes += passes;
                     view
@@ -6679,12 +6788,16 @@ impl GpuCompositor {
         // that has left the cache, the spare pool and the shared set frees its group here, so a
         // bind group can never outlive its texture. No allocation: the scans are pointer compares
         // over at most one entry per live source plus the bounded spare pool.
-        let (cache, spare, shared) = (&self.cache, &self.spare, &self.shared);
+        let (cache, spare, shared, store) = (&self.cache, &self.spare, &self.shared, &self.store);
         self.layer_binds.retain(|view, _| {
             cache.values().any(|c| &c.view == view)
                 || spare.iter().any(|(_, _, v)| v == view)
                 || shared.values().any(|t| &t.view == view)
+                || store.holds(view)
         });
+        if !side {
+            store.end_frame(|view| cache.values().any(|c| &c.view == view));
+        }
 
         let draw_prefix = match plan {
             PrefixPlan::Hit(_) => true,
@@ -6798,6 +6911,8 @@ impl GpuCompositor {
         // returned and put back by the caller after `record` (R8).
         self.scratch.order = order;
         self.scratch.regions = regions;
+        ready.clear();
+        self.scratch.ready = ready;
         self.scratch.keys = keys;
         self.scratch.live_luts = live_luts;
         self.scratch.views = views;
@@ -6840,14 +6955,21 @@ impl GpuCompositor {
         );
         let rotated = t.is_rotated();
         let (c, s) = if rotated { t.rotation_cs() } else { (1.0, 0.0) };
+        let mut uv = [
+            (cl as f32 - ox) / tw,
+            (ct as f32 - oy) / th,
+            ((cl + src_w) as f32 - ox) / tw,
+            ((ct + src_h) as f32 - oy) / th,
+        ];
+        if t.flip_x {
+            uv.swap(0, 2);
+        }
+        if t.flip_y {
+            uv.swap(1, 3);
+        }
         let params = Params {
             center: [t.x + hw, t.y + hh, hw, hh],
-            uv: [
-                (cl as f32 - ox) / tw,
-                (ct as f32 - oy) / th,
-                ((cl + src_w) as f32 - ox) / tw,
-                ((ct + src_h) as f32 - oy) / th,
-            ],
+            uv,
             opacity: [
                 t.opacity.clamp(0.0, 1.0),
                 c,
@@ -7556,10 +7678,7 @@ impl GpuCompositor {
                         .and_then(|ring| ring.content[shared])
                 });
                 #[cfg(windows)]
-                let skip = may_skip_publication(held, now);
-                #[cfg(not(windows))]
-                let skip = false;
-                if skip {
+                if may_skip_publication(held, now) {
                     self.pipe.publication_skips += 1;
                 } else if let Some((slot_texture, slot_view)) = shared_target
                     .and_then(|target| self.shared_rings[target.index()].as_ref())
@@ -7831,6 +7950,7 @@ impl GpuCompositor {
                 }
             }
         }
+        #[cfg(windows)]
         if let (Some(index), Some(slot)) = (shared_target.map(CanvasTarget::index), shared_slot) {
             if let Some(ring) = self.shared_rings[index].as_mut() {
                 self.shared_last[index] = Some(ring.ring.publish(slot));
@@ -8174,6 +8294,7 @@ impl GpuCompositor {
             }
             if let Some(ms) = timing.as_mut().and_then(SideTiming::take_ms) {
                 if sheet {
+                    #[cfg(windows)]
                     if let Some(s) = self.multiview_sheet.as_mut() {
                         s.last_ms = Some(ms);
                     }
@@ -9862,6 +9983,200 @@ mod tests {
                 None
             }
         }
+    }
+
+    fn chain() -> [crate::filters::GpuFilter; 2] {
+        [
+            crate::filters::GpuFilter::ChromaKey {
+                key_rgb: [0, 255, 0],
+                similarity: 400,
+                smoothness: 80,
+                spill: 100,
+            },
+            crate::filters::GpuFilter::ColorCorrection {
+                gamma: 0.2,
+                contrast: 0.1,
+                brightness: 0.05,
+                saturation: 1.3,
+                hue_shift: 0.0,
+                opacity: 1.0,
+            },
+        ]
+    }
+
+    /// A 60 fps game under a 30 fps filtered webcam: the webcam is uploaded and filtered once per
+    /// webcam picture, not once per composition.
+    #[test]
+    fn a_slow_filtered_source_is_filtered_once_per_picture() {
+        let Some(mut g) = gpu(64, 48) else { return };
+        let f = chain();
+        let cams: Vec<_> = (0..3)
+            .map(|i| VideoFrame::solid(32, 24, [40 * i, 90, 160, 255]))
+            .collect();
+        let step = |g: &mut GpuCompositor, i: u8| {
+            let game = VideoFrame::solid(64, 48, [i, 40, 80, 255]);
+            let cam = Layer {
+                frame: &cams[usize::from(i / 2 % 3)],
+                transform: Transform::default(),
+                filters: &f,
+            };
+            let _ = g.compose_into(&[layer(&game), cam], Vec::new(), false);
+        };
+        for i in 0..10 {
+            step(&mut g, i);
+        }
+        let (passes, uploads) = (g.pipe.filter_passes, g.uploads);
+        for i in 10..30 {
+            step(&mut g, i);
+        }
+        assert_eq!(g.pipe.filter_passes - passes, 10, "20 frames, 10 pictures");
+        assert_eq!(g.uploads - uploads, 20 + 10, "the game every frame");
+        assert!(
+            g.store.vram_bytes() <= 4 * 32 * 24 * 4,
+            "a moving source goes round a few textures"
+        );
+    }
+
+    /// A picture that does not change is sent to the GPU once, filtered or not.
+    #[test]
+    fn a_still_layer_is_uploaded_once() {
+        let Some(mut g) = gpu(64, 48) else { return };
+        let still = VideoFrame::solid(20, 20, [9, 8, 7, 255]);
+        let mut place = Transform::default();
+        for i in 0..12u8 {
+            let game = VideoFrame::solid(64, 48, [i, 40, 80, 255]);
+            place.x = f32::from(i);
+            let mut above = layer(&still);
+            above.transform = place;
+            let _ = g.compose_into(&[layer(&game), above], Vec::new(), false);
+        }
+        assert_eq!(g.uploads, 12 + 1);
+    }
+
+    /// The other canvas on the same device draws what the first one made.
+    #[test]
+    fn the_second_canvas_uploads_and_filters_nothing_again() {
+        let Some(mut main) = gpu(64, 48) else { return };
+        let mut vertical = main.new_sharing(48, 64).expect("the same device");
+        let f = chain();
+        for i in 0..12u8 {
+            let game = VideoFrame::solid(64, 48, [i * 9, 40, 80, 255]);
+            let cam = VideoFrame::solid(32, 24, [i * 3, 90, 160, 255]);
+            let layers = [
+                layer(&game),
+                Layer {
+                    frame: &cam,
+                    transform: Transform::default(),
+                    filters: &f,
+                },
+            ];
+            let _ = main.compose_into(&layers, Vec::new(), false);
+            let _ = vertical.compose_into(&layers, Vec::new(), false);
+        }
+        assert_eq!((main.uploads, vertical.uploads), (24, 0));
+        assert_eq!(vertical.pipe.filter_passes, 0);
+        assert_eq!(main.pipe.filter_passes, 12);
+    }
+
+    /// Random scenes on two canvases of one device, with sharing and without it: the same bytes.
+    ///
+    /// Sources change at different rates, come and go, swap places, repeat, change size and change
+    /// filters, and either canvas may skip a frame. Any reuse of a texture that was, or is about to
+    /// be, overwritten would show as a wrong picture here.
+    #[test]
+    fn sharing_never_changes_a_pixel() {
+        use rand_like::Rng;
+        mod rand_like {
+            /// xorshift: a fixed sequence, so a failure repeats.
+            pub struct Rng(pub u64);
+            impl Rng {
+                pub fn below(&mut self, n: u64) -> u64 {
+                    self.0 ^= self.0 << 13;
+                    self.0 ^= self.0 >> 7;
+                    self.0 ^= self.0 << 17;
+                    (self.0 >> 11) % n
+                }
+            }
+        }
+        let Some(mut main) = gpu(96, 64) else { return };
+        let mut vertical = main.new_sharing(48, 80).expect("the same device");
+        let mut plain_main = main.new_sharing(96, 64).expect("the same device");
+        let mut plain_vertical = main.new_sharing(48, 80).expect("the same device");
+        plain_main.share_sources = false;
+        plain_vertical.share_sources = false;
+        let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+        let picture = |r: &mut Rng, size: (u32, u32)| {
+            let c = [r.below(256), r.below(256), r.below(256)].map(|v| v as u8);
+            let mut d = Vec::with_capacity((size.0 * size.1 * 4) as usize);
+            for i in 0..size.0 * size.1 {
+                let k = (i * 7) as u8;
+                d.extend_from_slice(&[c[0] ^ k, c[1].wrapping_add(k), c[2], 255]);
+            }
+            VideoFrame::new(size.0, size.1, d)
+        };
+        let nv12 = |r: &mut Rng, (w, h): (u32, u32)| {
+            let n = (w * h) as usize;
+            let mut d: Vec<u8> = (0..n).map(|i| (i as u64 + r.0 % 200) as u8 | 16).collect();
+            d.resize(n * 3 / 2, 90 + r.below(80) as u8);
+            VideoFrame::from_nv12(w, h, Arc::new(d))
+        };
+        let sizes = [(40, 30), (24, 24), (40, 30), (32, 20)];
+        let chains = [vec![], chain().to_vec(), chain()[1..].to_vec(), vec![]];
+        let mut sources: Vec<VideoFrame> = sizes.iter().map(|s| picture(&mut r, *s)).collect();
+        let mut filters: Vec<usize> = vec![0, 1, 2, 3];
+        for frame in 0..600 {
+            for i in 0..sources.len() {
+                // Source 3 is a camera in NV12; the others are pixels.
+                if r.below(1 + i as u64) == 0 {
+                    sources[i] = if i == 3 {
+                        nv12(&mut r, sizes[i])
+                    } else {
+                        picture(&mut r, sizes[i])
+                    };
+                }
+            }
+            if r.below(9) == 0 {
+                let i = r.below(4) as usize;
+                filters[i] = r.below(4) as usize;
+            }
+            let mut order: Vec<usize> = (0..4).filter(|_| r.below(5) != 0).collect();
+            if r.below(6) == 0 {
+                order.reverse();
+            }
+            if r.below(7) == 0 {
+                order.push(r.below(4) as usize); // the same source twice
+            }
+            let layers: Vec<Layer<'_>> = order
+                .iter()
+                .map(|&i| Layer {
+                    frame: &sources[i],
+                    transform: Transform {
+                        x: r.below(60) as f32 - 12.0,
+                        y: r.below(50) as f32 - 12.0,
+                        ..Default::default()
+                    },
+                    filters: &chains[filters[i]],
+                })
+                .collect();
+            for (a, b) in [
+                (&mut main, &mut plain_main),
+                (&mut vertical, &mut plain_vertical),
+            ] {
+                if r.below(5) == 0 {
+                    continue;
+                }
+                let got = a.compose_into(&layers, Vec::new(), false);
+                let want = b.compose_into(&layers, Vec::new(), false);
+                assert!(
+                    got.data == want.data,
+                    "frame {frame}: {order:?} {filters:?}"
+                );
+            }
+        }
+        assert!(main.uploads + vertical.uploads < plain_main.uploads + plain_vertical.uploads);
+        let passes =
+            |a: &GpuCompositor, b: &GpuCompositor| a.pipe.filter_passes + b.pipe.filter_passes;
+        assert!(passes(&main, &vertical) < passes(&plain_main, &plain_vertical));
     }
 
     /// NV12 output and its quality checks need a real adapter; a software rasteriser can return no
@@ -13480,6 +13795,8 @@ mod tests {
     #[test]
     fn fused_filter_chain_is_byte_identical_to_per_pass() {
         let Some(mut g) = gpu(96, 64) else { return };
+        // This is about the passes themselves, so nothing may be answered from the store.
+        g.share_sources = false;
         let f = varied(96, 64);
         // A tinting 3x3x3 cube, so the LUT pass is real and non-identity.
         let mut text = String::from("LUT_3D_SIZE 3\n");
@@ -13670,7 +13987,15 @@ mod tests {
                 let mut enc = g
                     .device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-                let _ = fx.run(&g.device, &g.queue, &mut enc, &src, (1920, 1080), &chain);
+                let _ = fx.run(
+                    &g.device,
+                    &g.queue,
+                    &mut enc,
+                    &src,
+                    (1920, 1080),
+                    &chain,
+                    None,
+                );
                 g.queue.submit([enc.finish()]);
             }
             let start = std::time::Instant::now();
@@ -13679,7 +14004,15 @@ mod tests {
                 let mut enc = g
                     .device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-                let _ = fx.run(&g.device, &g.queue, &mut enc, &src, (1920, 1080), &chain);
+                let _ = fx.run(
+                    &g.device,
+                    &g.queue,
+                    &mut enc,
+                    &src,
+                    (1920, 1080),
+                    &chain,
+                    None,
+                );
                 g.queue.submit([enc.finish()]);
             }
             let _ = g.device.poll(wgpu::PollType::Wait {
@@ -13727,7 +14060,15 @@ mod tests {
                     .device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
                 for _ in 0..layers {
-                    let _ = fx.run(&g.device, &g.queue, &mut enc, &src, (1920, 1080), &chain);
+                    let _ = fx.run(
+                        &g.device,
+                        &g.queue,
+                        &mut enc,
+                        &src,
+                        (1920, 1080),
+                        &chain,
+                        None,
+                    );
                 }
                 g.queue.submit([enc.finish()]);
             };
@@ -13768,6 +14109,8 @@ mod tests {
     fn filter_resources_are_cached_and_written_only_when_a_parameter_changes() {
         use crate::filters::GpuFilter;
         let Some(mut g) = gpu(64, 48) else { return };
+        // This is about the passes themselves, so nothing may be answered from the store.
+        g.share_sources = false;
         let frame = varied(64, 48);
         let chain = |gamma: f32| {
             vec![GpuFilter::ColorCorrection {
@@ -13929,6 +14272,9 @@ mod tests {
                 ferrous_core::ScaleFilter::Point,
             ] {
                 let tf = Transform {
+                    // Both mirrorings, spread over the cases.
+                    flip_x: blend as u8 % 2 == 1,
+                    flip_y: blend as u8 % 3 == 1,
                     x: 8.0,
                     y: 6.0,
                     scale_x: 2.0,
@@ -14146,6 +14492,8 @@ mod tests {
     #[test]
     fn static_prefix_invalidates_on_frame_transform_blend_and_filter_changes() {
         let Some(mut g) = gpu(64, 48) else { return };
+        // This is about the passes themselves, so nothing may be answered from the store.
+        g.share_sources = false;
         let _serial = prefix_test_lock();
         let frames = scene();
         let a = VideoFrame::solid(16, 16, [200, 40, 40, 255]);
@@ -15618,6 +15966,7 @@ mod tests {
         assert_eq!(g.encoder_count(), 0);
     }
 
+    #[cfg(windows)]
     /// B1 acceptance on hardware: a stream and a record with different encoding profiles at the
     /// same size share **one** conversion and run **two** sessions. Every frame is one
     /// `VideoProcessorBlt`, both consumers get packets, and the second session (a deeper

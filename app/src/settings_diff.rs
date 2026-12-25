@@ -1026,6 +1026,7 @@ const LABELS: &[(&str, &str)] = &[
     ("ui.meter_patterns", "Colour-blind-friendly meters"),
     ("ui.motion", "Animations"),
     ("ui.preflight", "Pre-flight checks"),
+    ("ui.confirm_stop", "Ask before stopping a stream"),
     ("ui.theme", "Interface style"),
     ("ui.ui_scale", "Interface size"),
     ("video.base_width", "Canvas resolution"),
@@ -1578,6 +1579,7 @@ pub fn format_value(key_path: &str, value: &Value) -> String {
 
 /// The keycap presentation of a hotkey chord, for the Hotkeys tab's rebind rows. `text` is
 /// `Ctrl + F9`; `keys` is `["Ctrl", "F9"]` so the caller can draw keycaps.
+#[cfg(test)]
 pub fn hotkey_value(keys: &str) -> FieldValue {
     format_keys(keys)
 }
@@ -2891,7 +2893,7 @@ mod tests {
             ("cpu_mode", json!("auto"), "Auto (while a game is focused)"),
             ("cpu_mode", json!("always"), "Always"),
             ("cpu_mode", json!("off"), "Off"),
-            ("ui.theme", json!("graphite"), "Graphite"),
+            ("ui.theme", json!("graphite"), "Ferrous"),
             ("ui.theme", json!("glass"), "Studio Glass"),
             ("ui.theme", json!("broadcast"), "Broadcast"),
             ("soundboard.pads.0.mode", json!("OneShot"), "One shot"),

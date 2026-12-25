@@ -4,10 +4,13 @@
 
 use std::path::PathBuf;
 
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, vec2};
 use ferrous_core::import_obs::{ImportReport, ObsInstall};
 
-use crate::theme;
+use crate::eric::{Eric, Mood, Prefs};
+use crate::icons::Icon;
+use crate::sheet::{self, Head, Tile};
+use crate::{kit, theme};
 
 /// What the wizard wants the app to do.
 pub enum Outcome {
@@ -22,396 +25,444 @@ pub enum Outcome {
 
 /// One imported collection (or the reason it failed) for the results step.
 pub enum Done {
-    Collection { name: String, report: ImportReport },
+    Collection { report: ImportReport },
     Failed { file: String, why: String },
 }
 
-#[derive(Default)]
-pub struct Wizard {
-    step: usize,
-    install: Option<ObsInstall>,
-    picked: Vec<bool>,
-    profile: Option<usize>,
-    /// Files the person browsed to instead of (or as well as) the detected ones.
-    extra: Vec<PathBuf>,
-    pub results: Vec<Done>,
-    pub profile_done: Option<(String, Vec<String>)>,
+/// A collection that was found: its name, its file, and the scenes and sources in it.
+struct Found {
+    name: String,
+    path: PathBuf,
+    size: Option<(usize, usize)>,
+    on: bool,
 }
 
-const STEPS: [&str; 4] = [
-    "Before you start",
-    "Choose what to bring",
-    "Importing",
-    "Finish setting up",
-];
+impl Found {
+    fn read(name: String, path: PathBuf) -> Self {
+        // Reading it changes nothing: the same code brings it over later.
+        let size = ferrous_core::import_obs::import_file(&path)
+            .ok()
+            .map(|(_, r)| (r.scenes, r.items));
+        Self {
+            name,
+            on: size.is_some(),
+            path,
+            size,
+        }
+    }
+}
+
+pub struct Wizard {
+    install: Option<ObsInstall>,
+    found: Vec<Found>,
+    profile: Option<usize>,
+    /// The folder that was picked has no OBS data in it.
+    wrong_folder: bool,
+    done: bool,
+    pub results: Vec<Done>,
+    pub profile_done: Option<(String, Vec<String>)>,
+    eric: Eric,
+}
 
 impl Wizard {
     pub fn open() -> Self {
-        let mut w = Wizard::default();
-        w.rescan();
+        Self::with(ferrous_core::import_obs::detect())
+    }
+
+    fn with(install: Option<ObsInstall>) -> Self {
+        let mut w = Self {
+            install: None,
+            found: Vec::new(),
+            profile: None,
+            wrong_folder: false,
+            done: false,
+            results: Vec::new(),
+            profile_done: None,
+            eric: Eric::seeded_now(),
+        };
+        w.load(install);
         w
     }
 
-    fn rescan(&mut self) {
-        self.install = ferrous_core::import_obs::detect();
-        self.load_install();
-    }
-
-    fn load_install(&mut self) {
-        let n = self.install.as_ref().map_or(0, |i| i.collections.len());
-        self.picked = vec![true; n];
-        self.profile = self
-            .install
+    fn load(&mut self, install: Option<ObsInstall>) {
+        self.found = install
+            .iter()
+            .flat_map(|i| i.collections.iter().cloned())
+            .map(|(name, path)| Found::read(name, path))
+            .collect();
+        self.profile = install
             .as_ref()
             .and_then(|i| (!i.profiles.is_empty()).then_some(0));
+        self.install = install;
+        self.wrong_folder = false;
     }
 
     /// Called by the app after it ran the import.
     pub fn finish(&mut self, results: Vec<Done>, profile_done: Option<(String, Vec<String>)>) {
         self.results = results;
         self.profile_done = profile_done;
-        self.step = 3;
+        self.done = true;
     }
 
-    pub fn ui(&mut self, ctx: &egui::Context) -> Outcome {
-        let mut out = Outcome::None;
-        let mut open = true;
-        egui::Window::new("Import from OBS Studio")
-            .open(&mut open)
-            .collapsible(false)
-            .default_width(540.0)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    for (i, name) in STEPS.iter().enumerate() {
-                        let t = RichText::new(format!("{}  {name}", i + 1)).small();
-                        ui.label(if i == self.step {
-                            t.strong().color(theme::accent())
-                        } else {
-                            t.color(theme::muted())
-                        });
-                        if i + 1 < STEPS.len() {
-                            ui.label(RichText::new("›").small().color(theme::muted()));
-                        }
-                    }
-                });
-                ui.separator();
-                match self.step {
-                    0 => self.intro(ui),
-                    1 => out = self.choose(ui),
-                    2 => {
-                        ui.label("Importing…");
-                    }
-                    _ => {
-                        if self.done(ui) {
-                            out = Outcome::Close;
-                        }
-                    }
-                }
-            });
-        match (&out, open) {
-            (Outcome::None, false) => Outcome::Close,
-            _ => out,
-        }
-    }
-
-    fn intro(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Bring your OBS setup over in a couple of minutes").heading());
-        ui.add_space(4.0);
-        ui.label("This copies your OBS scenes and settings into new Ferrous Studio ones. Nothing in OBS is changed or deleted, and nothing here is overwritten: everything arrives as a new scene collection and profile with “(from OBS)” in its name, so you can try it and switch back any time.");
-        ui.add_space(8.0);
-        ui.label(RichText::new("What comes across").strong());
-        for t in [
-            "Scenes, nested scenes and groups, in the same order",
-            "Every source's position, size, crop, rotation, visibility and lock",
-            "Source settings: displays, windows, games, cameras, images, media, browsers, text, colours",
-            "Video and audio filters we have, the audio mixer settings and the default transition",
-            "From your OBS profile: canvas and output size, frame rate, bitrates, recordings folder, streaming service",
-        ] {
-            ui.label(RichText::new(format!("•  {t}")).small());
-        }
-        ui.add_space(6.0);
-        ui.label(RichText::new("What you finish by hand (the last step lists it)").strong());
-        for t in [
-            "Your stream key: for your safety it is never copied",
-            "Cameras, microphones and capture cards are pointed at again if their device names differ",
-            "OBS plugins and filters Ferrous Studio doesn't have are listed so nothing is lost silently",
-        ] {
-            ui.label(RichText::new(format!("•  {t}")).small());
-        }
-        ui.add_space(6.0);
-        ui.colored_label(theme::muted(), "Tip: close OBS first so its files are fully saved. If you use OBS's portable mode, you can browse to its folder on the next step.");
-        ui.add_space(8.0);
-        if ui.button("Continue  →").clicked() {
-            self.step = 1;
-        }
-    }
-
-    fn choose(&mut self, ui: &mut egui::Ui) -> Outcome {
-        let mut out = Outcome::None;
-        match &self.install {
-            Some(i) => {
-                ui.colored_label(
-                    theme::ok(),
-                    format!("Found OBS Studio's data: {}", i.root.display()),
-                );
-            }
-            None => {
-                ui.colored_label(
-                    theme::warn(),
-                    "Couldn't find OBS Studio's saved data on this computer.",
-                );
-                ui.label(RichText::new("It lives in your AppData folder as “obs-studio”. If OBS is on another computer, copy that whole folder here and choose it below. You can also just pick a scene collection file.").small());
-            }
-        }
-        ui.horizontal(|ui| {
-            if ui
-                .button("Choose OBS folder…")
-                .on_hover_text("The folder named obs-studio (it contains “basic”)")
-                .clicked()
-            {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                    match ferrous_core::import_obs::scan(&dir).or_else(|| {
-                        ferrous_core::import_obs::scan(&dir.join("config").join("obs-studio"))
-                    }) {
-                        Some(found) => {
-                            self.install = Some(found);
-                            self.load_install();
-                        }
-                        None => {
-                            ui.ctx()
-                                .data_mut(|d| d.insert_temp(egui::Id::new("obs_wiz_err"), true));
-                        }
-                    }
-                }
-            }
-            if ui
-                .button("Add a scene collection file…")
-                .on_hover_text("A .json file from OBS's “Scene Collection → Export”")
-                .clicked()
-            {
-                if let Some(files) = rfd::FileDialog::new()
-                    .add_filter("OBS scene collection", &["json"])
-                    .pick_files()
-                {
-                    self.extra.extend(files);
-                }
-            }
-            if ui.button("Look again").clicked() {
-                self.rescan();
-            }
-        });
-        if ui
-            .ctx()
-            .data(|d| d.get_temp::<bool>(egui::Id::new("obs_wiz_err")))
-            .unwrap_or(false)
-        {
-            ui.colored_label(
-                theme::warn(),
-                "That folder doesn't look like OBS's data (no “basic” folder inside).",
-            );
-        }
-        ui.add_space(6.0);
-
-        ui.label(RichText::new("Scene collections to import").strong());
-        egui::ScrollArea::vertical()
-            .id_salt("obs_wiz_cols")
-            .max_height(160.0)
-            .show(ui, |ui| {
-                if let Some(i) = &self.install {
-                    for (n, (name, _)) in i.collections.iter().enumerate() {
-                        ui.checkbox(&mut self.picked[n], name);
-                    }
-                    if i.collections.is_empty() {
-                        ui.label(
-                            RichText::new("No scene collections found in that folder.")
-                                .small()
-                                .color(theme::muted()),
-                        );
-                    }
-                }
-                let mut remove = None;
-                for (n, f) in self.extra.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(
-                                f.file_name()
-                                    .map(|s| s.to_string_lossy().into_owned())
-                                    .unwrap_or_default(),
-                            )
-                            .small(),
-                        );
-                        if ui.small_button("✕").clicked() {
-                            remove = Some(n);
-                        }
-                    });
-                }
-                if let Some(n) = remove {
-                    self.extra.remove(n);
-                }
-            });
-        ui.add_space(6.0);
-
-        ui.label(RichText::new("OBS profile (settings) to import").strong());
-        let none = self.install.as_ref().is_none_or(|i| i.profiles.is_empty());
-        if none {
-            ui.label(
-                RichText::new("No profiles found; only scenes will be imported.")
-                    .small()
-                    .color(theme::muted()),
-            );
-        } else if let Some(i) = &self.install {
-            let current = self
-                .profile
-                .and_then(|p| i.profiles.get(p))
-                .map(|p| p.0.clone())
-                .unwrap_or_else(|| "Don't import a profile".into());
-            egui::ComboBox::from_id_salt("obs_wiz_profile")
-                .selected_text(current)
-                .width(260.0)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.profile, None, "Don't import a profile");
-                    for (n, (name, _)) in i.profiles.iter().enumerate() {
-                        ui.selectable_value(&mut self.profile, Some(n), name);
-                    }
-                });
-            ui.label(RichText::new("Brings the sizes, frame rate, bitrates and recording folder. It becomes a new Ferrous Studio profile.").small().color(theme::muted()));
-        }
-        ui.add_space(8.0);
-
-        let chosen: Vec<PathBuf> = self
-            .install
-            .iter()
-            .flat_map(|i| {
-                i.collections
-                    .iter()
-                    .zip(&self.picked)
-                    .filter(|(_, p)| **p)
-                    .map(|(c, _)| c.1.clone())
-            })
-            .chain(self.extra.iter().cloned())
-            .collect();
-        let profile = self
-            .install
-            .as_ref()
-            .and_then(|i| self.profile.and_then(|p| i.profiles.get(p)).cloned());
-        ui.horizontal(|ui| {
-            if ui.button("←  Back").clicked() {
-                self.step = 0;
-            }
-            let ready = !chosen.is_empty() || profile.is_some();
-            if ui
-                .add_enabled(
-                    ready,
-                    egui::Button::new(format!(
-                        "Import {} collection{}{}  →",
-                        chosen.len(),
-                        if chosen.len() == 1 { "" } else { "s" },
-                        if profile.is_some() {
-                            " and profile"
-                        } else {
-                            ""
-                        }
-                    )),
-                )
-                .clicked()
-            {
-                self.step = 2;
-                out = Outcome::Run {
-                    collections: chosen,
-                    profile,
-                };
-            }
-        });
+    pub fn ui(&mut self, ctx: &egui::Context, prefs: Prefs) -> Outcome {
+        let mut eric = std::mem::replace(&mut self.eric, Eric::new(1));
+        let out = if self.done {
+            self.finished(ctx, &mut eric, prefs)
+        } else {
+            self.choose(ctx, &mut eric, prefs)
+        };
+        self.eric = eric;
         out
     }
 
-    fn done(&mut self, ui: &mut egui::Ui) -> bool {
-        let (mut scenes, mut items, mut filters) = (0, 0, 0);
-        for d in &self.results {
-            if let Done::Collection { report, .. } = d {
-                scenes += report.scenes;
-                items += report.items;
-                filters += report.filters;
+    fn choose(&mut self, ctx: &egui::Context, eric: &mut Eric, prefs: Prefs) -> Outcome {
+        let head = Head {
+            step: 0,
+            of: 2,
+            title: "Bring your OBS setup over",
+            sub: if self.install.is_some() {
+                "I found OBS on this PC. Nothing in OBS gets changed."
+            } else {
+                "I couldn't find OBS on this PC. Show me its folder or a file."
+            },
+            mood: Mood::Idle,
+            prefs,
+        };
+        let me = std::cell::RefCell::new(&mut *self);
+        let body = |ui: &mut egui::Ui| {
+            let mut guard = me.borrow_mut();
+            let me = &mut **guard;
+            if me.wrong_folder {
+                kit::trouble(
+                    ui,
+                    "There is no OBS data in that folder. It is the one called obs-studio, with a folder called basic inside.",
+                );
             }
-        }
-        ui.label(RichText::new("Done").heading());
-        ui.label(format!(
-            "Imported {scenes} scenes, {items} sources and {filters} filters."
-        ));
-        ui.add_space(4.0);
-        egui::ScrollArea::vertical()
-            .id_salt("obs_wiz_results")
-            .max_height(250.0)
-            .show(ui, |ui| {
-                for d in &self.results {
-                    match d {
-                        Done::Collection { name, report } => {
-                            ui.label(
-                                RichText::new(format!("✔ {name}"))
-                                    .strong()
-                                    .color(theme::ok()),
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} scenes · {} sources · {} filters",
-                                    report.scenes, report.items, report.filters
-                                ))
-                                .small()
-                                .color(theme::muted()),
-                            );
-                            for s in &report.skipped {
-                                ui.label(RichText::new(format!("    ⚠ {s}")).small());
-                            }
-                        }
-                        Done::Failed { file, why } => {
-                            ui.label(
-                                RichText::new(format!("✖ {file}: {why}"))
-                                    .small()
-                                    .color(theme::warn()),
-                            );
+            if !me.found.is_empty() {
+                sheet::group(ui, "Scene collections");
+            }
+            for f in &mut me.found {
+                collection(ui, f);
+            }
+            if me.install.is_none() && me.found.is_empty() {
+                kit::card(ui, |ui| {
+                    kit::note(ui, "OBS keeps its scenes in a folder called obs-studio, in your AppData folder. If OBS is on another PC, copy that folder here first. You can also use a file made with Scene Collection, Export in OBS.");
+                });
+            }
+            if let Some(i) = me.install.as_ref().filter(|i| !i.profiles.is_empty()) {
+                sheet::group(ui, "Settings");
+                let none = "Leave the settings out";
+                let now = me
+                    .profile
+                    .and_then(|p| i.profiles.get(p))
+                    .map_or(none, |p| p.0.as_str());
+                kit::dropdown(ui, "obs_profile", now, |ui| {
+                    for (n, (name, _)) in i.profiles.iter().enumerate() {
+                        ui.selectable_value(&mut me.profile, Some(n), name);
+                    }
+                    ui.selectable_value(&mut me.profile, None, none);
+                });
+                kit::note(
+                    ui,
+                    "Picture size, frame rate, bitrates and the recordings folder.",
+                );
+            }
+            ui.add_space(4.0);
+            tip(
+                ui,
+                Icon::Lock,
+                "Your stream key is never copied. You add it again here, which keeps it safe.",
+            );
+            tip(
+                ui,
+                Icon::Copy,
+                "Everything arrives as something new, so nothing you have here is replaced.",
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if kit::button(ui, Some(Icon::Folder), "Use another folder").clicked() {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        use ferrous_core::import_obs::scan;
+                        let found =
+                            scan(&dir).or_else(|| scan(&dir.join("config").join("obs-studio")));
+                        match found {
+                            Some(i) => me.load(Some(i)),
+                            None => me.wrong_folder = true,
                         }
                     }
                 }
-                if let Some((name, notes)) = &self.profile_done {
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!("✔ Profile “{name}”"))
-                            .strong()
-                            .color(theme::ok()),
-                    );
-                    for n in notes {
-                        ui.label(
-                            RichText::new(format!("    • {n}"))
-                                .small()
-                                .color(theme::muted()),
-                        );
+                if kit::button(ui, Some(Icon::Plus), "Add a file").clicked() {
+                    let files = rfd::FileDialog::new()
+                        .add_filter("OBS scene collection", &["json"])
+                        .pick_files();
+                    for path in files.into_iter().flatten() {
+                        let name = path
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        me.found.push(Found::read(name, path));
                     }
                 }
             });
-        ui.separator();
-        ui.label(RichText::new("Finish setting up: a 5 minute checklist").strong());
-        for (i, t) in [
-            "Look through your scenes. Anything marked ⚠ above is a source or filter we couldn't copy exactly.",
-            "Open Settings → Stream and enter your stream key (it is never imported). TikTok users: go live from Ferrous Studio and it gets the key for you.",
-            "Check each camera, microphone and capture card source still shows picture or sound; if one is blank, open its properties and choose the device again.",
-            "For game and window captures, start the game once so Ferrous Studio can find it, then check it follows the window.",
-            "Open the Audio Mixer and confirm your microphone and desktop audio levels; do a short test recording.",
-            "Do a short private test stream before going live for real.",
-        ]
-        .iter()
-        .enumerate()
-        {
-            ui.label(RichText::new(format!("{}.  {t}", i + 1)).small());
+        };
+        let n = me.borrow().found.iter().filter(|f| f.on).count();
+        let with_profile = me.borrow().profile.is_some();
+        let go = match (n, with_profile) {
+            (0, true) => "Import the settings".to_owned(),
+            (1, _) => "Import 1 collection".to_owned(),
+            (n, _) => format!("Import {n} collections"),
+        };
+        let (go, close) = sheet::guide(ctx, "obs_import", eric, head, body, |ui| {
+            let go = sheet::act(ui, &go, true, n > 0 || with_profile);
+            (go, sheet::act(ui, "Cancel", false, true))
+        });
+        if go {
+            return Outcome::Run {
+                collections: self
+                    .found
+                    .iter()
+                    .filter(|f| f.on)
+                    .map(|f| f.path.clone())
+                    .collect(),
+                profile: self
+                    .install
+                    .as_ref()
+                    .and_then(|i| self.profile.and_then(|p| i.profiles.get(p)).cloned()),
+            };
         }
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new(
-                "The imported scene collection and profile are already selected. OBS is untouched.",
-            )
-            .small()
-            .color(theme::muted()),
-        );
-        ui.button("Close").clicked()
+        if close {
+            Outcome::Close
+        } else {
+            Outcome::None
+        }
+    }
+
+    fn finished(&mut self, ctx: &egui::Context, eric: &mut Eric, prefs: Prefs) -> Outcome {
+        let mut sum = [0; 3];
+        let (mut look, mut failed) = (Vec::new(), Vec::new());
+        for d in &self.results {
+            match d {
+                Done::Collection { report } => {
+                    sum[0] += report.scenes;
+                    sum[1] += report.items;
+                    sum[2] += report.filters;
+                    look.extend(&report.skipped);
+                }
+                Done::Failed { file, why } => failed.push(format!("{file}: {why}")),
+            }
+        }
+        let came = sum[0] > 0 || self.profile_done.is_some();
+        let head = Head {
+            step: 1,
+            of: 2,
+            title: if sum[0] > 0 {
+                "Your scenes are here"
+            } else if came {
+                "Your settings are here"
+            } else {
+                "That didn't work"
+            },
+            sub: if came {
+                "A few small things left, about 5 minutes."
+            } else {
+                "Nothing here or in OBS was changed."
+            },
+            mood: if came { Mood::Celebrate } else { Mood::Warning },
+            prefs,
+        };
+        let profile = self.profile_done.as_ref();
+        let body = |ui: &mut egui::Ui| {
+            if sum[0] > 0 {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let w = (ui.available_width() - 20.0) / 3.0;
+                    for (n, name) in sum.iter().zip(["scenes", "sources", "filters"]) {
+                        count(ui, w, *n, name);
+                    }
+                });
+                ui.add_space(2.0);
+            }
+            for f in &failed {
+                kit::trouble(ui, f);
+            }
+            if !came {
+                return;
+            }
+            use theme::hue;
+            kit::card(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                sheet::fact(
+                    ui,
+                    Icon::Key,
+                    hue::violet(),
+                    "Add your stream key",
+                    "Settings, Stream. TikTok gets its own when you go live",
+                    None,
+                );
+                sheet::fact(
+                    ui,
+                    Icon::Webcam,
+                    hue::blue(),
+                    "Look at your camera and microphone",
+                    "If one is blank, pick it again in its properties",
+                    None,
+                );
+                sheet::fact(
+                    ui,
+                    Icon::Game,
+                    hue::pink(),
+                    "Start your game once",
+                    "So its capture finds it",
+                    None,
+                );
+                sheet::fact(
+                    ui,
+                    Icon::Record,
+                    theme::live(),
+                    "Make a short test recording",
+                    "Before you go live for real",
+                    None,
+                );
+            });
+            if !look.is_empty() {
+                let n = look.len();
+                let title = if n == 1 {
+                    "1 thing needs a look".to_owned()
+                } else {
+                    format!("{n} things need a look")
+                };
+                sheet::group(ui, &title);
+                kit::card(ui, |ui| {
+                    for s in &look {
+                        kit::note(ui, s);
+                    }
+                });
+            }
+            if let Some((name, notes)) = profile {
+                sheet::group(ui, "Settings");
+                kit::card(ui, |ui| {
+                    sheet::line(ui, "New profile", name);
+                    for n in notes {
+                        kit::note(ui, n);
+                    }
+                });
+            }
+        };
+        let word = if sum[0] > 0 {
+            "Open my scenes"
+        } else {
+            "Close"
+        };
+        if sheet::guide(ctx, "obs_import", eric, head, body, |ui| {
+            sheet::act(ui, word, true, true)
+        }) {
+            Outcome::Close
+        } else {
+            Outcome::None
+        }
+    }
+}
+
+fn collection(ui: &mut egui::Ui, f: &mut Found) {
+    let size = vec2(ui.available_width(), 62.0);
+    let text = match f.size {
+        Some((1, n)) => format!("1 scene, {n} sources"),
+        Some((s, n)) => format!("{s} scenes, {n} sources"),
+        None => "This file can't be read".to_owned(),
+    };
+    let look = Tile {
+        icon: if f.on { Icon::Tick } else { Icon::Scene },
+        hue: if f.on {
+            theme::accent()
+        } else {
+            theme::hue::grey()
+        },
+        title: &f.name,
+        text: &text,
+        badge: None,
+    };
+    ui.add_enabled_ui(f.size.is_some(), |ui| {
+        if sheet::tile(ui, size, &look, f.on).clicked() {
+            f.on = !f.on;
+        }
+    });
+}
+
+/// A big number with what it counts.
+fn count(ui: &mut egui::Ui, w: f32, n: usize, name: &str) {
+    let (r, _) = ui.allocate_exact_size(vec2(w, 74.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(r, theme::radius_card(), theme::card_fill());
+    theme::raise(p, r, theme::radius_card());
+    let x = r.left() + 14.0;
+    let big = theme::font_display(25.0);
+    kit::one_line(
+        p,
+        egui::pos2(x, r.top() + 27.0),
+        &n.to_string(),
+        big,
+        theme::text(),
+        w,
+    );
+    let small = theme::font_ui(13.0);
+    kit::one_line(
+        p,
+        egui::pos2(x, r.top() + 53.0),
+        name,
+        small,
+        theme::muted(),
+        w,
+    );
+}
+
+fn tip(ui: &mut egui::Ui, icon: Icon, text: &str) {
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover());
+        crate::icons::paint(ui.painter(), r.shrink(3.0), icon, theme::hue::amber());
+        kit::note(ui, text);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_page_draws_with_and_without_obs_and_reports_what_failed() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::fonts::definitions());
+        let mut w = Wizard::with(None);
+        for (width, height) in [(1280.0, 800.0), (420.0, 500.0)] {
+            for done in [false, true] {
+                w.done = false;
+                if done {
+                    let failed = Done::Failed {
+                        file: "Main".into(),
+                        why: "not JSON".into(),
+                    };
+                    let report = ImportReport {
+                        scenes: 3,
+                        items: 9,
+                        skipped: vec!["A filter".into()],
+                        ..Default::default()
+                    };
+                    let ok = Done::Collection { report };
+                    w.finish(vec![failed, ok], Some(("P".into(), vec!["Note".into()])));
+                }
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(width, height),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let r = w.ui(ui.ctx(), Prefs::default());
+                    assert!(matches!(r, Outcome::None));
+                });
+                out.textures_delta.clear();
+                assert!(!out.shapes.is_empty());
+            }
+        }
     }
 }

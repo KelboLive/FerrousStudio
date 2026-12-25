@@ -22,6 +22,7 @@ pub struct Nvml {
     clock_now: Option<unsafe extern "C" fn(Handle, u32, *mut u32) -> i32>,
     clock_max: Option<unsafe extern "C" fn(Handle, u32, *mut u32) -> i32>,
     sessions: Option<unsafe extern "C" fn(Handle, *mut u32, *mut EncoderSession) -> i32>,
+    encoder: Option<unsafe extern "C" fn(Handle, *mut u32, *mut u32) -> i32>,
 }
 
 /// nvmlEncoderSessionInfo_t: eight 32-bit fields (session id, pid, vGPU instance, codec, width,
@@ -98,6 +99,12 @@ impl Nvml {
                 )
                 .ok()
                 .map(|f| *f);
+            let encoder = lib
+                .get::<unsafe extern "C" fn(Handle, *mut u32, *mut u32) -> i32>(
+                    b"nvmlDeviceGetEncoderUtilization\0",
+                )
+                .ok()
+                .map(|f| *f);
             Some(Self {
                 _lib: lib,
                 device,
@@ -105,6 +112,7 @@ impl Nvml {
                 clock_now,
                 clock_max,
                 sessions,
+                encoder,
             })
         }
     }
@@ -114,6 +122,14 @@ impl Nvml {
         let mut u = Utilization::default();
         // SAFETY: `device` is a valid handle from NVML and `u` is a matching out-struct.
         (unsafe { (self.utilization)(self.device, &mut u) } == 0).then_some(u.gpu as f32)
+    }
+
+    /// Percent of the last sample period the card's video encoder was busy, for every program.
+    pub fn encoder_percent(&self) -> Option<f32> {
+        let f = self.encoder?;
+        let (mut percent, mut period_us) = (0u32, 0u32);
+        // SAFETY: documented NVML entry point; `device` is a valid handle and both outs are u32.
+        (unsafe { f(self.device, &mut percent, &mut period_us) } == 0).then_some(percent as f32)
     }
 
     /// The graphics clock now and its maximum, in MHz.

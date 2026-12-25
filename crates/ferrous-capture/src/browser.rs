@@ -3,10 +3,10 @@
 //! Frames come from `Page.startScreencast` with a transparent page background,
 //! so overlays composite like they do in OBS.
 //!
-//! Screencast frames are lossless (WebP, or PNG when `FERROUS_BROWSER_PNG` is
-//! set) while a page may have transparency. Once a page has proved fully
-//! opaque, the source asks for JPEG instead: Chromium's JPEG is cheaper to
-//! decode than lossless WebP/PNG, and its RGB output reaches BGRA in one pass
+//! Screencast frames are lossless PNG while a page may have transparency.
+//! Once a page has proved fully opaque, the source asks for JPEG instead:
+//! Chromium's JPEG is cheaper to decode than PNG, and its RGB output reaches
+//! BGRA in one pass
 //! with no intermediate RGBA buffer. A transparent page
 //! keeps the lossless format, because JPEG cannot carry the page background's
 //! alpha. Identical encoded frames are dropped before base64/image decoding,
@@ -1046,17 +1046,21 @@ fn run(
     }
     // Chromium sends a frame per paint; skip frames to honour the fps cap.
     let every_nth = every_nth_frame(fps);
-    // Lossless WebP: the same pixels and transparency as PNG (checked pixel for pixel), about 5x
-    // smaller and cheaper to decode. If frames in it ever can't be read, this source goes back to
-    // PNG. JPEG has no alpha, so it is only requested once a page has proved fully opaque (see the
-    // frame handler): that keeps transparent overlays compositing exactly as before while making
-    // an opaque page (a dashboard, a video page) cheaper per frame.
+    // PNG while the page may be see-through. WebP carries the same pixels in fewer bytes, but the
+    // bytes only cross a local socket; what counts is the work per picture, and Chromium's lossless
+    // WebP encoder takes several times longer than its PNG one (measured on an animated,
+    // transparent 1080p overlay: about 10 pictures a second against about 47, with a quarter of the
+    // CPU per picture on this side too). `FERROUS_BROWSER_WEBP` brings WebP back for a comparison.
+    // JPEG has no alpha, so it is only requested once a page has proved fully opaque (see the frame
+    // handler): that keeps transparent overlays compositing exactly as before while making an
+    // opaque page (a dashboard, a video page) cheaper per frame.
+    let webp = std::env::var_os("FERROUS_BROWSER_WEBP").is_some();
     let png_only = std::env::var_os("FERROUS_BROWSER_PNG").is_some();
     let force_lossless = png_only || std::env::var_os("FERROUS_BROWSER_LOSSLESS").is_some();
-    let lossless_format: &'static str = if png_only {
-        LOSSLESS_PNG
-    } else {
+    let lossless_format: &'static str = if webp && !png_only {
         LOSSLESS_WEBP
+    } else {
+        LOSSLESS_PNG
     };
     let forced_jpeg = std::env::var_os("FERROUS_BROWSER_JPEG").is_some();
     let mut format: &'static str = if forced_jpeg {
@@ -1370,6 +1374,10 @@ impl Source for BrowserSource {
     /// payloads are dropped before decode, so a still page leaves this unchanged.
     fn frame_serial(&self) -> Option<u64> {
         Some(self.serial.load(Ordering::Relaxed))
+    }
+
+    fn poll(&mut self) {
+        *self.last_poll.lock() = Instant::now();
     }
 
     fn is_alive(&self) -> bool {

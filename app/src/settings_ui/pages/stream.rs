@@ -1,263 +1,291 @@
-// Moved verbatim from settings_ui.rs (APP-SPLIT-PLAN-2, commit 2).
 use super::*;
+use crate::icons::Icon;
+use crate::kit;
+use theme::hue;
+
+/// A service's colour, so places are told apart at a glance.
+fn service_look(name: &str) -> (Icon, egui::Color32) {
+    let low = name.to_lowercase();
+    if low.contains("tiktok") {
+        (Icon::Monitor, hue::pink())
+    } else if low.contains("youtube") {
+        (Icon::Play, theme::live())
+    } else if low.contains("kick") {
+        (Icon::Broadcast, hue::green())
+    } else if low.contains("facebook") {
+        (Icon::Broadcast, hue::blue())
+    } else if low.contains("twitch") {
+        (Icon::Broadcast, hue::violet())
+    } else {
+        (Icon::Broadcast, hue::teal())
+    }
+}
+
+fn mbps(kbps: u32) -> String {
+    format!("{:.1} Mbps", kbps as f32 / 1000.0)
+}
 
 impl SettingsWindow {
-    /// The Stream tab's preset chooser. Choosing a preset writes only its declared fields into the
-    /// draft, so the pending-changes panel shows exactly what it would change; Preview changes
-    /// applies it again after a revert. Nothing is saved or applied here.
-    ///
-    /// The chooser, the one-line reason and the hardware warning share the field grid's control
-    /// column, and both text lines are reserved whether or not they hold text, so choosing a preset
-    /// or probing the hardware cannot reflow the tab.
-    pub(in crate::settings_ui) fn preset_row(&mut self, ui: &mut egui::Ui, probe: &ProbeState) {
-        let hardware = match probe {
-            ProbeState::Done(p) => Some(p.working.iter().any(|info| info.vendor.is_hardware())),
-            _ => None,
-        };
-        theme::card().show(ui, |ui| {
-            egui::Grid::new("settings_presets")
-                .num_columns(2)
-                .spacing([theme::SPACE_L, theme::SPACE_XS])
-                .show(ui, |ui| {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(LABEL_W, theme::control_height()),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.label(
-                                RichText::new("Presets")
-                                    .font(theme::font_display(theme::TYPE_BODY))
-                                    .color(theme::text()),
-                            );
-                        },
-                    );
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = theme::SPACE_XS;
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-                            let current = self
-                                .preset_id
-                                .and_then(presets::find)
-                                .map(|preset| preset.name)
-                                .unwrap_or("Choose a preset");
-                            let mut chosen: Option<&'static str> = None;
-                            egui::ComboBox::from_id_salt("settings_preset")
-                                .selected_text(current)
-                                .width(250.0)
-                                .show_ui(ui, |ui| {
-                                    for preset in presets::all() {
-                                        if ui
-                                            .selectable_label(
-                                                self.preset_id == Some(preset.id),
-                                                preset.name,
-                                            )
-                                            .on_hover_text(preset.source)
-                                            .clicked()
-                                        {
-                                            chosen = Some(preset.id);
-                                        }
-                                    }
-                                })
-                                .response
-                                .accessible_name("Preset");
-                            if button(
-                                ui,
-                                "Preview changes",
-                                Btn::Ghost,
-                                self.preset_id.is_some(),
-                                theme::control_height_compact(),
-                                Some(
-                                    "Writes the preset's fields into the draft. Nothing is applied \
-                                     or saved until you press Apply.",
-                                ),
-                            ) {
-                                chosen = self.preset_id;
-                            }
-                            if let Some(id) = chosen {
-                                self.preset_id = Some(id);
-                                if let Some(preset) = presets::find(id) {
-                                    self.draft = preset.applied(&self.draft);
-                                    ui.ctx().request_repaint();
-                                }
-                            }
-                        });
-                        let width = ui.available_width().clamp(120.0, 560.0);
-                        // The one-line reason: reserved even with no preset chosen.
-                        let reason = self.preset_id.and_then(presets::find);
-                        let response = ui
-                            .allocate_ui_with_layout(
-                                egui::vec2(width, LINE_H),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(reason.map(|p| p.summary).unwrap_or(""))
-                                                .font(theme::font_ui(theme::TYPE_MICRO))
-                                                .color(theme::muted()),
-                                        )
-                                        .truncate(),
-                                    )
-                                },
-                            )
-                            .inner;
-                        if let Some(preset) = reason {
-                            response.on_hover_text(format!(
-                                "{} · {} fields · {}",
-                                preset.platform.label(),
-                                preset.fields.len(),
-                                preset.source
-                            ));
-                        }
-                        // The hardware warning: always two lines high, so the tab does not move
-                        // when the rule starts (or stops) applying.
-                        let warning =
-                            reason.and_then(|preset| preset.warning(&self.draft, hardware));
-                        match warning {
-                            Some(warning) => {
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(width, LINE_H * 2.0),
-                                    egui::Layout::left_to_right(egui::Align::Min),
-                                    |ui| {
-                                        ui.add(egui::Label::new(
-                                            RichText::new(warning)
-                                                .font(theme::font_ui(theme::TYPE_MICRO))
-                                                .color(theme::warn()),
-                                        ));
-                                    },
-                                );
-                            }
-                            None => {
-                                ui.allocate_exact_size(
-                                    egui::vec2(width, LINE_H * 2.0),
-                                    egui::Sense::hover(),
-                                );
-                            }
-                        }
-                    });
-                    ui.end_row();
-                });
-        });
-    }
-
-    /// The one switch for what the primary output is made for, with its consequence on the next
-    /// line: the canvas sizes and the number of encoder sessions a start opens. `Vertical` without
-    /// a vertical canvas offers the fix here instead of failing at Go Live.
-    ///
-    /// Stream's per-destination canvas and Recording's read-only summary both read this value, so
-    /// there is exactly one place that can disagree — and it is this row.
+    /// What the stream is made for: the wide picture, the tall one or both. Recording follows it.
     pub(in crate::settings_ui) fn output_mode_control(
         &mut self,
         ui: &mut egui::Ui,
         focus: Option<&str>,
     ) {
-        let mut fix_vertical = false;
-        egui::Grid::new("stream_output")
-            .num_columns(2)
-            .spacing([theme::SPACE_L, theme::SPACE_S])
-            .show(ui, |ui| {
-                focus_row_label(ui, "output", "Mode", focus);
-                ui.vertical(|ui| {
-                    let selected = OutputMode::ALL
-                        .iter()
-                        .position(|mode| *mode == self.draft.output)
-                        .unwrap_or(0);
-                    let sessions = format!(", {}", output_sessions_text(&self.draft));
-                    if let Some(index) = segmented(
-                        ui,
-                        "output_mode",
-                        "Output mode",
-                        Some(&sessions),
-                        &["Landscape", "Vertical", "Both"],
-                        selected,
-                        &[true; 3],
-                        &[None; 3],
-                        theme::font_ui(theme::TYPE_BODY),
-                        theme::control_height(),
-                    ) {
-                        self.draft.output = OutputMode::ALL[index];
-                        ui.ctx().request_repaint();
-                    }
-                    ui.add_space(theme::SPACE_XS);
-                    // The consequence: exactly what this mode outputs and what it costs in
-                    // sessions. Equal to the diff row's value, so the pending panel repeats it
-                    // rather than saying something different.
-                    let needs_vertical = output_needs_vertical(&self.draft);
-                    ui.label(
-                        RichText::new(output_consequence(&self.draft))
-                            .font(theme::font_mono(theme::TYPE_BODY))
-                            .color(if needs_vertical {
-                                theme::warn()
-                            } else {
-                                theme::text()
-                            }),
-                    );
-                    ui.add_space(theme::SPACE_XS);
-                    // One sentence of plain language for the selected mode; it wraps instead of
-                    // clipping when the interface scale narrows the control column.
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(output_sentence(self.draft.output))
-                                .font(theme::font_ui(theme::TYPE_MICRO))
-                                .color(theme::muted()),
-                        )
-                        .wrap(),
-                    );
-                    if needs_vertical {
-                        ui.add_space(theme::SPACE_XS);
-                        // Wraps instead of clipping when the interface scale makes the control
-                        // column narrower than the sentence plus the fix.
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-                            ui.label(
-                                RichText::new(if self.draft.output == OutputMode::Both {
-                                    "Both needs the vertical canvas for its second canvas."
-                                } else {
-                                    "Vertical output needs the vertical canvas."
-                                })
-                                .font(theme::font_ui(theme::TYPE_MICRO))
-                                .color(theme::warn()),
-                            );
-                            fix_vertical = link_button(
-                                ui,
-                                "Turn on the vertical canvas",
-                                Some(
-                                    "Turns it on at 1080 × 1920 and opens Video → Canvas, where the \
-                                     size is set.",
-                                ),
-                            );
-                        });
+        let short = output_needs_vertical(&self.draft);
+        let what = if short {
+            "This needs the vertical canvas, which is off".to_owned()
+        } else {
+            output_sentence(self.draft.output).to_owned()
+        };
+        let ink = if short { theme::warn() } else { theme::muted() };
+        let sessions = output_consequence(&self.draft);
+        let mut fix = false;
+        row_with(ui, None, "output", "Picture", &what, ink, focus, |ui| {
+            let now = OutputMode::ALL
+                .iter()
+                .position(|m| *m == self.draft.output)
+                .unwrap_or(0);
+            let labels = ["Landscape", "Vertical", "Both"];
+            if let Some(i) = segments(ui, "output_mode", "Output mode", &labels, now) {
+                self.draft.output = OutputMode::ALL[i];
+            }
+            if short {
+                fix = kit::button(ui, None, "Turn it on").clicked();
+            }
+        })
+        .on_hover_text(sessions);
+        if fix {
+            self.draft.video.vertical = Some((1080, 1920));
+        }
+    }
+
+    fn preset_row(&mut self, ui: &mut egui::Ui, probe: &ProbeState) {
+        let hardware = match probe {
+            ProbeState::Done(p) => Some(p.working.iter().any(|info| info.vendor.is_hardware())),
+            _ => None,
+        };
+        let chosen = self.preset_id.and_then(presets::find);
+        let warning = chosen.and_then(|p| p.warning(&self.draft, hardware));
+        let (what, ink) = match (&warning, chosen) {
+            (Some(w), _) => (w.to_string(), theme::warn()),
+            (None, Some(p)) => (p.summary.to_string(), theme::muted()),
+            _ => (
+                "Fills in the size, bitrate and keyframes a service asks for".into(),
+                theme::muted(),
+            ),
+        };
+        let mut new = None;
+        row_with(
+            ui,
+            None,
+            "",
+            "Start from a preset",
+            &what,
+            ink,
+            None,
+            |ui| {
+                let shown = chosen.map_or("Choose a preset", |p| p.name);
+                pick(ui, "settings_preset", "Preset", shown, 240.0, |ui| {
+                    for p in presets::all() {
+                        let r = ui.selectable_label(self.preset_id == Some(p.id), p.name);
+                        if r.on_hover_text(p.source).clicked() {
+                            new = Some(p.id);
+                        }
                     }
                 });
-                ui.end_row();
-            });
-        if fix_vertical {
-            // The fix is applied to the draft (one pending row) and the exact control it moved is
-            // opened and ringed, so the size is one glance away.
-            self.draft.video.vertical = Some((1080, 1920));
-            self.tab = Tab::Video;
-            self.sub = 0;
-            self.search.clear();
-            self.pending_field = Some(("video.vertical".to_string(), Instant::now()));
-            ui.ctx().request_repaint();
+            },
+        );
+        if let Some(id) = new {
+            self.preset_id = Some(id);
+            if let Some(p) = presets::find(id) {
+                self.draft = p.applied(&self.draft);
+            }
         }
     }
 
     pub(in crate::settings_ui) fn stream_tab(&mut self, ui: &mut egui::Ui, probe: &ProbeState) {
         let focus = self.pending_field_path();
-        // First on the page: what this output is made for, with its consequence. It is the one
-        // choice the rest of the page and Recording follow.
-        section(ui, "Output");
-        self.output_mode_control(ui, focus.as_deref());
-        self.preset_row(ui, probe);
-        section(ui, "Stream service");
+        let focus = focus.as_deref();
+        // A search for something of one place opens that place.
+        if let Some(f) = focus {
+            if f.starts_with("stream.")
+                && !f.starts_with("stream.encoder")
+                && !f.starts_with("stream.audio")
+            {
+                self.edit_place = Some(0);
+            } else if let Some(n) = f.strip_prefix("destinations.") {
+                let n = n.split('.').next().and_then(|n| n.parse::<usize>().ok());
+                self.edit_place = n.map(|n| n + 1);
+            }
+        }
+        title(ui, "Where you go live");
+        let (cols, w) = grid(ui.available_width(), 236.0, 12.0);
+        let cell = egui::vec2(w.min(340.0), 96.0);
+        let n = self.draft.destinations.len() + 2;
+        let v = &self.draft.video;
+        let wide = format!("Landscape, {}p{}", v.output_height, v.fps);
+        let tall = v.vertical.map_or("Vertical".into(), |(w, h)| {
+            format!("Vertical, {w} \u{d7} {h}")
+        });
+        let shape = match self.draft.output {
+            OutputMode::Vertical => tall.clone(),
+            _ => wide.clone(),
+        };
+        let mut clicked = None;
+        let mut add = None;
+        for start in (0..n).step_by(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                for i in start..(start + cols).min(n) {
+                    let open = self.edit_place == Some(i);
+                    if i == 0 {
+                        let s = &self.draft.stream;
+                        let (name, foot) = if s.server.trim().is_empty() {
+                            (
+                                "No main service".to_owned(),
+                                "Choose where to stream".to_owned(),
+                            )
+                        } else {
+                            (s.service.clone(), mbps(s.encoder.bitrate_kbps))
+                        };
+                        if place(
+                            ui,
+                            cell,
+                            service_look(&s.service),
+                            &name,
+                            &shape,
+                            &foot,
+                            None,
+                            open,
+                        ) {
+                            clicked = Some(i);
+                        }
+                    } else if let Some(d) = self.draft.destinations.get_mut(i - 1) {
+                        let v = d.canvas == Canvas::Vertical
+                            || self.draft.output == OutputMode::Vertical;
+                        let what = if v { &tall } else { &wide };
+                        let foot = mbps(d.encoder.bitrate_kbps);
+                        if place(
+                            ui,
+                            cell,
+                            service_look(&d.name),
+                            &d.name.clone(),
+                            what,
+                            &foot,
+                            Some(&mut d.enabled),
+                            open,
+                        ) {
+                            clicked = Some(i);
+                        }
+                    } else {
+                        let size = egui::vec2(cell.x.min(200.0), cell.y);
+                        egui::Popup::menu(&add_place(ui, size, "Add another")).show(|ui| {
+                            if ui.button("Another service").clicked() {
+                                add = Some(false);
+                            }
+                            if ui.button("TikTok LIVE (vertical)").clicked() {
+                                add = Some(true);
+                            }
+                        });
+                    }
+                }
+            });
+            ui.add_space(6.0);
+        }
+        if let Some(i) = clicked {
+            self.edit_place = if self.edit_place == Some(i) {
+                None
+            } else {
+                Some(i)
+            };
+        }
+        if let Some(tiktok) = add {
+            let new = if tiktok {
+                let enc = match probe {
+                    ProbeState::Done(p) => ferrous_encode::autoconfig::pick_encoder(
+                        &p.working,
+                        ferrous_encode::autoconfig::Goal::Streaming,
+                    )
+                    .map_or("libx264", |e| e.name),
+                    _ => "libx264",
+                };
+                self.draft.video.vertical.get_or_insert((1080, 1920));
+                ferrous_core::StreamDestination::tiktok(enc)
+            } else {
+                ferrous_core::StreamDestination {
+                    name: format!("Destination {}", self.draft.destinations.len() + 1),
+                    ..Default::default()
+                }
+            };
+            self.draft.destinations.push(new);
+            self.edit_place = Some(self.draft.destinations.len());
+        }
+        match self.edit_place {
+            Some(0) => self.main_service(ui, focus),
+            Some(i) => self.destination(ui, i - 1, probe, focus),
+            None => {}
+        }
+
+        title(ui, "What you send");
+        card(ui, |ui| {
+            self.output_mode_control(ui, focus);
+            self.preset_row(ui, probe);
+        });
+        title(ui, "Picture quality");
         let s = &mut self.draft.stream;
-        egui::Grid::new("stream")
-            .num_columns(2)
-            .spacing([theme::SPACE_L, theme::SPACE_S])
-            .show(ui, |ui| {
-                focus_row_label(ui, "stream.service", "Service", focus.as_deref());
-                ComboBox::from_id_salt("service")
-                    .selected_text(&s.service)
-                    .show_ui(ui, |ui| {
+        encoder_editor(
+            ui,
+            "stream_enc",
+            "stream.encoder",
+            &mut s.encoder,
+            probe,
+            focus,
+        );
+        title(ui, "Sound");
+        card(ui, |ui| {
+            row(
+                ui,
+                "stream.audio_track",
+                "Track",
+                "What your viewers hear",
+                focus,
+                |ui| {
+                    track_pick(ui, "strack", "Stream audio track", &mut s.audio_track);
+                },
+            );
+            row(
+                ui,
+                "stream.audio_bitrate_kbps",
+                "Sound quality",
+                "160 kbps is plenty for streaming",
+                focus,
+                |ui| {
+                    number(
+                        ui,
+                        "Stream audio bitrate",
+                        &mut s.audio_bitrate_kbps,
+                        64..=320,
+                        "kbps",
+                    );
+                },
+            );
+        });
+    }
+
+    /// The main service's own settings, under its card.
+    fn main_service(&mut self, ui: &mut egui::Ui, focus: Option<&str>) {
+        let s = &mut self.draft.stream;
+        ui.add_space(4.0);
+        card(ui, |ui| {
+            row(ui, "stream.service", "Service", "", focus, |ui| {
+                pick(
+                    ui,
+                    "service",
+                    "Stream service",
+                    &s.service.clone(),
+                    280.0,
+                    |ui| {
                         for (name, url) in STREAM_SERVICES {
                             if ui.selectable_label(s.service == *name, *name).clicked() {
                                 s.service = name.to_string();
@@ -266,248 +294,131 @@ impl SettingsWindow {
                                 }
                             }
                         }
-                    })
-                    .response
-                    .accessible_name("Stream service");
-                ui.end_row();
-                focus_row_label(ui, "stream.server", "Server", focus.as_deref());
-                full_width_text(ui, &mut s.server).accessible_name("Stream server");
-                ui.end_row();
-                focus_row_label(ui, "stream.key", "Stream key", focus.as_deref());
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-                    ui.add(
-                        egui::TextEdit::singleline(&mut s.key)
-                            .password(!self.show_key)
-                            .desired_width(330.0),
-                    )
-                    .accessible_name("Stream key");
-                    ui.toggle_value(&mut self.show_key, "Show")
-                        .accessible_name("Show stream key");
-                });
-                ui.end_row();
-                focus_row_label(
-                    ui,
-                    "stream.audio_bitrate_kbps",
-                    "Audio bitrate",
-                    focus.as_deref(),
-                );
-                ui.add(
-                    DragValue::new(&mut s.audio_bitrate_kbps)
-                        .range(64..=320)
-                        .suffix(" kbps"),
-                )
-                .accessible_name("Stream audio bitrate");
-                ui.end_row();
-                focus_row_label(ui, "stream.audio_track", "Audio track", focus.as_deref());
-                ComboBox::from_id_salt("strack")
-                    .selected_text(format!("Track {}", s.audio_track + 1))
-                    .show_ui(ui, |ui| {
-                        for t in 0..6 {
-                            ui.selectable_value(&mut s.audio_track, t, format!("Track {}", t + 1));
-                        }
-                    })
-                    .response
-                    .accessible_name("Stream audio track");
-                ui.end_row();
-                hint_row(
-                    ui,
-                    "RTMP/RTMPS, SRT (srt://…) and WHIP (https://…) are supported.",
+                    },
                 );
             });
-        section(ui, "Video encoder");
-        encoder_editor(
-            ui,
-            "stream_enc",
-            "stream.encoder",
-            &mut s.encoder,
-            probe,
-            focus.as_deref(),
-        );
-
-        section(ui, "Output");
-        self.output_mode_control(ui, focus.as_deref());
-
-        section(ui, "Additional destinations (multistream)");
-        ui.label(RichText::new("Each destination starts with Start Streaming and has its own canvas, encoder and bitrate. Leave the main server empty to stream only to these.").font(theme::font_ui(theme::TYPE_MICRO)).color(theme::muted()));
-        let output_mode = self.draft.output;
-        let has_vertical = self.draft.video.vertical.is_some();
-        // The canvas selector is shown only where the choice can actually differ: `Vertical` derives
-        // every destination's canvas from the mode, and without a vertical canvas there is only one
-        // canvas to stream. Either way a second control would be a value the user cannot change
-        // (or one that silently disagrees with Output above).
-        let canvas_selectable = output_mode != OutputMode::Vertical && has_vertical;
-        if !canvas_selectable {
-            ui.label(
-                RichText::new(if output_mode == OutputMode::Vertical {
-                    "Every destination streams the vertical canvas; the per-destination canvas is \
-                     set by Output above."
-                } else {
-                    "Every destination streams the landscape canvas. Turn on the vertical canvas in \
-                     Video → Canvas to give a destination the 9:16 one."
-                })
-                .font(theme::font_ui(theme::TYPE_MICRO))
-                .color(theme::muted()),
-            );
-        }
-        let mut remove = None;
-        for (i, d) in self.draft.destinations.iter_mut().enumerate() {
-            ui.push_id(("dest", i), |ui| {
-                theme::card().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-                        ui.checkbox(&mut d.enabled, "")
-                            .accessible_name(format!("Destination {} enabled", i + 1));
-                        ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(160.0))
-                            .accessible_name(format!("Destination {} name", i + 1));
-                        if canvas_selectable {
-                            ComboBox::from_id_salt("canvas").selected_text(match d.canvas { Canvas::Main => "Main canvas", Canvas::Vertical => "Vertical canvas" }).show_ui(ui, |ui| {
-                                ui.selectable_value(&mut d.canvas, Canvas::Main, "Main canvas");
-                                ui.selectable_value(&mut d.canvas, Canvas::Vertical, "Vertical canvas");
-                            }).response.accessible_name(format!("Destination {} canvas", i + 1));
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if icon_button(ui, "✖", &format!("Remove destination {}", i + 1), true) {
-                                remove = Some(i);
-                            }
-                        });
-                    });
-                    if d.canvas == Canvas::Vertical && !has_vertical {
-                        ui.colored_label(theme::warn(), "Turn on the vertical canvas in Settings > Video.");
-                    }
-                    ui.checkbox(&mut d.ask_each_time, "Ask for server and key each time I go live (TikTok issues new ones per session)")
-                        .accessible_name(format!("Destination {} ask for server and key each time", i + 1));
-                    if !d.ask_each_time {
-                        ui.add(egui::TextEdit::singleline(&mut d.server).hint_text("Server URL").desired_width(f32::INFINITY))
-                            .accessible_name(format!("Destination {} server", i + 1));
-                        ui.add(egui::TextEdit::singleline(&mut d.key).hint_text("Stream key").password(true).desired_width(f32::INFINITY))
-                            .accessible_name(format!("Destination {} stream key", i + 1));
-                    }
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-                        crate::widgets::row_label(ui, "Output");
-                        ui.add(DragValue::new(&mut d.output_width).range(0..=7680))
-                            .accessible_name(format!("Destination {} output width", i + 1));
-                        ui.label("×");
-                        ui.add(DragValue::new(&mut d.output_height).range(0..=7680))
-                            .accessible_name(format!("Destination {} output height", i + 1));
-                        ui.label(RichText::new("0 = canvas size").font(theme::font_ui(theme::TYPE_MICRO)).color(theme::muted()));
-                        label_cell(ui, "Audio");
-                        ui.add(DragValue::new(&mut d.audio_bitrate_kbps).range(64..=320).suffix(" kbps"))
-                            .accessible_name(format!("Destination {} audio bitrate", i + 1));
-                    });
-                    egui::CollapsingHeader::new("Encoder").id_salt("enc").show(ui, |ui| {
-                        encoder_editor(
-                            ui,
-                            &format!("dest_enc{i}"),
-                            &format!("destinations.{i}.encoder"),
-                            &mut d.encoder,
-                            probe,
-                            focus.as_deref(),
-                        );
-                    });
-                });
+            let what = "RTMP, SRT and WHIP addresses work. Empty streams only to the other places";
+            row(ui, "stream.server", "Server", what, focus, |ui| {
+                text(ui, "Stream server", &mut s.server, "rtmps://", 340.0, false);
             });
-        }
-        if let Some(i) = remove {
-            self.draft.destinations.remove(i);
-        }
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-            if button(
-                ui,
-                "+ Add destination",
-                Btn::Secondary,
-                true,
-                theme::control_height(),
-                None,
-            ) {
-                self.draft
-                    .destinations
-                    .push(ferrous_core::StreamDestination {
-                        name: format!("Destination {}", self.draft.destinations.len() + 1),
-                        ..Default::default()
-                    });
-            }
-            if button(
-                ui,
-                "+ TikTok LIVE (vertical)",
-                Btn::Secondary,
-                true,
-                theme::control_height(),
-                None,
-            ) {
-                let enc = match probe {
-                    ProbeState::Done(p) => ferrous_encode::autoconfig::pick_encoder(
-                        &p.working,
-                        ferrous_encode::autoconfig::Goal::Streaming,
-                    )
-                    .map(|e| e.name)
-                    .unwrap_or("libx264"),
-                    _ => "libx264",
-                };
-                self.draft
-                    .destinations
-                    .push(ferrous_core::StreamDestination::tiktok(enc));
-                if self.draft.video.vertical.is_none() {
-                    self.draft.video.vertical = Some((1080, 1920));
-                }
-            }
+            let what = "Copy it from the service's creator page. Keep it to yourself";
+            row(ui, "stream.key", "Stream key", what, focus, |ui| {
+                show_button(ui, &mut self.show_key, "Show stream key");
+                text(ui, "Stream key", &mut s.key, "", 260.0, !self.show_key);
+            });
         });
     }
 
-    /// Recording has no canvas control of its own: Output mode on Stream decides it, and this row
-    /// says what that means instead of offering a second value that could disagree. The action
-    /// opens the one control.
-    pub(in crate::settings_ui) fn recording_follows(&mut self, ui: &mut egui::Ui) {
+    /// Another place's settings, under its card.
+    fn destination(
+        &mut self,
+        ui: &mut egui::Ui,
+        i: usize,
+        probe: &ProbeState,
+        focus: Option<&str>,
+    ) {
         let mode = self.draft.output;
-        let mut open_stream = false;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-            label_cell(ui, "Recording follows");
-            ui.label(
-                RichText::new(output_mode_name(mode))
-                    .font(theme::font_ui(theme::TYPE_BODY))
-                    .color(theme::text()),
-            );
-        });
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.add_space(CONTROL_X);
-            open_stream = link_button(
-                ui,
-                "Change in Stream",
-                Some("Opens Stream → Output, the one place this is set."),
-            );
-        });
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.add_space(CONTROL_X);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(match mode {
-                        OutputMode::Landscape => {
-                            "One 16:9 file, from the same canvas the stream uses."
+        let tall = self.draft.video.vertical.is_some();
+        let Some(d) = self.draft.destinations.get_mut(i) else {
+            self.edit_place = None;
+            return;
+        };
+        let at = |f: &str| format!("destinations.{i}.{f}");
+        let named = |what: &str| format!("Destination {} {what}", i + 1);
+        let mut remove = false;
+        ui.add_space(4.0);
+        ui.push_id(("dest", i), |ui| {
+            card(ui, |ui| {
+                row(ui, &at("name"), "Name", "", focus, |ui| {
+                    remove = kit::icon_button(ui, Icon::Trash, &format!("Remove destination {}", i + 1)).clicked();
+                    text(ui, &named("name"), &mut d.name, "", 240.0, false);
+                });
+                if mode != OutputMode::Vertical && tall {
+                    row(ui, &at("canvas"), "Picture", "", focus, |ui| {
+                        let now = usize::from(d.canvas == Canvas::Vertical);
+                        if let Some(c) = segments(ui, "canvas", &named("canvas"), &["Landscape", "Vertical"], now) {
+                            d.canvas = if c == 1 { Canvas::Vertical } else { Canvas::Main };
                         }
-                        OutputMode::Vertical => {
-                            "One 9:16 file; the horizontal canvas is not recorded."
-                        }
-                        OutputMode::Both => {
-                            "Two files: the 16:9 recording and its 9:16 companion, in two encoder \
-                             sessions."
-                        }
-                    })
-                    .font(theme::font_ui(theme::TYPE_MICRO))
-                    .color(theme::muted()),
-                )
-                .wrap(),
-            );
+                    });
+                } else if d.canvas == Canvas::Vertical && !tall {
+                    kit::trouble(ui, "This place wants the vertical picture. Turn on the vertical canvas on the Video page.");
+                }
+                let what = "For services that give you a new key every time, like TikTok";
+                flag(ui, &at("ask_each_time"), "Ask for the server and key each time", what, focus, &mut d.ask_each_time);
+                if !d.ask_each_time {
+                    row(ui, &at("server"), "Server", "", focus, |ui| {
+                        text(ui, &named("server"), &mut d.server, "rtmps://", 340.0, false);
+                    });
+                    row(ui, &at("key"), "Stream key", "", focus, |ui| {
+                        show_button(ui, &mut self.show_key, &named("show stream key"));
+                        text(ui, &named("stream key"), &mut d.key, "", 260.0, !self.show_key);
+                    });
+                }
+                row(ui, &at("output_width"), "Size", "0 is the canvas's own size", focus, |ui| {
+                    size(ui, &named("output"), &mut d.output_width, &mut d.output_height, (7680, 7680), 0);
+                });
+                row(ui, &at("audio_bitrate_kbps"), "Sound quality", "", focus, |ui| {
+                    number(ui, &named("audio bitrate"), &mut d.audio_bitrate_kbps, 64..=320, "kbps");
+                });
+            });
+            encoder_editor(ui, &format!("dest_enc{i}"), &at("encoder"), &mut d.encoder, probe, focus);
         });
-        if open_stream {
-            self.tab = Tab::Stream;
-            self.sub = 0;
-            self.search.clear();
-            ui.ctx().request_repaint();
+        if remove {
+            self.draft.destinations.remove(i);
+            self.edit_place = None;
         }
+    }
+
+    /// Recording has no picture choice of its own; this says what it follows and where to change it.
+    pub(in crate::settings_ui) fn recording_follows(&mut self, ui: &mut egui::Ui) {
+        let what = match self.draft.output {
+            OutputMode::Landscape => "One wide file, the same picture as your stream",
+            OutputMode::Vertical => "One tall file, the same picture as your stream",
+            OutputMode::Both => "Two files: the wide one and the tall one",
+        };
+        let mut go = false;
+        row(ui, "", "Picture", what, None, |ui| {
+            go = kit::button(ui, None, "Change on the Stream page").clicked();
+        });
+        if go {
+            self.tab = Tab::Stream;
+            self.search.clear();
+        }
+    }
+}
+
+/// One of the six audio tracks.
+pub(in crate::settings_ui) fn track_pick(
+    ui: &mut egui::Ui,
+    id: &str,
+    name: &str,
+    track: &mut usize,
+) {
+    pick(
+        ui,
+        id,
+        name,
+        &format!("Track {}", *track + 1),
+        130.0,
+        |ui| {
+            for t in 0..6 {
+                ui.selectable_value(track, t, format!("Track {}", t + 1));
+            }
+        },
+    );
+}
+
+/// Shows or hides something secret.
+pub(in crate::settings_ui) fn show_button(ui: &mut egui::Ui, shown: &mut bool, name: &str) {
+    let (icon, words) = if *shown {
+        (Icon::EyeOff, "Hide")
+    } else {
+        (Icon::Eye, "Show")
+    };
+    if kit::button(ui, Some(icon), words)
+        .accessible_name(name)
+        .clicked()
+    {
+        *shown = !*shown;
     }
 }

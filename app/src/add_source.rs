@@ -1,11 +1,12 @@
-//! The "Add Source" window: a list of source types on the left, and on the
-//! right a tile to create a new one plus the sources of that type already in
-//! your scenes (added again as a live clone, so nothing is captured twice).
+//! The "Add a source" window: what can be added at the left, and the picked one at the right, live
+//! and with its settings, before it goes into the scene.
 
-use eframe::egui::{self, Align2, Color32, FontId, RichText, Sense, Vec2};
+use eframe::egui::{self, vec2, Color32, RichText, Sense, Ui, Vec2};
 use ferrous_core::SourceConfig;
 
-use crate::theme;
+use crate::icons::Icon;
+use crate::sheet::{self, Tile};
+use crate::{kit, theme};
 
 /// What can be added.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,45 +70,59 @@ impl Kind {
         }
     }
 
-    fn icon(&self) -> &'static str {
+    /// Its name in the window: a word or two.
+    fn label(&self) -> String {
         match self {
-            Kind::AppAudio => "🔈",
-            Kind::Browser => "🌐",
-            Kind::Color => "■",
-            Kind::Display | Kind::DisplayDxgi => "🖥",
-            Kind::Game => "🎮",
-            Kind::Link => "🔗",
-            Kind::Image => "🖼",
-            Kind::Media => "🎞",
-            Kind::Scene => "🎬",
-            Kind::Pattern => "▤",
-            Kind::Text => "🅰",
-            Kind::Camera => "📷",
-            Kind::Window => "🪟",
-            Kind::Plugin(..) => "🔌",
-            Kind::Obs(..) => "📦",
+            Kind::AppAudio => "App Audio".into(),
+            Kind::Camera => "Camera".into(),
+            other => other.title(),
+        }
+    }
+
+    fn look(&self) -> (Icon, Color32) {
+        use theme::hue;
+        match self {
+            Kind::AppAudio => (Icon::Speaker, hue::amber()),
+            Kind::Browser => (Icon::Browser, hue::teal()),
+            Kind::Color => (Icon::Color, hue::pink()),
+            Kind::Display | Kind::DisplayDxgi => (Icon::Display, hue::cyan()),
+            Kind::Game => (Icon::Game, hue::violet()),
+            Kind::Link => (Icon::Link, hue::teal()),
+            Kind::Image => (Icon::Image, hue::green()),
+            Kind::Media => (Icon::Media, hue::pink()),
+            Kind::Scene => (Icon::Scene, theme::accent()),
+            Kind::Pattern => (Icon::Pattern, hue::grey()),
+            Kind::Text => (Icon::Text, hue::amber()),
+            Kind::Camera => (Icon::Webcam, hue::blue()),
+            Kind::Window => (Icon::Window, hue::blue()),
+            Kind::Plugin(..) | Kind::Obs(..) => (Icon::Puzzle, hue::amber()),
         }
     }
 
     fn blurb(&self) -> &'static str {
         match self {
-            Kind::AppAudio => "Sound from one app only, not the whole desktop.",
-            Kind::Browser => "A web page, with transparency: chat, alerts, overlays.",
-            Kind::Color => "A solid colour block.",
-            Kind::Display => "Everything on one monitor.",
-            Kind::DisplayDxgi => "Lowest GPU cost; keeps the monitor awake; needs the display on",
-            Kind::Game => "Finds and follows your game. Light on the GPU, safe with anti-cheat.",
-            Kind::Link => "Another PC's picture over your network.",
-            Kind::Image => "A picture file (PNG, JPG, GIF, WebP).",
-            Kind::Media => "A video, audio file, or stream URL.",
-            Kind::Scene => "Show another scene inside this one.",
-            Kind::Pattern => "Colour bars for testing your setup.",
-            Kind::Text => "Text, or the contents of a file.",
-            Kind::Camera => "A webcam or capture card.",
-            Kind::Window => "One app's window.",
-            Kind::Plugin(..) => "A source from a Ferrous Studio plugin.",
-            Kind::Obs(..) => "A source from your OBS Studio install.",
+            Kind::AppAudio => "Sound from one app only",
+            Kind::Browser => "Alerts, chat and web pages",
+            Kind::Color => "A plain block of color",
+            Kind::Display => "Everything on one monitor",
+            Kind::DisplayDxgi => "Another way, for older PCs",
+            Kind::Game => "Finds and follows your game",
+            Kind::Link => "Another PC on your network",
+            Kind::Image => "PNG, JPG, GIF or WebP",
+            Kind::Media => "Video, music or a stream link",
+            Kind::Scene => "Show a scene inside this one",
+            Kind::Pattern => "Color bars to test your setup",
+            Kind::Text => "Type it, or read it from a file",
+            Kind::Camera => "A webcam or capture card",
+            Kind::Window => "One app's window",
+            Kind::Plugin(..) => "From a Ferrous Studio plugin",
+            Kind::Obs(..) => "From your OBS Studio plugins",
         }
+    }
+
+    /// Whether it has anything to look at.
+    pub fn has_picture(&self) -> bool {
+        *self != Kind::AppAudio
     }
 
     /// Stable id for the "recently created" list.
@@ -157,47 +172,57 @@ pub struct Existing {
 /// What the window wants done.
 pub enum Outcome {
     None,
-    /// Create a new source (with this name if one was typed).
-    New(Kind, Option<String>),
+    /// This kind was picked: get one ready, so its settings and picture can be shown.
+    Try(Kind),
+    /// Add the one that is ready.
+    Add,
     /// Add an existing source again, as a live clone.
     Existing(u64),
-}
-
-#[derive(Clone, PartialEq, Eq)]
-enum Page {
-    Recent,
-    Kind(String),
+    Close,
 }
 
 pub struct State {
     pub open: bool,
-    page: Page,
+    /// Show the sources that are already in a scene, instead of new ones.
+    old: bool,
+    search: String,
+    pub kind: Option<Kind>,
     picked: Option<u64>,
     pub name: String,
     pub visible: bool,
-    /// The area the fixed frame may use, in points (the primary monitor's work area). `None` = not
-    /// reported, and the frame keeps its designed size.
-    pub max_size: Option<Vec2>,
+    more: bool,
+    fresh: bool,
 }
 
 impl Default for State {
     fn default() -> Self {
         Self {
             open: false,
-            page: Page::Recent,
+            old: false,
+            search: String::new(),
+            kind: None,
             picked: None,
             name: String::new(),
             visible: true,
-            max_size: None,
+            more: false,
+            fresh: false,
         }
     }
 }
 
 impl State {
+    /// The source already in a scene that is being looked at.
+    pub fn looking_at(&self) -> Option<u64> {
+        self.picked.filter(|_| self.open && self.old)
+    }
+
     pub fn open(&mut self) {
-        self.open = true;
-        self.picked = None;
-        self.name.clear();
+        *self = Self {
+            open: true,
+            visible: self.visible,
+            fresh: true,
+            ..Default::default()
+        };
     }
 }
 
@@ -209,275 +234,299 @@ pub struct Catalog<'a> {
     /// OBS plugin types; `None` while they load (or if OBS isn't installed).
     pub obs: Option<&'a [(String, String)]>,
     pub other_scenes: bool,
+    /// The scene it will be added to.
+    pub scene: &'a str,
+    /// The one that was picked can be added as it is.
+    pub ready: bool,
 }
 
-const TILE: Vec2 = Vec2::new(168.0, 126.0);
+const SIDE_W: f32 = 390.0;
+const TILE_H: f32 = 64.0;
 
-pub fn show(ctx: &egui::Context, st: &mut State, cat: &Catalog) -> Outcome {
+/// Draws the window. `side` fills the right half with the picked source's picture and settings.
+pub fn show(
+    ctx: &egui::Context,
+    st: &mut State,
+    cat: &Catalog,
+    side: &mut dyn FnMut(&mut Ui),
+) -> Outcome {
     if !st.open {
         return Outcome::None;
     }
     let mut out = Outcome::None;
-    let mut open = true;
-    // Every kind the list offers, built-ins first.
-    let mut kinds: Vec<Kind> = Kind::BUILTIN
-        .iter()
-        .filter(|k| cfg!(windows) || **k != Kind::AppAudio)
-        .cloned()
-        .collect();
-    kinds.sort_by_key(|k| k.title());
-    let plugin_kinds: Vec<Kind> = cat
-        .plugins
-        .iter()
-        .map(|(id, n)| Kind::Plugin(id.clone(), n.clone()))
-        .collect();
-    let obs_kinds: Vec<Kind> = cat
-        .obs
-        .unwrap_or_default()
-        .iter()
-        .map(|(id, n)| Kind::Obs(id.clone(), n.clone()))
-        .collect();
-    let all: Vec<&Kind> = kinds
-        .iter()
-        .chain(&plugin_kinds)
-        .chain(&obs_kinds)
-        .collect();
-
-    egui::Window::new("Add Source")
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        // A fixed 780 × 470 pt frame is 1170 × 705 px at 150 %; scale it down to the work area,
-        // keeping its shape.
-        .fixed_size(crate::fit_to_area(Vec2::new(780.0, 470.0), st.max_size))
-        .show(ctx, |ui| {
-            ui.horizontal_top(|ui| {
-                // ---- left: the list of types
-                // Top to bottom explicitly: inside the horizontal row the column would otherwise lay
-                // its entries out sideways, piling them up on top of each other.
-                ui.allocate_ui_with_layout(Vec2::new(215.0, 400.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    egui::ScrollArea::vertical().id_salt("add_types").show(ui, |ui| {
-                        ui.set_width(200.0);
-                        row(ui, st, Page::Recent, "🕒", "Recently Created");
-                        ui.add_space(4.0);
-                        for k in &kinds {
-                            row(ui, st, Page::Kind(k.key()), k.icon(), &k.title());
-                        }
-                        if !plugin_kinds.is_empty() {
-                            ui.add_space(6.0);
-                            ui.label(RichText::new("Plugins").small().color(theme::muted()));
-                            for k in &plugin_kinds {
-                                row(ui, st, Page::Kind(k.key()), k.icon(), &k.title());
-                            }
-                        }
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("OBS plugins").small().color(theme::muted()));
-                        match cat.obs {
-                            None => {
-                                ui.label(RichText::new("Looking for OBS…").small().color(theme::muted()));
-                                ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
-                            }
-                            Some([]) => {
-                                ui.label(RichText::new("None found").small().color(theme::muted()));
-                            }
-                            Some(_) => {
-                                for k in &obs_kinds {
-                                    row(ui, st, Page::Kind(k.key()), k.icon(), &k.title());
-                                }
-                            }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        out = Outcome::Close;
+    }
+    sheet::modal(ctx, "add_source", vec2(1140.0, 800.0), |ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(theme::SPACE_S);
+        header(ui, st, &mut out);
+        let line = |ui: &mut Ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 9.0), Sense::hover());
+            ui.painter().hline(
+                r.x_range(),
+                r.center().y,
+                egui::Stroke::new(1.0, theme::line_soft()),
+            );
+        };
+        line(ui);
+        let body = vec2(ui.available_width(), ui.available_height() - 62.0);
+        let side_w = SIDE_W.min(body.x * 0.45);
+        ui.allocate_ui_with_layout(body, egui::Layout::left_to_right(egui::Align::Min), |ui| {
+            ui.set_min_size(body);
+            let top = egui::Layout::top_down(egui::Align::Min);
+            let left = vec2(body.x - side_w - 25.0, body.y);
+            ui.allocate_ui_with_layout(left, top, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(("add_left", st.old))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(left.x - 12.0);
+                        if st.old {
+                            existing(ui, st, cat, &mut out);
+                        } else {
+                            kinds(ui, st, cat, &mut out);
                         }
                     });
-                });
-                ui.separator();
-                // ---- right: tiles
-                ui.vertical(|ui| {
-                    let (title, sub) = match &st.page {
-                        Page::Recent => ("Recently Created".to_string(), "Pick one you've made before, or choose a type on the left."),
-                        Page::Kind(key) => (
-                            all.iter().find(|k| k.key() == *key).map(|k| k.title()).unwrap_or_default(),
-                            "Create a new one, or add one that's already in a scene.",
-                        ),
-                    };
-                    ui.label(RichText::new(title).strong().size(17.0));
-                    ui.label(RichText::new(sub).small().color(theme::muted()));
-                    ui.add_space(6.0);
-                    let area = Vec2::new(ui.available_width(), 300.0);
-                    ui.allocate_ui(area, |ui| {
-                        egui::ScrollArea::vertical().id_salt("add_tiles").auto_shrink([false, false]).show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::splat(10.0);
-                                match st.page.clone() {
-                                    Page::Recent => {
-                                        let mut any = false;
-                                        for key in cat.recent {
-                                            if let Some(k) = all.iter().find(|k| k.key() == *key) {
-                                                any = true;
-                                                if tile(ui, k.icon(), &k.title(), "New", false, !disabled(k, cat)).clicked() {
-                                                    out = Outcome::New((*k).clone(), None);
-                                                }
-                                            }
-                                        }
-                                        if !any {
-                                            ui.label(RichText::new("Nothing yet. Sources you add will show up here.").color(theme::muted()));
-                                        }
-                                    }
-                                    Page::Kind(key) => {
-                                        let Some(kind) = all.iter().find(|k| k.key() == key).map(|k| (*k).clone()) else { return };
-                                        let ok = !disabled(&kind, cat);
-                                        let typed = (!st.name.trim().is_empty()).then(|| st.name.trim().to_string());
-                                        let r = tile(ui, "＋", "Create new", kind.blurb(), false, ok);
-                                        if r.clicked() {
-                                            out = Outcome::New(kind.clone(), typed);
-                                        }
-                                        for e in cat.existing.iter().filter(|e| e.kind.key() == kind.key()) {
-                                            let sel = st.picked == Some(e.id);
-                                            let r = tile(ui, kind.icon(), &e.name, &format!("In {}", e.scene), sel, true);
-                                            if r.clicked() {
-                                                st.picked = Some(e.id);
-                                            }
-                                            if r.double_clicked() {
-                                                out = Outcome::Existing(e.id);
-                                            }
-                                        }
-                                    }
-                                }
-                            });
-                        });
-                    });
-                    ui.separator();
-                    let on_existing = matches!(st.page, Page::Kind(_)) && st.picked.is_some();
-                    ui.horizontal(|ui| {
-                        if ui.add_enabled(on_existing, egui::Button::new("Add existing").min_size(Vec2::new(120.0, 28.0))).on_hover_text("Adds the selected source again. It shares the original's live picture, so nothing is captured twice.").clicked() {
-                            if let Some(id) = st.picked {
-                                out = Outcome::Existing(id);
-                            }
-                        }
-                        ui.label(RichText::new("Name").small().color(theme::muted()));
-                        ui.add(egui::TextEdit::singleline(&mut st.name).hint_text("Optional").desired_width(150.0));
-                    });
-                });
             });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut st.visible, "Make source visible");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new("Close").min_size(Vec2::new(90.0, 28.0))).clicked() {
-                        st.open = false;
-                    }
-                });
+            let x = ui.cursor().left() + 4.0;
+            let y = ui.max_rect().y_range();
+            ui.painter()
+                .vline(x, y, egui::Stroke::new(1.0, theme::line_soft()));
+            ui.add_space(9.0);
+            ui.allocate_ui_with_layout(vec2(side_w, body.y), top, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("add_side")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(side_w - 10.0);
+                        ui.spacing_mut().item_spacing.y = 7.0;
+                        if st.old {
+                            if st.picked.is_some() {
+                                side(ui);
+                            }
+                            kit::note(ui, "It is added again as a live copy: both show the same picture, and it is captured only once.");
+                        } else if st.kind.is_some() {
+                            side(ui);
+                        } else {
+                            kit::empty(ui, Icon::Plus, theme::accent(), "Pick a source", "You will see it here before you add it.", None);
+                        }
+                    });
             });
         });
-    if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        st.open = false;
-    }
-    if !matches!(out, Outcome::None) {
-        st.picked = None;
-        st.name.clear();
-    }
+        line(ui);
+        ui.horizontal(|ui| {
+            ui.set_min_height(40.0);
+            kit::switch(ui, &mut st.visible, "Show it right away");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let can = if st.old {
+                    st.picked.is_some()
+                } else {
+                    st.kind.is_some() && cat.ready
+                };
+                if sheet::act(ui, &format!("Add to {}", cat.scene), true, can) {
+                    out = match st.picked {
+                        Some(id) if st.old => Outcome::Existing(id),
+                        _ => Outcome::Add,
+                    };
+                }
+                if sheet::act(ui, "Cancel", false, true) {
+                    out = Outcome::Close;
+                }
+            });
+        });
+    });
     out
+}
+
+fn header(ui: &mut Ui, st: &mut State, out: &mut Outcome) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Add a source").font(theme::font_display(theme::TYPE_DIALOG)));
+        ui.add_space(8.0);
+        let labels = ["New", "Use one I already have"];
+        let picked = crate::settings_ui::segmented(
+            ui,
+            "add_which",
+            "New or existing",
+            None,
+            &labels,
+            usize::from(st.old),
+            &[true; 2],
+            &[None, None],
+            theme::font_ui(theme::TYPE_BODY),
+            kit::FIELD_H,
+        );
+        if let Some(i) = picked {
+            st.old = i == 1;
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if kit::icon_button(ui, Icon::Close, "Close").clicked() {
+                *out = Outcome::Close;
+            }
+            let w = (ui.available_width() - 8.0).min(220.0);
+            if w > 90.0 {
+                ui.allocate_ui(vec2(w, kit::FIELD_H), |ui| {
+                    let box_ = kit::field(
+                        ui,
+                        egui::TextEdit::singleline(&mut st.search).hint_text("Search"),
+                    );
+                    if std::mem::take(&mut st.fresh) {
+                        box_.request_focus();
+                    }
+                });
+            }
+        });
+    });
+}
+
+fn found(search: &str, texts: &[&str]) -> bool {
+    let want = search.trim().to_lowercase();
+    texts.iter().any(|t| t.to_lowercase().contains(&want))
+}
+
+/// Tiles, two across when there is room.
+fn tiles(ui: &mut Ui, n: usize, mut one: impl FnMut(&mut Ui, usize, Vec2)) {
+    let cols = if ui.available_width() >= 420.0 { 2 } else { 1 };
+    let gap = 10.0;
+    let w = (ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32;
+    for row in (0..n).collect::<Vec<_>>().chunks(cols) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for &i in row {
+                one(ui, i, vec2(w, TILE_H));
+            }
+        });
+        ui.add_space(gap - ui.spacing().item_spacing.y);
+    }
+}
+
+fn kinds(ui: &mut Ui, st: &mut State, cat: &Catalog, out: &mut Outcome) {
+    let mut groups: Vec<(&str, Vec<Kind>)> = vec![
+        (
+            "Games and screens",
+            vec![Kind::Game, Kind::Window, Kind::Display, Kind::Link],
+        ),
+        ("Camera and sound", vec![Kind::Camera, Kind::AppAudio]),
+        (
+            "Pictures, video and web",
+            vec![Kind::Browser, Kind::Media, Kind::Image, Kind::Text],
+        ),
+        ("More", vec![Kind::Scene, Kind::Color]),
+    ];
+    let hidden = [Kind::DisplayDxgi, Kind::Pattern];
+    let searching = !st.search.trim().is_empty();
+    if st.more || searching {
+        groups[3].1.extend(hidden);
+    }
+    let named = |v: &[(String, String)], make: fn(String, String) -> Kind| -> Vec<Kind> {
+        v.iter()
+            .map(|(id, n)| make(id.clone(), n.clone()))
+            .collect()
+    };
+    groups.push(("Plugins", named(cat.plugins, Kind::Plugin)));
+    groups.push(("OBS plugins", named(cat.obs.unwrap_or_default(), Kind::Obs)));
+    if !searching {
+        let every: Vec<Kind> = groups.iter().flat_map(|g| g.1.clone()).collect();
+        let recent: Vec<Kind> = cat
+            .recent
+            .iter()
+            .filter_map(|key| every.iter().find(|k| k.key() == *key).cloned())
+            .take(2)
+            .collect();
+        groups.insert(0, ("Used last", recent));
+    }
+    let mut any = false;
+    for (title, list) in groups {
+        let list: Vec<Kind> = list
+            .into_iter()
+            .filter(|k| cfg!(windows) || *k != Kind::AppAudio)
+            .filter(|k| !searching || found(&st.search, &[&k.title(), &k.label(), k.blurb()]))
+            .collect();
+        if list.is_empty() {
+            continue;
+        }
+        any = true;
+        sheet::group(ui, title);
+        tiles(ui, list.len(), |ui, i, size| {
+            let k = &list[i];
+            let (icon, hue) = k.look();
+            let label = k.label();
+            let off = disabled(k, cat);
+            let look = Tile {
+                icon,
+                hue,
+                title: &label,
+                text: if off {
+                    "Make another scene first"
+                } else {
+                    k.blurb()
+                },
+                badge: (*k == Kind::Game).then_some("Best for games"),
+            };
+            ui.add_enabled_ui(!off, |ui| {
+                // The same kind under "Used last" does not light up twice.
+                let on = st.kind.as_ref() == Some(k) && title != "Used last";
+                let r = sheet::tile(ui, size, &look, on);
+                if r.clicked() && st.kind.as_ref() != Some(k) {
+                    *out = Outcome::Try(k.clone());
+                }
+                if r.double_clicked() && cat.ready {
+                    *out = Outcome::Add;
+                }
+            });
+        });
+        let more = title == "More" && !st.more && !searching;
+        if more && kit::button(ui, Some(Icon::CaretDown), "Show more").clicked() {
+            st.more = true;
+        }
+    }
+    if cat.obs.is_none() {
+        kit::note(ui, "Looking for OBS plugins…");
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(300));
+    }
+    if !any {
+        kit::note(ui, "Nothing matches that search.");
+    }
+}
+
+fn existing(ui: &mut Ui, st: &mut State, cat: &Catalog, out: &mut Outcome) {
+    let list: Vec<&Existing> = cat
+        .existing
+        .iter()
+        .filter(|e| found(&st.search, &[&e.name, &e.scene, &e.kind.title()]))
+        .collect();
+    if list.is_empty() {
+        kit::note(
+            ui,
+            if cat.existing.is_empty() {
+                "Sources you add to a scene show up here."
+            } else {
+                "Nothing matches that search."
+            },
+        );
+    }
+    tiles(ui, list.len(), |ui, i, size| {
+        let e = list[i];
+        let (icon, hue) = e.kind.look();
+        let text = format!("In {}", e.scene);
+        let look = Tile {
+            icon,
+            hue,
+            title: &e.name,
+            text: &text,
+            badge: None,
+        };
+        let r = sheet::tile(ui, size, &look, st.picked == Some(e.id));
+        if r.clicked() {
+            st.picked = Some(e.id);
+        }
+        if r.double_clicked() {
+            *out = Outcome::Existing(e.id);
+        }
+    });
 }
 
 /// Whether a kind can't be added right now.
 fn disabled(k: &Kind, cat: &Catalog) -> bool {
     *k == Kind::Scene && !cat.other_scenes
-}
-
-/// One row of the type list.
-fn row(ui: &mut egui::Ui, st: &mut State, page: Page, icon: &str, title: &str) {
-    let selected = st.page == page;
-    let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
-    let p = ui.painter();
-    if selected {
-        p.rect_filled(rect, 6.0, theme::accent().gamma_multiply(0.85));
-    } else if resp.hovered() {
-        p.rect_filled(rect, 6.0, theme::surface());
-    }
-    let col = if selected {
-        theme::on(theme::accent())
-    } else {
-        theme::text()
-    };
-    p.text(
-        rect.left_center() + Vec2::new(10.0, 0.0),
-        Align2::LEFT_CENTER,
-        icon,
-        FontId::proportional(14.0),
-        col,
-    );
-    p.text(
-        rect.left_center() + Vec2::new(34.0, 0.0),
-        Align2::LEFT_CENTER,
-        title,
-        FontId::proportional(14.0),
-        col,
-    );
-    if resp.clicked() {
-        st.page = page;
-        st.picked = None;
-    }
-}
-
-/// A card: a big icon on a darker panel, with a title and a small line under it.
-fn tile(
-    ui: &mut egui::Ui,
-    icon: &str,
-    title: &str,
-    sub: &str,
-    selected: bool,
-    enabled: bool,
-) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(
-        TILE,
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    let p = ui.painter();
-    let fill = if resp.hovered() && enabled {
-        theme::surface().lerp_to_gamma(Color32::WHITE, 0.08)
-    } else {
-        theme::surface()
-    };
-    p.rect_filled(rect, 8.0, fill);
-    let stroke = if selected {
-        egui::Stroke::new(2.0, theme::accent())
-    } else {
-        egui::Stroke::new(1.0, theme::border())
-    };
-    p.rect_stroke(rect, 8.0, stroke, egui::StrokeKind::Inside);
-    let dim = |c: Color32| if enabled { c } else { c.gamma_multiply(0.4) };
-    let art = egui::Rect::from_min_size(
-        rect.min + Vec2::splat(6.0),
-        Vec2::new(rect.width() - 12.0, 58.0),
-    );
-    p.rect_filled(art, 6.0, theme::bg().lerp_to_gamma(Color32::BLACK, 0.25));
-    p.text(
-        art.center(),
-        Align2::CENTER_CENTER,
-        icon,
-        FontId::proportional(30.0),
-        dim(theme::text()),
-    );
-    let short: String = if title.chars().count() > 23 {
-        title.chars().take(22).collect::<String>() + "…"
-    } else {
-        title.to_string()
-    };
-    let name = p.layout_no_wrap(short, FontId::proportional(13.5), dim(theme::text()));
-    p.galley(rect.min + Vec2::new(8.0, 68.0), name, theme::text());
-    let sub = p.layout(
-        sub.to_string(),
-        FontId::proportional(11.0),
-        dim(theme::muted()),
-        rect.width() - 16.0,
-    );
-    p.galley(rect.min + Vec2::new(8.0, 87.0), sub, theme::muted());
-    if resp.hovered() && enabled {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
 }

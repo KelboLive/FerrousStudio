@@ -4,6 +4,7 @@
 
 // Child modules share the parent's imports and private helpers.
 use super::sources::source_menu;
+use super::sources::SourceAction;
 use super::*;
 
 /// One canvas gesture: which item it edits and the module state doing the work.
@@ -20,11 +21,31 @@ pub(super) struct Drag {
     /// document the pointer is no longer over.
     scene: String,
     kind: DragKind,
+    /// Several sources or a group, when that is what moves; `kind` then drags the box around them.
+    set: Option<super::selection::Target>,
+}
+
+/// A box being drawn on an empty part of the canvas: it selects what it touches.
+pub(super) struct Marquee {
+    vert: bool,
+    /// Canvas pixels.
+    from: Pos2,
+    /// Selected before, and kept when it started with Ctrl or Shift held; Escape brings it back.
+    before: Vec<u64>,
+    add: bool,
 }
 
 enum DragKind {
     Move(crate::canvas_drag::DragState),
     Handles(crate::canvas_handles::HandleDrag),
+    /// The crop view's middle: the picture moves, the frame stays.
+    Slide(Slide),
+}
+
+struct Slide {
+    start: Pos2,
+    original: Transform,
+    current: Transform,
 }
 
 impl Drag {
@@ -34,20 +55,34 @@ impl Drag {
         match &self.kind {
             DragKind::Move(state) => state.current_transform(),
             DragKind::Handles(state) => state.current_transform(),
+            DragKind::Slide(s) => s.current,
         }
+    }
+
+    fn original(&self) -> Transform {
+        match &self.kind {
+            DragKind::Move(state) => state.original(),
+            DragKind::Handles(state) => state.original(),
+            DragKind::Slide(s) => s.original,
+        }
+    }
+
+    /// What the gesture does to every picture in a set.
+    fn map(&self) -> ferrous_core::GroupMap {
+        super::selection::map_between(&self.original(), &self.current_transform())
     }
 
     fn handle_mode(&self) -> Option<crate::canvas_handles::HandleMode> {
         match &self.kind {
             DragKind::Handles(state) => Some(state.mode()),
-            DragKind::Move(_) => None,
+            DragKind::Move(_) | DragKind::Slide(_) => None,
         }
     }
 
     fn handle(&self) -> Option<crate::canvas_handles::HandleKind> {
         match &self.kind {
             DragKind::Handles(state) => Some(state.handle()),
-            DragKind::Move(_) => None,
+            DragKind::Move(_) | DragKind::Slide(_) => None,
         }
     }
 }
@@ -79,6 +114,27 @@ fn write_commit(commit: Option<Transform>, write: impl FnOnce(Transform)) -> boo
         }
         None => false,
     }
+}
+
+/// The grips a target offers: a set only scales, by its corners.
+fn grips_of(
+    c: &super::selection::Target,
+    scale: f32,
+    mode: crate::canvas_handles::HandleMode,
+) -> [crate::canvas_handles::HandleHit; 9] {
+    use crate::canvas_handles as grips;
+    let mode = if c.set {
+        grips::HandleMode::Resize
+    } else {
+        mode
+    };
+    let mut hits = grips::handles_for(grips::box_rect(&c.t, c.src), c.t.rotation, scale, mode);
+    if c.set {
+        for h in hits.iter_mut().filter(|h| !h.kind.is_corner()) {
+            h.enabled = false;
+        }
+    }
+    hits
 }
 
 fn canvas_kind(vert: bool) -> crate::canvas_drag::CanvasKind {
@@ -385,44 +441,34 @@ pub(super) fn register_window_preview(
     *slot = Some((wp.generation, id));
 }
 
-/// Which corner of the preview a HUD badge sits in.
-#[derive(Clone, Copy)]
-enum BadgeCorner {
-    TopLeft,
-    BottomRight,
-}
-
-/// A small translucent canvas HUD badge, optionally with a live LED dot.
-fn canvas_badge(
-    painter: &egui::Painter,
-    canvas: Rect,
-    corner: BadgeCorner,
-    text: &str,
-    led: Option<Color32>,
-) {
-    let font = theme::font_ui(9.5);
-    let galley = painter.layout_no_wrap(text.to_owned(), font, Color32::from_white_alpha(224));
-    let dot = if led.is_some() { 11.0 } else { 0.0 };
-    let size = Vec2::new(galley.size().x + dot + 16.0, 21.0);
-    let bounds = canvas.shrink(12.0);
-    if bounds.width() < size.x + 2.0 || bounds.height() < size.y {
+/// "Live", on the picture while it is going out. At any other time the picture carries nothing: the
+/// frame rate is in the status bar.
+fn live_badge(painter: &egui::Painter, canvas: Rect) {
+    let (fill, ink) = (theme::live(), theme::on(theme::live()));
+    let galley = painter.layout_no_wrap(
+        "Live".to_owned(),
+        theme::font_display(theme::TYPE_MICRO),
+        ink,
+    );
+    let size = Vec2::new(galley.size().x + 36.0, 22.0);
+    if canvas.width() < size.x * 2.5 {
         return;
     }
-    let min = match corner {
-        BadgeCorner::TopLeft => bounds.left_top(),
-        BadgeCorner::BottomRight => bounds.right_bottom() - size,
-    };
-    let rect = Rect::from_min_size(min, size);
-    painter.rect_filled(rect, 5.0, Color32::from_rgba_unmultiplied(6, 10, 16, 158));
-    let mut x = rect.left() + 8.0;
-    if let Some(color) = led {
-        painter.circle_filled(Pos2::new(x + 3.0, rect.center().y), 3.0, color);
-        x += dot;
-    }
+    let rect = Rect::from_min_size(canvas.min + Vec2::splat(theme::SPACE_M), size);
+    painter.rect_filled(rect, 6.0, fill);
+    icons::paint(
+        painter,
+        Rect::from_center_size(
+            egui::pos2(rect.left() + 15.0, rect.center().y),
+            Vec2::splat(15.0),
+        ),
+        Icon::Broadcast,
+        ink,
+    );
     painter.galley(
-        Pos2::new(x, rect.center().y - galley.size().y / 2.0),
+        egui::pos2(rect.left() + 27.0, rect.center().y - galley.size().y / 2.0),
         galley,
-        Color32::from_white_alpha(224),
+        ink,
     );
 }
 
@@ -460,6 +506,9 @@ pub(super) fn picture_rect(avail: Rect, cw: f32, ch: f32, ppp: f32) -> Rect {
     )
 }
 
+/// Height of the selected source's bar under the picture.
+const SOURCE_BAR_H: f32 = 48.0;
+
 impl FerrousApp {
     /// Whether the preview surface is showing something that can change on its own. A still scene
     /// is redrawn by the engine at the preview rate anyway (the ring rotates with an identical
@@ -485,27 +534,62 @@ impl FerrousApp {
             crate::layout::Dock::Vertical => {
                 let full = ui.available_rect_before_wrap().shrink(1.0);
                 let Some((vw, vh)) = self.vertical_size() else {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(full.height() / 2.0 - 30.0);
-                        ui.label(RichText::new("Vertical canvas is off").strong());
-                        ui.label(RichText::new("A 9:16 canvas for TikTok, Shorts and Reels, alongside the main one.").small().color(theme::muted()));
-                        ui.add_space(8.0);
-                        if ui.button("Turn on 1080×1920").clicked() {
-                            let mut s = self.settings.clone();
-                            s.video.vertical = Some((1080, 1920));
-                            match self.engine.apply_settings(s.clone()) {
-                                Ok(()) => {
-                                    self.settings = s;
-                                    let _ = self.library.save_profile(&self.active.profile, &self.settings);
-                                }
-                                Err(e) => self.toast(e.to_string(), true),
+                    let text = "A tall 9:16 picture for TikTok, Shorts and Reels, next to your main one. Each canvas has its own layout.";
+                    if crate::kit::empty(
+                        ui,
+                        crate::icons::Icon::Phone,
+                        theme::hue::pink(),
+                        "Vertical canvas is off",
+                        text,
+                        Some("Turn on"),
+                    ) {
+                        let mut s = self.settings.clone();
+                        s.video.vertical = Some((1080, 1920));
+                        match self.engine.apply_settings(s.clone()) {
+                            Ok(()) => {
+                                self.settings = s;
+                                let _ = self
+                                    .library
+                                    .save_profile(&self.active.profile, &self.settings);
                             }
+                            Err(e) => self.toast(e.to_string(), true),
                         }
-                    });
+                    }
                     return;
                 };
-                let scale = (full.width() / vw).min(full.height() / vh).max(0.01);
-                let rect = Rect::from_center_size(full.center(), Vec2::new(vw * scale, vh * scale));
+                // Its size and whether it is on air, on a line under the picture.
+                let foot = if full.height() > 220.0 { 28.0 } else { 0.0 };
+                let area = full.with_max_y(full.bottom() - foot);
+                let scale = (area.width() / vw).min(area.height() / vh).max(0.01);
+                let rect = Rect::from_center_size(area.center(), Vec2::new(vw * scale, vh * scale));
+                if foot > 0.0 {
+                    let y = full.bottom() - foot / 2.0 + 2.0;
+                    let (left, right) = (full.left() + 2.0, full.right() - 2.0);
+                    let live = self.engine.is_streaming();
+                    let p = ui.painter();
+                    let (word, ink) = if live {
+                        ("Live", theme::live())
+                    } else {
+                        ("Not live", theme::muted())
+                    };
+                    let end = p.text(
+                        egui::pos2(right, y),
+                        Align2::RIGHT_CENTER,
+                        word,
+                        theme::font_display(13.0),
+                        ink,
+                    );
+                    p.circle_filled(egui::pos2(end.left() - 10.0, y), 4.0, ink);
+                    let size = format!("{vw:.0} \u{d7} {vh:.0}, {} fps", self.settings.video.fps);
+                    crate::kit::one_line(
+                        p,
+                        egui::pos2(left, y),
+                        &size,
+                        theme::font_ui(13.0),
+                        theme::text(),
+                        end.left() - 24.0 - left,
+                    );
+                }
                 ui.allocate_rect(full, egui::Sense::hover());
                 self.canvas_pane(ui, rect, true);
             }
@@ -514,7 +598,18 @@ impl FerrousApp {
     }
 
     fn central(&mut self, ui: &mut egui::Ui) {
-        let full = ui.available_rect_before_wrap().shrink(1.0);
+        let mut full = ui.available_rect_before_wrap();
+        // The picture sits on the darkest surface, so it is the brightest thing in the window.
+        ui.painter().rect_filled(full, 0.0, theme::bg());
+        if full.height() > 260.0 && full.width() > 420.0 {
+            let bar = Rect::from_min_max(
+                egui::pos2(full.left(), full.bottom() - SOURCE_BAR_H),
+                full.right_bottom(),
+            );
+            full.max.y = bar.top();
+            self.source_bar(ui, bar);
+        }
+        let full = full.shrink(theme::SPACE_S);
         if !self.studio_mode {
             // The Preview dock is the canvas being edited: the Sources switch moves it between the
             // landscape and vertical canvases, and drags target the one on screen.
@@ -538,60 +633,345 @@ impl FerrousApp {
             }
             return;
         }
-        // Studio mode: editable Preview | transition controls | live Program.
-        let mid_w = 150.0;
-        let half = (full.width() - mid_w) / 2.0;
-        let left = Rect::from_min_size(
-            full.min + Vec2::new(0.0, 22.0),
-            Vec2::new(half, full.height() - 22.0),
-        );
-        let mid = Rect::from_min_size(
-            full.min + Vec2::new(half, 0.0),
-            Vec2::new(mid_w, full.height()),
-        );
-        let right = Rect::from_min_size(
-            full.min + Vec2::new(half + mid_w, 22.0),
-            Vec2::new(half, full.height() - 22.0),
-        );
+        self.studio_view(ui, full);
+    }
+
+    /// Studio mode: what is next, which can be edited, the way over, and what viewers see.
+    fn studio_view(&mut self, ui: &mut egui::Ui, full: Rect) {
+        // Side by side, or one over the other on a tall window.
+        let tall = full.width() < full.height() * 1.15;
+        let head = 30.0;
+        let (next, mid, live) = if tall {
+            let mid_h = 52.0;
+            let h = (full.height() - mid_h) / 2.0;
+            let row = |y: f32, h: f32| {
+                Rect::from_min_size(egui::pos2(full.left(), y), Vec2::new(full.width(), h))
+            };
+            (
+                row(full.top(), h),
+                row(full.top() + h, mid_h),
+                row(full.top() + h + mid_h, h),
+            )
+        } else {
+            let mid_w = (full.width() * 0.17).clamp(120.0, 200.0);
+            let w = (full.width() - mid_w) / 2.0;
+            let col = |x: f32, w: f32| {
+                Rect::from_min_size(egui::pos2(x, full.top()), Vec2::new(w, full.height()))
+            };
+            (
+                col(full.left(), w),
+                col(full.left() + w, mid_w),
+                col(full.left() + w + mid_w, w),
+            )
+        };
+        let (cw, ch) = self.canvas_size();
+        let on_air = self.engine.is_streaming() || self.engine.is_recording();
+        let name = |i: usize| {
+            self.scenes
+                .scenes
+                .get(i)
+                .map_or(String::new(), |s| s.name.clone())
+        };
+        let names = [name(self.studio_scene), name(self.scenes.current)];
+        for (i, pane) in [next, live].into_iter().enumerate() {
+            let body = Rect::from_min_max(pane.min + Vec2::new(0.0, head), pane.max);
+            let pic = picture_rect(body.shrink(3.0), cw, ch, ui.ctx().pixels_per_point());
+            let ink = if i == 0 { theme::ok() } else { theme::live() };
+            if i == 0 {
+                self.preview(ui, body.shrink(3.0));
+            } else {
+                self.program_view(ui, body.shrink(3.0));
+            }
+            let p = ui.painter();
+            let ring = Stroke::new(2.0, ink);
+            p.rect_stroke(pic, 6.0, ring, StrokeKind::Outside);
+            // The word sits on the picture's own corner, wherever the picture ends up.
+            let word = match (i, on_air) {
+                (0, _) => "Next",
+                (_, true) => "Live",
+                _ => "Now",
+            };
+            let g = p.layout_no_wrap(word.into(), theme::font_display(13.0), theme::on(ink));
+            let tag = Rect::from_min_size(
+                egui::pos2(pic.left(), pic.top() - 28.0),
+                g.size() + Vec2::new(16.0, 6.0),
+            );
+            p.rect_filled(tag, 6.0, ink);
+            p.galley(tag.min + Vec2::new(8.0, 3.0), g, theme::on(ink));
+            crate::kit::one_line(
+                p,
+                egui::pos2(tag.right() + 10.0, tag.center().y),
+                &names[i],
+                theme::font_display(theme::TYPE_BODY),
+                theme::text(),
+                pic.right() - tag.right() - 10.0,
+            );
+        }
+        let slot = if tall {
+            mid.shrink2(Vec2::new(4.0, 6.0))
+        } else {
+            let h = 252.0f32.min(mid.height());
+            Rect::from_center_size(mid.center(), Vec2::new(mid.width() - 28.0, h))
+        };
+        let layout = if tall {
+            Layout::left_to_right(Align::Center)
+        } else {
+            Layout::top_down(Align::Min)
+        };
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(slot).layout(layout));
+        self.studio_controls(&mut ui, tall);
+    }
+
+    /// The big button and the usual ways over.
+    fn studio_controls(&mut self, ui: &mut egui::Ui, row: bool) {
+        ui.spacing_mut().item_spacing = Vec2::splat(8.0);
+        let all = TransitionKind::all();
+        let kinds: Vec<(Icon, &str, TransitionKind)> = all
+            .into_iter()
+            .filter_map(|k| {
+                Some(match k {
+                    TransitionKind::Fade => (Icon::Fade, "Fade", k),
+                    TransitionKind::Cut => (Icon::Cut, "Cut", k),
+                    TransitionKind::Stinger { .. } => (Icon::Media, "Stinger", k),
+                    _ => return None,
+                })
+            })
+            .collect();
+        let gap = 8.0;
+        let (big, small) = if row {
+            let w = (ui.available_width() - gap * kinds.len() as f32) / (kinds.len() as f32 + 1.4);
+            (Vec2::new(w * 1.4, 40.0), Vec2::new(w, 40.0))
+        } else {
+            let w = ui.available_width();
+            (Vec2::new(w, 86.0), Vec2::new(w, 40.0))
+        };
+        let (r, resp) = ui.allocate_exact_size(big, Sense::click());
         let p = ui.painter();
+        let fill = if resp.is_pointer_button_down_on() {
+            theme::accent().lerp_to_gamma(Color32::BLACK, 0.12)
+        } else if resp.hovered() {
+            theme::accent().lerp_to_gamma(Color32::WHITE, 0.10)
+        } else {
+            theme::accent()
+        };
+        let radius = theme::radius_card();
+        p.rect_filled(r, radius, fill);
+        theme::raise(p, r, radius);
+        if resp.has_focus() {
+            p.rect_stroke(
+                r.expand(2.0),
+                radius,
+                theme::focus_ring(),
+                StrokeKind::Outside,
+            );
+        }
+        let ink = theme::on_accent();
+        let mut words = r.center();
+        if !row {
+            let at = Rect::from_center_size(r.center() - Vec2::new(0.0, 16.0), Vec2::splat(24.0));
+            icons::paint(p, at, Icon::Swap, ink);
+            words.y += 16.0;
+        }
         p.text(
-            left.center_top() - Vec2::new(0.0, 12.0),
+            words,
             Align2::CENTER_CENTER,
-            "PREVIEW",
-            egui::FontId::proportional(12.0),
-            theme::muted(),
+            "Transition",
+            theme::font_display(if row { theme::TYPE_BODY } else { 18.0 }),
+            ink,
         );
-        p.text(
-            right.center_top() - Vec2::new(0.0, 12.0),
-            Align2::CENTER_CENTER,
-            "PROGRAM",
-            egui::FontId::proportional(12.0),
-            theme::live(),
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Transition"));
+        if resp
+            .on_hover_text("Sends the next scene to your viewers.")
+            .clicked()
+        {
+            self.scenes.current = self.studio_scene.min(self.scenes.scenes.len() - 1);
+        }
+        let now = &mut self.scenes.transition;
+        let ms = now.duration_ms;
+        for (icon, name, kind) in kinds {
+            let on = std::mem::discriminant(&kind) == std::mem::discriminant(&now.kind);
+            let (r, resp) = ui.allocate_exact_size(small, Sense::click());
+            let p = ui.painter();
+            let radius = theme::radius_control();
+            let fill = if resp.is_pointer_button_down_on() {
+                theme::pressed_fill()
+            } else if resp.hovered() {
+                theme::hover_fill()
+            } else if on {
+                theme::selected_fill()
+            } else {
+                theme::control_fill()
+            };
+            p.rect_filled(r, radius, fill);
+            theme::raise(p, r, radius);
+            if on {
+                p.rect_stroke(
+                    r,
+                    radius,
+                    Stroke::new(2.0, theme::accent()),
+                    StrokeKind::Inside,
+                );
+            }
+            if resp.has_focus() {
+                p.rect_stroke(r, radius, theme::focus_ring(), StrokeKind::Inside);
+            }
+            let at = Rect::from_center_size(
+                egui::pos2(r.left() + 20.0, r.center().y),
+                Vec2::splat(16.0),
+            );
+            icons::paint(
+                p,
+                at,
+                icon,
+                if on { theme::accent() } else { theme::muted() },
+            );
+            crate::kit::one_line(
+                p,
+                egui::pos2(at.right() + 9.0, r.center().y),
+                name,
+                theme::font_display(theme::TYPE_BODY),
+                theme::text(),
+                r.right() - at.right() - 17.0,
+            );
+            if on && !matches!(kind, TransitionKind::Cut) && r.width() > 140.0 {
+                p.text(
+                    egui::pos2(r.right() - 10.0, r.center().y),
+                    Align2::RIGHT_CENTER,
+                    format!("{ms} ms"),
+                    theme::font_ui(13.0),
+                    theme::muted(),
+                );
+            }
+            resp.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, name)
+            });
+            if resp.clicked() && !on {
+                now.kind = kind;
+            }
+        }
+    }
+
+    /// The bar under the picture (as in OBS): the selected source and what is usually done to it.
+    fn source_bar(&mut self, ui: &mut egui::Ui, bar: Rect) {
+        ui.painter().rect_filled(bar, 0.0, theme::panel_fill());
+        let mut action = None;
+        let mut slot = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(bar.shrink2(Vec2::new(theme::SPACE_M, 0.0)))
+                .layout(Layout::left_to_right(Align::Center)),
         );
-        self.preview(ui, left);
-        self.program_view(ui, right);
-        ui.scope_builder(
-            egui::UiBuilder::new().max_rect(mid.shrink2(Vec2::new(10.0, 0.0))),
-            |ui| {
-                ui.add_space(full.height() / 2.0 - 70.0);
-                let t = &mut self.scenes.transition;
-                if ui
-                    .add_sized(
-                        [ui.available_width(), 34.0],
-                        egui::Button::new(RichText::new("Transition ▶").strong())
-                            .fill(theme::accent().linear_multiply(0.5)),
-                    )
-                    .on_hover_text(
-                        "Sends the preview scene to the live output using the chosen transition.",
-                    )
-                    .clicked()
-                {
-                    self.scenes.current = self.studio_scene.min(self.scenes.scenes.len() - 1);
+        let ui = &mut slot;
+        ui.spacing_mut().item_spacing.x = theme::SPACE_S;
+        // What goes out, at the right: only a choice when the profile has two canvases.
+        let mut room = bar.width();
+        if self.vertical_size().is_some() && !self.studio_mode && self.header_free {
+            let font = theme::font_ui(theme::TYPE_MICRO);
+            let labels = ["Landscape", "Vertical", "Both"];
+            let w = settings_ui::segmented_width(ui, &labels, &font, theme::SPACE_L);
+            if room > w + 420.0 {
+                room -= w;
+                let at = Rect::from_min_size(
+                    egui::pos2(
+                        bar.right() - theme::SPACE_M - w,
+                        bar.center().y - theme::control_height_compact() / 2.0,
+                    ),
+                    Vec2::new(w, theme::control_height_compact()),
+                );
+                let mut slot = ui.new_child(egui::UiBuilder::new().id_salt("output").max_rect(at));
+                let tips: Vec<String> = OutputMode::ALL
+                    .iter()
+                    .map(|m| settings_ui::output_consequence_for(&self.settings, *m))
+                    .collect();
+                let selected = OutputMode::ALL
+                    .iter()
+                    .position(|m| *m == self.settings.output)
+                    .unwrap_or(0);
+                let picked = settings_ui::segmented(
+                    &mut slot,
+                    "preview_output",
+                    "Output",
+                    None,
+                    &labels,
+                    selected,
+                    &[true; 3],
+                    &[Some(&tips[0]), Some(&tips[1]), Some(&tips[2])],
+                    font,
+                    theme::control_height_compact(),
+                );
+                if let Some(mode) = picked.and_then(|i| OutputMode::ALL.get(i).copied()) {
+                    self.set_output_mode(mode);
                 }
-                ui.add_space(6.0);
-                transition_editor(ui, "tkind", t);
-            },
-        );
+            }
+        }
+        let vert = self.editing_vertical();
+        let Some((id, item)) = self
+            .selected
+            .and_then(|id| self.edit_scene().items.iter().find(|i| i.id == id))
+            .map(|i| (i.id, i.clone()))
+        else {
+            ui.label(RichText::new("No source selected").color(theme::muted()));
+            return;
+        };
+        let (icon, colour) = super::sources::source_look(&item.source);
+        icons::tile_ui(ui, 28.0, icon, colour);
+        let many = self.selection().len();
+        let title = if many > 1 {
+            format!("{many} sources")
+        } else {
+            item.name.clone()
+        };
+        let name = RichText::new(title).font(theme::font_display(theme::TYPE_BODY));
+        let name_w = (bar.width() * 0.25).clamp(80.0, 260.0);
+        ui.scope(|ui| {
+            ui.set_max_width(name_w);
+            ui.add(egui::Label::new(name).truncate());
+        });
+        ui.add_space(theme::SPACE_XS);
+        let button = |ui: &mut egui::Ui, icon: Icon, text: String| {
+            ui.button(format!("{}  {text}", icon.glyph()))
+        };
+        let group = self.is_group(id);
+        if many > 1 || group {
+            let (icon, text, what) = if many > 1 {
+                (Icon::Group, "Group", SourceAction::Group)
+            } else {
+                (Icon::Layers, "Ungroup", SourceAction::Ungroup)
+            };
+            if button(ui, icon, text.into()).clicked() {
+                action = Some(what);
+            }
+            if button(ui, Icon::Transform, "Transform".into()).clicked() {
+                action = Some(SourceAction::EditTransform);
+            }
+            if let Some(a) = action {
+                self.source_action(id, a, vert);
+            }
+            return;
+        }
+        if button(ui, Icon::Sliders, "Properties".into()).clicked() {
+            action = Some(SourceAction::Properties);
+        }
+        let filters = item.video_filters.len() + item.audio_filters.len();
+        let text = match filters {
+            0 => "Filters".to_string(),
+            1 => "1 filter".to_string(),
+            n => format!("{n} filters"),
+        };
+        if button(ui, Icon::Filters, text).clicked() {
+            action = Some(SourceAction::Filters);
+        }
+        if room > 560.0 {
+            let title = format!("{}  Transform", Icon::Transform.glyph());
+            ui.menu_button(title, |ui| {
+                if let Some(a) = super::sources::transform_menu(ui) {
+                    action = Some(a);
+                    ui.close();
+                }
+            });
+        }
+        if let Some(a) = action {
+            self.source_action(id, a, vert);
+        }
     }
 
     fn program_view(&mut self, ui: &mut egui::Ui, avail: Rect) {
@@ -613,26 +993,8 @@ impl FerrousApp {
             Stroke::new(1.0, theme::line_soft()),
             StrokeKind::Inside,
         );
-        let st = self.engine.status();
-        canvas_badge(
-            &painter,
-            rect,
-            BadgeCorner::TopLeft,
-            "PROGRAM",
-            Some(if st.streaming.active {
-                theme::live()
-            } else {
-                theme::ok()
-            }),
-        );
-        if rect.width() > 220.0 {
-            canvas_badge(
-                &painter,
-                rect,
-                BadgeCorner::BottomRight,
-                &format!("{:.1} fps", st.fps),
-                None,
-            );
+        if self.engine.is_streaming() {
+            live_badge(&painter, rect);
         }
     }
 
@@ -752,7 +1114,7 @@ impl FerrousApp {
     }
 
     /// An item's transform and visibility on the main or vertical canvas.
-    fn layout_of(
+    pub(super) fn layout_of(
         &self,
         vert: bool,
         item: &ferrous_core::SceneItem,
@@ -762,13 +1124,17 @@ impl FerrousApp {
             (true, Some((w, h))) => {
                 let _ = size;
                 let (mw, mh) = self.canvas_size();
-                self.edit_scene().vertical_layout(
+                self.edit_scene().vertical_layout_in(
                     item,
+                    &self.group_state_of(item),
                     (w as u32, h as u32),
                     (mw as u32, mh as u32),
                 )
             }
-            _ => (item.transform, item.visible),
+            _ => (
+                self.group_state_of(item).map.apply(&item.transform),
+                item.visible,
+            ),
         }
     }
 
@@ -791,8 +1157,18 @@ impl FerrousApp {
                     f(&mut p.transform);
                 }
             }
-        } else if let Some(item) = self.item_mut(id) {
-            f(&mut item.transform);
+        } else {
+            // Placements are read and written as they look on the canvas; a member's own is
+            // relative to its group.
+            let at = self.edit_scene().items.iter().find(|i| i.id == id);
+            let map = at.map_or(ferrous_core::GroupMap::IDENTITY, |i| {
+                self.group_state_of(i).map
+            });
+            if let Some(item) = self.item_mut(id) {
+                let mut t = map.apply(&item.transform);
+                f(&mut t);
+                item.transform = map.unapply(&t);
+            }
         }
     }
 
@@ -800,21 +1176,47 @@ impl FerrousApp {
     /// the picture follows the pointer while the scene is still untouched (release writes the one
     /// `set_layout`). Called every frame a pane draws with a gesture on it: a refreshed entry never
     /// expires, and the compositor's override map is the only place the draft reaches the picture.
-    fn sync_drag_override(&mut self, vert: bool) {
-        let draft = self
-            .drag
-            .as_ref()
-            .filter(|d| d.vert == vert)
-            .map(|d| (d.id, d.current_transform()));
+    fn sync_drag_override(&mut self, ctx: &egui::Context, vert: bool) {
+        let draft = self.drag.as_ref().filter(|d| d.vert == vert).map(|d| {
+            let placed: Vec<(u64, Transform)> = match &d.set {
+                Some(set) => {
+                    let map = d.map();
+                    set.leaves
+                        .iter()
+                        .map(|(id, _, _, t)| (*id, map.apply(t)))
+                        .collect()
+                }
+                None => vec![(d.id, d.current_transform())],
+            };
+            placed
+                .into_iter()
+                .filter_map(|(id, t)| {
+                    let item = self.edit_scene().items.iter().find(|i| i.id == id)?;
+                    // The compositor applies the group after a main-canvas override.
+                    let t = if vert {
+                        t
+                    } else {
+                        self.group_state_of(item).map.unapply(&t)
+                    };
+                    Some((id, t))
+                })
+                .collect::<Vec<_>>()
+        });
         match draft {
-            Some((id, t)) => {
-                self.engine
-                    .set_transform_override(canvas_target(vert), id, Some(t));
-                self.drag_override = Some((vert, id));
+            Some(placed) => {
+                for (id, t) in &placed {
+                    self.engine
+                        .set_transform_override(canvas_target(vert), *id, Some(*t));
+                }
+                let ids = placed.into_iter().map(|(id, _)| id).collect();
+                self.drag_override = Some((vert, ids));
+                // A pointer held still over a still scene asks for no frames, and an entry nobody
+                // refreshes expires: the picture would drop back to the old place mid-drag.
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
             }
             // No gesture on this pane: drop what this pane published, if anything.
             None => {
-                if self.drag_override.is_some_and(|(v, _)| v == vert) {
+                if self.drag_override.as_ref().is_some_and(|(v, _)| *v == vert) {
                     self.clear_drag_override();
                 }
             }
@@ -824,9 +1226,11 @@ impl FerrousApp {
     /// Takes the transient override away again. The scene already says either the committed
     /// placement (release) or the press-time one (Escape), so no write is needed.
     fn clear_drag_override(&mut self) {
-        if let Some((vert, id)) = self.drag_override.take() {
-            self.engine
-                .set_transform_override(canvas_target(vert), id, None);
+        if let Some((vert, ids)) = self.drag_override.take() {
+            for id in ids {
+                self.engine
+                    .set_transform_override(canvas_target(vert), id, None);
+            }
         }
     }
 
@@ -836,6 +1240,7 @@ impl FerrousApp {
             match &mut drag.kind {
                 DragKind::Move(state) => state.cancel(),
                 DragKind::Handles(state) => state.cancel(),
+                DragKind::Slide(s) => s.current = s.original,
             }
         }
         self.clear_drag_override();
@@ -869,6 +1274,14 @@ impl FerrousApp {
         // Interact over the whole pane so handles that stick out past the
         // canvas (the rotation knob of an item at the top edge) still work.
         ui.allocate_rect(rect, Sense::hover());
+        let view = super::canvas_edit::View {
+            rect,
+            pane: avail,
+            scale,
+        };
+        self.check_crop();
+        // The crop view has this pane to itself until it is closed.
+        let cropping = self.crop_view.as_ref().is_some_and(|c| c.vert == vert);
         let resp = ui.interact(
             avail.intersect(ui.clip_rect()),
             ui.id().with(("canvas", vert)),
@@ -906,90 +1319,43 @@ impl FerrousApp {
             Stroke::new(1.0, theme::line_soft()),
             StrokeKind::Inside,
         );
-        let program = !vert && !self.studio_mode;
-        canvas_badge(
-            &painter,
-            rect,
-            BadgeCorner::TopLeft,
-            if vert {
-                "VERTICAL"
-            } else if program {
-                "PROGRAM"
-            } else {
-                "PREVIEW"
-            },
-            if program {
-                Some(if self.engine.is_streaming() {
-                    theme::live()
-                } else {
-                    theme::ok()
-                })
-            } else {
-                None
-            },
-        );
-        if rect.width() > 220.0 {
-            canvas_badge(
-                &painter,
-                rect,
-                BadgeCorner::BottomRight,
-                &format!("{:.1} fps", self.engine.status().fps),
-                None,
-            );
+        if self.engine.is_streaming() && !self.studio_mode {
+            live_badge(&painter, rect);
         }
 
-        let to_screen = |x: f32, y: f32| Pos2::new(rect.left() + x * scale, rect.top() + y * scale);
         let to_canvas =
             |p: Pos2| Pos2::new((p.x - rect.left()) / scale, (p.y - rect.top()) / scale);
 
         // Visible items, topmost first, for hit testing.
-        let items: Vec<(u64, bool, (u32, u32), Transform)> = self
-            .edit_scene()
-            .items
-            .iter()
-            .rev()
-            .filter_map(|i| {
-                let ((w, h), _) = self.engine.source_info(i.id)?;
-                if w == 0 {
-                    return None;
-                }
-                // A nested scene that holds only audio (OBS imports often have one) is canvas-sized but shows
-                // nothing: clicks must reach the sources under it, not select it.
-                if let ferrous_core::SourceConfig::Scene { name } = &i.source {
-                    if self.scene_shows_nothing(name, 0) {
-                        return None;
-                    }
-                }
-                let (t, visible) = self.layout_of(vert, i, (w, h));
-                if !visible {
-                    return None;
-                }
-                Some((i.id, i.locked, (w, h), t))
-            })
-            .collect();
+        let items = self.placed_items(vert);
         let hit = |cp: Pos2| {
             items
                 .iter()
                 .find(|i| i.3.contains(i.2 .0, i.2 .1, cp.x, cp.y))
         };
+        // A click goes through a locked source, as in OBS; it is picked in the Sources list.
+        let pick = |cp: Pos2| {
+            items
+                .iter()
+                .find(|i| !i.1 && i.3.contains(i.2 .0, i.2 .1, cp.x, cp.y))
+        };
 
         // Right-click: select what's under the pointer and show its menu
         // (as in OBS), followed by the preview options.
         if resp.secondary_clicked() {
-            self.selected = resp
+            let under = resp
                 .interact_pointer_pos()
                 .and_then(|p| hit(to_canvas(p)))
-                .map(|i| i.0);
+                .map(|i| self.level_of(i.0));
+            // On part of a selection, the menu is for all of it.
+            if !under.is_some_and(|id| self.is_selected(id)) {
+                self.select_only(under);
+            }
         }
         // On the vertical canvas "Hide" means hidden there only.
         let target = self.selected.and_then(|id| {
             let it = self.edit_scene().items.iter().find(|i| i.id == id)?;
-            let visible = if vert {
-                self.layout_of(true, it, (0, 0)).1
-            } else {
-                it.visible
-            };
-            Some((id, self.menu_state(it, visible)))
+            Some((id, self.menu_state(it, self.shown_on(vert, id))))
         });
         let mut menu_action = None;
         resp.context_menu(|ui| {
@@ -1003,19 +1369,34 @@ impl FerrousApp {
             self.source_action(id, a, vert);
         }
 
-        let alt = ui.input(|i| i.modifiers.alt);
-        let shift = ui.input(|i| i.modifiers.shift);
-        // Alt is the crop modifier for the grips, as it always has been; on a
-        // move it means "no snapping" instead.
-        let mode = if alt {
+        // OBS's modifiers: Alt on a side or corner crops, Shift on a corner stretches, Ctrl moves
+        // without snapping.
+        let (alt, shift, free) = ui.input(|i| {
+            let m = i.modifiers;
+            (m.alt, m.shift, m.ctrl || m.command)
+        });
+        if ui.input(|i| i.pointer.any_pressed()) {
+            if resp.contains_pointer() {
+                self.keys_on_canvas = Some(vert);
+            } else if self.keys_on_canvas == Some(vert) {
+                self.keys_on_canvas = None;
+            }
+        }
+        let mode = if alt || cropping {
             crate::canvas_handles::HandleMode::Crop
         } else {
             crate::canvas_handles::HandleMode::Resize
         };
-        let selected_item = self
-            .selected
-            .and_then(|id| items.iter().find(|i| i.0 == id))
-            .copied();
+        // The box with the grips. A hidden source has none to grab.
+        let mut chosen = self
+            .target_on(vert)
+            .filter(|c| c.set || items.iter().any(|i| c.ids.contains(&i.0)));
+        let held = ui.input(super::selection::click_modifiers);
+        let extend = held.shift || held.ctrl || held.command;
+        let grip_at = |c: &super::selection::Target, cp: Pos2| {
+            let hits = grips_of(c, scale, mode);
+            crate::canvas_handles::hit_test(&hits, cp)
+        };
 
         if resp.drag_started() {
             // Hit-test where the button went down, not where the pointer is
@@ -1026,99 +1407,125 @@ impl FerrousApp {
                 .or(resp.interact_pointer_pos())
             {
                 let cp = to_canvas(p);
-                // Grips stick out past the box. When the press is on a
-                // different source that lies outside the selected one, it
-                // belongs to that source, not to a handle.
-                let grip = selected_item
-                    .filter(|(id, _, src, t)| {
-                        t.contains(src.0, src.1, cp.x, cp.y) || hit(cp).is_none_or(|o| o.0 == *id)
-                    })
-                    .filter(|(_, locked, _, _)| !locked)
-                    .and_then(|(_, _, src, t)| {
-                        crate::canvas_handles::handle_at(
-                            crate::canvas_handles::box_rect(&t, src),
-                            t.rotation,
-                            scale,
-                            mode,
+                // Grips stick out past the box and win over whatever is there, as in OBS: with a
+                // game filling the canvas there is always another source under their outer half.
+                let grip = chosen
+                    .as_ref()
+                    .filter(|c| !c.locked)
+                    .and_then(|c| grip_at(c, cp));
+                let body = if cropping { None } else { pick(cp) };
+                let body = body.map(|it| self.level_of(it.0));
+                let scene = self.edit_scene().name.clone();
+                let start = press_start(grip, body);
+                if let PressStart::Move(id) = start {
+                    if !self.is_selected(id) {
+                        if extend {
+                            self.toggle_selected(id);
+                        } else {
+                            self.select_only(Some(id));
+                        }
+                    }
+                    chosen = self.target_on(vert);
+                }
+                let kind = match (start, &chosen) {
+                    (PressStart::Handle(handle), Some(c)) => {
+                        let mut state = crate::canvas_handles::HandleDrag::new(
+                            handle,
+                            if c.set {
+                                crate::canvas_handles::HandleMode::Resize
+                            } else {
+                                mode
+                            },
                             cp,
-                        )
+                            c.t,
+                            c.src,
+                            canvas_kind(vert),
+                        );
+                        state.ratio = self.crop_view.as_ref().and_then(|c| c.ratio);
+                        Some(DragKind::Handles(state))
+                    }
+                    (PressStart::Move(_), Some(c)) if !c.locked => Some(DragKind::Move(
+                        crate::canvas_drag::DragState::new(cp, c.t, c.src, canvas_kind(vert)),
+                    )),
+                    (PressStart::Nothing, Some(c))
+                        if cropping && c.t.contains(c.src.0, c.src.1, cp.x, cp.y) =>
+                    {
+                        Some(DragKind::Slide(Slide {
+                            start: cp,
+                            original: c.t,
+                            current: c.t,
+                        }))
+                    }
+                    (PressStart::Nothing, _) if !cropping => {
+                        self.marquee = Some(Marquee {
+                            vert,
+                            from: cp,
+                            before: self.selection(),
+                            add: extend,
+                        });
+                        None
+                    }
+                    _ => None,
+                };
+                if let (Some(kind), Some(c)) = (kind, &chosen) {
+                    self.drag = Some(Drag {
+                        id: c.ids[0],
+                        src_size: c.src,
+                        vert,
+                        scene,
+                        kind,
+                        set: c.set.then(|| c.clone()),
                     });
-                let body = hit(cp);
-                let drag_scene = self.edit_scene().name.clone();
-                match press_start(grip, body.map(|it| it.0)) {
-                    PressStart::Handle(handle) => {
-                        if let Some((id, _, src, t)) = selected_item {
-                            self.drag = Some(Drag {
-                                id,
-                                src_size: src,
-                                vert,
-                                scene: drag_scene,
-                                kind: DragKind::Handles(crate::canvas_handles::HandleDrag::new(
-                                    handle,
-                                    mode,
-                                    cp,
-                                    t,
-                                    src,
-                                    canvas_kind(vert),
-                                )),
-                            });
-                        }
-                    }
-                    PressStart::Move(id) => {
-                        // A press on a body selects that item, as before; a
-                        // locked one is selected but not dragged.
-                        self.selected = Some(id);
-                        if let Some(it) = body.filter(|it| it.0 == id && !it.1) {
-                            self.drag = Some(Drag {
-                                id,
-                                src_size: it.2,
-                                vert,
-                                scene: drag_scene,
-                                kind: DragKind::Move(crate::canvas_drag::DragState::new(
-                                    cp,
-                                    it.3,
-                                    it.2,
-                                    canvas_kind(vert),
-                                )),
-                            });
-                        }
-                    }
-                    PressStart::Nothing => {}
                 }
             }
         }
         if resp.clicked() {
             if let Some(p) = resp.interact_pointer_pos() {
                 let cp = to_canvas(p);
-                let on_handle = selected_item
-                    .filter(|(id, _, src, t)| {
-                        t.contains(src.0, src.1, cp.x, cp.y) || hit(cp).is_none_or(|o| o.0 == *id)
-                    })
-                    .filter(|(_, locked, _, _)| !locked)
-                    .is_some_and(|(_, _, src, t)| {
-                        crate::canvas_handles::handle_at(
-                            crate::canvas_handles::box_rect(&t, src),
-                            t.rotation,
-                            scale,
-                            mode,
-                            cp,
-                        )
-                        .is_some()
-                    });
-                if !on_handle {
-                    self.selected = hit(cp).map(|i| i.0);
+                let on_handle = chosen
+                    .as_ref()
+                    .filter(|c| !c.locked)
+                    .is_some_and(|c| grip_at(c, cp).is_some());
+                if cropping {
+                    // A click beside the frame finishes, like Done.
+                    let on_frame = chosen
+                        .as_ref()
+                        .is_some_and(|c| c.t.contains(c.src.0, c.src.1, cp.x, cp.y));
+                    if !on_handle && !on_frame {
+                        self.crop_view = None;
+                    }
+                } else if !on_handle {
+                    let leaf = pick(cp).map(|i| i.0);
+                    let level = leaf.map(|i| self.level_of(i));
+                    match level {
+                        Some(id) if extend => self.toggle_selected(id),
+                        None if extend => {}
+                        _ => self.select_only(level),
+                    }
+                    // A double click goes into a group, one level at a time.
+                    if let (true, Some(leaf), Some(level)) = (resp.double_clicked(), leaf, level) {
+                        self.select_only(Some(self.level_inside(leaf, level)));
+                    }
                 }
             }
         }
+        self.marquee_step(ui, &resp, vert, &to_canvas, &items);
 
-        // Snap lines for a move: the canvas plus every other visible item.
+        // Snap lines for a move or a resize: the canvas plus every other visible item.
         let snap_set = self.drag.as_ref().and_then(|d| {
-            if d.vert != vert || !matches!(&d.kind, DragKind::Move(_)) {
+            if d.vert != vert
+                || matches!(&d.kind, DragKind::Slide(_))
+                || d.handle_mode() == Some(crate::canvas_handles::HandleMode::Crop)
+            {
                 return None;
             }
             let mut set = crate::canvas_drag::SnapSet::new(Vec2::new(cw, ch), 0.0);
             for (id, _, (w, h), t) in &items {
-                if *id == d.id {
+                let moving = d
+                    .set
+                    .as_ref()
+                    .is_some_and(|s| s.leaves.iter().any(|l| l.0 == *id));
+                if *id == d.id || moving {
                     continue;
                 }
                 let name = self
@@ -1139,16 +1546,22 @@ impl FerrousApp {
         if let Some(p) = resp.interact_pointer_pos() {
             if let Some(drag) = self.drag.as_mut().filter(|d| d.vert == vert) {
                 let cp = to_canvas(p);
+                let targets: &[crate::canvas_drag::SnapTarget] =
+                    snap_set.as_ref().map_or(&[], |set| set.targets());
+                let reach = crate::canvas_drag::canvas_threshold(scale);
                 match &mut drag.kind {
                     DragKind::Move(state) => {
-                        let targets: &[crate::canvas_drag::SnapTarget] =
-                            snap_set.as_ref().map_or(&[], |set| set.targets());
-                        state.alt_disables_snap = alt;
-                        state.update(cp, targets, crate::canvas_drag::canvas_threshold(scale));
+                        state.no_snap = free;
+                        state.canvas_size = Vec2::new(cw, ch);
+                        state.update(cp, targets, reach);
                     }
                     DragKind::Handles(state) => {
-                        state.shift_held = shift;
-                        state.update(cp);
+                        // A set has one scale: it keeps its shape.
+                        state.shift_held = shift && drag.set.is_none();
+                        state.update(cp, if free { &[] } else { targets }, reach);
+                    }
+                    DragKind::Slide(s) => {
+                        s.current = crate::canvas_handles::slide_picture(&s.original, cp - s.start);
                     }
                 }
             }
@@ -1167,9 +1580,15 @@ impl FerrousApp {
                         })
                     }
                     DragKind::Handles(state) => state.commit(),
+                    DragKind::Slide(s) => (s.current != s.original).then_some(s.current),
                 };
-                write_commit(committed, |t| {
-                    self.set_layout(vert, id, src, |tf| *tf = t);
+                let start = drag.original();
+                write_commit(committed, |t| match &drag.set {
+                    Some(set) => {
+                        let map = super::selection::map_between(&start, &t);
+                        self.map_items(vert, &set.ids, map);
+                    }
+                    None => self.set_layout(vert, id, src, |tf| *tf = t),
                 });
             }
         }
@@ -1177,144 +1596,214 @@ impl FerrousApp {
             // Nothing has been written during the gesture, so dropping the
             // draft (and its override) restores the press-time transform.
             self.cancel_drag();
+            if let Some(m) = self.marquee.take() {
+                self.select_all(m.before);
+            }
         }
 
         // The picture follows the gesture. The draft transform goes to the compositor as a
         // transient override — never to the scene — every frame the gesture is live (refreshing it
         // is also what keeps it from expiring); release and Escape above took it away first, so
         // this frame draws the committed (or restored) placement instead of one more draft.
-        self.sync_drag_override(vert);
+        self.sync_drag_override(ui.ctx(), vert);
 
-        // Selection outline, grips and the live gesture's feedback. The scene is not written until
-        // release: the draft transform is what moves here, and it is also what the picture above
-        // was drawn with (through the engine's transient override), so the box and the picture
-        // agree for the whole gesture.
-        if let Some((id, locked, src, scene_t)) = self.selected.and_then(|id| {
-            self.edit_scene()
-                .items
-                .iter()
-                .find(|i| i.id == id)
-                .and_then(|i| {
-                    let ((w, h), _) = self.engine.source_info(id)?;
-                    let (t, _) = self.layout_of(vert, i, (w, h));
-                    Some((id, i.locked, (w, h), t))
-                })
-        }) {
-            if !locked {
-                let dragging = self.drag.as_ref().filter(|d| d.vert == vert && d.id == id);
-                let t = dragging.map_or(scene_t, Drag::current_transform);
-                let paint_mode = dragging.and_then(Drag::handle_mode).unwrap_or(mode);
-                let color = if paint_mode == crate::canvas_handles::HandleMode::Crop {
-                    theme::warn()
-                } else {
-                    theme::accent()
-                };
-                let box_rect = crate::canvas_handles::box_rect(&t, src);
-                let hits = match (paint_mode, t.is_rotated()) {
-                    (crate::canvas_handles::HandleMode::Resize, false) => {
-                        crate::canvas_handles::handles(box_rect, scale)
-                    }
-                    (crate::canvas_handles::HandleMode::Resize, true) => {
-                        crate::canvas_handles::handles_rotated(box_rect, t.rotation, scale)
-                    }
-                    (crate::canvas_handles::HandleMode::Crop, _) => {
-                        crate::canvas_handles::handles_for(box_rect, t.rotation, scale, paint_mode)
-                    }
-                };
+        self.canvas_overlay(ui, &resp, view, vert, mode, &items);
+    }
 
-                let k = t.corners(src.0, src.1).map(|(x, y)| to_screen(x, y));
-                painter.add(egui::Shape::closed_line(
-                    k.to_vec(),
-                    Stroke::new(1.5, color),
-                ));
-
-                for hit in hits.iter().filter(|h| h.enabled && !h.kind.is_rotate()) {
-                    let c = to_screen(hit.center.x, hit.center.y);
-                    let r = Rect::from_center_size(c, Vec2::splat(hit.half * 2.0 * scale));
-                    painter.rect_filled(r, CornerRadius::same(2), color);
-                    painter.rect_stroke(
-                        r,
-                        CornerRadius::same(2),
-                        Stroke::new(1.0, theme::bg()),
-                        StrokeKind::Outside,
-                    );
+    /// The selection box drawn from an empty part of the canvas: what it touches is selected as it
+    /// goes.
+    fn marquee_step(
+        &mut self,
+        ui: &egui::Ui,
+        resp: &egui::Response,
+        vert: bool,
+        to_canvas: &dyn Fn(Pos2) -> Pos2,
+        items: &[super::selection::Placed],
+    ) {
+        let Some(m) = self.marquee.as_ref().filter(|m| m.vert == vert) else {
+            return;
+        };
+        if let Some(p) = resp.interact_pointer_pos() {
+            let area = Rect::from_two_pos(m.from, to_canvas(p));
+            let mut ids = if m.add { m.before.clone() } else { Vec::new() };
+            // Back to front, so the front one ends up the main one.
+            for (leaf, locked, src, t) in items.iter().rev() {
+                let (x0, y0, x1, y1) = t.bounds(src.0, src.1);
+                let b = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
+                if *locked || !area.intersects(b) {
+                    continue;
                 }
-
-                let knob = hits
+                let mut id = *leaf;
+                while let Some(p) = self
+                    .edit_scene()
+                    .items
                     .iter()
-                    .find(|h| h.kind.is_rotate() && h.enabled)
-                    .map(|h| to_screen(h.center.x, h.center.y));
-                if let Some(knob) = knob {
-                    let top_hit = &hits[crate::canvas_handles::HandleKind::N.index()];
-                    let top = to_screen(top_hit.center.x, top_hit.center.y);
-                    let rotating = dragging
-                        .and_then(Drag::handle)
-                        .is_some_and(|h| h.is_rotate());
-                    let hot = rotating
-                        || resp
-                            .hover_pos()
-                            .is_some_and(|p| (p - knob).length() <= 10.0);
-                    painter.line_segment([top, knob], Stroke::new(1.0, color));
-                    painter.circle_filled(knob, if hot { 6.5 } else { 5.0 }, color);
-                    painter.circle_stroke(
-                        knob,
-                        if hot { 6.5 } else { 5.0 },
-                        Stroke::new(1.0, theme::bg()),
-                    );
-                    let angle = dragging
-                        .and_then(|d| match &d.kind {
-                            DragKind::Handles(state) if state.handle().is_rotate() => state.label(),
-                            _ => None,
-                        })
-                        .map(str::to_string)
-                        .or_else(|| t.is_rotated().then(|| format!("{:.1}°", t.rotation)));
-                    if let Some(text) = angle {
-                        painter.text(
-                            knob + Vec2::new(10.0, -10.0),
-                            Align2::LEFT_BOTTOM,
-                            text,
-                            egui::FontId::proportional(11.0),
-                            color,
-                        );
+                    .find(|i| i.id == id)
+                    .and_then(|i| i.parent)
+                {
+                    id = p;
+                }
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            self.select_all(ids);
+        }
+        if resp.drag_stopped() || !ui.input(|i| i.pointer.any_down()) {
+            self.marquee = None;
+        }
+    }
+
+    /// Selection outline, grips and the live gesture's feedback. The scene is not written until
+    /// release: the draft transform is what moves here, and it is also what the picture was drawn
+    /// with (through the engine's transient override), so the box and the picture agree for the
+    /// whole gesture.
+    fn canvas_overlay(
+        &mut self,
+        ui: &mut egui::Ui,
+        resp: &egui::Response,
+        view: super::canvas_edit::View,
+        vert: bool,
+        mode: crate::canvas_handles::HandleMode,
+        items: &[super::selection::Placed],
+    ) {
+        use super::canvas_edit as edit;
+        use crate::canvas_handles as grips;
+        let painter = ui.painter_at(view.pane);
+        let cropping = self.crop_view.as_ref().is_some_and(|c| c.vert == vert);
+        let gesture = self.drag.as_ref().filter(|d| d.vert == vert);
+        let pointer = gesture
+            .and_then(|_| resp.interact_pointer_pos())
+            .or(resp.hover_pos());
+        let to_canvas = |p: Pos2| ((p - view.rect.min) / view.scale).to_pos2();
+
+        if let Some(m) = self.marquee.as_ref().filter(|m| m.vert == vert) {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let from = view.screen(m.from.x, m.from.y);
+                edit::marquee(&painter, view, Rect::from_two_pos(from, p));
+            }
+        }
+        if let Some(chosen) = self.target_on(vert) {
+            let (locked, src) = (chosen.locked, chosen.src);
+            let dragging = gesture.filter(|d| chosen.ids.contains(&d.id));
+            let t = dragging.map_or(chosen.t, Drag::current_transform);
+            // The scene still has the press-time box, so the live one keeps that size to scale from.
+            let src = dragging.map_or(src, |d| d.src_size);
+            let mode = dragging.and_then(Drag::handle_mode).unwrap_or(mode);
+            let shown = super::selection::Target {
+                t,
+                src,
+                ..chosen.clone()
+            };
+            let hits = grips_of(&shown, view.scale, mode);
+            if chosen.set {
+                let map = dragging.map(Drag::map);
+                for (_, _, src, t) in &chosen.leaves {
+                    let t = map.map_or(*t, |m| m.apply(t));
+                    edit::member_outline(&painter, view, &t, *src);
+                }
+            }
+            let on_grip = pointer
+                .filter(|_| !locked && dragging.is_none())
+                .and_then(|p| grips::hit_test(&hits, to_canvas(p)));
+            let hot = dragging.and_then(Drag::handle).or(on_grip);
+
+            if cropping {
+                edit::crop_frame(&painter, view, &t, src, self.crop_texture(), hot);
+            } else {
+                if let Some(d) = dragging {
+                    if d.original() != t {
+                        edit::ghost(&painter, view, &d.original(), src);
                     }
                 }
-
-                if let Some(drag) = dragging {
-                    for g in match &drag.kind {
-                        DragKind::Move(state) => state.guides(),
-                        DragKind::Handles(state) => state.guides(),
-                    } {
-                        let [a, b] = g.screen_line(rect, scale);
-                        painter.line_segment([a, b], Stroke::new(1.0, theme::accent()));
-                    }
-                    if let Some(text) = match &drag.kind {
-                        DragKind::Handles(state) if !state.handle().is_rotate() => state.label(),
-                        _ => None,
-                    } {
-                        painter.text(
-                            to_screen(t.x, t.y) + Vec2::new(0.0, -6.0),
-                            Align2::LEFT_BOTTOM,
-                            text,
-                            egui::FontId::proportional(11.0),
-                            theme::accent(),
-                        );
-                    }
-                    if let Some(handle) = drag.handle() {
-                        ui.ctx().set_cursor_icon(crate::canvas_handles::cursor(
-                            handle, paint_mode, t.rotation,
-                        ));
-                    }
-                } else if let Some(cp) = resp.hover_pos().map(to_canvas) {
-                    if let Some(handle) = crate::canvas_handles::handle_at(
-                        box_rect, t.rotation, scale, paint_mode, cp,
-                    ) {
-                        ui.ctx().set_cursor_icon(crate::canvas_handles::cursor(
-                            handle, paint_mode, t.rotation,
-                        ));
+                edit::selection(&painter, view, &t, src, &hits, locked, hot);
+            }
+            if let Some(d) = dragging {
+                let lines = match &d.kind {
+                    DragKind::Move(state) => state.guides(),
+                    DragKind::Handles(state) => state.guides(),
+                    DragKind::Slide(_) => &[],
+                };
+                let (x0, y0, x1, y1) = t.bounds(src.0, src.1);
+                let on_screen = Rect::from_two_pos(view.screen(x0, y0), view.screen(x1, y1));
+                edit::guides(&painter, view, lines, on_screen);
+                if let (DragKind::Handles(state), Some(p)) = (&d.kind, pointer) {
+                    if let Some(value) = state.label() {
+                        let hint = (state.mode() == grips::HandleMode::Resize).then(|| {
+                            let shape = !state.handle().is_rotate();
+                            let hint = if chosen.set && shape {
+                                "Shape kept"
+                            } else {
+                                state.hint()
+                            };
+                            (hint, shape.then(|| state.keeps_shape()))
+                        });
+                        edit::readout(&painter, view, p, value, hint);
                     }
                 }
             }
+            let cursor = match (hot, dragging.map(|d| &d.kind)) {
+                (Some(h), _) => Some(grips::cursor(h, mode, t.rotation)),
+                (None, Some(DragKind::Move(_) | DragKind::Slide(_))) => {
+                    Some(egui::CursorIcon::Grabbing)
+                }
+                _ => pointer
+                    .map(to_canvas)
+                    .filter(|p| !locked && t.contains(src.0, src.1, p.x, p.y))
+                    .map(|_| {
+                        if cropping {
+                            egui::CursorIcon::Grab
+                        } else {
+                            egui::CursorIcon::Move
+                        }
+                    }),
+            };
+            if let Some(cursor) = cursor {
+                ui.ctx().set_cursor_icon(cursor);
+            }
+            if hot.is_some() {
+                self.canvas_bar(ui, view, vert, resp.contains_pointer());
+                return;
+            }
         }
+        // What a click would pick. Nothing lights up over the source that is already selected.
+        if !cropping && self.drag.is_none() {
+            let under = resp.hover_pos().map(to_canvas).and_then(|p| {
+                items
+                    .iter()
+                    .find(|(_, locked, src, t)| !locked && t.contains(src.0, src.1, p.x, p.y))
+            });
+            let level = under.map(|(leaf, ..)| self.level_of(*leaf));
+            if let (Some((leaf, _, src, t)), Some(id)) =
+                (under, level.filter(|id| !self.is_selected(*id)))
+            {
+                // A group lights up whole.
+                let (src, t) = if id == *leaf {
+                    (*src, *t)
+                } else {
+                    let inside = self.scenes.descendants(id);
+                    let all: Vec<_> = items
+                        .iter()
+                        .filter(|i| inside.contains(&i.0))
+                        .copied()
+                        .collect();
+                    let b = super::selection::around(&all).unwrap_or(Rect::ZERO);
+                    let t = Transform {
+                        x: b.min.x,
+                        y: b.min.y,
+                        scale_x: b.width() / 1000.0,
+                        scale_y: b.height() / 1000.0,
+                        ..Default::default()
+                    };
+                    ((1000, 1000), t)
+                };
+                if let Some((icon, name)) = self.hover_name(id) {
+                    edit::hover_outline(&painter, view, &t, src, name, icon);
+                }
+            }
+        }
+        let over = ui.rect_contains_pointer(view.pane);
+        self.canvas_bar(ui, view, vert, over);
     }
 }
 

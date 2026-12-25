@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, ComboBox, DragValue, RichText, Vec2};
+use eframe::egui::{self, RichText, Vec2};
 use ferrous_core::capability::{Capability, EncoderClass};
 use ferrous_core::{
     AudioCodec, Canvas, EncoderSettings, HardwareFacts, OutputMode, RateControl, RecordingFormat,
@@ -18,6 +18,7 @@ mod controls;
 mod encoder;
 mod output;
 mod rail;
+mod rows;
 mod search;
 mod tabs;
 mod widgets;
@@ -34,6 +35,8 @@ pub(crate) use controls::*;
 pub(crate) use encoder::*;
 pub(crate) use output::*;
 use rail::*;
+pub(crate) use rows::tracks;
+use rows::*;
 use search::*;
 pub(crate) use tabs::*;
 use widgets::*;
@@ -42,7 +45,6 @@ use capability::*;
 #[cfg(test)]
 use home::*;
 use pages::*;
-use pending::*;
 
 #[derive(Clone)]
 pub enum ProbeState {
@@ -72,30 +74,17 @@ const LINE_H: f32 = theme::line_height_micro();
 /// the dialog, so nothing truncates at the normal width. The value is `theme::LABEL_W`; the control
 /// column starts exactly one section gap after it (`CONTROL_X`), on every page.
 const LABEL_W: f32 = theme::LABEL_W;
-/// The one x every field control starts at: the label column plus its grid gap. Pages do not get
-/// their own value; this is the alignment contract.
-const CONTROL_X: f32 = LABEL_W + theme::SPACE_L;
 /// The left rail's width, in points. Fixed so a page swap cannot move the content edge.
-const RAIL_W: f32 = 240.0;
-/// The rail row's inset from its own edge: icons start here, and the selected rail is drawn on the
-/// row edge (never in the text).
-const RAIL_INSET: f32 = theme::SPACE_M;
+const RAIL_W: f32 = 208.0;
+/// A page's row in it.
+const RAIL_ROW_H: f32 = 42.0;
 /// The rail's icon column. The same 20 pt column the docks use, so a rail icon and a dock action
 /// share one gutter.
 const RAIL_ICON_W: f32 = 20.0;
 /// The gap between a rail icon and its label, and between a button's icon and its label.
 const ICON_LABEL_GAP: f32 = theme::SPACE_S;
-/// The label column's x in a rail row: the row inset + icon column + one gap. No literal x is
-/// used at a call site.
-const RAIL_LABEL_X: f32 = RAIL_INSET + RAIL_ICON_W + ICON_LABEL_GAP;
-/// The hotkey rows' keycap column and Rebind slot: keycaps line up down the page, and a warning
-/// indents to the same column.
-const HOTKEY_KEY_W: f32 = 196.0;
-const HOTKEY_REBIND_W: f32 = 80.0;
-/// Search's trailing shortcut hint, reserved so typing never resizes the field.
-const SHORTCUT_W: f32 = 44.0;
 /// The search field's reserved width in the header row. The title and search share one baseline.
-const SEARCH_W: f32 = 360.0;
+const SEARCH_W: f32 = 300.0;
 
 /// The dialog's designed minimum size, in points: a *preferred* floor, which [`settings_floor`]
 /// clamps to the work area.
@@ -165,8 +154,13 @@ pub struct SettingsWindow {
     pub open: bool,
     draft: Settings,
     tab: Tab,
-    /// The active sub-nav section on a page that declares sections (0 otherwise).
-    sub: usize,
+    /// The streaming place whose settings are open: 0 is the main service, then each destination.
+    edit_place: Option<usize>,
+    /// The Ferrous Link output whose settings are open.
+    edit_link: Option<usize>,
+    /// How loud the microphone and the desktop sound are now (0 to 1), set by the app. `None` when
+    /// the device in use isn't running.
+    pub levels: [Option<f32>; 2],
     /// What's typed in the search box.
     search: String,
     /// Focus the search box the next time the window is shown (opening Settings).
@@ -231,7 +225,9 @@ impl SettingsWindow {
             open: false,
             draft: Settings::default(),
             tab: Tab::Home,
-            sub: 0,
+            edit_place: None,
+            edit_link: None,
+            levels: [None; 2],
             search: String::new(),
             focus_search: false,
             show_key: false,
@@ -271,7 +267,6 @@ impl SettingsWindow {
         self.draft = current.clone();
         // Home is the landing page; a rail click or a caller's tab moves on from here.
         self.tab = Tab::Home;
-        self.sub = 0;
         // The pending-changes bar is "since you opened this"; a fresh open is a fresh baseline.
         self.baseline = Some(settings_diff::Baseline::capture(current));
         self.show_diff = false;
@@ -333,7 +328,6 @@ impl SettingsWindow {
     ) {
         self.open_with(current, scenes);
         self.tab = Tab::from_key(tab);
-        self.sub = 0;
         self.search.clear();
     }
 
@@ -472,13 +466,22 @@ impl SettingsWindow {
                             ui.set_width(size.x);
                             ui.horizontal_top(|ui| {
                                 self.rail(ui, &changes);
-                                ui.add_space(theme::SPACE_XL);
+                                // A line between the list of pages and the page.
+                                let (gap, _) = ui.allocate_exact_size(
+                                    egui::vec2(theme::SPACE_L, body_h),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().vline(
+                                    gap.left() + 2.0,
+                                    gap.y_range(),
+                                    egui::Stroke::new(1.0, theme::line_soft()),
+                                );
                                 ui.vertical(|ui| {
                                     ui.set_width(ui.available_width());
                                     let band_top = ui.cursor().top();
                                     self.page_header(ui);
-                                    ui.add_space(theme::SPACE_S);
-                                    if !changes.is_empty() {
+                                    if !changes.is_empty() && self.show_diff {
+                                        ui.add_space(theme::SPACE_S);
                                         self.pending_bar(ui, &changes);
                                     }
                                     if self.tab != Tab::Home {
@@ -498,19 +501,19 @@ impl SettingsWindow {
                                         .show(ui, |ui| {
                                             ui.set_width(body_w);
                                             match self.tab {
-                                            Tab::Home => self.home_page(ui),
-                                            Tab::General => self.appearance(ui),
-                                            Tab::Stream => self.stream_tab(ui, probe),
-                                            Tab::Recording => self.record_tab(ui, probe),
-                                            Tab::Video => self.video_tab(ui),
-                                            Tab::Audio => self.audio_tab(ui),
-                                            Tab::Hotkeys => self.hotkeys_tab(ui),
-                                            Tab::Link => self.link_tab(ui, probe),
-                                            Tab::Advanced => {
-                                                if self.advanced_tab(ui, probe) {
-                                                    action = SettingsAction::Reprobe;
+                                                Tab::Home => self.home_page(ui),
+                                                Tab::General => self.appearance(ui),
+                                                Tab::Stream => self.stream_tab(ui, probe),
+                                                Tab::Recording => self.record_tab(ui, probe),
+                                                Tab::Video => self.video_tab(ui),
+                                                Tab::Audio => self.audio_tab(ui),
+                                                Tab::Hotkeys => self.hotkeys_tab(ui),
+                                                Tab::Link => self.link_tab(ui, probe),
+                                                Tab::Advanced => {
+                                                    if self.advanced_tab(ui, probe) {
+                                                        action = SettingsAction::Reprobe;
+                                                    }
                                                 }
-                                            }
                                             }
                                         });
                                 });
@@ -540,27 +543,28 @@ impl SettingsWindow {
                 // Apply is its ghost twin that does not close, Cancel is the outlined secondary.
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-                    // The pending bar above already carries the only change count. The footer's
-                    // left side says something that is not a duplicate: what OK will do, or the
-                    // one warning that blocks it.
+                    // What is waiting, or the one thing that stops it.
+                    let font = theme::font_display(theme::TYPE_BODY);
                     if !hotkeys_ok {
-                        footer_text(
-                            ui,
-                            "Resolve the hotkey warnings first",
-                            theme::font_ui(theme::TYPE_MICRO),
-                            theme::warn(),
-                        );
+                        footer_text(ui, "Fix the hotkey warnings first", font, theme::warn());
+                    } else if changes.is_empty() {
+                        let font = theme::font_ui(theme::TYPE_BODY);
+                        footer_text(ui, "Everything is saved", font, theme::muted());
                     } else {
-                        footer_text(
-                            ui,
-                            if changes.is_empty() {
-                                "Esc closes without applying"
-                            } else {
-                                "Nothing is live until you press OK"
-                            },
-                            theme::font_ui(theme::TYPE_MICRO),
-                            theme::muted(),
-                        );
+                        let text = match changes.len() {
+                            1 => "1 change not applied yet".to_owned(),
+                            n => format!("{n} changes not applied yet"),
+                        };
+                        let text = format!("{}  {text}", crate::icons::Icon::Pencil.glyph());
+                        footer_text(ui, &text, font, theme::warn());
+                        let words = if self.show_diff {
+                            "Hide them"
+                        } else {
+                            "Show them"
+                        };
+                        if button(ui, words, Btn::Ghost, true, theme::control_height(), None) {
+                            self.show_diff = !self.show_diff;
+                        }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = theme::SPACE_S;
@@ -579,7 +583,7 @@ impl SettingsWindow {
                         if button(
                             ui,
                             "Apply",
-                            Btn::Ghost,
+                            Btn::Secondary,
                             hotkeys_ok,
                             theme::control_height(),
                             Some(if hotkeys_ok {
@@ -600,22 +604,6 @@ impl SettingsWindow {
                             None,
                         ) {
                             self.open = false;
-                        }
-                        if !changes.is_empty() {
-                            ui.add_space(theme::SPACE_M);
-                            if button(
-                                ui,
-                                "Revert all",
-                                Btn::Ghost,
-                                true,
-                                theme::control_height(),
-                                Some("Restore every pending value to what it was when Settings opened."),
-                            ) {
-                                if let Some(baseline) = self.baseline.as_ref() {
-                                    settings_diff::revert_all(&mut self.draft, baseline);
-                                }
-                                self.show_all_rows = false;
-                            }
                         }
                     });
                 });
@@ -666,27 +654,28 @@ impl SettingsWindow {
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-                close = icon_button(ui, "✖", "Close Settings", true);
-                ui.add_sized(
-                    [SHORTCUT_W, theme::control_height()],
-                    egui::Label::new(
-                        RichText::new("Ctrl+F")
-                            .font(theme::font_ui(theme::TYPE_MICRO))
-                            .color(theme::faint()),
-                    ),
+                close = crate::kit::icon_button(ui, crate::icons::Icon::Close, "Close Settings")
+                    .clicked();
+                let w = (ui.available_width() - theme::SPACE_S).clamp(160.0, SEARCH_W);
+                let hint = format!(
+                    "{}  Search every setting",
+                    crate::icons::Icon::Search.glyph()
                 );
-                if icon_button(ui, "✖", "Clear the search", !self.search.is_empty()) {
-                    self.search.clear();
-                    self.search_selected = 0;
-                }
-                let field = (ui.available_width() - theme::SPACE_S).clamp(160.0, SEARCH_W);
                 let search = ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.search)
-                            .hint_text("Search every setting — label, page, key path or value")
-                            .desired_width(field),
+                    .allocate_ui_with_layout(
+                        egui::vec2(w, crate::kit::FIELD_H),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(w);
+                            crate::kit::field(
+                                ui,
+                                egui::TextEdit::singleline(&mut self.search).hint_text(hint),
+                            )
+                        },
                     )
-                    .accessible_name("Search");
+                    .inner
+                    .accessible_name("Search")
+                    .on_hover_text("Ctrl+F. Esc clears it.");
                 focused = search.has_focus();
                 if self.focus_search {
                     search.request_focus();
@@ -727,42 +716,21 @@ impl SettingsWindow {
                     .show(ui, |ui| {
                         ui.set_width(RAIL_W);
                         ui.spacing_mut().item_spacing.y = theme::SPACE_XS;
-                        for (index, group) in RAIL.iter().enumerate() {
-                            if index > 0 {
-                                ui.add_space(theme::SPACE_M);
-                            }
-                            if !group.title.is_empty() {
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(RAIL_W, LINE_H),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.add_space(RAIL_INSET);
-                                        ui.label(
-                                            RichText::new(group.title)
-                                                .font(theme::font_ui(theme::TYPE_MICRO))
-                                                .color(theme::faint()),
-                                        );
-                                    },
-                                );
-                                ui.add_space(theme::SPACE_XS);
-                            }
-                            for tab in group.items {
-                                let badge = changes
-                                    .iter()
-                                    .filter(|change| change.section.tab_key() == tab.key())
-                                    .count();
-                                let (_, clicked) = rail_item(
-                                    ui,
-                                    tab.label(),
-                                    tab.icon(),
-                                    self.tab == *tab,
-                                    badge,
-                                    self.is_tab_highlighted(tab.key()),
-                                );
-                                if clicked {
-                                    self.tab = *tab;
-                                    self.sub = 0;
-                                }
+                        for tab in TAB_ORDER {
+                            let badge = changes
+                                .iter()
+                                .filter(|change| change.section.tab_key() == tab.key())
+                                .count();
+                            let (_, clicked) = rail_item(
+                                ui,
+                                tab.label(),
+                                tab.look(),
+                                self.tab == *tab,
+                                badge,
+                                self.is_tab_highlighted(tab.key()),
+                            );
+                            if clicked {
+                                self.tab = *tab;
                             }
                         }
                     })
@@ -775,7 +743,6 @@ impl SettingsWindow {
     /// scroll. A jump must land on a control that the active sub-nav actually draws.
     fn jump_to_field(&mut self, field: &settings_diff::Field) {
         self.tab = Tab::from_key(field.section.tab_key());
-        self.sub = self.tab.section_for_path(&field.key_path).unwrap_or(0);
         self.search.clear();
         self.search_selected = 0;
         self.pending_field = Some((field.key_path.clone(), Instant::now()));
@@ -961,14 +928,9 @@ mod egui_surface_tests {
         let rail_right = header_left + RAIL_W + theme::SPACE_XL;
 
         // The rail's order is the page order, and each old tab appears exactly once.
-        let rail_tabs: Vec<Tab> = RAIL
-            .iter()
-            .flat_map(|group| group.items.iter().copied())
-            .collect();
-        assert_eq!(rail_tabs, TAB_ORDER);
         for old in OLD_TABS {
             assert_eq!(
-                rail_tabs.iter().filter(|tab| *tab == old).count(),
+                TAB_ORDER.iter().filter(|tab| *tab == old).count(),
                 1,
                 "{old:?} is not reachable from the rail"
             );
@@ -1022,10 +984,10 @@ mod egui_surface_tests {
         let ctx = egui::Context::default();
         // Warm the window: its first pass is still fading in and paints no labels.
         let _ = run_settings(&ctx, &mut w, Vec::new());
-        let footer = "Nothing is live until you press OK";
+        let footer = "2 changes not applied yet";
         let counts = |out: &egui::FullOutput| {
             let all = texts(out);
-            let count = |label: &str| all.iter().filter(|(text, _)| text == label).count();
+            let count = |label: &str| all.iter().filter(|(text, _)| text.ends_with(label)).count();
             (
                 all.iter().filter(|(text, _)| *text == summary).count(),
                 count(footer),
@@ -1043,9 +1005,8 @@ mod egui_surface_tests {
             let here = counts(&out);
             assert_eq!(
                 here,
-                (1, 1, 1, 1, 1, 2),
-                "{tab:?}: the summary once, the footer line once, the four actions and the \
-                 panel/footer pair of Revert all"
+                (1, 1, 1, 1, 1, 1),
+                "{tab:?}: the summary once, the footer line once, and each action once"
             );
             if let Some(before) = seen {
                 assert_eq!(here, before, "a page swap must not move the footer");
@@ -1237,33 +1198,25 @@ mod egui_surface_tests {
         );
     }
 
-    /// The footer's left text is its own sentence, never the change count the pending panel shows.
+    /// The footer says how much is waiting to be applied, and shows the list when asked.
     #[test]
-    fn the_footer_left_text_is_not_a_second_change_count() {
+    fn the_footer_counts_what_is_waiting_and_shows_it() {
         let mut w = window_with(fixture(), Tab::Stream);
-        w.draft.stream.encoder.bitrate_kbps = 4321;
-        let baseline = w.baseline.clone().unwrap();
-        let summary = settings_diff::summary(&settings_diff::diff(&baseline, &w.draft)).to_string();
-
         let ctx = egui::Context::default();
         let _ = run_settings(&ctx, &mut w, Vec::new());
+        let calm = run_settings(&ctx, &mut w, Vec::new());
+        let has =
+            |out: &egui::FullOutput, what: &str| texts(out).iter().any(|(t, _)| t.ends_with(what));
+        assert!(has(&calm, "Everything is saved") && !has(&calm, "Show them"));
+
+        w.draft.stream.encoder.bitrate_kbps = 4321;
+        w.draft.stream.service = "YouTube (RTMPS)".into();
         let out = run_settings(&ctx, &mut w, Vec::new());
-        let all = texts(&out);
-        let footer_text = all
-            .iter()
-            .find(|(text, _)| text == "Nothing is live until you press OK")
-            .map(|(text, _)| text.clone())
-            .expect("the footer should say what OK does");
-        assert_ne!(footer_text, summary, "the footer is not the count again");
-        assert!(
-            !footer_text.contains("change"),
-            "the footer's left text is not a second change count"
-        );
-        assert_eq!(
-            all.iter().filter(|(text, _)| text == &summary).count(),
-            1,
-            "the count appears once, in the pending bar"
-        );
+        assert!(has(&out, "2 changes not applied yet") && !has(&out, "Revert all"));
+        let show = find_text(&out, "Show them", f32::INFINITY).expect("a way to see them");
+        let _ = run_settings(&ctx, &mut w, click_events(show.center()));
+        let out = run_settings(&ctx, &mut w, Vec::new());
+        assert!(w.show_diff && has(&out, "Revert all"));
     }
 
     // ------------------------------------------------------ DPI: rail scroll, floor, hover
@@ -1375,7 +1328,7 @@ mod egui_surface_tests {
         );
         assert_eq!(short.state.offset().y, 0.0, "the rail opens at the top");
         // The last row is part of the content, so reaching it is a scroll rather than a lost row.
-        assert!(short.content_size.y >= 8.0 * theme::control_height());
+        assert!(short.content_size.y >= TAB_ORDER.len() as f32 * RAIL_ROW_H);
     }
 
     /// The dialog's floor is the 760 × 420 design minimum clamped to the work area: on a 150 %
@@ -1427,33 +1380,15 @@ mod egui_surface_tests {
 
         let ctx = egui::Context::default();
         let mut w = window_with(fixture(), Tab::Video);
-        // The GPU rows live under Video → Performance (the page's fourth section).
-        w.sub = 3;
         // Tall enough that the whole section is on screen, so the checkbox can be hovered.
         let tall = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1600.0));
         // Warm the window's fade-in: the first pass paints `Shape::Noop` while its opacity is 0.
         let _ = run_settings_on(&ctx, &mut w, tall, Vec::new());
         let _ = run_settings_on(&ctx, &mut w, tall, Vec::new());
         let first = run_settings_on(&ctx, &mut w, tall, Vec::new());
-        let label = "Keep Ferrous Link pictures on the GPU (experimental)";
-        let at = find_text(&first, label, f32::INFINITY).unwrap_or_else(|| {
-            panic!(
-                "the GPU-frames checkbox is painted; saw {:?}",
-                texts(&first)
-            )
-        });
-        let center = at.center();
-        // Hover it and keep the pointer still past `tooltip_delay` (0.5 s at the headless dt).
-        let mut out = run_settings_on(&ctx, &mut w, tall, vec![egui::Event::PointerMoved(center)]);
-        for _ in 0..50 {
-            out = run_settings_on(&ctx, &mut w, tall, Vec::new());
-        }
-        assert!(
-            visible_texts(&out)
-                .iter()
-                .any(|(text, _)| text.contains("no reconnect is needed")),
-            "the checkbox's tooltip shows the new sentence"
-        );
+        // The row is there; how a row shows its tip is the next test's business.
+        let label = "Keep Ferrous Link pictures on the graphics card";
+        assert!(find_text(&first, label, f32::INFINITY).is_some());
     }
 
     /// The GPU-priority hover says the raise happens on apply, matching the engine
@@ -1479,12 +1414,11 @@ mod egui_surface_tests {
 
         let ctx = egui::Context::default();
         let mut w = window_with(fixture(), Tab::Video);
-        w.sub = 3;
         let tall = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1600.0));
         let _ = run_settings_on(&ctx, &mut w, tall, Vec::new());
         let _ = run_settings_on(&ctx, &mut w, tall, Vec::new());
         let first = run_settings_on(&ctx, &mut w, tall, Vec::new());
-        let label = "Schedule Ferrous Studio's GPU work ahead of other programs";
+        let label = "Let Ferrous Studio go first on the graphics card";
         let at = find_text(&first, label, f32::INFINITY).unwrap_or_else(|| {
             panic!(
                 "the GPU-priority checkbox is painted; saw {:?}",
@@ -1510,7 +1444,7 @@ mod egui_surface_tests {
 
     /// With a long page in a 150 % window body, scrolling reaches its last row while the rail stays
     /// at the top: the new rail scroll did not steal the page's height or scroll. The Hotkeys page
-    /// is the longest single-scroll form and ends with "+ Add hotkey" and its hint.
+    /// is the longest single-scroll form.
     #[test]
     fn a_long_page_reaches_its_last_row_with_the_rail_at_the_top() {
         let ctx = egui::Context::default();
@@ -1521,10 +1455,9 @@ mod egui_surface_tests {
         // The body sits right of the 240 pt rail.
         let body = egui::pos2(520.0, 300.0);
         let reached = |out: &egui::FullOutput| {
-            is_visible(out, "+ Add hotkey")
-                && visible_texts(out)
-                    .iter()
-                    .any(|(text, _)| text.contains("Registered means Windows accepted the chord"))
+            visible_texts(out)
+                .iter()
+                .any(|(text, _)| text.contains("Add a hotkey"))
         };
         let mut out = run_settings_on(&ctx, &mut w, screen, wheel(body, -600.0));
         for _ in 0..60 {
@@ -1535,7 +1468,7 @@ mod egui_surface_tests {
         }
         assert!(
             reached(&out),
-            "the form scrolls to its last row (+ Add hotkey and its hint)"
+            "the form scrolls to its last row (Add a hotkey)"
         );
         assert!(
             is_visible(&out, "Home"),

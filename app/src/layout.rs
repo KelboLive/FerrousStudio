@@ -26,6 +26,8 @@ pub enum Dock {
     Sources,
     Controls,
     Mixer,
+    /// Scene transitions, their duration, and Studio Mode (as in OBS).
+    Transitions,
     Properties,
     Stats,
     Performance,
@@ -39,13 +41,14 @@ pub enum Dock {
     Custom(u32),
 }
 
-pub const ALL: [Dock; 12] = [
+pub const ALL: [Dock; 13] = [
     Dock::Preview,
     Dock::Vertical,
     Dock::Scenes,
     Dock::Sources,
     Dock::Controls,
     Dock::Mixer,
+    Dock::Transitions,
     Dock::Properties,
     Dock::Stats,
     Dock::Performance,
@@ -63,6 +66,7 @@ impl Dock {
             Dock::Sources => "sources",
             Dock::Controls => "controls",
             Dock::Mixer => "mixer",
+            Dock::Transitions => "transitions",
             Dock::Properties => "properties",
             Dock::Stats => "stats",
             Dock::Performance => "performance",
@@ -80,6 +84,7 @@ impl Dock {
             Dock::Sources => "Sources",
             Dock::Controls => "Controls",
             Dock::Mixer => "Audio Mixer",
+            Dock::Transitions => "Scene Transitions",
             Dock::Properties => "Properties",
             Dock::Stats => "Stats",
             Dock::Performance => "Performance Monitor",
@@ -108,14 +113,18 @@ impl Dock {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Preset {
-    /// Scenes/Sources on the left, Controls/Mixer/Properties on the right.
+    /// OBS's arrangement: the picture on top, then Scenes, Sources, Audio Mixer, Scene Transitions
+    /// and Controls along the bottom.
     Ferrous,
-    /// OBS's arrangement: preview on top, a row of docks along the bottom.
+    /// Scenes/Sources on the left, Controls/Mixer on the right (the default before the redesign).
     Classic,
     /// Ferrous plus Stats and the Performance Monitor under the preview.
     Analytics,
     /// Ferrous with the 9:16 canvas beside the preview, for TikTok/Shorts.
     Vertical,
+    /// Everything stacked at full width, for a monitor turned on its side: the picture on top, then
+    /// Scenes beside Sources, the mixer, and Transitions beside Controls.
+    Tall,
     /// The Simple mode: the Ferrous layout with room for the big buttons.
     /// Not offered in the presets menu.
     Simple,
@@ -126,12 +135,19 @@ pub enum Preset {
     SimpleNarrow,
 }
 
-pub const PRESETS: [Preset; 4] = [
+pub const PRESETS: [Preset; 5] = [
     Preset::Ferrous,
     Preset::Classic,
     Preset::Analytics,
     Preset::Vertical,
+    Preset::Tall,
 ];
+
+/// Whether a window is the shape [`Preset::Tall`] is for. Clearly taller than wide: a window a
+/// little off square works with the row along the bottom.
+pub fn is_tall(window: egui::Vec2) -> bool {
+    window.y > window.x * 1.25
+}
 
 /// The window (content) width below which the built-in layout uses [`Preset::Narrow`].
 ///
@@ -178,13 +194,17 @@ pub const CONTROLS_COLUMN_MIN_W: f32 = 120.0 + 2.0 * theme::SPACE_M;
 #[cfg(test)]
 pub const MIXER_COLUMN_MIN_W: f32 = crate::mixer::STRIP_MIN_W + 2.0 * theme::SPACE_M;
 
+/// What [`Layout::load_migrated`] files a pre-redesign arrangement under.
+pub const OLD_LAYOUT_NAME: &str = "Before the redesign";
+
 impl Preset {
     pub fn label(self) -> &'static str {
         match self {
             Preset::Ferrous => "Ferrous Studio (default)",
-            Preset::Classic => "Classic (OBS-style)",
+            Preset::Classic => "Side columns",
             Preset::Analytics => "Analytics",
             Preset::Vertical => "Vertical / TikTok",
+            Preset::Tall => "Vertical monitor",
             Preset::Simple => "Simple",
             Preset::Narrow => "Narrow",
             Preset::SimpleNarrow => "Simple (narrow)",
@@ -220,27 +240,41 @@ impl Preset {
             t.split_below(right, controls, vec![Dock::Mixer]);
             center
         };
+        // OBS's bottom row, in OBS's order. The shares are the design's widths at 1600 pt:
+        // 250, 282, 636, 184 and 248.
+        let strip = |t: &mut egui_stack::Tree<Dock>| -> NodeIndex {
+            let [top, row] = t.split_below(root, 0.585, vec![Dock::Scenes]);
+            let [_, row] = t.split_right(row, 0.156, vec![Dock::Sources]);
+            let [_, row] = t.split_right(row, 0.209, vec![Dock::Mixer]);
+            let [_, row] = t.split_right(row, 0.595, vec![Dock::Transitions]);
+            t.split_right(row, 0.426, vec![Dock::Controls]);
+            top
+        };
         match self {
-            Preset::Ferrous | Preset::Simple => {
-                ember(t);
+            Preset::Ferrous => {
+                strip(t);
             }
-            Preset::Narrow | Preset::SimpleNarrow => {
+            Preset::Classic | Preset::Simple | Preset::Narrow | Preset::SimpleNarrow => {
                 ember(t);
-            }
-            Preset::Classic => {
-                let [_, row] = t.split_below(root, 0.66, vec![Dock::Scenes]);
-                let [_, b] = t.split_right(row, 0.18, vec![Dock::Sources]);
-                let [_, b] = t.split_right(b, 0.30, vec![Dock::Mixer]);
-                t.split_right(b, 0.62, vec![Dock::Controls]);
             }
             Preset::Analytics => {
-                let center = ember(t);
-                let [_, stats] = t.split_below(center, 0.60, vec![Dock::Stats]);
-                t.split_right(stats, 0.48, vec![Dock::Performance]);
+                let top = strip(t);
+                let [_, stats] = t.split_right(top, 0.62, vec![Dock::Stats]);
+                t.split_below(stats, 0.50, vec![Dock::Performance]);
+            }
+            Preset::Tall => {
+                let [_, lists] = t.split_below(root, 0.37, vec![Dock::Scenes]);
+                let [lists, mixer] = t.split_below(lists, 0.28, vec![Dock::Mixer]);
+                t.split_right(lists, 0.44, vec![Dock::Sources]);
+                let [_, bottom] = t.split_below(mixer, 0.44, vec![Dock::Transitions]);
+                t.split_right(bottom, 0.44, vec![Dock::Controls]);
             }
             Preset::Vertical => {
-                let center = ember(t);
-                t.split_right(center, 0.66, vec![Dock::Vertical]);
+                // The name promises TikTok, so its chat (with the gifts and diamonds) and its LIVE
+                // controls are part of it: a full-height column beside the two canvases.
+                let top = strip(t);
+                let [top, _] = t.split_right(top, 0.77, vec![Dock::TikTokChat, Dock::TikTok]);
+                t.split_right(top, 0.74, vec![Dock::Vertical]);
             }
         }
         s
@@ -325,6 +359,25 @@ impl Layout {
                 ui.simple_mode = false;
             }
             ui.layout_rev = 2;
+        }
+        if ui.layout_rev < 3 {
+            // The redesign: OBS's arrangement and the new style, once. An arrangement someone made
+            // is kept under View, Saved layouts; the old styles are still in Settings.
+            if !ui.simple_mode {
+                let vertical = [Dock::Vertical, Dock::TikTok, Dock::TikTokChat]
+                    .iter()
+                    .any(|d| l.is_open(*d));
+                if let Some(old) = ui.layout.take() {
+                    ui.saved_layouts.insert(OLD_LAYOUT_NAME.into(), old);
+                }
+                l = Self::from_preset(if vertical {
+                    Preset::Vertical
+                } else {
+                    Preset::Ferrous
+                });
+            }
+            ui.theme = "graphite".into();
+            ui.layout_rev = 3;
         }
         l
     }
@@ -521,7 +574,10 @@ impl Layout {
         if let Some(p) = self.find(d) {
             self.tree.remove_tab(p);
         }
-        let size = if d.wide() {
+        let size = if d == Dock::TikTokChat {
+            // Tall enough for the supporters and a good stretch of chat.
+            egui::vec2(420.0, 760.0)
+        } else if d.wide() {
             egui::vec2(640.0, 380.0)
         } else {
             egui::vec2(340.0, 380.0)
@@ -579,6 +635,7 @@ pub fn keep_layout(old: &UiSettings, new: &mut UiSettings) {
     new.preview_max_fps = old.preview_max_fps;
     new.vertical_preview_detail = old.vertical_preview_detail;
     new.layout_rev = old.layout_rev;
+    new.tall_layout = old.tall_layout;
     new.simple_mode = old.simple_mode;
     new.advanced_layout = old.advanced_layout.clone();
     new.tour_done = old.tour_done;
@@ -607,18 +664,19 @@ pub fn style(egui_style: &egui::Style) -> Style {
     let mut s = Style::from_egui(egui_style);
     let accent = theme::accent();
     // Tight, so tiles use the screen rather than gaps (tabs only where a tile holds several docks).
-    s.dock_area_padding = Some(Margin::same(theme::SPACE_XS as i8));
+    s.dock_area_padding = Some(Margin::ZERO);
     s.main_surface_border_stroke = Stroke::NONE;
 
-    s.separator.width = 3.0;
-    s.separator.extra_interact_width = 6.0;
-    s.separator.color_idle = theme::chrome();
+    // Docks are one surface divided by hairlines, not boxes with gaps between them.
+    s.separator.width = 1.0;
+    s.separator.extra_interact_width = 8.0;
+    s.separator.color_idle = theme::line_soft();
     s.separator.color_hovered = accent.linear_multiply(0.55);
     s.separator.color_dragged = accent;
 
     s.tab_bar.bg_fill = theme::chrome();
     s.tab_bar.height = theme::tab_height();
-    s.tab_bar.hline_color = theme::line_soft();
+    s.tab_bar.hline_color = Color32::TRANSPARENT;
     // Tabs share the bar equally, so a dock whose title changes length (Properties with a source
     // kind, the vertical canvas with its size) does not move its neighbours while the title fits its
     // share; a longer one widens its tab (the crate keeps the measured width) and is clipped.
@@ -660,14 +718,17 @@ pub fn style(egui_style: &egui::Style) -> Style {
     // Room on each side of a title; the painter puts the title itself at `SPACE_M`.
     s.tab.padding = theme::SPACE_M;
     s.tab.minimum_width = Some(theme::SPACE_M * 2.0 + theme::icon_column());
-    s.tab.tab_body.inner_margin = Margin::same(theme::pad() as i8);
+    s.tab.tab_body.inner_margin = Margin {
+        top: BODY_TOP as i8,
+        ..Margin::same(theme::pad() as i8)
+    };
     // A tile without a tab bar is dragged by the strip holding its corner title.
-    s.tab.tab_body.hidden_tab_bar_drag_height = Some(5.0 + crate::app::CORNER_TITLE_H);
-    s.tab.tab_body.stroke = Stroke::new(1.0, theme::line_soft());
+    s.tab.tab_body.hidden_tab_bar_drag_height = Some(crate::app::DRAG_STRIP_H);
+    s.tab.tab_body.stroke = Stroke::NONE;
     // One radius on all four corners: the body reads as the same tile as a
     // floating card. (egui_stack squares the top corners itself when the tab bar
     // is attached, so multi-tab tiles still join their header cleanly.)
-    s.tab.tab_body.corner_radius = CornerRadius::same(theme::radius() as u8);
+    s.tab.tab_body.corner_radius = CornerRadius::ZERO;
     s.tab.tab_body.bg_fill = theme::panel_fill();
 
     // The dock library's own "show tab bar" triangle would sit on a tile's corner title; tab bars
@@ -683,7 +744,7 @@ pub fn style(egui_style: &egui::Style) -> Style {
     s.buttons.add_tab_color = theme::muted();
     s.buttons.add_tab_active_color = theme::text();
     s.buttons.add_tab_bg_fill = theme::hover_fill();
-    s.buttons.group_grip_color = theme::faint();
+    s.buttons.group_grip_color = theme::line_soft();
     s.buttons.group_grip_active_color = theme::text();
     s.buttons.group_grip_bg_fill = theme::hover_fill();
 
@@ -709,6 +770,9 @@ pub fn style(egui_style: &egui::Style) -> Style {
     o.feel.fade_hold_time = 0.15;
     s
 }
+
+/// The gap between a dock's header and its content. The header is already air.
+pub const BODY_TOP: f32 = 4.0;
 
 // ---------------------------------------------------------------- tab painter
 
@@ -871,7 +935,9 @@ impl DockPainter for TabPainter {
             });
         }
 
-        if let (Some(action), Some(_)) = (action, tab.close) {
+        // The close cross appears with the pointer: nine crosses on screen all the time are noise.
+        let pointed = lit || state.contains(PartState::HOVERED);
+        if let (Some(action), Some(_), true) = (action, tab.close, pointed) {
             let color = if lit {
                 tab.style.buttons.close_tab_active_color
             } else {
@@ -892,11 +958,14 @@ impl DockPainter for TabPainter {
             );
         }
 
-        // One separator: the active tab carries the 2 pt accent underline, every other tab the
-        // bar's hairline. The bar never shows both under the same tab.
+        // One separator: where tabs share a bar the active one carries the 2 pt accent underline;
+        // every other tab has the bar's hairline. The bar never shows both under the same tab.
         if !dragged && !tab.folded {
             let line_y = tab.bar.bottom();
-            if selected {
+            // The bar shares its width equally, so a tab wider than half of it is alone in it. Its
+            // underline would mark a choice between one thing, under every panel in the window.
+            let alone = rect.width() > tab.bar.width() * 0.55;
+            if selected && !alone {
                 let rail = theme::SELECTED_RAIL;
                 let inset = f32::from(radius.nw);
                 painter.hline(
@@ -945,9 +1014,10 @@ impl Layout {
     /// The built-in layout for this window width: the normal preset above
     /// [`NARROW_LAYOUT_BELOW_W`], the narrow one below (the constant has the arithmetic). Replaces
     /// the whole tree; the caller re-applies the canvas docks the output mode needs.
-    pub fn fit_width(&mut self, width: f32, simple: bool) {
+    pub fn fit_width(&mut self, width: f32, simple: bool, tall: bool) {
         let narrow = width < NARROW_LAYOUT_BELOW_W;
         *self = Self::from_preset(match (simple, narrow) {
+            _ if tall => Preset::Tall,
             (true, true) => Preset::SimpleNarrow,
             (true, false) => Preset::Simple,
             (false, true) => Preset::Narrow,
@@ -969,8 +1039,10 @@ impl Layout {
             Dock::Controls,
             Dock::Mixer,
         ];
-        if self.is_open(Dock::Vertical) {
-            want.push(Dock::Vertical);
+        for d in [Dock::Vertical, Dock::Transitions] {
+            if self.is_open(d) {
+                want.push(d);
+            }
         }
         want.sort();
         let floating = self
@@ -1019,10 +1091,9 @@ mod tests {
             s.tab.minimum_width,
             Some(theme::SPACE_M * 2.0 + theme::icon_column())
         );
-        // One separator: the painter's accent underline under the active tab, the hairline (in
-        // `line_soft`) elsewhere. The crate's own line under the active tab would be the second.
+        // A header is not ruled off from its own dock: the hairlines are between docks.
         assert!(!s.tab.hline_below_active_tab_name);
-        assert_eq!(s.tab_bar.hline_color, theme::line_soft());
+        assert_eq!(s.tab_bar.hline_color, Color32::TRANSPARENT);
         // Every state's plate is the control radius, never the old per-shell one.
         assert_eq!(s.tab.active.corner_radius.nw, theme::radius_control() as u8);
         assert_eq!(
@@ -1053,7 +1124,10 @@ mod tests {
             assert_eq!(u, d, "{p:?}");
         }
         assert!(docks(&Layout::from_preset(Preset::Analytics)).contains(&Dock::Performance));
-        assert!(docks(&Layout::from_preset(Preset::Vertical)).contains(&Dock::Vertical));
+        let vertical = docks(&Layout::from_preset(Preset::Vertical));
+        for d in [Dock::Vertical, Dock::TikTok, Dock::TikTokChat] {
+            assert!(vertical.contains(&d), "{d:?}");
+        }
     }
 
     #[test]
@@ -1214,7 +1288,10 @@ mod tests {
             !l.is_open(Dock::Properties),
             "closed by the one-time update"
         );
-        assert_eq!(ui.layout_rev, 2);
+        assert_eq!(ui.layout_rev, 3);
+        // The redesign's own one-time change: OBS's arrangement, with the old one kept by name.
+        assert!(l.is_open(Dock::Transitions));
+        assert!(ui.saved_layouts.contains_key(OLD_LAYOUT_NAME));
         assert!(
             !ui.simple_mode,
             "an existing, customised layout keeps the full interface"
@@ -1230,7 +1307,7 @@ mod tests {
     fn fresh_profiles_start_simple_and_modes_swap_layouts() {
         let mut ui = UiSettings::default();
         let mut l = Layout::load_migrated(&mut ui);
-        assert!(ui.simple_mode && ui.layout_rev == 2);
+        assert!(ui.simple_mode && ui.layout_rev == 3);
         // Advanced: arrange something, go Simple and back; it comes back.
         l.set_simple(&mut ui, false);
         l.open(Dock::Stats);
@@ -1239,7 +1316,9 @@ mod tests {
         assert!(!l.is_open(Dock::Stats) && ui.advanced_layout.is_some());
         l.set_simple(&mut ui, false);
         assert!(l.is_open(Dock::Stats));
-        assert_eq!(serialize(&l.tree), advanced);
+        // Loading merges nested splits of one direction, so compare the arrangement as loaded.
+        let as_loaded = serialize(&parse(&advanced).expect("it was just saved"));
+        assert_eq!(serialize(&l.tree), as_loaded);
         assert!(ui.advanced_layout.is_none());
     }
 
@@ -1406,7 +1485,8 @@ mod tests {
                     continue;
                 }
                 assert!(
-                    dock_rect.contains_rect(rect),
+                    // A 1 pt separator is centred on the edge it draws.
+                    dock_rect.expand(0.5).contains_rect(rect),
                     "{width}×{height}: {rect:?} is outside the layout envelope {dock_rect:?} \
                      (clip {:?})",
                     clipped.clip_rect
@@ -1436,11 +1516,12 @@ mod tests {
 
     #[test]
     fn the_narrow_preset_is_the_same_arrangement_as_ferrous() {
-        // Same docks, same tree shape, only the side fractions differ: a width reflow cannot lose a
-        // dock or a mode's canvas.
+        // The same docks but one: a narrow window has no room for the Scene Transitions tile, and
+        // Studio Mode's button moves to Controls. A width reflow cannot lose anything else.
         let mut f = Layout::from_preset(Preset::Ferrous);
         let mut n = Layout::from_preset(Preset::Narrow);
         f.close(Dock::Vertical);
+        f.close(Dock::Transitions);
         n.close(Dock::Vertical);
         assert_eq!(docks(&f), docks(&n));
         assert_eq!(f.tree.iter_leaves().count(), n.tree.iter_leaves().count());

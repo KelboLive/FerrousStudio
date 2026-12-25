@@ -1,4 +1,3 @@
-// Moved verbatim from settings_ui.rs (APP-SPLIT-PLAN-2, commit 2).
 use super::*;
 
 mod advanced;

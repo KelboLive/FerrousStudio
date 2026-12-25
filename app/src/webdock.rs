@@ -137,6 +137,14 @@ mod imp {
             self.errors.get(&id).map(String::as_str)
         }
 
+        /// Loads a page again; one that failed to open is tried afresh.
+        pub fn reload(&mut self, id: u32) {
+            self.errors.remove(&id);
+            if let Some(v) = self.views.get(&id) {
+                let _ = v.webview.load_url(&v.url);
+            }
+        }
+
         /// Places, shows or hides every dock's page to match this frame.
         /// `configured` are the ids that still exist; others are destroyed.
         pub fn sync(
@@ -246,6 +254,8 @@ pub struct WebDocks;
 
 #[cfg(not(windows))]
 impl WebDocks {
+    pub fn reload(&mut self, _id: u32) {}
+
     pub fn error(&self, _id: u32) -> Option<&str> {
         None
     }

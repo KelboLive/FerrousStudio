@@ -1,0 +1,766 @@
+//! The controls a dock or a page of settings is built from: a card, a switch, a slider with its
+//! value, a labelled field. One look, one size, one place.
+
+use crate::icons::{self, Icon};
+use crate::theme;
+use eframe::egui::{self, pos2, vec2, Align2, Color32, Rect, RichText, Sense, Stroke, Ui, Vec2};
+
+/// Height of a text field or a drop-down.
+pub const FIELD_H: f32 = 36.0;
+
+/// A group of things that belong together, standing on the dock.
+pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    egui::Frame::new()
+        .fill(theme::card_fill())
+        .corner_radius(theme::radius_card() as u8)
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let r = add(ui);
+            theme::raise(
+                ui.painter(),
+                ui.min_rect().expand2(vec2(14.0, 12.0)),
+                theme::radius_card(),
+            );
+            r
+        })
+        .inner
+}
+
+/// A card's name with its icon, and whatever belongs at the other end.
+pub fn heading(ui: &mut Ui, icon: Icon, hue: Color32, text: &str, right: impl FnOnce(&mut Ui)) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+    icons::paint(
+        ui.painter(),
+        Rect::from_center_size(pos2(r.left() + 9.0, r.center().y), Vec2::splat(18.0)),
+        icon,
+        hue,
+    );
+    let mut end = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(r)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    right(&mut end);
+    let edge = if end.min_rect().width() > 1.0 {
+        end.min_rect().left() - 8.0
+    } else {
+        r.right()
+    };
+    one_line(
+        ui.painter(),
+        pos2(r.left() + 27.0, r.center().y),
+        text,
+        theme::font_display(theme::TYPE_TITLE),
+        theme::text(),
+        edge - r.left() - 27.0,
+    );
+}
+
+/// Text on one line from its left middle, cut with "…" at `width`. Returns where it ended.
+pub fn one_line(
+    p: &egui::Painter,
+    at: egui::Pos2,
+    text: &str,
+    font: egui::FontId,
+    ink: Color32,
+    width: f32,
+) -> Rect {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, ink);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.0));
+    let g = p.layout_job(job);
+    let r = Align2::LEFT_CENTER.anchor_size(at, g.size());
+    p.galley(r.min, g, ink);
+    r
+}
+
+/// Small print that explains what is above it.
+pub fn note(ui: &mut Ui, text: &str) {
+    ui.add(
+        egui::Label::new(
+            RichText::new(text)
+                .font(theme::font_ui(13.0))
+                .color(theme::muted()),
+        )
+        .wrap(),
+    );
+}
+
+/// Something is wrong, in a card that says so without relying on its colour.
+pub fn trouble(ui: &mut Ui, text: &str) {
+    egui::Frame::new()
+        .fill(theme::tint(theme::warn(), 0.16))
+        .corner_radius(theme::radius_control() as u8)
+        .inner_margin(egui::Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_top(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                icons::paint(ui.painter(), r, Icon::Warn, theme::warn());
+                ui.add(egui::Label::new(text).wrap());
+            });
+        });
+}
+
+/// A field's name over it, with something about it at the other end.
+pub fn label(ui: &mut Ui, text: &str, more: &str) -> egui::Response {
+    ui.add_space(3.0);
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
+    let font = theme::font_ui(13.0);
+    let mut right = r.right() - 2.0;
+    if !more.is_empty() {
+        let at = pos2(right, r.center().y);
+        let m = ui
+            .painter()
+            .text(at, Align2::RIGHT_CENTER, more, font.clone(), theme::text());
+        right = m.left() - 8.0;
+    }
+    let at = pos2(r.left() + 2.0, r.center().y);
+    one_line(ui.painter(), at, text, font, theme::muted(), right - at.x);
+    crate::widgets::tip(resp, text)
+}
+
+/// Two controls side by side, or under each other when there is no room.
+pub fn pair(ui: &mut Ui, a: impl FnOnce(&mut Ui), b: impl FnOnce(&mut Ui)) {
+    if ui.available_width() < 250.0 {
+        a(ui);
+        b(ui);
+        return;
+    }
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.columns(2, |c| {
+            a(&mut c[0]);
+            b(&mut c[1]);
+        });
+    });
+}
+
+fn field_look(ui: &mut Ui) {
+    let edge = theme::card_fill().lerp_to_gamma(Color32::WHITE, 0.09);
+    let r = theme::radius_control() as u8;
+    ui.spacing_mut().interact_size.y = FIELD_H;
+    ui.spacing_mut().button_padding = vec2(12.0, 6.0);
+    let v = ui.visuals_mut();
+    v.extreme_bg_color = theme::well();
+    for w in [
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.open,
+    ] {
+        w.weak_bg_fill = theme::well();
+        w.bg_stroke = Stroke::new(1.0, edge);
+        w.corner_radius = r.into();
+        w.expansion = 0.0;
+    }
+    v.widgets.hovered.bg_stroke.color = edge.lerp_to_gamma(Color32::WHITE, 0.16);
+    v.widgets.active.weak_bg_fill = theme::well();
+    v.widgets.active.expansion = 0.0;
+}
+
+/// A text field as wide as its column.
+pub fn field(ui: &mut Ui, edit: egui::TextEdit<'_>) -> egui::Response {
+    ui.scope(|ui| {
+        field_look(ui);
+        let w = ui.available_width();
+        ui.add(edit.desired_width(w).margin(egui::Margin::symmetric(12, 9)))
+    })
+    .inner
+}
+
+/// A drop-down as wide as its column; `add` fills the list.
+pub fn dropdown(
+    ui: &mut Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    chosen: &str,
+    add: impl FnOnce(&mut Ui),
+) -> egui::Response {
+    ui.scope(|ui| {
+        field_look(ui);
+        let w = ui.available_width();
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(chosen)
+            .width(w)
+            .truncate()
+            .show_ui(ui, |ui| {
+                ui.spacing_mut().interact_size.y = theme::control_height();
+                add(ui);
+            })
+            .response
+    })
+    .inner
+}
+
+/// [`dropdown`] with a button after it that looks again. True when it was pressed.
+pub fn dropdown_refresh(
+    ui: &mut Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    chosen: &str,
+    add: impl FnOnce(&mut Ui),
+) -> bool {
+    ui.horizontal(|ui| {
+        let w = ui.available_width() - FIELD_H - ui.spacing().item_spacing.x;
+        ui.allocate_ui(vec2(w, FIELD_H), |ui| {
+            ui.set_width(w);
+            dropdown(ui, id, chosen, add);
+        });
+        icon_button(ui, Icon::Redo, "Look again").clicked()
+    })
+    .inner
+}
+
+/// A whole number in a field, with its unit.
+pub fn number<N: egui::emath::Numeric>(
+    ui: &mut Ui,
+    value: &mut N,
+    range: std::ops::RangeInclusive<N>,
+    unit: &str,
+) -> egui::Response {
+    ui.scope(|ui| {
+        field_look(ui);
+        let w = ui.available_width().min(170.0);
+        let suffix = if unit.is_empty() {
+            String::new()
+        } else {
+            format!(" {unit}")
+        };
+        ui.add_sized(
+            [w, FIELD_H],
+            egui::DragValue::new(value).range(range).suffix(suffix),
+        )
+    })
+    .inner
+}
+
+/// Width by height, in pixels.
+pub fn size(ui: &mut Ui, w: &mut u32, h: &mut u32, max: (u32, u32)) {
+    pair(
+        ui,
+        |ui| {
+            label(ui, "Width", "");
+            number(ui, w, 16..=max.0, "px");
+        },
+        |ui| {
+            label(ui, "Height", "");
+            number(ui, h, 16..=max.1, "px");
+        },
+    );
+}
+
+/// A square button that is only an icon.
+pub fn icon_button(ui: &mut Ui, icon: Icon, tip: &str) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(FIELD_H), Sense::click());
+    let fill = match (resp.is_pointer_button_down_on(), resp.hovered()) {
+        (true, _) => theme::pressed_fill(),
+        (_, true) => theme::hover_fill(),
+        _ => theme::control_fill(),
+    };
+    let p = ui.painter();
+    p.rect_filled(r, theme::radius_control(), fill);
+    if resp.has_focus() {
+        p.rect_stroke(
+            r,
+            theme::radius_control(),
+            theme::focus_ring(),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let ink = if ui.is_enabled() {
+        theme::text()
+    } else {
+        theme::faint()
+    };
+    icons::paint(p, r.shrink(9.5), icon, ink);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
+    resp.on_hover_text(tip)
+}
+
+/// A button as wide as its words, on the control row's height.
+pub fn button(ui: &mut Ui, icon: Option<Icon>, text: &str) -> egui::Response {
+    let words = match icon {
+        Some(i) => format!("{}  {text}", i.glyph()),
+        None => text.to_owned(),
+    };
+    ui.add(egui::Button::new(words).min_size(vec2(0.0, FIELD_H)))
+}
+
+/// The one thing to do here: as wide as its column, its words in the middle.
+pub fn primary(ui: &mut Ui, icon: Option<Icon>, text: &str) -> egui::Response {
+    wide(ui, icon, text, theme::accent(), theme::on_accent())
+}
+
+/// [`primary`], quietly: for the choice next to it.
+pub fn secondary(ui: &mut Ui, icon: Option<Icon>, text: &str) -> egui::Response {
+    wide(ui, icon, text, theme::control_fill(), theme::text())
+}
+
+/// The choice that ends something.
+pub fn danger(ui: &mut Ui, icon: Option<Icon>, text: &str) -> egui::Response {
+    wide(ui, icon, text, theme::live(), theme::on(theme::live()))
+}
+
+fn wide(
+    ui: &mut Ui,
+    icon: Option<Icon>,
+    text: &str,
+    fill: Color32,
+    ink: Color32,
+) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+    let fill = match (resp.is_pointer_button_down_on(), resp.hovered()) {
+        (true, _) => fill.lerp_to_gamma(Color32::BLACK, 0.12),
+        (_, true) => fill.lerp_to_gamma(Color32::WHITE, 0.10),
+        _ => fill,
+    };
+    let radius = theme::radius_control();
+    let p = ui.painter();
+    p.rect_filled(r, radius, fill);
+    theme::raise(p, r, radius);
+    if resp.has_focus() {
+        p.rect_stroke(
+            r.expand(2.0),
+            radius + 2.0,
+            theme::focus_ring(),
+            egui::StrokeKind::Outside,
+        );
+    }
+    let words = icon.map_or_else(|| text.to_owned(), |i| format!("{}  {text}", i.glyph()));
+    let mut job =
+        egui::text::LayoutJob::simple_singleline(words, theme::font_display(theme::TYPE_BODY), ink);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(r.width() - 16.0);
+    let g = p.layout_job(job);
+    p.galley(r.center() - g.size() / 2.0, g, ink);
+    let enabled = ui.is_enabled();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, text));
+    crate::widgets::tip(resp.on_hover_cursor(egui::CursorIcon::PointingHand), text)
+}
+
+/// Only the switch: a track and a knob.
+pub fn toggle(ui: &mut Ui, on: &mut bool, name: &str) -> egui::Response {
+    let (r, mut resp) = ui.allocate_exact_size(vec2(38.0, 22.0), Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    paint_switch(ui, r, &resp, *on, name);
+    resp
+}
+
+fn paint_switch(ui: &Ui, r: Rect, resp: &egui::Response, on: bool, name: &str) {
+    let enabled = ui.is_enabled();
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, on, name));
+    let t = ui.ctx().animate_bool_responsive(resp.id.with("switch"), on);
+    let p = ui.painter();
+    let off =
+        theme::card_fill().lerp_to_gamma(Color32::WHITE, if resp.hovered() { 0.22 } else { 0.14 });
+    p.rect_filled(r, r.height() / 2.0, off.lerp_to_gamma(theme::accent(), t));
+    if resp.has_focus() {
+        p.rect_stroke(
+            r.expand(2.0),
+            r.height() / 2.0 + 2.0,
+            theme::focus_ring(),
+            egui::StrokeKind::Outside,
+        );
+    }
+    let x = egui::lerp(
+        (r.left() + r.height() / 2.0)..=(r.right() - r.height() / 2.0),
+        t,
+    );
+    let c = pos2(x, r.center().y);
+    p.circle_filled(
+        c + vec2(0.0, 1.0),
+        r.height() * 0.38,
+        Color32::from_black_alpha(70),
+    );
+    p.circle_filled(
+        c,
+        r.height() * 0.38,
+        Color32::from_gray(222).lerp_to_gamma(Color32::WHITE, t),
+    );
+}
+
+/// Something that is on or off. On a line of its own its name is at the left and the switch at the
+/// right edge; among other controls the switch comes first, then the name.
+pub fn switch(ui: &mut Ui, on: &mut bool, name: impl Into<String>) -> egui::Response {
+    let name: String = name.into();
+    let font = theme::font_ui(theme::TYPE_BODY);
+    let inline = ui.layout().is_horizontal();
+    let track = vec2(38.0, 22.0);
+    let g = ui
+        .painter()
+        .layout_no_wrap(name.clone(), font.clone(), theme::text());
+    let (r, mut resp) = if inline {
+        let gap = if name.is_empty() { 0.0 } else { 8.0 };
+        let w = track.x + gap + g.size().x;
+        ui.allocate_exact_size(vec2(w, theme::control_height_compact()), Sense::click())
+    } else {
+        // Long names wrap instead of being cut.
+        let w = ui.available_width();
+        let g = ui.painter().layout(
+            name.clone(),
+            font.clone(),
+            theme::text(),
+            w - track.x - 14.0,
+        );
+        ui.allocate_exact_size(vec2(w, (g.size().y + 14.0).max(34.0)), Sense::click())
+    };
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let s = if inline {
+        Rect::from_min_size(pos2(r.left(), r.center().y - track.y / 2.0), track)
+    } else {
+        Rect::from_min_size(
+            pos2(r.right() - track.x, r.center().y - track.y / 2.0),
+            track,
+        )
+    };
+    paint_switch(ui, s, &resp, *on, &name);
+    let ink = theme::text();
+    if inline {
+        let at = pos2(s.right() + 8.0, r.center().y - g.size().y / 2.0);
+        ui.painter().galley(at, g, ink);
+    } else {
+        let g = ui
+            .painter()
+            .layout(name.clone(), font, ink, s.left() - r.left() - 14.0);
+        let at = pos2(r.left() + 2.0, r.center().y - g.size().y / 2.0);
+        ui.painter().galley(at, g, ink);
+    }
+    crate::widgets::tip(resp.on_hover_cursor(egui::CursorIcon::PointingHand), &name)
+}
+
+/// How a slider's value is written.
+#[derive(Clone, Copy)]
+pub struct Unit {
+    /// Shown = stored × this.
+    pub scale: f64,
+    pub decimals: usize,
+    pub suffix: &'static str,
+}
+
+impl Unit {
+    pub const PERCENT: Unit = Unit {
+        scale: 100.0,
+        decimals: 0,
+        suffix: "%",
+    };
+    pub const DB: Unit = Unit {
+        scale: 1.0,
+        decimals: 1,
+        suffix: " dB",
+    };
+    pub const DEGREES: Unit = Unit {
+        scale: 1.0,
+        decimals: 0,
+        suffix: "\u{b0}",
+    };
+    pub const MS: Unit = Unit {
+        scale: 1.0,
+        decimals: 0,
+        suffix: " ms",
+    };
+    pub const fn plain(decimals: usize) -> Unit {
+        Unit {
+            scale: 1.0,
+            decimals,
+            suffix: "",
+        }
+    }
+    pub const fn of(suffix: &'static str) -> Unit {
+        Unit {
+            scale: 1.0,
+            decimals: 0,
+            suffix,
+        }
+    }
+}
+
+/// A named slider: the name and its value on one line (click the value to type one), the track
+/// under them. Double-click the track for `reset`.
+pub fn slider<N: egui::emath::Numeric>(
+    ui: &mut Ui,
+    name: &str,
+    value: &mut N,
+    range: std::ops::RangeInclusive<N>,
+    unit: Unit,
+    reset: Option<N>,
+) -> egui::Response {
+    let (lo, hi) = (range.start().to_f64(), range.end().to_f64());
+    let before = value.to_f64();
+    let mut now = before;
+    let w = ui.available_width();
+    let (head, _) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
+    let drawn = {
+        let mut end = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(head)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        );
+        let v = end.visuals_mut();
+        for w in [
+            &mut v.widgets.inactive,
+            &mut v.widgets.hovered,
+            &mut v.widgets.active,
+        ] {
+            w.weak_bg_fill = Color32::TRANSPARENT;
+            w.bg_stroke = Stroke::NONE;
+            w.expansion = 0.0;
+        }
+        end.spacing_mut().button_padding = vec2(2.0, 0.0);
+        end.spacing_mut().interact_size = vec2(10.0, 18.0);
+        let mut shown = now * unit.scale;
+        let r = end.add(
+            egui::DragValue::new(&mut shown)
+                .range((lo * unit.scale)..=(hi * unit.scale))
+                .speed((hi - lo) * unit.scale / 300.0)
+                .fixed_decimals(unit.decimals)
+                .suffix(unit.suffix),
+        );
+        if r.changed() {
+            now = shown / unit.scale;
+        }
+        r.rect
+    };
+    one_line(
+        ui.painter(),
+        pos2(head.left() + 2.0, head.center().y),
+        name,
+        theme::font_ui(13.0),
+        theme::muted(),
+        drawn.left() - head.left() - 8.0,
+    );
+    let mut resp = track(
+        ui,
+        w,
+        name,
+        &mut now,
+        (lo, hi),
+        unit,
+        reset.map(|v| v.to_f64()),
+    );
+    if now != before {
+        *value = N::from_f64(now);
+        resp.mark_changed();
+    }
+    crate::widgets::tip(resp, name)
+}
+
+/// A slider in a row of settings: a short track, then the value (click it to type one).
+/// `easy` is what the track covers; a typed value can go anywhere in `range`.
+pub fn slider_inline<N: egui::emath::Numeric>(
+    ui: &mut Ui,
+    name: &str,
+    value: &mut N,
+    range: std::ops::RangeInclusive<N>,
+    easy: std::ops::RangeInclusive<N>,
+    unit: Unit,
+) -> egui::Response {
+    let before = value.to_f64();
+    let mut now = before;
+    let (lo, hi) = (range.start().to_f64(), range.end().to_f64());
+    let v = &mut ui.visuals_mut().widgets;
+    for w in [&mut v.inactive, &mut v.hovered, &mut v.active] {
+        w.weak_bg_fill = Color32::TRANSPARENT;
+        w.bg_stroke = Stroke::NONE;
+    }
+    let mut shown = now * unit.scale;
+    let number = egui::DragValue::new(&mut shown)
+        .range((lo * unit.scale)..=(hi * unit.scale))
+        .speed((easy.end().to_f64() - easy.start().to_f64()) * unit.scale / 300.0)
+        .fixed_decimals(unit.decimals)
+        .suffix(unit.suffix);
+    let mut r = ui.add_sized([86.0, 28.0], number).accessible_name(name);
+    if r.changed() {
+        now = shown / unit.scale;
+    }
+    let mut t = track(
+        ui,
+        170.0,
+        name,
+        &mut now,
+        (easy.start().to_f64(), easy.end().to_f64()),
+        unit,
+        None,
+    );
+    if now != before {
+        *value = N::from_f64(now.clamp(lo, hi));
+        r.mark_changed();
+        t.mark_changed();
+    }
+    r.union(t)
+}
+
+/// The track and grip every slider has. Changes `now`; the caller stores it.
+fn track(
+    ui: &mut Ui,
+    width: f32,
+    name: &str,
+    now: &mut f64,
+    (lo, hi): (f64, f64),
+    unit: Unit,
+    reset: Option<f64>,
+) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(width, 18.0), Sense::click_and_drag());
+    let ends = (r.left() + 7.0, r.right() - 7.0);
+    let span = (hi - lo).max(f64::EPSILON);
+    let before = *now;
+    if let Some(p) = resp
+        .interact_pointer_pos()
+        .filter(|_| resp.is_pointer_button_down_on())
+    {
+        let t = f64::from(((p.x - ends.0) / (ends.1 - ends.0)).clamp(0.0, 1.0));
+        // To the value's own last digit, so a drag lands on round numbers.
+        let grain = 10f64.powi(-(unit.decimals as i32)) / unit.scale;
+        *now = ((lo + t * span) / grain).round() * grain;
+    }
+    if resp.has_focus() {
+        let step = span / 100.0;
+        ui.input(|i| {
+            *now += step * f64::from(i.num_presses(egui::Key::ArrowRight) as i32);
+            *now -= step * f64::from(i.num_presses(egui::Key::ArrowLeft) as i32);
+        });
+    }
+    if let Some(v) = reset.filter(|_| resp.double_clicked()) {
+        *now = v;
+    }
+    if *now != before {
+        *now = now.clamp(lo, hi);
+    }
+    let x = egui::lerp(ends.0..=ends.1, ((*now - lo) / span).clamp(0.0, 1.0) as f32);
+    let p = ui.painter();
+    let line = Rect::from_center_size(r.center(), vec2(r.width(), 5.0));
+    p.rect_filled(line, 2.5, theme::well());
+    p.rect_filled(line.with_max_x(x), 2.5, theme::accent());
+    let grip = Rect::from_center_size(pos2(x, r.center().y), vec2(13.0, 16.0));
+    p.rect_filled(
+        grip.translate(vec2(0.0, 1.0)),
+        4.5,
+        Color32::from_black_alpha(80),
+    );
+    let lit = resp.hovered() || resp.dragged();
+    p.rect_filled(grip, 4.5, Color32::from_gray(if lit { 255 } else { 228 }));
+    if resp.has_focus() {
+        p.rect_stroke(
+            grip.expand(2.0),
+            6.0,
+            theme::focus_ring(),
+            egui::StrokeKind::Outside,
+        );
+    }
+    let shown = *now * unit.scale;
+    resp.widget_info(|| egui::WidgetInfo::slider(true, shown, name));
+    resp
+}
+
+/// A level as a bar: how full, in a colour.
+pub fn meter(p: &egui::Painter, rect: Rect, frac: f32, ink: Color32) {
+    let r = rect.height() / 2.0;
+    p.rect_filled(rect, r, theme::well());
+    let w = rect.width() * frac.clamp(0.0, 1.0);
+    if w > 0.5 {
+        p.rect_filled(
+            Rect::from_min_size(rect.min, vec2(w.max(rect.height()), rect.height())),
+            r,
+            ink,
+        );
+    }
+}
+
+/// A dashed outline: a place where something can be added.
+pub fn dashed(p: &egui::Painter, rect: Rect, lit: bool) {
+    let radius = theme::radius_card();
+    if lit {
+        p.rect_filled(rect, radius, theme::card_fill());
+    }
+    let r = rect.shrink(1.0);
+    let edge = Stroke::new(1.2, theme::faint().gamma_multiply(0.7));
+    let mut path: Vec<egui::Pos2> = Vec::new();
+    for (c, from) in [
+        (r.right_top() + vec2(-radius, radius), -90.0_f32),
+        (r.right_bottom() - Vec2::splat(radius), 0.0),
+        (r.left_bottom() + vec2(radius, -radius), 90.0),
+        (r.left_top() + Vec2::splat(radius), 180.0),
+    ] {
+        path.extend((0..=6).map(|i| {
+            let a = (from + 15.0 * i as f32).to_radians();
+            c + radius * vec2(a.cos(), a.sin())
+        }));
+    }
+    path.push(path[0]);
+    p.extend(egui::Shape::dashed_line(&path, edge, 5.0, 4.0));
+}
+
+/// The middle of an empty dock: what it is for, and the one thing to do about it.
+pub fn empty(
+    ui: &mut Ui,
+    icon: Icon,
+    hue: Color32,
+    title: &str,
+    text: &str,
+    act: Option<&str>,
+) -> bool {
+    let mut hit = false;
+    let h = ui.available_height();
+    ui.vertical_centered(|ui| {
+        ui.set_max_width(ui.available_width().min(320.0));
+        ui.add_space((h * 0.5 - 100.0).clamp(8.0, 260.0));
+        icons::tile_ui(ui, 52.0, icon, hue);
+        ui.add_space(6.0);
+        ui.add(egui::Label::new(RichText::new(title).font(theme::font_display(17.0))).wrap());
+        note(ui, text);
+        if let Some(act) = act {
+            ui.add_space(6.0);
+            hit = primary(ui, None, act).clicked();
+        }
+    });
+    hit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_control_draws_narrow_and_wide_and_leaves_values_alone() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::fonts::definitions());
+        let (mut on, mut v, mut n, mut t) = (true, 0.25f32, 30u32, String::from("x"));
+        for w in [70.0, 240.0, 900.0] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(w, 700.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                card(ui, |ui| {
+                    heading(ui, Icon::Chart, theme::accent(), "Heading", |ui| {
+                        toggle(ui, &mut on, "on");
+                    });
+                    switch(
+                        ui,
+                        &mut on,
+                        "A switch with quite a long name that has to wrap",
+                    );
+                    ui.horizontal(|ui| switch(ui, &mut on, "Inline"));
+                    slider(ui, "Opacity", &mut v, 0.0..=1.0, Unit::PERCENT, Some(1.0));
+                    label(ui, "Device", "2");
+                    dropdown(ui, "d", "Something", |_| {});
+                    field(ui, egui::TextEdit::singleline(&mut t));
+                    number(ui, &mut n, 1..=60, "fps");
+                    trouble(ui, "It broke");
+                });
+                empty(
+                    ui,
+                    Icon::Phone,
+                    theme::accent(),
+                    "Nothing",
+                    "Yet",
+                    Some("Start"),
+                );
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!((on, v, n, t.as_str()), (true, 0.25, 30, "x"));
+    }
+}

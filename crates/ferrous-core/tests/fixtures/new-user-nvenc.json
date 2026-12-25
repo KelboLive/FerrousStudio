@@ -109,6 +109,8 @@
     "vertical_preview_detail": 0,
     "preview_slow_when_inactive": true,
     "layout_rev": 0,
+    "tall_layout": null,
+    "confirm_stop": true,
     "theme": "graphite",
     "glass": 2,
     "motion": 0,

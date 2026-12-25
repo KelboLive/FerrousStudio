@@ -44,10 +44,15 @@ mod dialogs;
 mod multiview;
 mod preview;
 mod scenes;
+mod selection;
+mod source_rows;
 mod sources;
 mod status;
+mod transform_win;
+mod transitions;
 
 mod audio_devices;
+mod canvas_edit;
 mod canvas_switch;
 mod edit_history;
 mod eric_shell;
@@ -73,6 +78,7 @@ use preview::{
     set_canvas_layout, share_window_device, Drag,
 };
 use scenes::{Place, Rename};
+use sources::menu_text;
 use status::status_pill;
 
 use audio_devices::*;
@@ -81,8 +87,9 @@ use frame::*;
 use shell_widgets::*;
 use toasts::*;
 
-pub use dock::CORNER_TITLE_H;
+pub use dock::DRAG_STRIP_H;
 
+use dock::{header_bar, GRIP_W};
 use mixer::*;
 use properties::*;
 
@@ -162,7 +169,21 @@ pub struct FerrousApp {
     drag: Option<Drag>,
     /// The transient placement `sync_drag_override` last published: (vertical, item). Kept so the
     /// end of a gesture can take exactly that entry away again; the engine also expires it.
-    drag_override: Option<(bool, u64)>,
+    drag_override: Option<(bool, Vec<u64>)>,
+    /// The whole selection when it is more than one source (see `selection`).
+    multi: Vec<u64>,
+    /// Where a Shift+click in the Sources list starts from.
+    select_from: Option<u64>,
+    /// A selection box being drawn on a canvas.
+    marquee: Option<preview::Marquee>,
+    /// Rows being dragged in the Sources list.
+    row_drag: Option<source_rows::RowDrag>,
+    /// The Edit Transform window is open.
+    transform_win: bool,
+    /// The source being cropped in the crop view.
+    crop_view: Option<canvas_edit::CropView>,
+    /// The canvas last clicked (true: vertical) takes the arrow keys, until a click elsewhere.
+    keys_on_canvas: Option<bool>,
     rename: Option<Rename>,
     /// The audio mixer channel being renamed (its id) and the name being typed.
     mixer_rename: Option<(String, String)>,
@@ -181,6 +202,12 @@ pub struct FerrousApp {
     confirm_resize: Option<(u32, u32)>,
     pending_fit: HashSet<u64>,
     add_source: crate::add_source::State,
+    /// The source being looked at in Add Source, before it is in any scene.
+    trying: Option<ferrous_core::SceneItem>,
+    /// How many were tried: each gets an id of its own.
+    tried: u64,
+    /// Whose picture `source_tex` is.
+    source_tex_of: Option<u64>,
     /// Help → Report a problem (see `crate::report`).
     report: crate::report::State,
     monitors: Vec<MonitorInfo>,
@@ -203,6 +230,8 @@ pub struct FerrousApp {
     hotkeys: crate::hotkeys::Hotkeys,
     smooth: crate::docks::Smooth,
     setup_dismissed: bool,
+    /// Setup already asked Windows for cameras.
+    setup_looked: bool,
     perf_state: crate::docks::PerfState,
     /// 1 Hz owned inputs for Stats/Performance: the engine's counters move at 1 Hz, so the docks
     /// rebuild their clones and strings on this clock instead of on every redraw (see
@@ -213,6 +242,10 @@ pub struct FerrousApp {
     perf_rows: Vec<crate::docks::PerfRow>,
     /// Animated meter/fader state per mixer channel.
     strips: HashMap<String, crate::mixer::Strip>,
+    /// The dock being drawn is alone in its tile, so its header is free for its tools.
+    header_free: bool,
+    /// Whether the Scene Transitions dock is open: it carries Studio Mode's button.
+    transitions_open: bool,
     /// The mixer meters' edge wake: a settled meter asks for no frame at all, and this wakes one
     /// when audio starts again (see `mixer::MeterWake`).
     meter_wake: Arc<crate::mixer::MeterWake>,
@@ -227,7 +260,7 @@ pub struct FerrousApp {
     layout: crate::layout::Layout,
     /// The (narrow, simple) shape the built-in layout was last built for (`None` = never). A change
     /// of either reflows it: a width class change, or Simple↔Advanced (which builds a preset).
-    shaped_for: Option<(bool, bool)>,
+    shaped_for: Option<(bool, bool, bool)>,
     /// The loaded layout was the built-in default, not a saved one: only then is it reflowed by
     /// width (a saved arrangement is the user's).
     layout_from_preset: bool,
@@ -272,6 +305,10 @@ pub struct FerrousApp {
     vertical_serial: u64,
     /// Go-live prompt for destinations needing this session's server/key.
     session_prompt: Option<Vec<(String, String, String)>>,
+    /// "Stop streaming?" is on screen.
+    ask_stop: bool,
+    /// This window has the keyboard.
+    in_front: bool,
     /// The TikTok LIVE dock (None until something needs it, or if its background runtime
     /// couldn't start).
     tiktok: Option<crate::tiktok::TikTok>,
@@ -281,7 +318,7 @@ pub struct FerrousApp {
     /// up, and the window shouldn't freeze meanwhile): what is starting and where its message arrives.
     starting: Vec<(StartKind, std::sync::mpsc::Receiver<(String, bool)>)>,
     /// The Controls dock is short this frame: shorter buttons, Settings/Recordings beside the title.
-    controls_compact: bool,
+    controls_row_h: f32,
     palette: crate::palette::Palette,
     /// The pre-flight window: what was about to start, and what was found.
     preflight: Option<(crate::preflight::Kind, Vec<crate::preflight::Check>)>,
@@ -467,6 +504,8 @@ impl FerrousApp {
             webdocks: Default::default(),
             dock_editor: None,
             strips: HashMap::new(),
+            header_free: false,
+            transitions_open: true,
             meter_wake,
             meter_drawn: None,
             meter_moving: false,
@@ -500,6 +539,13 @@ impl FerrousApp {
             update_check: Default::default(),
             drag: None,
             drag_override: None,
+            multi: Vec::new(),
+            select_from: None,
+            marquee: None,
+            row_drag: None,
+            transform_win: false,
+            crop_view: None,
+            keys_on_canvas: None,
             rename: None,
             mixer_rename: None,
             clip_item: None,
@@ -510,6 +556,9 @@ impl FerrousApp {
             confirm_resize: None,
             pending_fit: HashSet::new(),
             add_source: Default::default(),
+            trying: None,
+            tried: 0,
+            source_tex_of: None,
             report: Default::default(),
             monitors: Vec::new(),
             startup_scan_done: false,
@@ -526,6 +575,7 @@ impl FerrousApp {
             smooth: Default::default(),
             tick_wait: None,
             setup_dismissed: false,
+            setup_looked: false,
             perf_state: Default::default(),
             stats_gate: Default::default(),
             stats_data: Default::default(),
@@ -551,10 +601,12 @@ impl FerrousApp {
             vertical_tex: None,
             vertical_serial: 0,
             session_prompt: None,
+            ask_stop: false,
+            in_front: false,
             tiktok: None,
             tiktok_built: false,
             starting: Vec::new(),
-            controls_compact: false,
+            controls_row_h: 36.0,
             palette: Default::default(),
             preflight: None,
             eric_advice: None,
@@ -609,8 +661,6 @@ impl FerrousApp {
         if self.monitors.is_empty() {
             self.monitors = ferrous_capture::list_monitors();
         }
-        // A fixed 780 × 470 pt frame does not fit a 150 % display's work area; the dialog clamps it.
-        self.add_source.max_size = self.work_area;
         self.add_source.open();
     }
 
@@ -697,6 +747,7 @@ impl FerrousApp {
             .scenes
             .iter_mut()
             .flat_map(|s| s.items.iter_mut())
+            .chain(&mut self.trying)
             .find(|i| i.id == id)
     }
 
@@ -931,19 +982,17 @@ impl FerrousApp {
                 }
             }
         }
-        self.engine.set_scenes(&self.scenes);
+        if let Some(item) = self.trying.clone() {
+            // Hidden, and only in the engine's copy: seen in Add Source, never on air or saved.
+            let mut scenes = self.scenes.clone();
+            let at = self.edit_index();
+            scenes.scenes[at].items.push(item);
+            self.engine.set_scenes(&scenes);
+        } else {
+            self.engine.set_scenes(&self.scenes);
+        }
         self.pace.set_preview_live(self.preview_is_live());
         self.save_scenes_if_changed(false);
-        // Filters A/B: the pump enables the preview ring while a comparison is live, sends the
-        // staged chain and reads the status back. It draws the frame the window already samples,
-        // so it costs no extra texture path - and with the live preview switched off there is no
-        // frame to compare, so it withdraws the ring instead of composing one every 100 ms.
-        crate::filters_ui::preview_frame(
-            &self.engine,
-            self.selected,
-            self.settings.ui.preview_enabled,
-            self.program_texture(),
-        );
 
         // Previews are always opaque, where premultiplied == straight alpha,
         // so the cheaper constructor (no per-pixel conversion) is exact.
@@ -1061,7 +1110,13 @@ impl FerrousApp {
             }
         }
         self.toasts.retain(|t| {
-            t.at.elapsed() < Duration::from_secs(if t.error || t.action.is_some() { 10 } else { 5 })
+            let secs = match &t.action {
+                Some(ToastAction::TallLayout) => 30,
+                Some(_) => 10,
+                None if t.error => 10,
+                None => 5,
+            };
+            t.at.elapsed() < Duration::from_secs(secs)
         });
         // Toasts expire on a timer and a background start reports back on its own thread; while
         // either is pending the UI must keep passing. A running encoder's status text counts up.
@@ -1091,16 +1146,36 @@ impl FerrousApp {
     fn fit_builtin_layout(&mut self) {
         let narrow = self.viewport.x < crate::layout::NARROW_LAYOUT_BELOW_W;
         let simple = self.settings.ui.simple_mode;
-        if self.shaped_for == Some((narrow, simple)) {
+        let on_its_side = crate::layout::is_tall(self.viewport);
+        if on_its_side && self.settings.ui.tall_layout.is_none() && !simple {
+            // Offered once, not at every start; the Docks menu has it from then on.
+            self.settings.ui.tall_layout = Some(false);
+            self.toast_tall_layout();
+        }
+        let tall = on_its_side && self.settings.ui.tall_layout == Some(true) && !simple;
+        let class = (narrow, simple, tall);
+        if self.shaped_for == Some(class) {
             return;
         }
         let first = self.shaped_for.is_none();
-        self.shaped_for = Some((narrow, simple));
-        let may = simple || (first && self.layout_from_preset) || self.layout.is_builtin_shape();
+        self.shaped_for = Some(class);
+        // A saved arrangement comes back exactly as it was left, dock sizes included: only a change
+        // of window shape or mode while running reflows it.
+        let may = simple
+            || if first {
+                self.layout_from_preset
+            } else {
+                self.layout.is_builtin_shape()
+            };
         if !may {
             return;
         }
-        self.layout.fit_width(self.viewport.x, simple);
+        self.shape_layout(simple, tall);
+    }
+
+    /// Replaces the layout with the built-in one for this window.
+    pub(super) fn shape_layout(&mut self, simple: bool, tall: bool) {
+        self.layout.fit_width(self.viewport.x, simple, tall);
         // The preset has no canvas for the mode; re-apply the docks the output mode wants (the same
         // pair `layout_for_mode_change` gives on a mode switch).
         let want = match self.settings.output {
@@ -1110,9 +1185,9 @@ impl FerrousApp {
         };
         set_canvas_layout(&mut self.layout, &want, self.viewport.x);
         log::info!(
-            "layout shaped for a {:.0} pt window: {}",
+            "layout shaped for a {:.0} x {:.0} pt window (simple: {simple}, tall: {tall})",
             self.viewport.x,
-            if narrow { "narrow" } else { "default" }
+            self.viewport.y,
         );
     }
 
@@ -1290,7 +1365,15 @@ impl FerrousApp {
         }
         let watch = self
             .source_projector
-            .or(self.pending_shot.map(|(id, _)| id));
+            .or(self.pending_shot.map(|(id, _)| id))
+            .or(self.crop_view.as_ref().map(|c| c.id))
+            .or(self.add_source.looking_at())
+            .or(self.trying.as_ref().map(|t| t.id));
+        if self.source_tex_of != watch {
+            // Another source: not the last one's picture while its own is on the way.
+            self.source_tex_of = watch;
+            self.source_tex = None;
+        }
         self.engine.watch_source(watch);
         let Some(p) = watch.and_then(|_| self.engine.source_view()) else {
             if watch.is_none() {
@@ -1334,7 +1417,10 @@ impl FerrousApp {
                 self.toast(msg.0, msg.1);
             }
         }
-        if self.source_projector.is_some()
+        if (self.source_projector.is_some()
+            || self.crop_view.is_some()
+            || self.trying.is_some()
+            || self.add_source.looking_at().is_some())
             && self.source_tex.as_ref().is_none_or(|(s, _)| *s != p.serial)
         {
             let img =
@@ -1367,7 +1453,15 @@ impl FerrousApp {
                 if self.is_starting(StartKind::Stream) {
                     // Already on its way.
                 } else if self.engine.is_streaming() {
-                    self.engine.stop_streaming();
+                    // Only a question somebody can see: from a game, a hotkey stops it at once.
+                    // Asked again while the question is up: they mean it.
+                    let ask = self.settings.ui.confirm_stop && self.in_front;
+                    if ask && !self.ask_stop {
+                        self.ask_stop = true;
+                    } else {
+                        self.ask_stop = false;
+                        self.engine.stop_streaming();
+                    }
                 } else if self.tiktok.as_ref().is_some_and(|t| t.enabled()) {
                     // TikTok LIVE: open the Go live popup and create the room; its server URL and
                     // stream key fill the TikTok row when they arrive.
@@ -1666,6 +1760,11 @@ impl eframe::App for FerrousApp {
                 .map(|(n, p, _)| (n, p))
                 .collect();
             self.settings_win.goxlr = self.goxlr.clone();
+            let level = |id: &str| {
+                let s = self.strips.get(id)?;
+                Some(crate::mixer::db_to_meter(s.peak[0].max(s.peak[1])))
+            };
+            self.settings_win.levels = [level("mic"), level("desktop")];
             self.settings_win.hotkey_status = self.hotkeys.status();
             // The dialog's floor and default size are clamped to the display's usable area, so a
             // 150 % display or a raised UI zoom cannot make it larger than the screen.
@@ -1675,6 +1774,7 @@ impl eframe::App for FerrousApp {
             self.settings_win.facts = self.engine.hardware_facts();
         }
         self.eric_overlay(&ctx);
+        self.stop_question(&ctx);
         match self.settings_win.show(&ctx, &probe) {
             SettingsAction::None => {}
             SettingsAction::Reprobe => {
@@ -1710,6 +1810,7 @@ impl eframe::App for FerrousApp {
         }
         self.audio_props_window(&ctx);
         self.source_windows(&ctx);
+        self.edit_transform_window(&ctx);
         self.import_report_window(&ctx);
         self.obs_wizard_window(&ctx);
         self.session_prompt_window(&ctx);
@@ -1728,11 +1829,33 @@ impl eframe::App for FerrousApp {
                 self.settings.video.base_width,
                 self.settings.video.base_height,
             ));
+        if self.setup.is_some() && self.video_devices.is_empty() && !self.setup_looked {
+            self.setup_looked = true;
+            self.refresh_devices();
+        }
+        let mic = &self.settings.audio;
+        let around = crate::setup::Around {
+            cameras: &self.video_devices,
+            mic: mic
+                .mic_device
+                .clone()
+                .unwrap_or_else(|| "Your microphone".into()),
+            mic_level: mic.mic_enabled.then(|| {
+                self.strips
+                    .get("mic")
+                    .map_or(0.0, |s| crate::mixer::db_to_meter(s.peak[0].max(s.peak[1])))
+            }),
+        };
         let setup_out = self.setup.as_mut().map(|s| {
             let ffmpeg = ferrous_encode::ffmpeg::locate(&self.settings.ffmpeg_path);
-            s.show(&ctx, &probe_state, display, ffmpeg)
+            s.show(&ctx, &probe_state, display, ffmpeg, &around)
         });
         match setup_out {
+            Some(crate::setup::Outcome::Obs) => {
+                self.setup = None;
+                self.setup_dismissed = true;
+                self.obs_wizard = Some(crate::obs_import::Wizard::open());
+            }
             Some(crate::setup::Outcome::Close { completed }) => {
                 self.setup = None;
                 self.setup_dismissed = true;
@@ -1754,7 +1877,7 @@ impl eframe::App for FerrousApp {
                         let _ = self
                             .library
                             .save_profile(&self.active.profile, &self.settings);
-                        self.toast("Benchmark recommendations applied", false);
+                        self.toast("Your new settings are in use", false);
                     }
                     Err(e) => self.toast(e.to_string(), true),
                 }
@@ -1807,6 +1930,7 @@ impl eframe::App for FerrousApp {
         self.source_projector_window(&ctx);
         self.resize_confirm_window(&ctx);
         self.multiview_window(&ctx);
+        self.canvas_keys(&ctx);
         self.history_tick(&ctx);
         self.add_source_window(&ctx);
         self.report_window(&ctx);
@@ -1870,7 +1994,7 @@ impl Drop for FerrousApp {
 mod tests {
     use super::{
         audio_slot, device_notice_toasts, hotkey_event, mixer_strip_row, pointer_need,
-        strip_audio_slot, HotkeyEvent, PointerNeed, MIXER_STRIP_MAX_W,
+        strip_audio_slot, HotkeyEvent, PointerNeed,
     };
     use std::time::Duration;
 
@@ -1959,12 +2083,12 @@ mod tests {
         );
     }
 
-    /// The source row's toggle column is fixed: three compact slots plus the 8 pt
+    /// The source row's toggle column is fixed: two compact slots plus the 8 pt
     /// insets on both sides leave a name even in a narrow dock (the old layout let
     /// the eye move when the lock appeared, and a long name pushed the column).
     #[test]
     fn a_source_row_keeps_a_fixed_toggle_column() {
-        let slots = 3.0 * crate::theme::control_height_compact();
+        let slots = 2.0 * crate::theme::control_height_compact();
         let insets = 2.0 * crate::theme::SPACE_S;
         let name_min = 40.0;
         assert!(
@@ -1975,51 +2099,28 @@ mod tests {
             name_min
         );
         // The eye is one slot wide in every row, whatever the state.
-        assert_eq!(crate::theme::control_height_compact(), 24.0);
+        assert_eq!(crate::theme::control_height_compact(), 28.0);
     }
 
-    /// The strip row divides the dock evenly, caps the card, and centres the
-    /// group when there is room to spare; a narrow dock keeps the floor and
+    /// The strip row divides the dock evenly and caps the card; a narrow dock keeps the floor and
     /// scrolls.
     #[test]
-    fn mixer_strips_share_the_dock_and_centre_the_group() {
-        // The reported case: three strips in a ~660 pt dock.
-        let (card, lead) = mixer_strip_row(660.0, 3, 0.0, 3);
-        assert_eq!(card, MIXER_STRIP_MAX_W);
-        let used = 3.0 * card + 2.0 * crate::theme::SPACE_XS;
-        assert!((lead - (660.0 - used) / 2.0).abs() < 1e-3, "{lead}");
-        assert!(lead > 0.0);
-
-        // 1..=8 strips: never wider than the cap, never narrower than the floor
-        // while the dock has room, and the row never overflows the dock.
+    fn mixer_strips_share_the_dock() {
+        use crate::mixer::{STRIP_MAX_W, STRIP_MIN_W};
         for n in 1..=8usize {
-            let (card, lead) = mixer_strip_row(1200.0, n, 0.0, n);
-            assert!(
-                (crate::mixer::STRIP_MIN_W..=MIXER_STRIP_MAX_W).contains(&card),
-                "n={n} card={card}"
-            );
-            let used = card * n as f32 + (n - 1) as f32 * crate::theme::SPACE_XS;
+            let card = mixer_strip_row(1200.0, n, 0.0, n);
+            assert!((STRIP_MIN_W..=STRIP_MAX_W).contains(&card), "n={n} {card}");
+            let used = card * n as f32 + (n - 1) as f32 * crate::theme::SPACE_S;
             assert!(used <= 1200.0 + 1e-3, "n={n} used={used}");
-            assert!(
-                (lead - (1200.0 - used) / 2.0).abs() < 1e-3,
-                "n={n} lead={lead}"
-            );
         }
-
-        // A group header takes its width out of the share, not off the cards
-        // (measured where the share is inside the strip's own range, so the cap
-        // does not hide the difference).
-        let (with_header, _) = mixer_strip_row(200.0, 2, 10.0, 3);
-        let (without, _) = mixer_strip_row(200.0, 2, 0.0, 2);
-        assert!(with_header < without, "{with_header} vs {without}");
-
-        // A narrow dock: the floor, no lead, and the scroll bar takes over.
-        let (card, lead) = mixer_strip_row(300.0, 6, 0.0, 6);
-        assert_eq!(card, crate::mixer::STRIP_MIN_W);
-        assert_eq!(lead, 0.0);
-
-        // Nothing to divide.
-        assert_eq!(mixer_strip_row(500.0, 0, 0.0, 0), (0.0, 0.0));
+        // The default dock's four channels fill it: no dead column at the right.
+        let card = mixer_strip_row(612.0, 4, 0.0, 4);
+        assert!(612.0 - (card * 4.0 + 3.0 * crate::theme::SPACE_S) < 4.0);
+        // A group header takes its width out of the share, not off the cards.
+        assert!(mixer_strip_row(300.0, 2, 10.0, 3) < mixer_strip_row(300.0, 2, 0.0, 2));
+        // A narrow dock: the floor, and the scroll bar takes over.
+        assert_eq!(mixer_strip_row(300.0, 6, 0.0, 6), STRIP_MIN_W);
+        assert_eq!(mixer_strip_row(500.0, 0, 0.0, 0), 0.0);
     }
 
     /// A pointer move only asks for a frame when the window is not already drawing faster than

@@ -12,33 +12,16 @@
 
 use ferrous_core::{RateControl, RecordingFormat, Settings};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Platform {
-    Twitch,
-    YouTube,
-    Recording,
-}
-
-impl Platform {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Twitch => "Twitch",
-            Self::YouTube => "YouTube",
-            Self::Recording => "Recording",
-        }
-    }
-}
-
 pub struct Preset {
     pub id: &'static str,
     pub name: &'static str,
-    pub platform: Platform,
     /// One line, shown under the chooser: the numbers and the reason.
     pub summary: &'static str,
     /// Where the numbers come from, shown on hover and in `docs/SETTINGS-PRESETS.md`.
     pub source: &'static str,
     /// Every leaf this preset writes. Tests diff a pre-preset baseline against the applied result
     /// and require exactly this set, nothing more.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fields: &'static [&'static str],
     /// Whether the preset needs a hardware encoder to keep up (only 1440p60 does).
     pub needs_hardware: bool,
@@ -98,7 +81,6 @@ pub static PRESETS: &[Preset] = &[
     Preset {
         id: "twitch_1080p60",
         name: "Twitch 1080p60",
-        platform: Platform::Twitch,
         summary: "1080p60 at 6,000 kbps, CBR, 2 s keyframes - Twitch's own guidance.",
         source: "Twitch streaming guidance; docs/GUIDE.md §7 (stay under ~80% of upload).",
         fields: &[
@@ -132,7 +114,6 @@ pub static PRESETS: &[Preset] = &[
     Preset {
         id: "twitch_936p60",
         name: "Twitch 936p60",
-        platform: Platform::Twitch,
         summary:
             "936p60 at 4,500 kbps, CBR, 2 s keyframes - the rate that fits non-partner channels.",
         source: "Twitch non-partner guidance (936p, 4500 kbps); docs/GUIDE.md §7.",
@@ -167,7 +148,6 @@ pub static PRESETS: &[Preset] = &[
     Preset {
         id: "youtube_1080p60",
         name: "YouTube 1080p60",
-        platform: Platform::YouTube,
         summary: "1080p60 at 9,000 kbps, CBR, 2 s keyframes - YouTube's recommended upload rate.",
         source: "YouTube recommended upload encoding settings; docs/GUIDE.md §7.",
         fields: &[
@@ -201,7 +181,6 @@ pub static PRESETS: &[Preset] = &[
     Preset {
         id: "youtube_1440p60",
         name: "YouTube 1440p60",
-        platform: Platform::YouTube,
         summary:
             "1440p60 at 18,000 kbps, CBR, 2 s keyframes - YouTube 1440p; needs a hardware encoder.",
         source:
@@ -237,7 +216,6 @@ pub static PRESETS: &[Preset] = &[
     Preset {
         id: "record_hq",
         name: "Record only, high quality",
-        platform: Platform::Recording,
         summary: "CQ/quality with a 40 Mbps cap, MKV, at the current canvas - GUIDE's high-quality recording profile.",
         source: "docs/GUIDE.md §6 (MKV is crash-safe; quality profiles; hardware encoders).",
         fields: &[

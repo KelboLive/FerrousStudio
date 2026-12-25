@@ -1166,6 +1166,12 @@ pub struct Output {
 }
 
 impl Output {
+    /// The video arrives already compressed (Ferrous encodes on the GPU itself) and FFmpeg only
+    /// writes it out. `false`: FFmpeg receives raw frames and does the encoding.
+    pub fn is_encoded_input(&self) -> bool {
+        self.encoded
+    }
+
     /// `audio` holds one feed per entry in `cfg.tracks()` (see [`AudioFeed`]).
     pub fn start(cfg: OutputConfig, audio: Vec<AudioFeed>) -> anyhow::Result<Self> {
         Self::start_with(cfg, audio, None, None)

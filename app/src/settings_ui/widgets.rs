@@ -33,108 +33,6 @@ pub(super) fn footer_text(ui: &mut egui::Ui, text: &str, font: egui::FontId, col
     );
 }
 
-/// A 13 px section title: one step above body text, 8 px of air below it.
-pub(super) fn section(ui: &mut egui::Ui, text: &str) {
-    ui.add_space(theme::SPACE_M);
-    ui.label(
-        RichText::new(text)
-            .font(theme::font_display(theme::TYPE_TITLE))
-            .color(theme::text()),
-    );
-    ui.add_space(theme::SPACE_S);
-}
-
-/// A body-text label as a fixed-width grid cell: every field grid's first column, left-aligned and
-/// the same width in every tab. Left alignment is the choice: section titles, checkbox rows and
-/// these labels then share one vertical edge, where right-aligned labels would leave two.
-pub(super) fn label_cell(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let response = ui
-        .allocate_ui_with_layout(
-            egui::vec2(CONTROL_X - theme::SPACE_L, theme::control_height()),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(text)
-                            .font(theme::font_ui(theme::TYPE_BODY))
-                            .color(theme::text()),
-                    )
-                    .truncate(),
-                )
-            },
-        )
-        .inner;
-    crate::widgets::tip(response, text)
-}
-
-/// The micro hint under a control, aligned to the control column (never the label column).
-pub(super) fn hint_row(ui: &mut egui::Ui, text: &str) {
-    ui.allocate_ui_with_layout(
-        egui::vec2(LABEL_W, LINE_H),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |_ui| {},
-    );
-    let width = ui.available_width().clamp(120.0, 640.0);
-    ui.allocate_ui_with_layout(
-        egui::vec2(width, LINE_H),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(text)
-                        .font(theme::font_ui(theme::TYPE_MICRO))
-                        .color(theme::muted()),
-                )
-                .truncate(),
-            );
-        },
-    );
-    ui.end_row();
-}
-
-/// A multi-line footnote in the control column (a codec's paragraph, not a one-line hint). It
-/// wraps at the grid's width, so its own row grows with it.
-pub(super) fn hint_row_wrapped(ui: &mut egui::Ui, text: &str) {
-    ui.allocate_ui_with_layout(
-        egui::vec2(LABEL_W, LINE_H),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |_ui| {},
-    );
-    ui.add(
-        egui::Label::new(
-            RichText::new(text)
-                .font(theme::font_ui(theme::TYPE_MICRO))
-                .color(theme::muted()),
-        )
-        .wrap(),
-    );
-    ui.end_row();
-}
-
-/// A warning under a control, aligned to the control column and in the warn ink.
-pub(super) fn warning_row(ui: &mut egui::Ui, text: &str) {
-    ui.allocate_ui_with_layout(
-        egui::vec2(LABEL_W, LINE_H),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |_ui| {},
-    );
-    ui.add(
-        egui::Label::new(
-            RichText::new(text)
-                .font(theme::font_ui(theme::TYPE_MICRO))
-                .color(theme::warn()),
-        )
-        .wrap(),
-    );
-    ui.end_row();
-}
-
-/// A text field that takes the whole control column (server URLs, custom FFmpeg arguments).
-pub(super) fn full_width_text(ui: &mut egui::Ui, text: &mut String) -> egui::Response {
-    let width = ui.available_width().min(720.0);
-    ui.add(egui::TextEdit::singleline(text).desired_width(width))
-}
-
 /// The three button roles. Primary is the one filled accent action (OK); secondary is Cancel's
 /// outlined surface; ghost is every in-body text action (Revert all, Show all, Apply, Rebind).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -190,7 +88,7 @@ pub(super) fn button_content_x(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn button_icon_named(
     ui: &mut egui::Ui,
-    icon: Option<theme::SettingsIcon>,
+    icon: Option<crate::icons::Icon>,
     label: &str,
     name: Option<&str>,
     tone: Btn,
@@ -298,7 +196,7 @@ pub(super) fn button_icon_named(
             egui::pos2(left, rect.center().y - RAIL_ICON_W / 2.0),
             egui::vec2(RAIL_ICON_W, RAIL_ICON_W),
         );
-        theme::paint_settings_icon(ui.painter(), icon_rect, icon, ink, 1.7);
+        crate::icons::paint(ui.painter(), icon_rect, icon, ink);
     }
     let baseline = theme::ink_baseline_in(ui, rect, &font);
     ui.painter().text(
@@ -319,20 +217,6 @@ pub(super) fn button_icon_named(
         && response.has_focus()
         && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
     enabled && (response.clicked() || activated)
-}
-
-/// A 20 px icon-column button: the dialog's close, the search box's clear, a pending row's revert
-/// and a hotkey row's remove all sit in the same column as a dock header's icons.
-pub(super) fn icon_button(ui: &mut egui::Ui, glyph: &str, tip: &str, enabled: bool) -> bool {
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(theme::icon_column(), theme::icon_column()),
-        if enabled {
-            egui::Sense::click()
-        } else {
-            egui::Sense::hover()
-        },
-    );
-    paint_icon_button(ui, rect, response, glyph, tip, enabled)
 }
 
 /// The same button at an explicit rect, for a row that keeps its icon column free without letting
@@ -425,24 +309,4 @@ pub(super) fn focus_mark(
         );
     }
     response
-}
-
-pub(super) fn focus_row_label(
-    ui: &mut egui::Ui,
-    path: &str,
-    text: &str,
-    focus: Option<&str>,
-) -> egui::Response {
-    let response = label_cell(ui, text);
-    focus_mark(ui, response, path, focus)
-}
-
-pub(super) fn focus_text(
-    ui: &mut egui::Ui,
-    path: &str,
-    text: &str,
-    focus: Option<&str>,
-) -> egui::Response {
-    let response = label_cell(ui, text);
-    focus_mark(ui, response, path, focus)
 }

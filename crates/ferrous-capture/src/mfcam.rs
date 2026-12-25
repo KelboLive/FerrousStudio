@@ -52,6 +52,8 @@ struct Shared {
     /// When a CPU frame was last asked for, in ms since `epoch`. With the GPU path on, the CPU copy
     /// only runs while somebody needs it (a filter or consumer the GPU path can't serve).
     cpu_wanted: Arc<AtomicU64>,
+    /// Pictures published so far, on either path (see [`Source::frame_serial`]).
+    serial: Arc<AtomicU64>,
     epoch: Instant,
 }
 
@@ -63,6 +65,7 @@ impl Shared {
             latest_gpu: Arc::default(),
             gpu: Arc::new(AtomicBool::new(false)),
             cpu_wanted: Arc::default(),
+            serial: Arc::default(),
             epoch: Instant::now(),
         }
     }
@@ -71,6 +74,11 @@ impl Shared {
     /// The global switch is read live: the engine may set it after the source was created.
     fn gpu_on(&self) -> bool {
         crate::gpu_capture() && self.gpu.load(Ordering::Relaxed)
+    }
+
+    /// A picture was just published: a scene resting on this camera draws again.
+    fn published(&self) {
+        self.serial.fetch_add(1, Ordering::Relaxed);
     }
 
     /// A consumer asked for pixels on the CPU just now.
@@ -210,6 +218,17 @@ impl Source for MfCamSource {
         // No shared frame (GPU capture off, or a path the driver refused): the NV12 planes, for the
         // GPU compositor to convert.
         self.frame()
+    }
+
+    fn frame_serial(&self) -> Option<u64> {
+        Some(self.shared.serial.load(Ordering::Relaxed))
+    }
+
+    fn poll(&mut self) {
+        // With the GPU path off the compositor is the CPU consumer: keep its pictures coming.
+        if !crate::gpu_capture() {
+            self.shared.note_cpu_wanted();
+        }
     }
 
     fn set_activity(&mut self, activity: crate::SourceActivity) {
@@ -729,6 +748,7 @@ fn run(
                     match cam.ctx.as_ref().map(|c| held.push(c, held_sample)) {
                         Some(Ok(())) => {
                             *shared.latest_gpu.lock() = Some(f);
+                            shared.published();
                             published = true;
                         }
                         Some(Err(e)) => {
@@ -793,6 +813,10 @@ fn run(
         } {
             *shared.size.lock() = (w, h);
             *shared.latest.lock() = Some(Arc::new(buf));
+            // Beside a GPU picture this is its CPU copy, not a new one.
+            if !published {
+                shared.published();
+            }
             cpu_primed = true;
         }
         held.reap(cam.ctx.as_ref());

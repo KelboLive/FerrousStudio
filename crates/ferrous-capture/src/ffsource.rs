@@ -15,7 +15,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -340,6 +340,8 @@ impl FramePool {
 
 pub struct FfmpegSource {
     latest: Arc<Mutex<Option<VideoFrame>>>,
+    /// Pictures delivered so far (see [`Source::frame_serial`]).
+    serial: Arc<AtomicU64>,
     alive: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     child: Arc<Mutex<Child>>,
@@ -407,6 +409,7 @@ impl FfmpegSource {
         let child = Arc::new(Mutex::new(child));
 
         let latest: Arc<Mutex<Option<VideoFrame>>> = Arc::default();
+        let serial = Arc::new(AtomicU64::new(0));
         let alive = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
         let (size_tx, size_rx) = crossbeam_channel::bounded::<(u32, u32)>(1);
@@ -459,6 +462,7 @@ impl FfmpegSource {
         let video_thread = {
             let (latest, alive, stop, errors) =
                 (latest.clone(), alive.clone(), stop.clone(), errors.clone());
+            let serial = serial.clone();
             thread::spawn(move || {
                 let mut out = stdout;
                 let Ok((w, h)) = size_rx.recv_timeout(Duration::from_secs(20)) else {
@@ -479,6 +483,7 @@ impl FfmpegSource {
                     if let Some(old) = latest.lock().replace(VideoFrame::new(w, h, buf)) {
                         pool.give_back(old.data);
                     }
+                    serial.fetch_add(1, Ordering::Relaxed);
                 }
                 alive.store(false, Ordering::Relaxed);
             })
@@ -534,6 +539,7 @@ impl FfmpegSource {
 
         Ok(Self {
             latest,
+            serial,
             alive,
             stop,
             child,
@@ -546,6 +552,10 @@ impl FfmpegSource {
 impl Source for FfmpegSource {
     fn latest_frame(&mut self) -> Option<VideoFrame> {
         self.latest.lock().clone()
+    }
+
+    fn frame_serial(&self) -> Option<u64> {
+        Some(self.serial.load(Ordering::Relaxed))
     }
 
     fn is_alive(&self) -> bool {

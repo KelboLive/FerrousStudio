@@ -274,6 +274,12 @@ pub struct Transform {
     /// Degrees clockwise, about the centre of the scaled, cropped box.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rotation: f32,
+    /// Mirrored left to right, inside its own box (before the rotation), as OBS's Flip Horizontal.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub flip_x: bool,
+    /// Mirrored top to bottom, inside its own box.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub flip_y: bool,
     /// How the source is resampled when scaled (OBS's Scale Filtering).
     #[serde(default, skip_serializing_if = "is_default")]
     pub scale_filter: ScaleFilter,
@@ -419,6 +425,8 @@ impl Default for Transform {
             crop: [0; 4],
             opacity: 1.0,
             rotation: 0.0,
+            flip_x: false,
+            flip_y: false,
             scale_filter: ScaleFilter::Auto,
             blend: BlendMode::Normal,
         }
@@ -814,6 +822,9 @@ impl PendingLayout {
         let h = src_h.saturating_sub(t.crop[1] + t.crop[3]).max(1) as f32;
         let mut out = *t;
         let (ax, ay) = align_frac(self.align);
+        // A flipped OBS item is mirrored about its position, so without a bounding box its picture
+        // lies on the other side of it.
+        let mirrored = |a: f32, flip: bool| if flip { 1.0 - a } else { a };
         match self.bounds {
             Some((bw, bh, kind, balign)) if kind != 0 => {
                 let (sx, sy) = match kind {
@@ -842,8 +853,8 @@ impl PendingLayout {
                 out.y = by + (bh - ch) * fy;
             }
             _ => {
-                out.x = t.x - w * t.scale_x * ax;
-                out.y = t.y - h * t.scale_y * ay;
+                out.x = t.x - w * t.scale_x * mirrored(ax, t.flip_x);
+                out.y = t.y - h * t.scale_y * mirrored(ay, t.flip_y);
             }
         }
         // OBS rotates about the item's position (its alignment point);
@@ -930,8 +941,10 @@ impl Scene {
         main: (u32, u32),
     ) -> Option<&mut VerticalPlacement> {
         if !self.vertical.iter().any(|p| p.item_id == item_id) {
-            let item = self.items.iter().find(|i| i.id == item_id)?;
-            let (transform, visible) = self.vertical_layout(item, canvas, main);
+            let at = self.items.iter().position(|i| i.id == item_id)?;
+            let state = self.group_state(at);
+            let (transform, visible) =
+                self.vertical_layout_in(&self.items[at], &state, canvas, main);
             self.vertical.push(VerticalPlacement {
                 item_id,
                 visible,
@@ -1862,6 +1875,8 @@ mod tests {
             crop: [4, 8, 16, 32],
             opacity: 0.6,
             rotation: 30.0,
+            flip_x: true,
+            flip_y: false,
             scale_filter: ScaleFilter::Lanczos,
             blend: BlendMode::Screen,
         };

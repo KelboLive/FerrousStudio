@@ -44,6 +44,8 @@ pub enum GuideKind {
     Centre,
     /// One of another visible item's edges or centre lines.
     Item,
+    /// The item's own edges, when its gaps to two canvas sides are equal.
+    Gap,
 }
 
 /// One candidate line on one canvas.
@@ -237,6 +239,7 @@ fn rank(kind: GuideKind) -> u8 {
         GuideKind::Centre => 0,
         GuideKind::Edge => 1,
         GuideKind::Item => 2,
+        GuideKind::Gap => 3,
     }
 }
 
@@ -304,6 +307,63 @@ fn nearest<'a>(
         }
     }
     best.map(|c| (c.offset, c.target))
+}
+
+/// The line nearest to one moving edge, for a resize. Ties go as in a move.
+pub fn nearest_line(
+    edge: f32,
+    targets: &[SnapTarget],
+    axis: Axis,
+    threshold: f32,
+) -> Option<&SnapTarget> {
+    targets
+        .iter()
+        .filter(|t| t.axis == axis && (t.value - edge).abs() <= threshold)
+        .min_by(|a, b| {
+            (a.value - edge)
+                .abs()
+                .total_cmp(&(b.value - edge).abs())
+                .then(rank(a.kind).cmp(&rank(b.kind)))
+                .then(a.value.total_cmp(&b.value))
+        })
+}
+
+/// Near a corner of the canvas, evens out the two gaps: a webcam 40 px from the right edge catches
+/// at 40 px from the bottom. Only when no line holds either axis, and only for a gap that is a
+/// margin rather than a distance (up to a tenth of the shorter side).
+pub fn even_gaps(moving: Rect, canvas: Vec2, threshold: f32) -> Option<SnapResult> {
+    let right = canvas.x - moving.right();
+    let bottom = canvas.y - moving.bottom();
+    let on_left = moving.left() < right;
+    let on_top = moving.top() < bottom;
+    let gx = if on_left { moving.left() } else { right };
+    let gy = if on_top { moving.top() } else { bottom };
+    let most = canvas.x.min(canvas.y) * 0.1;
+    if !(gx > threshold && gy > threshold && gx <= most && gy <= most)
+        || (gx - gy).abs() > threshold
+    {
+        return None;
+    }
+    let dy = if on_top { gx - gy } else { gy - gx };
+    let at = moving.translate(Vec2::new(0.0, dy));
+    let line = |axis, value| Guide {
+        axis,
+        value,
+        kind: GuideKind::Gap,
+        label: "Even gap on both sides".into(),
+    };
+    Some(SnapResult {
+        x: at.left(),
+        y: at.top(),
+        dx: 0.0,
+        dy,
+        snapped_x: false,
+        snapped_y: true,
+        guides: vec![
+            line(Axis::X, if on_left { at.left() } else { at.right() }),
+            line(Axis::Y, if on_top { at.top() } else { at.bottom() }),
+        ],
+    })
 }
 
 /// Snaps a moving rect (canvas units) to the nearest target per axis.
@@ -384,9 +444,10 @@ pub struct DragState {
     current_rect: Rect,
     original: Transform,
     canvas: CanvasKind,
-    /// Set every frame from the Alt modifier: Alt suspends snapping for as
-    /// long as it is held (the same key the handle drags use for cropping).
-    pub alt_disables_snap: bool,
+    /// Set every frame from Ctrl, which suspends snapping for as long as it is held, as in OBS.
+    pub no_snap: bool,
+    /// The canvas size, for the even-gap snap near its corners. Zero turns that off.
+    pub canvas_size: Vec2,
     cancelled: bool,
     committed: bool,
     guides: Vec<Guide>,
@@ -409,7 +470,8 @@ impl DragState {
             current_rect: start_rect,
             original,
             canvas,
-            alt_disables_snap: false,
+            no_snap: false,
+            canvas_size: Vec2::ZERO,
             cancelled: false,
             committed: false,
             guides: Vec::new(),
@@ -449,10 +511,15 @@ impl DragState {
             self.start_pointer
         };
         let raw = self.start_rect.translate(pointer - self.start_pointer);
-        let result = if self.alt_disables_snap {
+        let result = if self.no_snap {
             SnapResult::none(raw)
         } else {
-            snap_rect(raw, targets, threshold_canvas)
+            let result = snap_rect(raw, targets, threshold_canvas);
+            if result.snapped_x || result.snapped_y {
+                result
+            } else {
+                even_gaps(raw, self.canvas_size, threshold_canvas).unwrap_or(result)
+            }
         };
         self.current_rect = result.rect(self.start_rect.size());
         self.guides = result.guides.clone();
@@ -630,7 +697,7 @@ mod tests {
     }
 
     #[test]
-    fn alt_suspends_snapping() {
+    fn ctrl_suspends_snapping() {
         let mut set = canvas(1920.0, 1080.0);
         set.add_item("Cam", rect(100.0, 100.0, 400.0, 300.0));
         let mut d = DragState::new(
@@ -644,7 +711,7 @@ mod tests {
         assert_eq!(r.x, 100.0);
         assert!(r.snapped_x);
 
-        d.alt_disables_snap = true;
+        d.no_snap = true;
         let r = d.update(pos2(199.0, 200.0), set.targets(), T);
         assert_eq!(r.x, 103.0);
         assert!(r.guides.is_empty());
@@ -803,5 +870,23 @@ mod tests {
         d.update(pos2(205.0, 152.5), set.targets(), T);
         let t = d.current_transform();
         assert_eq!((t.x, t.y), (105.0, 102.5));
+    }
+
+    #[test]
+    fn near_a_corner_the_two_gaps_even_out() {
+        let canvas = vec2(1920.0, 1080.0);
+        let size = vec2(480.0, 270.0);
+        // 40 px from the right, 45 from the bottom.
+        let r = even_gaps(Rect::from_min_size(pos2(1400.0, 765.0), size), canvas, 8.0)
+            .expect("close enough");
+        assert_eq!((r.x, r.y), (1400.0, 770.0));
+        assert_eq!(r.guides.len(), 2);
+        assert!(r.guides.iter().all(|g| g.kind == GuideKind::Gap));
+        // The same from the top left.
+        let r = even_gaps(Rect::from_min_size(pos2(40.0, 36.0), size), canvas, 8.0).unwrap();
+        assert_eq!((r.x, r.y), (40.0, 40.0));
+        // Too different, or out in the middle, is left alone.
+        assert!(even_gaps(Rect::from_min_size(pos2(40.0, 70.0), size), canvas, 8.0).is_none());
+        assert!(even_gaps(Rect::from_min_size(pos2(400.0, 400.0), size), canvas, 8.0).is_none());
     }
 }

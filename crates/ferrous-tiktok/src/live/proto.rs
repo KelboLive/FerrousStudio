@@ -60,6 +60,9 @@ pub struct User {
     pub id: i64,
     #[prost(string, tag = "3")]
     pub nickname: String,
+    /// The profile picture, small.
+    #[prost(message, optional, tag = "9")]
+    pub avatar: Option<Image>,
     #[prost(string, tag = "38")]
     pub unique_id: String,
 }

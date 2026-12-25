@@ -9,14 +9,15 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, vec2, RichText};
 use ferrous_bench::compare::{self, Event, Source, Spec, Trial, TrialResult};
 use ferrous_core::{EncoderSettings, RecordingPreset, Settings};
 use ferrous_encode::presets;
 use parking_lot::Mutex;
 
+use crate::icons::Icon;
 use crate::settings_ui::ProbeState;
-use crate::theme;
+use crate::{kit, sheet, theme};
 
 #[derive(Default)]
 struct Run {
@@ -136,76 +137,77 @@ impl PresetsUi {
             return;
         }
         let mut open = true;
-        egui::Window::new("Recording presets & benchmark")
-            .open(&mut open)
-            .default_size([760.0, 640.0])
-            .collapsible(false)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    self.presets_section(ui, settings, probe);
-                    ui.add_space(12.0);
-                    ui.separator();
-                    self.bench_section(ui, ctx, settings, probe);
-                });
-            });
+        sheet::window(
+            ctx,
+            "presets",
+            "Recording presets",
+            vec2(780.0, 680.0),
+            &mut open,
+            |ui| {
+                self.presets_section(ui, settings, probe);
+                self.bench_section(ui, ctx, settings, probe);
+            },
+        );
         self.open = open;
     }
 
     fn presets_section(&mut self, ui: &mut egui::Ui, settings: &mut Settings, probe: &ProbeState) {
-        crate::widgets::section_title(ui, "Presets");
         let list = entries(settings, probe);
         let mut delete: Option<String> = None;
-        egui::Grid::new("preset_list")
-            .num_columns(3)
-            .spacing([14.0, 6.0])
-            .striped(true)
-            .show(ui, |ui| {
-                for e in &list {
-                    let on = presets::matches(&e.preset, &settings.record);
-                    ui.label(
-                        RichText::new(format!("{}{}", if on { "● " } else { "" }, e.preset.name))
-                            .strong()
-                            .color(if on { theme::accent() } else { theme::text() }),
-                    );
-                    ui.label(
-                        RichText::new(presets::summary(&e.preset.encoder))
-                            .small()
-                            .color(theme::muted()),
-                    );
-                    ui.horizontal(|ui| {
-                        if ui.add_enabled(!on, egui::Button::new("Use")).clicked() {
+        kit::card(ui, |ui| {
+            for e in &list {
+                let on = presets::matches(&e.preset, &settings.record);
+                ui.horizontal(|ui| {
+                    ui.set_min_height(46.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if on {
+                            let text = RichText::new("In use")
+                                .font(theme::font_display(theme::TYPE_BODY))
+                                .color(theme::ok());
+                            ui.label(text);
+                        } else if kit::button(ui, None, "Use").clicked() {
                             e.preset.apply_to(&mut settings.record);
                         }
-                        if !e.builtin && ui.button("Delete").clicked() {
+                        if !e.builtin && kit::icon_button(ui, Icon::Trash, "Delete").clicked() {
                             delete = Some(e.preset.name.clone());
                         }
+                        let size = vec2(ui.available_width(), 42.0);
+                        let (r, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                        let p = ui.painter();
+                        let at = |dy: f32| egui::pos2(r.left(), r.center().y + dy);
+                        let name = theme::font_display(theme::TYPE_BODY);
+                        let what = presets::summary(&e.preset.encoder);
+                        let small = theme::font_ui(13.0);
+                        kit::one_line(p, at(-9.5), &e.preset.name, name, theme::text(), r.width());
+                        kit::one_line(p, at(10.0), &what, small, theme::muted(), r.width());
                     });
-                    ui.end_row();
-                }
-            });
-        if list.iter().all(|e| !e.builtin) {
-            ui.label(
-                RichText::new("Built-in presets appear once the encoder test finishes.")
-                    .small()
-                    .color(theme::muted()),
-            );
-        }
+                });
+            }
+            if list.iter().all(|e| !e.builtin) {
+                kit::note(
+                    ui,
+                    "The built-in presets show up once your encoders have been tried.",
+                );
+            }
+        });
         if let Some(n) = delete {
             settings.recording_presets.retain(|p| p.name != n);
         }
-        ui.add_space(6.0);
+        sheet::group(ui, "Keep what you have now");
         ui.horizontal(|ui| {
-            ui.label("Save the current recording settings as");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.save_name)
-                    .desired_width(200.0)
-                    .hint_text("e.g. Gameplay 4K"),
-            );
+            let w = (ui.available_width() - 90.0).min(300.0);
+            ui.allocate_ui(vec2(w, kit::FIELD_H), |ui| {
+                kit::field(
+                    ui,
+                    egui::TextEdit::singleline(&mut self.save_name)
+                        .hint_text("Name, like Gameplay"),
+                );
+            });
             let name = self.save_name.trim().to_string();
-            if ui
-                .add_enabled(!name.is_empty(), egui::Button::new("Save"))
-                .clicked()
-            {
+            let save = ui.add_enabled_ui(!name.is_empty(), |ui| {
+                kit::button(ui, Some(Icon::Save), "Save").clicked()
+            });
+            if save.inner {
                 let p = RecordingPreset::from_record(
                     name.clone(),
                     &settings.record,
@@ -222,7 +224,7 @@ impl PresetsUi {
                 self.save_name.clear();
             }
         });
-        ui.label(RichText::new("A preset holds the encoder, quality, container, audio and recording size. Press Apply or OK in Settings to keep changes.").small().color(theme::muted()));
+        kit::note(ui, "A preset holds the encoder, quality, file type, audio and size. Press Apply or OK in Settings to keep a change.");
     }
 
     fn bench_section(
@@ -232,88 +234,93 @@ impl PresetsUi {
         settings: &mut Settings,
         probe: &ProbeState,
     ) {
-        crate::widgets::section_title(ui, "Benchmark");
-        ui.label("Encodes the same footage with each setting, then measures how fast it ran and how close the result is to the original. Pick the best picture that still keeps up in real time.");
+        ui.add_space(6.0);
+        sheet::group(ui, "Which one is best on this PC?");
+        kit::note(ui, "Records the same video with each one, then shows how fast it was and how close it looks to the original.");
         let running = self.run.as_ref().is_some_and(|r| !r.lock().done);
         let list = entries(settings, probe);
         ui.add_enabled_ui(!running, |ui| {
-            ui.add_space(4.0);
-            ui.label(RichText::new("Settings to test").small().color(theme::muted()));
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.include_current, "Current settings");
+            kit::card(ui, |ui| {
+                kit::switch(ui, &mut self.include_current, "What you have now");
                 for e in &list {
                     let mut on = !self.skipped.contains(&e.preset.name);
-                    if ui.checkbox(&mut on, &e.preset.name).changed() {
-                        if on { self.skipped.remove(&e.preset.name) } else { self.skipped.insert(e.preset.name.clone()) };
-                    }
-                }
-            });
-            ui.checkbox(&mut self.sweep, "Also try the slowest, middle and fastest preset of every working encoder")
-                .on_hover_text("Adds three trials per encoder at your current quality setting. Takes longer, but shows where each encoder's sweet spot is.");
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut self.equal_bitrate, "Compare at equal bitrate");
-                ui.add_enabled(self.equal_bitrate, egui::DragValue::new(&mut self.bitrate_kbps).range(1000..=200_000).suffix(" kbps"));
-                ui.label(RichText::new("(measures encoder efficiency; leave off to compare your settings as they are)").small().color(theme::muted()));
-            });
-            ui.horizontal(|ui| {
-                ui.label("Footage");
-                ui.radio_value(&mut self.use_clip, false, "Built-in test scene");
-                ui.radio_value(&mut self.use_clip, true, "My own clip");
-                if self.use_clip {
-                    ui.add(egui::TextEdit::singleline(&mut self.clip).desired_width(220.0).hint_text("a gameplay recording"));
-                    if ui.button("Browse…").clicked() {
-                        if let Some(p) = rfd::FileDialog::new().add_filter("Video", &["mkv", "mp4", "mov", "webm", "avi", "ts"]).pick_file() {
-                            self.clip = p.display().to_string();
+                    if kit::switch(ui, &mut on, &e.preset.name).changed() {
+                        if on {
+                            self.skipped.remove(&e.preset.name);
+                        } else {
+                            self.skipped.insert(e.preset.name.clone());
                         }
                     }
                 }
             });
-            ui.horizontal(|ui| {
-                ui.label("Length per test");
-                ui.add(egui::Slider::new(&mut self.secs, 3.0..=20.0).suffix(" s"));
-                let v = &settings.video;
-                ui.label(RichText::new(format!("at {}×{} {} fps", settings.record.output_size.map_or(v.output_width, |s| s.0), settings.record.output_size.map_or(v.output_height, |s| s.1), v.fps)).small().color(theme::muted()));
+            kit::card(ui, |ui| {
+                kit::switch(ui, &mut self.sweep, "Also try each encoder slow, middle and fast")
+                    .on_hover_text("Three more for each encoder. It takes longer, but shows where each one does best.");
+                kit::switch(ui, &mut self.equal_bitrate, "Give them all the same bitrate")
+                    .on_hover_text("Shows which encoder does more with the same size. Leave it off to compare your settings as they are.");
+                if self.equal_bitrate {
+                    kit::number(ui, &mut self.bitrate_kbps, 1000..=200_000, "kbps");
+                }
+                kit::switch(ui, &mut self.use_clip, "Use a video of mine");
+                if self.use_clip {
+                    ui.horizontal(|ui| {
+                        let w = ui.available_width() - 110.0;
+                        ui.allocate_ui(vec2(w, kit::FIELD_H), |ui| {
+                            kit::field(ui, egui::TextEdit::singleline(&mut self.clip).hint_text("A recording of your game"));
+                        });
+                        if kit::button(ui, Some(Icon::Folder), "Browse").clicked() {
+                            if let Some(p) = rfd::FileDialog::new().add_filter("Video", &["mkv", "mp4", "mov", "webm", "avi", "ts"]).pick_file() {
+                                self.clip = p.display().to_string();
+                            }
+                        }
+                    });
+                }
+                kit::slider(ui, "Seconds for each", &mut self.secs, 3.0..=20.0, kit::Unit::of(" s"), Some(6.0));
             });
         });
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let ready = matches!(probe, ProbeState::Done(_));
-            if running {
-                if ui.button("Cancel").clicked() {
-                    self.cancel.store(true, Ordering::Relaxed);
-                }
-            } else if ui
-                .add_enabled(
-                    ready,
-                    egui::Button::new(RichText::new("Run benchmark").strong())
-                        .fill(theme::accent().linear_multiply(0.6)),
-                )
-                .clicked()
-            {
-                self.start(ctx, settings, probe, &list);
+        let ready = matches!(probe, ProbeState::Done(_));
+        if running {
+            if sheet::act(ui, "Stop", false, true) {
+                self.cancel.store(true, Ordering::Relaxed);
             }
-            if !ready {
-                ui.spinner();
-                ui.label("Finding encoders…");
-            }
-        });
+        } else if sheet::act(
+            ui,
+            if ready {
+                "Compare them"
+            } else {
+                "Getting ready…"
+            },
+            true,
+            ready,
+        ) {
+            self.start(ctx, settings, probe, &list);
+        }
         let Some(run) = self.run.clone() else { return };
         let r = run.lock();
         if !r.done {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
-            ui.add(
-                egui::ProgressBar::new(r.step as f32 / r.total.max(1) as f32).text(
-                    if r.preparing {
-                        "Preparing test footage…".to_string()
-                    } else {
-                        format!("{} ({}/{})", r.current, r.step + 1, r.total)
-                    },
-                ),
+            let now = if r.preparing {
+                "Getting the video ready".to_string()
+            } else {
+                r.current.clone()
+            };
+            sheet::line(
+                ui,
+                &now,
+                &format!("{} of {}", (r.step + 1).min(r.total.max(1)), r.total.max(1)),
             );
-            ui.label(RichText::new("Keep other heavy programs closed while this runs: they would slow the encoders and skew the numbers.").small().color(theme::muted()));
+            let size = vec2(ui.available_width(), 10.0);
+            let (bar, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            kit::meter(
+                ui.painter(),
+                bar,
+                r.step as f32 / r.total.max(1) as f32,
+                theme::accent(),
+            );
+            kit::note(ui, "Keep other heavy programs closed while this runs, or the numbers come out too low.");
         }
         if let Some(e) = &r.error {
-            ui.label(RichText::new(e).color(theme::warn()));
+            kit::trouble(ui, e);
         }
         for l in r.log.iter().filter(|l| l.starts_with('✖')) {
             ui.label(RichText::new(l).small().color(theme::warn()));
@@ -323,7 +330,7 @@ impl PresetsUi {
         }
         let picks = compare::recommend(&r.results);
         ui.add_space(8.0);
-        crate::widgets::section_title(ui, if r.done { "Results" } else { "Results so far" });
+        sheet::group(ui, if r.done { "Results" } else { "Results so far" });
         ui.label(RichText::new(&r.vmaf_note).small().color(theme::muted()));
         let mut order: Vec<usize> = (0..r.results.len()).collect();
         order.sort_by(|&a, &b| {
@@ -375,13 +382,13 @@ impl PresetsUi {
                     ));
                     let mut tags = String::new();
                     if picks.best_quality == Some(i) {
-                        tags.push_str("★ best quality  ");
+                        tags.push_str("Best picture  ");
                     }
                     if picks.best_value == Some(i) {
-                        tags.push_str("◆ best value  ");
+                        tags.push_str("Best value  ");
                     }
                     if picks.lightest == Some(i) {
-                        tags.push_str("⚡ lightest");
+                        tags.push_str("Lightest");
                     }
                     ui.label(RichText::new(tags).small().color(theme::accent()));
                     if ui
@@ -397,7 +404,7 @@ impl PresetsUi {
                     ui.end_row();
                 }
             });
-        ui.label(RichText::new("Best value: within a barely visible difference of the best quality, but the lightest on your PC. Quality is measured against the original footage; speed assumes nothing else is running, so leave headroom when recording a game.").small().color(theme::muted()));
+        kit::note(ui, "Best value looks almost the same as the best picture and is easier on your PC. Leave room to spare when you record a game.");
         let original = |t: &TrialResult| {
             r.originals
                 .get(&t.label)

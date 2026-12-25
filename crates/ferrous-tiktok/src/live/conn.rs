@@ -505,6 +505,7 @@ mod tests {
         let user = proto::User {
             id: 1,
             nickname: "Kel".into(),
+            avatar: None,
             unique_id: "kelbolive".into(),
         };
         let chat = proto::Chat {

@@ -16,6 +16,7 @@ impl FerrousApp {
                 "sources" => Dock::Sources,
                 "controls" => Dock::Controls,
                 "mixer" => Dock::Mixer,
+                "transitions" => Dock::Transitions,
                 "properties" => Dock::Properties,
                 "stats" => Dock::Stats,
                 "performance" => Dock::Performance,
@@ -32,6 +33,7 @@ impl FerrousApp {
             Dock::Sources,
             Dock::Controls,
             Dock::Mixer,
+            Dock::Transitions,
             Dock::Properties,
             Dock::Stats,
             Dock::Performance,
@@ -106,6 +108,7 @@ impl FerrousApp {
             Dock::Sources => self.sources_dock(ui),
             Dock::Controls => self.controls_dock(ui),
             Dock::Mixer => self.mixer_dock(ui),
+            Dock::Transitions => self.transitions_dock(ui),
             Dock::Soundboard => self.soundboard_dock(ui),
             Dock::Preview | Dock::Vertical => self.canvas_dock(ui, d),
             Dock::Custom(id) => self.custom_dock(ui, id),
@@ -150,7 +153,8 @@ impl FerrousApp {
                                     t.dock.stream_stopped();
                                 }
                             }
-                            _ => {}
+                            ferrous_tiktok::PanelAction::Cancel => t.cancel_start(),
+                            ferrous_tiktok::PanelAction::None => {}
                         }
                     }
                     None => {
@@ -168,7 +172,6 @@ impl FerrousApp {
                         theme::card().show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.set_min_height(ui.available_height());
-                            widgets::dock_title(ui, "TikTok LIVE Chat");
                             t.chat.ui(ui, account.as_deref());
                         });
                     }
@@ -179,17 +182,12 @@ impl FerrousApp {
             }
             Dock::Properties => {
                 if self.selected.is_none() {
-                    theme::card().show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        widgets::dock_title(ui, "Properties");
-                        ui.label(
-                            RichText::new("Select a source to edit it.")
-                                .small()
-                                .color(theme::muted()),
-                        );
-                    });
+                    let text = "Click a source in the Sources list or in the picture, and its settings show here.";
+                    let (icon, hue) = (crate::icons::Icon::Sliders, theme::hue::blue());
+                    crate::kit::empty(ui, icon, hue, "Nothing selected", text, None);
+                    return;
                 }
-                self.properties_dock(ui)
+                dock_page(ui, |ui| self.properties_dock(ui));
             }
             Dock::Stats => {
                 // The engine's counters move at 1 Hz; rebuild the owned input (channel names, Link
@@ -228,6 +226,7 @@ impl FerrousApp {
                     receivers: &data.receivers,
                     remote_clients: self.remote.as_ref().map(|r| r.server.client_count()),
                     fps_target: self.settings.video.fps,
+                    gpu_priority: self.settings.video.gpu_priority,
                 };
                 crate::docks::stats_dock(ui, &input, &mut self.settings.ui, &mut self.smooth);
                 self.want_tick(crate::docks::INPUT_PERIOD);
@@ -252,6 +251,7 @@ impl FerrousApp {
                                     scene: sc.name.clone(),
                                     name: it.name.clone(),
                                     kind: it.source.kind_label(),
+                                    look: sources::source_look(&it.source),
                                     perf: p.clone(),
                                 });
                             }
@@ -261,7 +261,7 @@ impl FerrousApp {
                 }
                 let sys = self.engine.system();
                 let outputs = self.engine.output_pids();
-                let fps = self.engine.status().fps.max(1.0);
+                let status = self.engine.status();
                 let rows = &self.perf_rows;
                 crate::docks::perf_dock(
                     ui,
@@ -269,13 +269,18 @@ impl FerrousApp {
                     rows,
                     &outputs,
                     &sys,
-                    fps,
+                    &status,
                     &mut self.settings.ui,
                     &mut self.smooth,
                 );
                 self.want_tick(crate::docks::INPUT_PERIOD);
             }
         }
+    }
+
+    fn layout_has_transitions(&self, tree: &egui_stack::DockState<crate::layout::Dock>) -> bool {
+        tree.iter_all_tabs()
+            .any(|(_, d)| *d == crate::layout::Dock::Transitions)
     }
 
     /// Every card is a dock: drag a tab to snap it beside, above, below or
@@ -286,7 +291,7 @@ impl FerrousApp {
         // status bar's first token lines up with the dock above it
         // (docs/UI-POLISH.md §6.4). `layout::style` defaults the area to a tighter
         // 4; the docks lane owns that default, the call site is here.
-        style.dock_area_padding = Some(egui::Margin::same(theme::SPACE_M as i8));
+        style.dock_area_padding = Some(egui::Margin::ZERO);
         let locked = self.settings.ui.lock_layout || self.settings.ui.simple_mode;
         let mates = self.layout.mates();
         // The canvas header's centred mode switch reserves its width in the tab title, so a long
@@ -309,11 +314,12 @@ impl FerrousApp {
             egui_stack::DockState::new(Vec::new()),
         );
         // Every dock keeps its tab header, even alone in its tile: it names the dock, carries the
-        // close/float actions and is the drag handle. Hiding it left a single tile with only a tiny
-        // corner label, which is why the window never matched the design's one-shell look.
+        // close/float actions and is the drag handle. The exception is the Preview on its own: a
+        // picture needs no title, and the height is better spent on the picture.
         for (_, leaf) in tree.iter_leaves_mut() {
-            leaf.tab_bar_hidden = false;
+            leaf.tab_bar_hidden = leaf.tabs() == [crate::layout::Dock::Preview];
         }
+        self.transitions_open = self.layout_has_transitions(&tree);
         let mut viewer = DockViewer {
             app: self,
             mates,
@@ -327,7 +333,7 @@ impl FerrousApp {
             // action in a 20 pt column, a 2 pt accent underline under the active tab
             // (docs/UI-POLISH.md §6.6; the painter lives in `layout.rs`).
             .painter(&painter)
-            .hidable_tab_bars(false)
+            .hidable_tab_bars(true)
             .tab_context_menus(false)
             .draggable_tabs(!locked)
             .show_close_buttons(!locked)
@@ -363,6 +369,30 @@ impl FerrousApp {
     }
 }
 
+/// A dock that scrolls when its content is taller than it is.
+fn dock_page(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::ScrollArea::vertical()
+        .id_salt("dock_page")
+        .auto_shrink([false, false])
+        .show(ui, add);
+}
+
+/// The header of the dock whose body `ui` is, for a dock that keeps tools beside its title. Drawn
+/// from the body (which comes after the header), so the tools are on top of it and get its clicks.
+/// Only when the dock is alone in its tile (`FerrousApp::header_free`).
+pub(super) fn header_bar(ui: &egui::Ui) -> Rect {
+    let body = ui.max_rect();
+    let pad = theme::pad();
+    let top = body.top() - crate::layout::BODY_TOP;
+    Rect::from_min_max(
+        egui::pos2(body.left() - pad, top - theme::tab_height()),
+        egui::pos2(body.right() + pad, top),
+    )
+}
+
+/// The room at a header's right end for the dock library's close button and grip.
+pub(super) const GRIP_W: f32 = 44.0;
+
 pub(super) struct DockViewer<'a> {
     app: &'a mut FerrousApp,
     /// Each dock's panel-mate at the start of the frame.
@@ -371,9 +401,21 @@ pub(super) struct DockViewer<'a> {
     locked: bool,
 }
 
-/// Height of the hidden tab bar's drag strip, kept for the dock style. Tab bars are not hidden any
-/// more, so this only feeds `layout::style`.
-pub const CORNER_TITLE_H: f32 = 16.0;
+impl DockViewer<'_> {
+    /// Whether this canvas dock's header carries the output switch. The Preview alone in its tile
+    /// has no header; its switch is in the bar under the picture.
+    fn preview_has_header(&self, tab: &crate::layout::Dock) -> bool {
+        match tab {
+            crate::layout::Dock::Preview => self.mates.contains_key(tab),
+            crate::layout::Dock::Vertical => true,
+            _ => false,
+        }
+    }
+}
+
+/// Height of the strip along the top of a tile without a header that still drags it. As tall as the
+/// air above the preview picture, so it never covers the picture.
+pub const DRAG_STRIP_H: f32 = 8.0;
 
 impl egui_stack::TabViewer for DockViewer<'_> {
     type Tab = crate::layout::Dock;
@@ -384,9 +426,9 @@ impl egui_stack::TabViewer for DockViewer<'_> {
 
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
         use crate::layout::Dock;
-        match tab {
-            Dock::Preview if self.app.studio_mode => "Preview  ·  Program".into(),
-            Dock::Preview if self.app.editing_vertical() => "Preview  ·  Vertical".into(),
+        let name: egui::WidgetText = match tab {
+            Dock::Preview if self.app.studio_mode => "Studio Mode".into(),
+            Dock::Preview if self.app.editing_vertical() => "Preview: Vertical".into(),
             Dock::Properties => match self.app.selected.and_then(|id| {
                 self.app
                     .item_mut(id)
@@ -411,24 +453,19 @@ impl egui_stack::TabViewer for DockViewer<'_> {
                 None => "Custom Dock".into(),
             },
             d => d.title().into(),
-        }
+        };
+        RichText::new(name.text())
+            .font(theme::font_display(theme::TYPE_TITLE))
+            .into()
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
+        self.app.header_free = !self.mates.contains_key(tab);
         // The canvas docks carry the output-mode switch in their header, centred between the tab
         // title and the close/grip actions. Drawn as a foreground area over the tab bar; the tab
         // painter reserves its width so the title ellipsises first.
-        if matches!(
-            *tab,
-            crate::layout::Dock::Preview | crate::layout::Dock::Vertical
-        ) && !self.app.studio_mode
-        {
-            let body = ui.max_rect();
-            let pad = theme::pad();
-            let bar = Rect::from_min_max(
-                egui::pos2(body.left() - pad, body.top() - pad - theme::tab_height()),
-                egui::pos2(body.right() + pad, body.top() - pad),
-            );
+        if self.preview_has_header(tab) && !self.app.studio_mode {
+            let bar = header_bar(ui);
             // One live control for the one `Settings.output`: the Preview owns it whenever that
             // dock is open (in `Both` both headers are on screen), otherwise the canvas that is
             // (a vertical-only layout closes the Preview). The other header echoes the same value
@@ -456,6 +493,23 @@ impl egui_stack::TabViewer for DockViewer<'_> {
         } else {
             theme::in_dock(|| self.app.dock_contents(ui, *tab));
         }
+    }
+
+    fn tab_style_override(
+        &self,
+        tab: &Self::Tab,
+        global: &egui_stack::TabStyle,
+    ) -> Option<egui_stack::TabStyle> {
+        // The preview and the LIVE chat's coloured top run to their tile's edges.
+        use crate::layout::Dock;
+        matches!(tab, Dock::Preview | Dock::TikTokChat).then(|| {
+            let mut style = global.clone();
+            style.tab_body.inner_margin = egui::Margin::ZERO;
+            if *tab == Dock::Preview {
+                style.tab_body.bg_fill = theme::bg();
+            }
+            style
+        })
     }
 
     fn is_closeable(&self, tab: &Self::Tab) -> bool {

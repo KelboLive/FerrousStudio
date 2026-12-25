@@ -10,6 +10,8 @@ pub struct Viewer {
     /// @handle.
     pub handle: String,
     pub nickname: String,
+    /// TikTok's small profile picture; empty when it sent none.
+    pub avatar_url: String,
     pub moderator: bool,
     pub subscriber: bool,
     pub follower: bool,
@@ -24,6 +26,7 @@ impl Viewer {
             id: u.id,
             handle: u.unique_id,
             nickname: u.nickname,
+            avatar_url: first_url([u.avatar]),
             moderator: i.moderator,
             subscriber: i.subscriber,
             follower: i.follower,
@@ -105,6 +108,16 @@ pub enum Event {
     LiveEnded,
 }
 
+/// The first address that can be fetched, from the first picture that has one.
+fn first_url<const N: usize>(images: [Option<proto::Image>; N]) -> String {
+    images
+        .into_iter()
+        .flatten()
+        .flat_map(|i| i.urls)
+        .find(|u| u.starts_with("https://"))
+        .unwrap_or_default()
+}
+
 /// Decodes one room message into events (none for the many types Ferrous Studio doesn't use).
 pub fn decode(method: &str, payload: &[u8]) -> Option<Event> {
     let ev = match method {
@@ -120,12 +133,7 @@ pub fn decode(method: &str, payload: &[u8]) -> Option<Event> {
             let d = m.details.unwrap_or_default();
             // Gift type 1 = streakable (combo); others are one-off and complete at once.
             let combo = d.gift_type == 1;
-            let image_url = [d.image, d.icon]
-                .into_iter()
-                .flatten()
-                .flat_map(|i| i.urls)
-                .find(|u| u.starts_with("https://"))
-                .unwrap_or_default();
+            let image_url = first_url([d.image, d.icon]);
             Event::Gift {
                 viewer: Viewer::from(m.user, None),
                 gift: GiftInfo {

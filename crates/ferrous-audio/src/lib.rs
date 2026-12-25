@@ -286,6 +286,9 @@ pub struct AudioChannel {
     /// before the meters, the monitor sum and the track sends; see [`balance_gains`] for the law.
     balance: AtomicF32,
     muted: AtomicBool,
+    /// Its source is only being looked at (lined up in studio mode, a multiview tile, a source not
+    /// added yet): metered, but not mixed into anything.
+    off_air: AtomicBool,
     /// Soloed: while any channel is soloed, the ones that are not are silent in every track send
     /// and in the monitor mix. Independent of `muted`; clearing it restores the previous set.
     solo: AtomicBool,
@@ -315,6 +318,7 @@ impl AudioChannel {
             volume: AtomicF32::new(1.0),
             balance: AtomicF32::new(0.0),
             muted: AtomicBool::new(false),
+            off_air: AtomicBool::new(false),
             solo: AtomicBool::new(false),
             peak: AtomicF32::default(),
             levels: LevelTap::default(),
@@ -348,6 +352,12 @@ impl AudioChannel {
     }
     pub fn muted(&self) -> bool {
         self.muted.load(Ordering::Relaxed)
+    }
+    pub fn off_air(&self) -> bool {
+        self.off_air.load(Ordering::Relaxed)
+    }
+    pub fn set_off_air(&self, off: bool) {
+        self.off_air.store(off, Ordering::Relaxed)
     }
     pub fn set_muted(&self, m: bool) {
         self.muted.store(m, Ordering::Relaxed)
@@ -2168,7 +2178,7 @@ impl MixPass {
             // last solo restores exactly the previous audible set. Mute still wins when both are
             // set. Zeroing the post-fader buffer also zeroes the meters, which is what the UI
             // shows.
-            let silenced = muted || (any_solo && !ch.solo());
+            let silenced = muted || ch.off_air() || (any_solo && !ch.solo());
             let gain = if silenced {
                 0.0
             } else {

@@ -1,19 +1,6 @@
 // Moved verbatim from settings_ui.rs (APP-SPLIT-PLAN-2, commit 1).
 use super::*;
 
-/// A compact text action (a link that is a button): the Ghost button's ink and hover at the compact
-/// height, for a row with room for words but not for another surface.
-pub(crate) fn link_button(ui: &mut egui::Ui, label: &str, tip: Option<&str>) -> bool {
-    button(
-        ui,
-        label,
-        Btn::Ghost,
-        true,
-        theme::control_height_compact(),
-        tip,
-    )
-}
-
 /// The fixed width [`segmented`] allocates for `labels`: every segment is
 /// `max(label widths) + 2 x padding`, so the control never changes width as the selection moves.
 pub(crate) fn segmented_width(
@@ -102,13 +89,7 @@ pub(crate) fn segmented(
         .filter(|_| resp.hovered())
         .and_then(|pos| index_at(pos.x));
     let p = ui.painter();
-    p.rect_filled(rect, radius, theme::control_fill());
-    p.rect_stroke(
-        rect,
-        radius,
-        egui::Stroke::new(1.0, theme::line_soft()),
-        egui::StrokeKind::Inside,
-    );
+    p.rect_filled(rect, radius, theme::well());
     for (index, label) in labels.iter().enumerate() {
         let seg = segment(index);
         let on = index == selected;
@@ -200,57 +181,4 @@ pub(crate) fn segmented(
         }
     }
     None
-}
-
-pub(super) fn res_picker(
-    ui: &mut egui::Ui,
-    id: &str,
-    name: &str,
-    w: &mut u32,
-    h: &mut u32,
-    presets: &[(u32, u32)],
-) {
-    ui.horizontal(|ui| {
-        ui.add(DragValue::new(w).range(16..=7680))
-            .accessible_name(format!("{name} width"));
-        ui.label("×");
-        ui.add(DragValue::new(h).range(16..=4320))
-            .accessible_name(format!("{name} height"));
-        ComboBox::from_id_salt(id)
-            .selected_text("Presets")
-            .show_ui(ui, |ui| {
-                for &(pw, ph) in presets {
-                    if ui
-                        .selectable_label(*w == pw && *h == ph, format!("{pw}×{ph}"))
-                        .clicked()
-                    {
-                        *w = pw;
-                        *h = ph;
-                    }
-                }
-            })
-            .response
-            .accessible_name(format!("{name} preset"));
-    });
-}
-
-pub(super) fn device_picker(
-    ui: &mut egui::Ui,
-    id: &str,
-    name: &str,
-    value: &mut Option<String>,
-    devices: &[String],
-) {
-    let text = value.clone().unwrap_or_else(|| "Default".into());
-    ComboBox::from_id_salt(id)
-        .selected_text(text)
-        .width(340.0)
-        .show_ui(ui, |ui| {
-            ui.selectable_value(value, None, "Default");
-            for d in devices {
-                ui.selectable_value(value, Some(d.clone()), d);
-            }
-        })
-        .response
-        .accessible_name(name);
 }

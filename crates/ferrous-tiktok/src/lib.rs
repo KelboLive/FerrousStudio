@@ -16,6 +16,8 @@ pub mod dock;
 pub mod error;
 #[cfg(feature = "live")]
 pub mod live;
+#[cfg(feature = "egui")]
+mod look;
 pub mod service;
 pub mod store;
 
@@ -24,6 +26,8 @@ pub use auth::LoginFlow;
 #[cfg(feature = "egui")]
 pub use dock::{PanelAction, PanelHost, TikTokDock};
 pub use error::{Error, Result};
+#[cfg(feature = "egui")]
+pub use look::{Icon, Look};
 pub use service::{
     AccountState, Command, DockConfig, DockSettings, LiveParams, LiveStarted, LiveStatus,
     RtmpCredentials, RtmpHost, ServiceEvent, ServiceSnapshot, TikTokLive, TikTokService, REAUTH,

@@ -1,169 +1,62 @@
 // Moved verbatim from settings_ui.rs (APP-SPLIT-PLAN-2, commit 1).
 use super::*;
 
-/// One rail row: a decorative icon in the fixed 20 pt column, the label left-aligned on
-/// [`RAIL_LABEL_X`], and an optional pending-changes count on the right. Selected uses the same
-/// language as a dock row (`selected_fill()` plus the 2 pt left rail). The icon is painted, never a
-/// widget, so the label is the whole accessible name.
+/// One page in the list at the left: its icon on a tile of its own colour, its name, and how many
+/// changes are waiting on it.
 pub(super) fn rail_item(
     ui: &mut egui::Ui,
     label: &str,
-    icon: theme::SettingsIcon,
+    (icon, hue): (crate::icons::Icon, egui::Color32),
     selected: bool,
     badge: usize,
     highlighted: bool,
 ) -> (egui::Response, bool) {
-    let font = theme::font_ui(theme::TYPE_BODY);
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(RAIL_W, theme::control_height()),
+        egui::vec2(ui.available_width(), RAIL_ROW_H),
         egui::Sense::click(),
     );
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, label));
-    let radius = egui::CornerRadius::same(theme::radius_control() as u8);
+    let radius = theme::radius_control();
     let p = ui.painter();
     if selected {
         p.rect_filled(rect, radius, theme::selected_fill());
-        theme::selection_rail(p, rect, theme::radius_control(), theme::accent());
-    } else if response.hovered() || response.is_pointer_button_down_on() {
-        p.rect_filled(
-            rect,
-            radius,
-            if response.is_pointer_button_down_on() {
-                theme::pressed_fill()
-            } else {
-                theme::hover_fill()
-            },
-        );
+        theme::raise(p, rect, radius);
+    } else if response.is_pointer_button_down_on() {
+        p.rect_filled(rect, radius, theme::pressed_fill());
+    } else if response.hovered() {
+        p.rect_filled(rect, radius, theme::card_fill());
     }
-    if response.has_focus() {
+    if response.has_focus() || highlighted {
         p.rect_stroke(rect, radius, theme::focus_ring(), egui::StrokeKind::Inside);
     }
-    if highlighted {
-        p.rect_stroke(
-            rect.expand(2.0),
-            radius,
-            theme::focus_ring(),
-            egui::StrokeKind::Inside,
-        );
-    }
-    let icon_rect = egui::Rect::from_min_size(
-        egui::pos2(
-            rect.left() + RAIL_INSET,
-            rect.center().y - RAIL_ICON_W / 2.0,
-        ),
-        egui::vec2(RAIL_ICON_W, RAIL_ICON_W),
-    );
-    theme::paint_settings_icon(
-        p,
-        icon_rect,
-        icon,
-        if selected {
-            theme::accent()
-        } else {
-            theme::muted()
-        },
-        1.7,
-    );
-    let baseline = theme::ink_baseline_in(ui, rect, &font);
+    let y = rect.center().y;
+    let tile =
+        egui::Rect::from_center_size(egui::pos2(rect.left() + 23.0, y), egui::vec2(26.0, 26.0));
+    crate::icons::tile(p, tile, icon, hue);
+    let font = if selected {
+        theme::font_display(theme::TYPE_BODY)
+    } else {
+        theme::font_ui(theme::TYPE_BODY)
+    };
     p.text(
-        egui::pos2(rect.left() + RAIL_LABEL_X, baseline),
-        egui::Align2::LEFT_BOTTOM,
-        label,
-        theme::font_ui(theme::TYPE_BODY),
-        if selected {
-            theme::text()
-        } else {
-            theme::muted()
-        },
-    );
-    if badge > 0 {
-        let badge_text = badge.to_string();
-        let badge_font = theme::font_mono(theme::TYPE_MICRO);
-        let galley = p.layout_no_wrap(badge_text.clone(), badge_font.clone(), theme::muted());
-        let pill = egui::Rect::from_min_size(
-            egui::pos2(
-                rect.right() - RAIL_INSET - (galley.size().x + theme::SPACE_S * 1.5),
-                rect.center().y - LINE_H / 2.0,
-            ),
-            egui::vec2(galley.size().x + theme::SPACE_S * 1.5, LINE_H),
-        );
-        p.rect_filled(
-            pill,
-            egui::CornerRadius::same((LINE_H / 2.0) as u8),
-            theme::surface(),
-        );
-        p.text(
-            pill.center(),
-            egui::Align2::CENTER_CENTER,
-            badge_text,
-            badge_font,
-            theme::muted(),
-        );
-    }
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    let activated = response.has_focus()
-        && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
-    let clicked = response.clicked() || activated;
-    (response, clicked)
-}
-
-/// One sub-nav item: left-aligned label, a 2 pt accent underline on the active one, and the same
-/// hover/focus states as a rail row. Sub-nav is the second and last level: a page never gets a
-/// third.
-pub(super) fn subnav_item(
-    ui: &mut egui::Ui,
-    label: &str,
-    selected: bool,
-) -> (egui::Response, bool) {
-    let font = theme::font_ui(theme::TYPE_BODY);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font.clone(), theme::text());
-    let width = galley.size().x + theme::SPACE_M * 2.0;
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(width, theme::control_height()),
-        egui::Sense::click(),
-    );
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, label));
-    let radius = egui::CornerRadius::same(theme::radius_control() as u8);
-    let p = ui.painter();
-    if selected {
-        let rail = egui::Rect::from_min_max(
-            egui::pos2(
-                rect.left() + theme::SPACE_M,
-                rect.bottom() - theme::SELECTED_RAIL,
-            ),
-            egui::pos2(rect.right() - theme::SPACE_M, rect.bottom()),
-        );
-        p.rect_filled(rail, egui::CornerRadius::same(1), theme::accent());
-    } else if response.hovered() || response.is_pointer_button_down_on() {
-        p.rect_filled(
-            rect,
-            radius,
-            if response.is_pointer_button_down_on() {
-                theme::pressed_fill()
-            } else {
-                theme::hover_fill()
-            },
-        );
-    }
-    if response.has_focus() {
-        p.rect_stroke(rect, radius, theme::focus_ring(), egui::StrokeKind::Inside);
-    }
-    let baseline = theme::ink_baseline_in(ui, rect, &font);
-    p.text(
-        egui::pos2(rect.left() + theme::SPACE_M, baseline),
-        egui::Align2::LEFT_BOTTOM,
+        egui::pos2(tile.right() + 12.0, y),
+        egui::Align2::LEFT_CENTER,
         label,
         font,
-        if selected {
-            theme::text()
-        } else {
-            theme::muted()
-        },
+        theme::text(),
     );
+    if badge > 0 {
+        let g = p.layout_no_wrap(
+            badge.to_string(),
+            theme::font_display(theme::TYPE_MICRO),
+            theme::warn(),
+        );
+        let size = egui::vec2((g.size().x + 12.0).max(20.0), 20.0);
+        let pill =
+            egui::Rect::from_center_size(egui::pos2(rect.right() - 10.0 - size.x / 2.0, y), size);
+        p.rect_filled(pill, 10.0, theme::tint(theme::warn(), 0.2));
+        p.galley(pill.center() - g.size() / 2.0, g, theme::warn());
+    }
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -174,52 +67,19 @@ pub(super) fn subnav_item(
 }
 
 impl SettingsWindow {
-    /// The page's title, one-line subtitle, and its sub-nav where the page declares sections.
-    /// The sub-nav is sticky: it is drawn before the scrolling body and never scrolls away.
+    /// The page's name and what it is for.
     pub(super) fn page_header(&mut self, ui: &mut egui::Ui) {
-        let tab = self.tab;
         ui.label(
-            RichText::new(tab.label())
-                .font(theme::font_display(theme::TYPE_DIALOG))
+            RichText::new(self.tab.label())
+                .font(theme::font_display(theme::TYPE_FIGURE))
                 .color(theme::text()),
         );
-        ui.add_space(2.0);
+        ui.add_space(-2.0);
         ui.label(
-            RichText::new(tab.subtitle())
-                .font(theme::font_ui(theme::TYPE_MICRO))
+            RichText::new(self.tab.subtitle())
+                .font(theme::font_ui(theme::TYPE_BODY))
                 .color(theme::muted()),
         );
-        let sections = tab.sections();
-        if sections.is_empty() {
-            return;
-        }
-        if self.sub >= sections.len() {
-            self.sub = 0;
-        }
-        // Left/Right move between the sections, except while a text field owns the keyboard (the
-        // search box, a server URL, custom arguments).
-        if !ui.ctx().egui_wants_keyboard_input() {
-            let mut next = None;
-            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)) {
-                next = Some((self.sub + 1) % sections.len());
-            }
-            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
-                next = Some((self.sub + sections.len() - 1) % sections.len());
-            }
-            if let Some(next) = next {
-                self.sub = next;
-            }
-        }
-        ui.add_space(theme::SPACE_XS);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = theme::SPACE_XS;
-            for (index, label) in sections.iter().enumerate() {
-                let (_, clicked) = subnav_item(ui, label, self.sub == index);
-                if clicked {
-                    self.sub = index;
-                }
-            }
-        });
     }
 }
 
@@ -228,9 +88,7 @@ mod navigation_tests {
     use super::*;
 
     fn rail_tabs() -> Vec<Tab> {
-        RAIL.iter()
-            .flat_map(|group| group.items.iter().copied())
-            .collect()
+        TAB_ORDER.to_vec()
     }
 
     /// The mapping test the redesign asked for: each old horizontal tab still has exactly one rail
@@ -255,21 +113,6 @@ mod navigation_tests {
         }
         assert_eq!(items.len(), TAB_ORDER.len());
         assert_eq!(items.first(), Some(&Tab::Home));
-    }
-
-    /// The alignment contract: the rail width, its icon column, the form label column and the
-    /// control column are named constants, and the label's x is derived from the icon column (no
-    /// literal x at a call site).
-    #[test]
-    fn rail_and_form_columns_are_named_constants() {
-        assert_eq!(RAIL_W, 240.0);
-        assert_eq!(RAIL_ICON_W, theme::icon_column());
-        // The 168 pt number is asserted once, in `theme`; here it is only the same token.
-        assert_eq!(LABEL_W, theme::LABEL_W);
-        assert_eq!(LINE_H, theme::line_height_micro());
-        assert_eq!(CONTROL_X, LABEL_W + theme::SPACE_L);
-        assert_eq!(RAIL_LABEL_X, RAIL_INSET + RAIL_ICON_W + ICON_LABEL_GAP);
-        assert_eq!(ICON_LABEL_GAP, 8.0);
     }
 
     /// The one centring rule every button goes through. With or without an icon, the content group
@@ -382,51 +225,5 @@ mod navigation_tests {
             .and_then(|card| card.rows.iter().find(|row| row.label == label))
             .map(|row| row.value.clone())
             .unwrap_or_else(|| panic!("{title} · {label} is missing"))
-    }
-
-    /// Only the pages that declare real sections draw a sub-nav, and there are exactly two.
-    #[test]
-    fn subnav_only_appears_on_pages_that_declare_sections() {
-        let declared: Vec<Tab> = TAB_ORDER
-            .iter()
-            .copied()
-            .filter(|tab| !tab.sections().is_empty())
-            .collect();
-        assert_eq!(declared, vec![Tab::Recording, Tab::Video]);
-        assert_eq!(
-            Tab::Video.sections(),
-            &["Canvas", "Output", "Compositor", "Performance"]
-        );
-        assert_eq!(
-            Tab::Recording.sections(),
-            &["Recording", "Stream", "Replay"]
-        );
-        for tab in [
-            Tab::Home,
-            Tab::General,
-            Tab::Stream,
-            Tab::Audio,
-            Tab::Hotkeys,
-            Tab::Link,
-            Tab::Advanced,
-        ] {
-            assert!(tab.sections().is_empty(), "{tab:?} must not add a sub-nav");
-        }
-    }
-
-    /// A search jump or a pending-row click must open the section that actually draws the control.
-    #[test]
-    fn a_jump_opens_the_section_that_holds_the_field() {
-        assert_eq!(Tab::Video.section_for_path("video.base_width"), Some(0));
-        assert_eq!(Tab::Video.section_for_path("video.output_width"), Some(1));
-        assert_eq!(Tab::Video.section_for_path("video.renderer"), Some(2));
-        assert_eq!(Tab::Video.section_for_path("video.gpu_preview"), Some(3));
-        assert_eq!(Tab::Recording.section_for_path("record.folder"), Some(0));
-        assert_eq!(
-            Tab::Recording.section_for_path("record.encoder.encoder"),
-            Some(1)
-        );
-        assert_eq!(Tab::Recording.section_for_path("replay.seconds"), Some(2));
-        assert_eq!(Tab::General.section_for_path("ui.theme"), None);
     }
 }

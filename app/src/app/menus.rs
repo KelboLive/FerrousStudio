@@ -1,4 +1,5 @@
 // Moved verbatim from app/mod.rs (APP-SPLIT-PLAN-2, commit 3).
+use super::sources::SourceAction;
 use super::*;
 
 impl FerrousApp {
@@ -20,10 +21,6 @@ impl FerrousApp {
             v.widgets.hovered.bg_stroke = Stroke::NONE;
         }
         let simple = self.settings.ui.simple_mode;
-        // One baseline for the row: the menu labels are body size and egui centres
-        // their boxes in the 28 pt row, so the painted title (13) and version (11)
-        // are placed on that same y instead of being centred themselves.
-        let baseline = theme::baseline_in(ui, ui.max_rect(), &theme::font_ui(theme::TYPE_BODY));
         ui.horizontal_centered(|ui| {
             let (logo, logo_resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
             theme::gradient_rect(
@@ -50,107 +47,52 @@ impl FerrousApp {
                     RichText::new(format!("Ferrous Studio {}", crate::update::CURRENT)).small(),
                 );
             });
-            ui.add_space(theme::SPACE_S);
-            // The brand: title and version chip painted on the row's baseline.
-            {
-                let title_font = theme::font_display(theme::TYPE_TITLE);
-                let ver_font = theme::font_ui(theme::TYPE_MICRO);
-                let title_w = ui
-                    .painter()
-                    .layout_no_wrap("Ferrous Studio".into(), title_font.clone(), theme::text())
-                    .size()
-                    .x;
-                let ver_w = ui
-                    .painter()
-                    .layout_no_wrap(
-                        crate::update::CURRENT.into(),
-                        ver_font.clone(),
-                        theme::faint(),
-                    )
-                    .size()
-                    .x;
-                let chip_pad = theme::SPACE_S;
-                let (block, _) = ui.allocate_exact_size(
-                    Vec2::new(
-                        title_w + theme::SPACE_S + ver_w + 2.0 * chip_pad,
-                        theme::control_height(),
-                    ),
-                    Sense::hover(),
-                );
-                let line = ui.ctx().fonts_mut(|f| f.row_height(&ver_font));
-                let pad_y = theme::SPACE_XS / 2.0;
-                let chip_x = block.left() + title_w + theme::SPACE_S;
-                let chip = Rect::from_min_max(
-                    egui::pos2(chip_x, baseline - line - pad_y),
-                    egui::pos2(chip_x + ver_w + 2.0 * chip_pad, baseline + pad_y),
-                );
-                let p = ui.painter();
-                p.text(
-                    egui::pos2(block.left(), baseline),
-                    Align2::LEFT_BOTTOM,
-                    "Ferrous Studio",
-                    title_font,
-                    theme::text(),
-                );
-                p.rect_stroke(
-                    chip,
-                    CornerRadius::same(theme::radius_control() as u8),
-                    Stroke::new(1.0, theme::line_soft()),
-                    StrokeKind::Inside,
-                );
-                p.text(
-                    egui::pos2(chip_x + chip_pad, baseline),
-                    Align2::LEFT_BOTTOM,
-                    crate::update::CURRENT,
-                    ver_font,
-                    theme::faint(),
-                );
-            }
-            ui.add_space(theme::SPACE_L);
+            ui.add_space(theme::SPACE_XS);
             let menu = |text: &str| {
                 RichText::new(text)
                     .font(theme::font_ui(theme::TYPE_BODY))
-                    .color(theme::muted())
+                    .color(theme::text())
             };
             ui.menu_button(menu("File"), |ui| {
-                if ui.button("Import from OBS Studio…").clicked() {
+                if ui.button(menu_text(Icon::Import, "Import from OBS Studio…")).clicked() {
                     self.obs_wizard = Some(crate::obs_import::Wizard::open());
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Settings…   Ctrl+,").clicked() {
+                if ui.button(menu_text(Icon::Gear, "Settings…   Ctrl+,")).clicked() {
                     self.settings_win.open_with(&self.settings, &self.scenes);
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Open recordings folder").clicked() {
+                if ui.button(menu_text(Icon::Folder, "Open recordings folder")).clicked() {
                     open_folder(&self.engine.settings().record.folder);
                     ui.close();
                 }
-                if ui.button("Open config folder").clicked() {
+                if ui.button(menu_text(Icon::Folder, "Open config folder")).clicked() {
                     open_folder(&ferrous_core::paths::config_dir());
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Exit").clicked() {
+                if ui.button(menu_text(Icon::Eject, "Exit")).clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
-            if !simple {
-                ui.menu_button(menu("Project"), |ui| {
-                    ui.menu_button("Profile", |ui| self.library_menu(ui, ferrous_core::library::Kind::Profile));
-                    ui.menu_button("Scene collection", |ui| self.library_menu(ui, ferrous_core::library::Kind::Collection));
-                });
-            }
-            if !simple {
+            ui.menu_button(menu("Edit"), |ui| self.edit_menu(ui));
             ui.menu_button(menu("View"), |ui| {
-                ui.label(RichText::new("Docks").strong());
-                if crate::docks::view_menu(ui, &mut self.layout, &mut self.settings.ui, &mut self.layout_name) {
-                    self.dock_editor = Some(self.settings.ui.custom_docks.clone());
+                // Simple / Advanced: which app this is, so it leads the menu.
+                if let Some(simple_now) = mode_switch(ui, simple) {
+                    if simple_now != simple {
+                        self.set_simple_mode(simple_now);
+                    }
+                }
+                if simple {
+                    return;
                 }
                 ui.separator();
+                crate::docks::preview_menu(ui, &mut self.settings.ui);
+                ui.separator();
                 if ui
-                    .button("Focus mode: preview + controls")
+                    .button(menu_text(Icon::Fit, "Focus mode: preview + controls"))
                     .on_hover_text("Closes every other dock so the picture and the record/stream buttons have the window. Reopen panels from this menu when you need them.")
                     .clicked()
                 {
@@ -173,6 +115,23 @@ impl FerrousApp {
                     ui.close();
                 }
             });
+            if !simple {
+                ui.menu_button(menu("Docks"), |ui| {
+                    if crate::docks::view_menu(
+                        ui,
+                        &mut self.layout,
+                        &mut self.settings.ui,
+                        &mut self.layout_name,
+                    ) {
+                        self.dock_editor = Some(self.settings.ui.custom_docks.clone());
+                    }
+                });
+                ui.menu_button(menu("Profile"), |ui| {
+                    self.library_menu(ui, ferrous_core::library::Kind::Profile)
+                });
+                ui.menu_button(menu("Scene Collection"), |ui| {
+                    self.library_menu(ui, ferrous_core::library::Kind::Collection)
+                });
             }
             ui.menu_button(menu("Tools"), |ui| {
                 #[cfg(windows)]
@@ -204,36 +163,36 @@ impl FerrousApp {
                     }
                     ui.separator();
                 }
-                if !simple && ui.button("Setup & Benchmark…").clicked() {
+                if !simple && ui.button(menu_text(Icon::Gauge, "Set up again…")).clicked() {
                     self.setup = Some(crate::setup::Setup::new(&self.settings));
                     ui.close();
                 }
-                if ui.button("Auto-Configuration Wizard (quick, no benchmark)…").clicked() {
+                if ui.button(menu_text(Icon::Lightning, "Quick setup…")).clicked() {
                     self.wizard = Some(crate::wizard::Wizard::new(&self.settings));
                     ui.close();
                 }
             });
             ui.menu_button(menu("Help"), |ui| {
-                if ui.button("User guide").clicked() {
+                if ui.button(menu_text(Icon::Question, "User guide")).clicked() {
                     ui.ctx().open_url(egui::OpenUrl::new_tab("https://github.com/KelboLive/FerrousStudio/blob/main/docs/GUIDE.md"));
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Search everything…   Ctrl+K").clicked() {
+                if ui.button(menu_text(Icon::Search, "Search everything…   Ctrl+K")).clicked() {
                     self.palette.toggle();
                     ui.close();
                 }
-                if ui.button("Quick tour").clicked() {
+                if ui.button(menu_text(Icon::Star, "Quick tour")).clicked() {
                     self.tour_step = 0;
                     self.settings.ui.tour_done = false;
                     ui.close();
                 }
-                if ui.button("Troubleshooting").clicked() {
+                if ui.button(menu_text(Icon::Wrench, "Troubleshooting")).clicked() {
                     self.troubleshooting = true;
                     ui.close();
                 }
                 if ui
-                    .button("Save diagnostics…")
+                    .button(menu_text(Icon::Download, "Save diagnostics…"))
                     .on_hover_text("A zip with the log, settings (passwords and keys removed), monitors and encoder list, to attach to a bug report.")
                     .clicked()
                 {
@@ -241,7 +200,7 @@ impl FerrousApp {
                     ui.close();
                 }
                 if ui
-                    .button("Report a problem…")
+                    .button(menu_text(Icon::Megaphone, "Report a problem…"))
                     .on_hover_text("Explains what a diagnostics bundle is, saves it, and opens the issue tracker. Nothing is uploaded.")
                     .clicked()
                 {
@@ -249,43 +208,158 @@ impl FerrousApp {
                     ui.close();
                 }
                 ui.separator();
-                if ui.button(format!("Check for updates…   (v{})", crate::update::CURRENT)).on_hover_text("Asks GitHub for the latest release.").clicked() {
+                if ui.button(format!("{}  Check for updates… (you have {})", Icon::Undo.glyph(), crate::update::CURRENT)).on_hover_text("Asks GitHub for the latest release.").clicked() {
                     self.update_check.check_now(ui.ctx());
                     ui.close();
                 }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                // Simple / Advanced, always one click away: one segmented control,
-                // not two labels that happen to sit next to each other.
-                if let Some(simple_now) = mode_switch(ui, simple) {
-                    if simple_now != self.settings.ui.simple_mode {
-                        self.set_simple_mode(simple_now);
-                    }
+                if ui.available_width() > 180.0 && search_box(ui).clicked() {
+                    self.palette.toggle();
                 }
+                ui.add_space(theme::SPACE_S);
                 let st = self.engine.status();
                 if st.streaming.active || st.streaming.reconnecting {
                     let text = if st.streaming.reconnecting && !st.streaming.active {
-                        "RECONNECTING".to_string()
+                        "Reconnecting".to_string()
                     } else {
-                        format!("LIVE {}", fmt_duration(st.streaming.elapsed))
+                        format!("Live {}", fmt_duration(st.streaming.elapsed))
                     };
                     status_pill(ui, &text, theme::live());
                 }
                 if st.recording.active {
                     status_pill(
                         ui,
-                        &format!("REC {}", fmt_duration(st.recording.elapsed)),
+                        &format!("Rec {}", fmt_duration(st.recording.elapsed)),
                         theme::rec(),
                     );
                 }
             });
         });
-        // A hairline closes the chrome bar.
-        let bar = ui.max_rect();
-        ui.painter().hline(
-            bar.x_range(),
-            bar.bottom() - 0.5,
-            Stroke::new(1.0, theme::line_soft()),
+    }
+
+    /// Undo and what can be done to the selected source, as OBS's Edit menu has it.
+    fn edit_menu(&mut self, ui: &mut egui::Ui) {
+        ui.set_min_width(230.0);
+        let row = |ui: &mut egui::Ui, on: bool, icon: Icon, text: &str, key: &str| {
+            let hit = ui
+                .add_enabled(
+                    on,
+                    egui::Button::new(menu_text(icon, text)).shortcut_text(key),
+                )
+                .clicked();
+            if hit {
+                ui.close();
+            }
+            hit
+        };
+        if row(ui, self.history.can_undo(), Icon::Undo, "Undo", "Ctrl+Z") {
+            self.undo_edit();
+        }
+        if row(
+            ui,
+            self.history.can_redo(),
+            Icon::Redo,
+            "Redo",
+            "Ctrl+Shift+Z",
+        ) {
+            self.redo_edit();
+        }
+        ui.separator();
+        let sel = self.selected;
+        let on = sel.is_some();
+        let mut action = None;
+        if row(ui, on, Icon::Copy, "Copy source", "Ctrl+C") {
+            action = Some(SourceAction::Copy);
+        }
+        if row(
+            ui,
+            self.clip_item.is_some(),
+            Icon::Layers,
+            "Paste source",
+            "Ctrl+V",
+        ) {
+            self.source_action(sel.unwrap_or(0), SourceAction::PasteReference, false);
+        }
+        if row(ui, on, Icon::Rename, "Rename source", "F2") {
+            action = Some(SourceAction::Rename);
+        }
+        if row(ui, on, Icon::Trash, "Remove source", "Del") {
+            action = Some(SourceAction::Remove);
+        }
+        ui.separator();
+        ui.add_enabled_ui(on, |ui| {
+            ui.menu_button(menu_text(Icon::Transform, "Transform"), |ui| {
+                if let Some(a) = super::sources::transform_menu(ui) {
+                    action = Some(a);
+                    ui.close();
+                }
+            });
+        });
+        ui.separator();
+        if row(ui, on, Icon::Group, "Group", "Ctrl+G") {
+            action = Some(SourceAction::Group);
+        }
+        let group = sel.is_some_and(|id| self.is_group(id));
+        if row(ui, group, Icon::Layers, "Ungroup", "Ctrl+Shift+G") {
+            action = Some(SourceAction::Ungroup);
+        }
+        if let (Some(id), Some(a)) = (sel, action) {
+            let vert = self.editing_vertical();
+            self.source_action(id, a, vert);
+        }
+    }
+}
+
+/// The search field's look: it opens the command search (Ctrl+K), where the typing happens.
+fn search_box(ui: &mut egui::Ui) -> egui::Response {
+    let room = ui.available_width() - theme::SPACE_M;
+    let w = if room > 320.0 { 236.0 } else { 34.0 };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+    let p = ui.painter();
+    let fill = if resp.hovered() {
+        theme::hover_fill()
+    } else {
+        theme::well()
+    };
+    p.rect_filled(rect, theme::radius_control(), fill);
+    icons::paint(
+        p,
+        Rect::from_center_size(
+            egui::pos2(rect.left() + 17.0, rect.center().y),
+            Vec2::splat(16.0),
+        ),
+        Icon::Search,
+        theme::muted(),
+    );
+    if w > 100.0 {
+        let font = theme::font_ui(theme::TYPE_MICRO);
+        p.text(
+            egui::pos2(rect.left() + 34.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            "Search anything",
+            font.clone(),
+            theme::muted(),
+        );
+        p.text(
+            egui::pos2(rect.right() - 12.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            "Ctrl+K",
+            font,
+            theme::muted(),
         );
     }
+    if resp.has_focus() {
+        p.rect_stroke(
+            rect,
+            theme::radius_control(),
+            theme::focus_ring(),
+            StrokeKind::Inside,
+        );
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Search anything"));
+    resp.on_hover_text("Find any setting, action, scene or source")
 }

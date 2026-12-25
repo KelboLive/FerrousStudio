@@ -11,6 +11,7 @@ mod gpufx;
 mod health;
 pub mod matte;
 pub mod overrides;
+mod share;
 mod shared;
 pub mod transitions;
 mod usage;
@@ -33,6 +34,9 @@ pub use health::{
 pub use overrides::TransformOverrides;
 #[cfg(windows)]
 pub use shared::RING_SIZE;
+/// Shared rings only exist on Windows; the engine's log lines name the size everywhere.
+#[cfg(not(windows))]
+pub const RING_SIZE: usize = 3;
 pub use shared::{SharedPreview, SharedPreviewFormat, SharedPreviewLifetime, MAX_CONSUMERS};
 pub use usage::{process_usage, ProcessUsage};
 pub use wgpu;
@@ -251,8 +255,9 @@ fn painted_box(layer: &Layer<'_>, canvas: (u32, u32)) -> Option<(f32, f32, f32, 
 /// scene full of covers cannot grow it.
 #[derive(Default)]
 struct OpaqueMemo {
-    /// Most recently used first.
-    entries: Vec<(std::sync::Arc<Vec<u8>>, bool)>,
+    /// Most recently used first. `Weak`: the address cannot be given to another picture while it is
+    /// listed, and a picture the source is done with goes back to its buffer pool at once.
+    entries: Vec<(std::sync::Weak<Vec<u8>>, bool)>,
 }
 
 impl OpaqueMemo {
@@ -274,7 +279,7 @@ impl OpaqueMemo {
         if let Some(i) = self
             .entries
             .iter()
-            .position(|(buf, _)| std::sync::Arc::ptr_eq(buf, &frame.data))
+            .position(|(buf, _)| std::ptr::eq(buf.as_ptr(), std::sync::Arc::as_ptr(&frame.data)))
         {
             let entry = self.entries.remove(i);
             let opaque = entry.1;
@@ -289,7 +294,8 @@ impl OpaqueMemo {
         if self.entries.len() >= Self::KEEP {
             self.entries.pop();
         }
-        self.entries.insert(0, (frame.data.clone(), opaque));
+        self.entries
+            .insert(0, (std::sync::Arc::downgrade(&frame.data), opaque));
         opaque
     }
 }
@@ -1431,6 +1437,41 @@ impl Renderer {
         matches!(&self.backend, Backend::Gpu(g) if g.timestamp_collection())
     }
 
+    /// The live allocations by label, largest total first (see [`Self::device_memory`]).
+    pub fn device_memory_by_label(&self) -> Vec<(String, usize, u64)> {
+        let Backend::Gpu(g) = &self.backend else {
+            return Vec::new();
+        };
+        let mut by: std::collections::HashMap<String, (usize, u64)> = Default::default();
+        for a in g
+            .device
+            .generate_allocator_report()
+            .into_iter()
+            .flat_map(|r| r.allocations)
+        {
+            let e = by.entry(a.name).or_default();
+            e.0 += 1;
+            e.1 += a.size;
+        }
+        let mut list: Vec<_> = by.into_iter().map(|(l, (n, b))| (l, n, b)).collect();
+        list.sort_by_key(|x| std::cmp::Reverse(x.2));
+        list
+    }
+
+    /// What the GPU device holds right now: live allocations and their bytes, everything on it
+    /// included (canvases, caches, rings, the window's own textures when it shares the device).
+    /// `None` on the CPU path or a backend that cannot tell. It walks every allocation: for tests
+    /// and diagnostics, never per frame.
+    pub fn device_memory(&self) -> Option<(usize, u64)> {
+        match &self.backend {
+            Backend::Gpu(g) => {
+                let r = g.device.generate_allocator_report()?;
+                Some((r.allocations.len(), r.total_allocated_bytes))
+            }
+            Backend::Cpu(_) => None,
+        }
+    }
+
     /// Pipeline work since the last call (compose/filter/NV12 passes, canvas copies, read-backs,
     /// encoder submits and VRAM gauges). Zero on the CPU path, which allocates nothing per frame.
     pub fn take_pipeline_counters(&mut self) -> PipelineCounters {
@@ -1722,6 +1763,7 @@ impl Compositor {
             && t.crop == [0; 4]
             && t.x == 0.0
             && t.y == 0.0
+            && !(t.flip_x || t.flip_y)
             && t.scale_x == 1.0
             && t.scale_y == 1.0
             && t.opacity >= 1.0
@@ -1764,12 +1806,17 @@ impl Compositor {
             && t.x.fract() == 0.0
             && t.y.fract() == 0.0;
 
+        // A canvas pixel's place in the drawn box, from the side the picture starts on.
+        let along_x = |x: f32| if t.flip_x { t.x + dst_w - x } else { x - t.x };
+        let along_y = |y: f32| if t.flip_y { t.y + dst_h - y } else { y - t.y };
+
         // Per-column source coordinates in 16.8 fixed point, shared by all rows.
         let inv_sx = 1.0 / t.scale_x;
         let inv_sy = 1.0 / t.scale_y;
         let cols: Vec<(usize, usize, u32)> = (x0..x1)
             .map(|x| {
-                let mut sx = ((x as f32 + 0.5 - t.x) * inv_sx - 0.5).clamp(0.0, (src_w - 1) as f32);
+                let mut sx =
+                    (along_x(x as f32 + 0.5) * inv_sx - 0.5).clamp(0.0, (src_w - 1) as f32);
                 if point {
                     sx = sx.round();
                 }
@@ -1800,7 +1847,8 @@ impl Compositor {
             .skip(y0 as usize)
             .take((y1 - y0) as usize)
             .for_each(|(y, row)| {
-                let mut sy = ((y as f32 + 0.5 - t.y) * inv_sy - 0.5).clamp(0.0, (src_h - 1) as f32);
+                let mut sy =
+                    (along_y(y as f32 + 0.5) * inv_sy - 0.5).clamp(0.0, (src_h - 1) as f32);
                 if point {
                     sy = sy.round();
                 }
@@ -1811,6 +1859,7 @@ impl Compositor {
                 // Unscaled, fully opaque row: a straight copy gives the same
                 // pixels as the blend below, an order of magnitude faster.
                 if identity
+                    && !t.flip_x
                     && opacity >= 256
                     && !cols.is_empty()
                     && mode == ferrous_core::BlendMode::Normal
@@ -1833,10 +1882,10 @@ impl Compositor {
                         let step = 1.0 / n as f32;
                         let mut acc = [0f32; 4];
                         for j in 0..n {
-                            let ty = (y as f32 + 0.5 - t.y) * inv_sy - 0.5
+                            let ty = along_y(y as f32 + 0.5) * inv_sy - 0.5
                                 + ((j as f32 + 0.5) * step - 0.5) * inv_sy;
                             for i in 0..n {
-                                let tx = (x as f32 + 0.5 - t.x) * inv_sx - 0.5
+                                let tx = along_x(x as f32 + 0.5) * inv_sx - 0.5
                                     + ((i as f32 + 0.5) * step - 0.5) * inv_sx;
                                 let s = bilerp(
                                     src,
@@ -2081,6 +2130,10 @@ impl Compositor {
                     if cover <= 0.0 {
                         continue;
                     }
+                    let (lx, ly) = (
+                        if t.flip_x { -lx } else { lx },
+                        if t.flip_y { -ly } else { ly },
+                    );
                     let sx = ((lx + hw) * inv_sx - 0.5).clamp(0.0, (src_w - 1) as f32);
                     let sy = ((ly + hh) * inv_sy - 0.5).clamp(0.0, (src_h - 1) as f32);
                     let (ix, iy) = (sx.floor() as usize, sy.floor() as usize);
@@ -3420,6 +3473,63 @@ mod tests {
         assert_eq!(px(&out, 39, 29), [0, 0, 255, 255]);
         assert_eq!(px(&out, 41, 15), [0, 0, 0, 255]);
         assert_eq!(px(&out, 10, 15), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_flipped_layer_is_the_mirrored_picture() {
+        // Every pixel its own colour, so any slip shows.
+        let mut f = VideoFrame::solid(12, 8, [0, 0, 0, 255]);
+        let data = std::sync::Arc::make_mut(&mut f.data);
+        for (i, p) in data.chunks_exact_mut(4).enumerate() {
+            p[0] = (i % 12 * 20) as u8;
+            p[1] = (i / 12 * 30) as u8;
+        }
+        let draw = |frame: &VideoFrame, flip_x, flip_y, scale: f32, rotation| {
+            Compositor::new(40, 30).compose(&[Layer {
+                frame,
+                transform: Transform {
+                    x: 3.0,
+                    y: 2.0,
+                    scale_x: scale,
+                    scale_y: scale,
+                    crop: [2, 1, 2, 3],
+                    rotation,
+                    flip_x,
+                    flip_y,
+                    ..Default::default()
+                },
+                filters: &[],
+            }])
+        };
+        for scale in [1.0, 2.0, 0.5] {
+            // The box: 8 x 4 source pixels.
+            let (w, h) = ((8.0 * scale) as u32, (4.0 * scale) as u32);
+            let plain = draw(&f, false, false, scale, 0.0);
+            let both = draw(&f, true, true, scale, 0.0);
+            let across = draw(&f, true, false, scale, 0.0);
+            for y in 0..h {
+                for x in 0..w {
+                    let want =
+                        |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 1);
+                    let here = px(&plain, 3 + x, 2 + y);
+                    assert!(
+                        want(here, px(&across, 3 + w - 1 - x, 2 + y)),
+                        "{scale} {x},{y}"
+                    );
+                    assert!(want(here, px(&both, 3 + w - 1 - x, 2 + h - 1 - y)));
+                }
+            }
+        }
+        // Flipped both ways is half a turn.
+        let turned = draw(&f, false, false, 2.0, 180.0);
+        let both = draw(&f, true, true, 2.0, 0.0);
+        for (x, y) in [(8, 5), (15, 7), (19, 8)] {
+            let (a, b) = (px(&turned, x, y), px(&both, x, y));
+            assert!(
+                a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 2),
+                "{a:?} {b:?}"
+            );
+        }
     }
 
     #[test]

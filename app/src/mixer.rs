@@ -17,7 +17,7 @@
 //!   `docs/UI-POLISH.md`);
 //! - [`strip`] draws the design's vertical channel card on one fixed grid: a
 //!   one-line name row (whole name at body, then at micro, before any ellipsis),
-//!   one 20 pt mute/solo/monitor row, a fixed-width fader column, a fixed dB scale
+//!   one 20 pt mute/monitor row, a fixed-width fader column, a fixed dB scale
 //!   column beside the meter, two 7 pt gradient meters and one right-aligned dB
 //!   readout. Fixed rows and columns are what line every strip's fader up and keep
 //!   the scale from reflowing while a meter moves;
@@ -37,6 +37,7 @@ use eframe::egui::{
 };
 use ferrous_audio::{Levels, LoudnessSnapshot, Mixer};
 
+use crate::icons::{self, Icon};
 use crate::theme;
 
 pub const MIN_DB: f32 = -60.0;
@@ -450,8 +451,8 @@ fn bar(
     mute_t: f32,
     active: bool,
 ) {
-    let r = bar_radius(rect);
-    p.rect_filled(rect, CornerRadius::from(r), theme::bg());
+    let r = bar_radius(rect).min(3.0);
+    p.rect_filled(rect, r, theme::well());
     // The unlit scale is the same ramp dimmed: one band per stop segment (the wells are only a
     // few points tall, so the blends there read as a tint rather than a gradient).
     for w in 1..RAMP.len() {
@@ -481,19 +482,8 @@ fn bar(
             );
         }
     }
-    if active && hold > MIN_DB + 0.5 {
-        let t = db_to_meter(hold);
-        // A solid colour, never a band of the ramp: the tick is the second cue that survives the
-        // green→amber→red blend.
-        let c = theme::peak_hold_tick();
-        let a = along(rect, vertical, t, 0.0);
-        let b = along(rect, vertical, t, 1.0);
-        let w = if vertical {
-            Vec2::new(0.0, 1.0)
-        } else {
-            Vec2::new(1.0, 0.0)
-        };
-        p.line_segment([a - w, b - w], Stroke::new(2.0, c));
+    if active {
+        peak_mark(p, rect, vertical, peak, hold);
     }
 }
 
@@ -882,7 +872,13 @@ pub fn fader(
     } else {
         rect.width()
     };
-    let handle = 14.0;
+    // The cap's size along the travel, and across it.
+    let handle = 20.0;
+    let across = if vertical {
+        rect.width()
+    } else {
+        rect.height()
+    };
     let usable = (len - handle).max(1.0);
     let pos_at = |p: Pos2| -> f32 {
         if vertical {
@@ -978,16 +974,14 @@ pub fn fader(
     let hover_t =
         ui.ctx()
             .animate_bool_with_time(id.with("hover"), resp.hovered() || resp.dragged(), 0.12);
-    let track_w = 4.0;
-    let track_r = CornerRadius::from(theme::radius_control().min(track_w * 0.5));
+    let track_w = 6.0;
+    let track_r = CornerRadius::from(track_w * 0.5);
     let track = if vertical {
         Rect::from_center_size(rect.center(), Vec2::new(track_w, len - handle / 2.0))
     } else {
         Rect::from_center_size(rect.center(), Vec2::new(len - handle / 2.0, track_w))
     };
-    // The design's `.fader` track is the hairline colour, not the panel fill:
-    // it has to stay visible on the strip card as well as on a dock body.
-    p.rect_filled(track, track_r, theme::border());
+    p.rect_filled(track, track_r, theme::well());
     let accent = grey(theme::accent(), mute_t);
     let c = |t: f32| {
         if vertical {
@@ -1009,59 +1003,63 @@ pub fn fader(
         )
     };
     p.rect_filled(filled, track_r, accent);
-    // Unity (0 dB) notch.
+    // Where 0 dB is: a short tick on each side of the track.
     let u = c(gain_to_pos(1.0));
-    let n = if vertical {
-        Vec2::new(track_w / 2.0 + 4.0, 0.0)
-    } else {
-        Vec2::new(0.0, track_w / 2.0 + 4.0)
-    };
-    p.line_segment(
-        [u - n, u + n],
-        Stroke::new(1.0, theme::muted().linear_multiply(0.7)),
-    );
-    // Handle: one fixed 14×10 size in every strip (it does not grow under the pointer,
-    // so neighbouring faders never look like different controls). Hover is the thumb's
-    // own fill lifted 6 %, pressed 2 % further; a disabled fader is 40 %.
+    let tick = Stroke::new(1.0, theme::muted().linear_multiply(0.6));
+    for side in [-1.0, 1.0] {
+        let d = |k: f32| {
+            if vertical {
+                Vec2::new(side * k, 0.0)
+            } else {
+                Vec2::new(0.0, side * k)
+            }
+        };
+        p.line_segment(
+            [u + d(track_w * 0.5 + 2.0), u + d(track_w * 0.5 + 6.0)],
+            tick,
+        );
+    }
+    // The cap: brushed metal with a dark line across the middle, as on a real desk. One size in
+    // every strip, so neighbouring faders never look like different controls.
     let size = if vertical {
-        Vec2::new(14.0, 10.0)
+        Vec2::new(across, handle)
     } else {
-        Vec2::new(10.0, 14.0)
+        Vec2::new(handle, across)
     };
     let h = Rect::from_center_size(hc, size);
-    let thumb_r = CornerRadius::from(theme::radius_control().min(5.0));
+    let radius = 5.0;
+    p.rect_filled(
+        h.translate(Vec2::new(0.0, 2.0)).expand(0.5),
+        radius,
+        Color32::from_black_alpha(110),
+    );
     let enabled = ui.is_enabled();
-    let base = lerp_color(theme::surface(), theme::text(), 0.15);
-    let fill = if resp.is_pointer_button_down_on() {
-        base.lerp_to_gamma(theme::text(), 0.12)
-    } else {
-        base.lerp_to_gamma(theme::text(), 0.06 * hover_t)
+    let shade = |v: u8| {
+        let c = Color32::from_rgb(v, v.saturating_add(2), v.saturating_add(7));
+        let c = grey(c, mute_t * 0.5);
+        if enabled {
+            c
+        } else {
+            theme::disabled(c)
+        }
     };
-    p.rect_filled(
-        h.translate(Vec2::new(0.0, 1.0)),
-        thumb_r,
-        Color32::from_black_alpha(90),
-    );
-    p.rect_filled(
-        h,
-        thumb_r,
-        if enabled { fill } else { theme::disabled(fill) },
-    );
-    p.rect_stroke(
-        h,
-        thumb_r,
-        Stroke::new(
-            1.0,
-            lerp_color(theme::border(), theme::text(), 0.25 * hover_t),
-        ),
-        StrokeKind::Inside,
-    );
+    let pressed = resp.is_pointer_button_down_on();
+    let lift = (10.0 * hover_t) as u8;
+    let (top, bottom) = if pressed {
+        (shade(214), shade(170))
+    } else {
+        (shade(238 + lift), shade(180 + lift))
+    };
+    theme::gradient_down(&p, h, top, bottom, radius);
     let grip = if vertical {
-        Vec2::new(4.0, 0.0)
+        Vec2::new(across * 0.5 - 7.0, 0.0)
     } else {
-        Vec2::new(0.0, 4.0)
+        Vec2::new(0.0, across * 0.5 - 5.0)
     };
-    p.line_segment([hc - grip, hc + grip], Stroke::new(1.0, theme::bg()));
+    p.line_segment(
+        [hc - grip, hc + grip],
+        Stroke::new(2.0, Color32::from_rgb(0x4a, 0x50, 0x60)),
+    );
     if resp.has_focus() {
         p.rect_stroke(
             rect,
@@ -1137,7 +1135,7 @@ pub fn limiter_needs_frame(previous: f32, current: f32) -> bool {
     (previous - current).abs() > LIMITER_WAKE_STEP_DB
 }
 
-/// The master limiter row: `LIMITER` and the current reduction together on one line,
+/// The master limiter row: `Limiter` and the current reduction together on one line,
 /// a 4 px well with the lit warn→live part below. `master_loudness_with` calls it under
 /// the loudness verdict; the classic shell has no separate master fader row, so this is
 /// the master block's limiter row.
@@ -1152,12 +1150,12 @@ fn limiter_row(ui: &mut egui::Ui, reduction_db: f32, threshold_db: f32) {
         Sense::hover(),
     );
     let p = ui.painter_at(rect.expand(1.0));
-    let font = theme::font_mono(theme::TYPE_MICRO);
+    let font = theme::font_ui(theme::TYPE_MICRO);
     let label_colour = theme::faint();
     p.text(
         rect.left_top(),
         Align2::LEFT_TOP,
-        "LIMITER",
+        "Limiter",
         font.clone(),
         label_colour,
     );
@@ -1171,7 +1169,7 @@ fn limiter_row(ui: &mut egui::Ui, reduction_db: f32, threshold_db: f32) {
     // 12 dB end and, on a wide dock, floats hundreds of points away from the label.
     // The well stays full width: the bar is the row's scale, the pair is its header.
     let label_w = p
-        .layout_no_wrap("LIMITER".to_owned(), font.clone(), label_colour)
+        .layout_no_wrap("Limiter".to_owned(), font.clone(), label_colour)
         .size()
         .x;
     p.text(
@@ -1625,6 +1623,89 @@ pub mod loudness {
         resp.on_hover_text(tip)
     }
 
+    /// The loudness verdict as one line for the dock's header, with its small meter. It is a
+    /// button: the numbers, the target and the limiter open from it. `room` is the width it may
+    /// take; it drops the meter, then the words, before it would overlap its neighbours.
+    pub fn status_button(
+        ui: &mut egui::Ui,
+        snapshot: Option<&LoudnessSnapshot>,
+        clock_ms: u64,
+        room: f32,
+    ) -> Option<egui::Response> {
+        let target = LoudnessTarget::load(ui.ctx()).target();
+        let verdict = loudness_verdict(snapshot, target, clock_ms);
+        let colour = loudness_colour(verdict.state);
+        let icon = match verdict.state {
+            LoudnessState::OnTarget => Icon::Check,
+            LoudnessState::Unknown => Icon::Waves,
+            _ => Icon::Warn,
+        };
+        let words = verdict.text().replace("Loudness: ", "Loudness ");
+        let galley = ui
+            .painter()
+            .layout_no_wrap(words, theme::font_ui(theme::TYPE_MICRO), colour);
+        let (icon_w, meter_w) = (18.0 + GAP_XS, 88.0 + GAP_S);
+        let words_w = icon_w + galley.size().x + 2.0 * GAP_S;
+        let with_meter = words_w + meter_w <= room;
+        let with_words = words_w <= room;
+        if room < icon_w + 2.0 * GAP_S {
+            return None;
+        }
+        let w = match (with_meter, with_words) {
+            (true, _) => words_w + meter_w,
+            (_, true) => words_w,
+            _ => icon_w + GAP_S,
+        };
+        let (rect, resp) = ui.allocate_exact_size(
+            Vec2::new(w, theme::control_height_compact()),
+            Sense::click(),
+        );
+        if resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, theme::radius_sm(), theme::hover_fill());
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                theme::radius_sm(),
+                theme::focus_ring(),
+                StrokeKind::Inside,
+            );
+        }
+        let label = verdict.text();
+        icons::paint(
+            ui.painter(),
+            Rect::from_center_size(
+                Pos2::new(rect.left() + GAP_S + 8.0, rect.center().y),
+                Vec2::splat(16.0),
+            ),
+            icon,
+            colour,
+        );
+        if with_words {
+            let x = rect.left() + GAP_S + icon_w;
+            let right = x + galley.size().x;
+            ui.painter().galley(
+                Pos2::new(x, rect.center().y - galley.size().y * 0.5),
+                galley,
+                colour,
+            );
+            if with_meter {
+                let at = Rect::from_min_size(
+                    Pos2::new(right + GAP_S, rect.center().y - 4.5),
+                    Vec2::new(88.0, 9.0),
+                );
+                let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(at));
+                loudness_meter(&mut slot, 88.0, &verdict, target);
+            }
+        }
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label.clone()));
+        Some(
+            resp.on_hover_text("How loud your whole mix is. Click for the numbers and the target."),
+        )
+    }
+
     /// The master strip's loudness block: one verdict line with the signed delta and
     /// the target-band meter, the target chip (with the Custom editor), a peaks
     /// warning only while the true peak is over -1 dBTP, and the plain-numbered
@@ -1799,50 +1880,38 @@ pub mod loudness {
 // the rack a fixed width, so two strips line their faders up whatever their names
 // say, and nothing reflows while a meter moves.
 
-/// Smallest and largest width one channel strip may take.
-///
-/// The floor is arithmetic, not taste. The header's control row is three 20 pt keys
-/// (M, S, monitor) with two 4 pt gaps inside the 8 pt card padding on each side
-/// (8 + 20 + 4 + 20 + 4 + 20 + 8 = 84), and the fader rack is 20 + 8 + 20 + 4 + 17
-/// plus the same padding (85). The wider of the two is the floor; narrower than this
-/// a key would overlap or the thumb would crowd the scale, so the strip refuses the
-/// width instead of drawing through itself.
-pub const STRIP_MIN_W: f32 = 85.0;
-pub const STRIP_MAX_W: f32 = 110.0;
-/// Edge of a mute/solo/monitor button's square hit area: the design's 20 pt key. The value is
-/// [`theme::strip_key`], named once in the theme so the header row and `STRIP_MIN_W` cannot drift.
-pub const TOGGLE: f32 = theme::strip_key();
+/// Smallest and largest width one channel strip may take. The floor is arithmetic: the narrow
+/// rack (scale, meters, fader) plus the card's padding.
+pub const STRIP_MIN_W: f32 = 96.0;
+pub const STRIP_MAX_W: f32 = 200.0;
+/// From this width a strip has its colour tile, wide meters and a full-size fader cap.
+const STRIP_WIDE_W: f32 = 126.0;
 
-/// Card padding: 8 on every side (the design's `.strip` padding).
+/// Card padding on every side.
 const STRIP_PAD: f32 = theme::SPACE_S;
-/// The name row: one line, whole name at body or micro before it ellipsises, never
-/// two. A second line would push this strip's controls and fader out of line with
-/// its neighbours.
-pub const STRIP_NAME_H: f32 = 20.0;
-/// The mute/solo/monitor row: the design's 20 pt key. Not `control_height()`
-/// (28/24): a strip has to fit three keys, a fader and a scale in 85 pt.
-pub const STRIP_CONTROL_H: f32 = 20.0;
+/// The name row: one line, never two. A second line would push this strip's controls and fader
+/// out of line with its neighbours.
+pub const STRIP_NAME_H: f32 = 26.0;
+/// The mute/monitor row.
+pub const STRIP_CONTROL_H: f32 = theme::strip_key();
 /// The dB readout under the fader.
-pub const STRIP_DB_H: f32 = 16.0;
-/// Label → control.
+pub const STRIP_DB_H: f32 = 18.0;
+/// Label to control.
 const GAP_XS: f32 = theme::SPACE_XS;
-/// Block rhythm: header → rack, rack → readout, loudness rows.
+/// Block rhythm: header to rack, rack to readout, loudness rows.
 const GAP_S: f32 = theme::SPACE_S;
 
-/// Width of one of the two gradient meters and the gap between them (`.meter`).
-const METER_W: f32 = 7.0;
+/// The meter bars: two, and the gap between them. Fixed for each of the two strip sizes, so the
+/// meters line up between strips and the dB scale stays put.
 const METER_GAP: f32 = 3.0;
-/// The meter column: two bars and their gutter. Fixed, never elastic - it is what
-/// makes the meters line up between strips and lets the dB scale stay put.
-pub const METER_COL_W: f32 = METER_W * 2.0 + METER_GAP;
-/// The fader column: a 20 pt hit area, with the 14 pt thumb centred in it.
-pub const FADER_COL_W: f32 = 20.0;
-/// The gap between the fader's column and the scale's label column: the thumb is
-/// 14 pt inside a 20 pt column, so the nearest label keeps more than 8 pt of air.
-const FADER_SCALE_GAP: f32 = GAP_S;
-/// The dB scale's label column: `-60` at micro mono, right-aligned.
+const METER_W: f32 = 7.0;
+const METER_W_WIDE: f32 = 10.0;
+/// The fader column: as wide as its cap.
+pub const FADER_COL_W: f32 = 26.0;
+pub const FADER_COL_W_WIDE: f32 = 36.0;
+/// The dB scale's label column, right-aligned.
 pub const SCALE_COL_W: f32 = 20.0;
-/// The gap between the scale labels and the meter they describe; the ticks live here.
+/// The gap between the scale labels and the meter they describe.
 pub const SCALE_GAP: f32 = theme::SPACE_XS;
 
 /// Like [`line`], but wrapping to `rows` lines with an ellipsis instead of a
@@ -1878,16 +1947,11 @@ pub fn strip_width(available: f32) -> f32 {
     available.clamp(STRIP_MIN_W, STRIP_MAX_W)
 }
 
-/// The strip's fill and 1 pt outline, on the shell's card radius.
+/// The strip's fill, on the shell's card radius.
 pub fn strip_chrome(p: &egui::Painter, rect: Rect) {
-    let r = CornerRadius::from(theme::radius_card());
-    p.rect_filled(rect, r, theme::bg());
-    p.rect_stroke(
-        rect,
-        r,
-        Stroke::new(1.0, theme::line_soft()),
-        StrokeKind::Inside,
-    );
+    let r = theme::radius_card();
+    p.rect_filled(rect, r, theme::card_fill());
+    theme::raise(p, rect, r);
 }
 
 /// The fixed grid of one channel strip, in screen points.
@@ -1900,14 +1964,12 @@ pub fn strip_chrome(p: &egui::Painter, rect: Rect) {
 pub struct StripLayout {
     /// The one-line channel name (ellipsised, never wrapped).
     pub name: Rect,
-    /// The M / S / monitor row.
+    /// The M / monitor row.
     pub controls: Rect,
     /// The dB scale's label column, `None` when the strip is too narrow for a scale.
     pub scale: Option<Rect>,
     /// The fader column.
     pub fader: Rect,
-    /// Both meter bars and their gutter (the clip lamp sits above them).
-    pub meters: Rect,
     /// The clip lamp above the bars, part of the meter's hit area.
     pub clip: Rect,
     pub bar0: Rect,
@@ -1917,29 +1979,34 @@ pub struct StripLayout {
 }
 
 impl StripLayout {
-    /// The three 20 pt control slots of the header row: mute, solo, monitor.
+    /// The three buttons of the control row: mute and monitor at the left, the menu at the right.
     pub fn control_slots(&self) -> [Rect; 3] {
-        std::array::from_fn(|i| {
-            Rect::from_min_size(
-                Pos2::new(
-                    self.controls.left() + i as f32 * (TOGGLE + GAP_XS),
-                    self.controls.top(),
-                ),
-                Vec2::splat(TOGGLE),
-            )
-        })
+        let row = self.controls;
+        let w = ((row.width() - 2.0 * GAP_XS) / 3.0).min(28.0);
+        let at = |x: f32| Rect::from_min_size(Pos2::new(x, row.top()), Vec2::new(w, row.height()));
+        [
+            at(row.left()),
+            at(row.left() + w + GAP_XS),
+            at(row.right() - w),
+        ]
     }
 }
 
-/// The strip grid inside `rect`, or `None` when the card cannot hold one: the fixed
-/// rows need 92 pt inside the padding and the fixed columns 41 pt.
+/// The strip grid inside `rect`, or `None` when the card cannot hold one.
 pub fn strip_layout(rect: Rect) -> Option<StripLayout> {
     let inner = rect.shrink(STRIP_PAD);
-    let min_h = STRIP_NAME_H + GAP_XS + STRIP_CONTROL_H + GAP_S + 16.0 + GAP_S + STRIP_DB_H;
-    let min_w = FADER_COL_W + GAP_XS + METER_COL_W;
+    let min_h = STRIP_NAME_H + GAP_XS + STRIP_CONTROL_H + GAP_S + 16.0 + GAP_XS + STRIP_DB_H;
+    let min_w = FADER_COL_W + GAP_XS + 2.0 * METER_W + METER_GAP;
     if inner.width() < min_w || inner.height() < min_h {
         return None;
     }
+    let wide = rect.width() >= STRIP_WIDE_W;
+    let (meter_w, fader_w) = if wide {
+        (METER_W_WIDE, FADER_COL_W_WIDE)
+    } else {
+        (METER_W, FADER_COL_W)
+    };
+    let meters_w = 2.0 * meter_w + METER_GAP;
 
     let name = Rect::from_min_size(inner.min, Vec2::new(inner.width(), STRIP_NAME_H));
     let controls = Rect::from_min_size(
@@ -1950,56 +2017,37 @@ pub fn strip_layout(rect: Rect) -> Option<StripLayout> {
         Pos2::new(inner.left(), inner.bottom() - STRIP_DB_H),
         inner.max,
     );
+    // Half a label of air above and below, so `0` and `-60` stay inside their own space.
     let rack_top = controls.bottom() + GAP_S;
-    let rack_bottom = db.top() - GAP_S;
-    let rack_h = rack_bottom - rack_top;
+    let rack_h = db.top() - GAP_XS - rack_top;
 
-    // Columns, left to right: the fader, the scale (which describes the meter), then
-    // the meter. The scale's right edge is `SCALE_GAP` from the meter; the fader's
-    // column is `FADER_SCALE_GAP` from the scale's label column so the thumb never
-    // crowds a number. The rack is centred as a block so every strip has the same
-    // internal spacing.
-    let full_w = FADER_COL_W + FADER_SCALE_GAP + SCALE_COL_W + SCALE_GAP + METER_COL_W;
-    let (scale, fader, meters) = if inner.width() >= full_w {
-        let left = inner.center().x - full_w * 0.5;
-        let fader = Rect::from_min_size(Pos2::new(left, rack_top), Vec2::new(FADER_COL_W, rack_h));
-        let scale = Rect::from_min_size(
-            Pos2::new(fader.right() + FADER_SCALE_GAP, rack_top),
-            Vec2::new(SCALE_COL_W, rack_h),
-        );
-        let meters = Rect::from_min_size(
-            Pos2::new(scale.right() + SCALE_GAP, rack_top),
-            Vec2::new(METER_COL_W, rack_h),
-        );
-        (Some(scale), fader, meters)
-    } else {
-        // Too narrow for the scale: the fader and meter keep their fixed widths and
-        // the space between them absorbs the difference (never below one gap).
-        let gap = (inner.width() - FADER_COL_W - METER_COL_W).max(GAP_S);
-        let left = inner.center().x - (FADER_COL_W + gap + METER_COL_W) * 0.5;
-        let fader = Rect::from_min_size(Pos2::new(left, rack_top), Vec2::new(FADER_COL_W, rack_h));
-        let meters = Rect::from_min_size(
-            Pos2::new(fader.right() + gap, rack_top),
-            Vec2::new(METER_COL_W, rack_h),
-        );
-        (None, fader, meters)
-    };
+    // Left to right, as in OBS: the scale, the meter it describes, then the fader. The spare
+    // width goes between the meter and the fader, up to a limit, and the rack is centred.
+    let fixed = SCALE_COL_W + SCALE_GAP + meters_w + fader_w;
+    let has_scale = inner.width() >= fixed + GAP_XS;
+    let fixed = if has_scale { fixed } else { meters_w + fader_w };
+    let gap = (inner.width() - fixed).clamp(GAP_XS, 24.0);
+    let column = |x: f32, w: f32| Rect::from_min_size(Pos2::new(x, rack_top), Vec2::new(w, rack_h));
+    let mut x = inner.center().x - (fixed + gap) * 0.5;
+    let scale = has_scale.then(|| {
+        let r = column(x, SCALE_COL_W);
+        x += SCALE_COL_W + SCALE_GAP;
+        r
+    });
+    let meters = column(x, meters_w);
+    let fader = column(meters.right() + gap, fader_w);
 
-    let bar_top = meters.top() + GAP_XS;
     let clip = Rect::from_min_size(meters.min, Vec2::new(meters.width(), 3.0));
-    let bar_h = (meters.bottom() - bar_top).max(1.0);
-    let bar0 = Rect::from_min_size(Pos2::new(meters.left(), bar_top), Vec2::new(METER_W, bar_h));
-    let bar1 = Rect::from_min_size(
-        Pos2::new(meters.left() + METER_W + METER_GAP, bar_top),
-        Vec2::new(METER_W, bar_h),
-    );
+    let bar_top = clip.bottom() + 2.0;
+    let bar_size = Vec2::new(meter_w, (meters.bottom() - bar_top).max(1.0));
+    let bar0 = Rect::from_min_size(Pos2::new(meters.left(), bar_top), bar_size);
+    let bar1 = bar0.translate(Vec2::new(meter_w + METER_GAP, 0.0));
 
     Some(StripLayout {
         name,
         controls,
         scale,
         fader,
-        meters,
         clip,
         bar0,
         bar1,
@@ -2007,30 +2055,35 @@ pub fn strip_layout(rect: Rect) -> Option<StripLayout> {
     })
 }
 
-/// A square mute/solo/monitor button: `t` is how far it is switched on, so the
-/// dock's mute crossfade still reads. The label is centred on both axes.
+/// How a switched-on button looks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lit {
+    /// Filled with the colour: something is off the air.
+    Solid,
+    /// Tinted with the colour, the icon in it.
+    Soft,
+}
+
+/// A small icon button: `t` is how far it is switched on, so the dock's mute crossfade still reads.
 ///
-/// On state is a fill plus its contrasting ink, never colour alone; in the
-/// colour-blind (`theme::patterns`) mode the fill is also hatched, the same second cue
-/// the meter's hot zones use.
+/// On is a fill plus its ink, never colour alone; in the colour-blind (`theme::patterns`) mode the
+/// fill is also hatched, the same second cue the meter's hot zones use.
+#[allow(clippy::too_many_arguments)]
 pub fn strip_toggle(
     ui: &mut egui::Ui,
     rect: Rect,
     id: egui::Id,
-    label: &str,
+    icon: Icon,
     t: f32,
     colour: Color32,
+    lit: Lit,
 ) -> egui::Response {
-    let side = TOGGLE.min(rect.width()).min(rect.height()).max(1.0);
-    let rect = Rect::from_center_size(rect.center(), Vec2::splat(side));
     let resp = ui.interact(rect, id, Sense::click());
     let enabled = ui.is_enabled();
     let hover_t = ui
         .ctx()
         .animate_bool_with_time(id.with("hover"), resp.hovered() && enabled, 0.1);
-    let r = CornerRadius::from(theme::radius_control().min(side * 0.5));
-    // The language's four states, from the tokens: hover is the control fill lifted
-    // 6 %, pressed 2 % below it, disabled 40 %.
+    let r = theme::radius_sm().min(rect.height() * 0.5);
     let base = if resp.is_pointer_button_down_on() {
         theme::pressed_fill()
     } else {
@@ -2038,26 +2091,28 @@ pub fn strip_toggle(
     };
     let t = t.clamp(0.0, 1.0);
     let p = ui.painter_at(rect.expand(1.0));
-    let fill = base.lerp_to_gamma(colour, t);
+    let on_fill = match lit {
+        Lit::Solid => colour,
+        Lit::Soft => base.lerp_to_gamma(colour, 0.28),
+    };
+    let fill = base.lerp_to_gamma(on_fill, t);
     let fill = if enabled { fill } else { theme::disabled(fill) };
     p.rect_filled(rect, r, fill);
+    theme::raise(&p, rect, r);
     if t > 0.5 && theme::patterns() {
         hatch(&p, rect.shrink(1.0), 4.0);
     }
-    p.rect_stroke(
-        rect,
-        r,
-        Stroke::new(1.0, theme::border().lerp_to_gamma(colour, t)),
-        StrokeKind::Inside,
-    );
-    let ink = theme::muted()
-        .lerp_to_gamma(theme::text(), hover_t)
-        .lerp_to_gamma(theme::on(colour), t);
-    p.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        theme::font_ui(theme::TYPE_BODY),
+    let on_ink = match lit {
+        Lit::Solid => theme::on(colour),
+        Lit::Soft => colour,
+    };
+    let ink = theme::text()
+        .lerp_to_gamma(theme::muted(), 0.35 * (1.0 - hover_t))
+        .lerp_to_gamma(on_ink, t);
+    icons::paint(
+        &p,
+        Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
+        icon,
         if enabled { ink } else { theme::disabled(ink) },
     );
     if resp.has_focus() {
@@ -2069,7 +2124,7 @@ pub fn strip_toggle(
     resp
 }
 
-/// Mute: idle surface, `theme::live()` when on.
+/// Mute: red while the channel is muted.
 pub fn mute_button(
     ui: &mut egui::Ui,
     rect: Rect,
@@ -2077,44 +2132,30 @@ pub fn mute_button(
     muted: bool,
     t: f32,
 ) -> egui::Response {
-    strip_toggle(ui, rect, id, "M", t, theme::live()).on_hover_text(if muted {
+    let icon = if muted { Icon::Muted } else { Icon::Speaker };
+    strip_toggle(ui, rect, id, icon, t, theme::live(), Lit::Solid).on_hover_text(if muted {
         "Unmute"
     } else {
         "Mute"
     })
 }
 
-/// Solo: idle surface, `theme::warn()` when on.
-pub fn solo_button(
-    ui: &mut egui::Ui,
-    rect: Rect,
-    id: egui::Id,
-    solo: bool,
-    t: f32,
-) -> egui::Response {
-    strip_toggle(ui, rect, id, "S", t, theme::warn()).on_hover_text(if solo {
-        "Unsolo"
-    } else {
-        "Solo"
-    })
-}
-
-/// Monitoring on/off (🎧), lit in the accent while you can hear the channel.
+/// Monitoring on/off, lit while you can hear the channel.
 pub fn monitor_button(ui: &mut egui::Ui, rect: Rect, id: egui::Id, mode: u8) -> egui::Response {
     let tip = match mode {
         1 => "Monitoring: monitor only (not in the output). Click to turn off.",
         2 => "Monitoring: on (you hear it, and it's in the output). Click to turn off.",
         _ => "Monitoring: off. Click to hear this channel through your monitoring device.",
     };
-    strip_toggle(
-        ui,
-        rect,
-        id,
-        "🎧",
-        if mode == 0 { 0.0 } else { 1.0 },
-        theme::accent(),
-    )
-    .on_hover_text(tip)
+    let t = if mode == 0 { 0.0 } else { 1.0 };
+    let colour = theme::hue::cyan();
+    strip_toggle(ui, rect, id, Icon::Headphones, t, colour, Lit::Soft).on_hover_text(tip)
+}
+
+/// The channel's menu.
+pub fn menu_button(ui: &mut egui::Ui, rect: Rect, id: egui::Id) -> egui::Response {
+    strip_toggle(ui, rect, id, Icon::Dots, 0.0, theme::accent(), Lit::Soft)
+        .on_hover_text("Filters, tracks, rename and more")
 }
 
 // ---------------------------------------------------------------- channel cards
@@ -2132,11 +2173,10 @@ pub struct StripState<'a> {
     /// Linear gain, where 1.0 is 0 dB.
     pub gain: f32,
     pub muted: bool,
-    pub solo: bool,
     /// 0 = off, 1 = monitor only, 2 = monitor and output.
     pub monitor: u8,
-    /// Optional source/track colour dot in the header.
-    pub colour: Option<Color32>,
+    /// What the channel carries: its icon and colour, drawn as a tile before the name.
+    pub look: (Icon, Color32),
     /// Mute crossfade 0..1 (`animate_bool`), so meters fade instead of snap.
     pub mute_t: f32,
     /// False when the channel has no device; meters stay dark and the name dims.
@@ -2155,6 +2195,8 @@ pub struct StripResponse {
     pub new_gain: Option<f32>,
     pub mute_clicked: bool,
     pub monitor_clicked: bool,
+    /// The channel's menu button, to hang the menu on.
+    pub menu: Option<egui::Response>,
 }
 
 /// The accessible sentence for one channel's meter: the value as text, with the clip state spelled
@@ -2187,34 +2229,44 @@ fn activated_by_key(ui: &egui::Ui, response: &egui::Response) -> bool {
         && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space))
 }
 
-/// One 7 pt gradient meter with a hold line. The bar is filled to its peak;
-/// the app keeps advancing `peak`/`hold` in [`Strip::step`].
-///
-/// The lit ramp and the hold tick are the measured ones and are untouched here; only
-/// the well is polished (a token radius and the 1 pt inner edge).
+/// One meter bar: the whole scale dimly lit, the level over it, and the peak mark.
 fn gradient_meter(p: &egui::Painter, rect: Rect, peak: f32, hold: f32, mute_t: f32, active: bool) {
-    let r = CornerRadius::from(bar_radius(rect));
-    p.rect_filled(rect, r, theme::bg().lerp_to_gamma(theme::surface(), 0.22));
-    let bar = rect.shrink(1.0);
+    let r = 3.0f32.min(rect.width() * 0.5);
+    p.rect_filled(rect, r, theme::well());
+    for w in 1..RAMP.len() {
+        let (a, b) = (RAMP[w - 1], RAMP[w]);
+        let c = grey(meter_colour((a + b) * 0.5), mute_t).linear_multiply(0.12);
+        zone_fill(p, rect, true, a, b, r, c);
+    }
     let level = if active { db_to_meter(peak) } else { 0.0 };
-    if level > 0.0 && bar.height() > 1.0 {
-        // The same Qt ramp as the horizontal meter, drawn in bands up to the level (no clip rect:
-        // the bands stop where the fill stops).
-        draw_ramp(p, bar, true, 0.0, level, 1.0, mute_t, 3.0, false);
+    if level > 0.0 && rect.height() > 1.0 {
+        draw_ramp(p, rect, true, 0.0, level, 1.0, mute_t, r, false);
     }
-    if active && hold > MIN_DB + 0.5 && bar.height() > 1.0 {
-        let y = bar.bottom() - db_to_meter(hold) * bar.height();
-        let c = theme::peak_hold_tick();
-        p.line_segment(
-            [Pos2::new(bar.left(), y), Pos2::new(bar.right(), y)],
-            Stroke::new(1.0, c),
-        );
+    if theme::patterns() {
+        for (a, b, step) in [(RAMP[2], RAMP[4], 7.0), (RAMP[4], 1.0, 3.5)] {
+            hatch(p, span(rect, true, a, b), step);
+        }
     }
-    p.rect_stroke(
-        rect,
-        r,
-        Stroke::new(1.0, theme::line_soft()),
-        StrokeKind::Inside,
+    if active {
+        peak_mark(p, rect, true, peak, hold);
+    }
+}
+
+/// The peak mark: how high the level has just been. It stands on the unlit scale above the bar, so
+/// it is light; where the bar has caught up with it, the bar's own end says the same.
+fn peak_mark(p: &egui::Painter, rect: Rect, vertical: bool, peak: f32, hold: f32) {
+    if hold <= MIN_DB + 0.5 {
+        return;
+    }
+    let t = db_to_meter(hold);
+    let ink = if hold > peak + 0.5 {
+        theme::text()
+    } else {
+        theme::peak_hold_tick()
+    };
+    p.line_segment(
+        [along(rect, vertical, t, 0.0), along(rect, vertical, t, 1.0)],
+        Stroke::new(2.0, ink),
     );
 }
 
@@ -2240,28 +2292,23 @@ fn scale_label(db: f32) -> String {
 /// moving a thousand times a second cannot reflow it, and the ticks live in the 4 pt gap.
 fn fader_scale(p: &egui::Painter, scale: Rect, bars: Rect, colour: Color32) {
     let font = theme::font_mono(theme::TYPE_MICRO);
-    // Six 11 pt labels need ~72 pt; below that, label every 20 dB so two numbers
-    // cannot sit on top of each other.
-    let label_step = if bars.height() >= 96.0 { 10 } else { 20 };
-    for db in [0.0, -10.0, -20.0, -30.0, -40.0, -60.0] {
-        let t = db_to_meter(db);
-        let y = bars.bottom() - t * bars.height();
-        p.line_segment(
-            [
-                Pos2::new(bars.left() - SCALE_GAP + 1.0, y),
-                Pos2::new(bars.left(), y),
-            ],
-            Stroke::new(1.0, colour.linear_multiply(0.55)),
+    // Six labels need about 90 pt; below that, fewer, so two numbers cannot sit on each other.
+    let marks: &[f32] = if bars.height() >= 90.0 {
+        &[0.0, -12.0, -24.0, -36.0, -48.0, -60.0]
+    } else if bars.height() >= 44.0 {
+        &[0.0, -30.0, -60.0]
+    } else {
+        &[]
+    };
+    for &db in marks {
+        let y = bars.bottom() - db_to_meter(db) * bars.height();
+        p.text(
+            Pos2::new(scale.right(), y),
+            Align2::RIGHT_CENTER,
+            scale_label(db),
+            font.clone(),
+            colour,
         );
-        if (db as i32) % label_step == 0 {
-            p.text(
-                Pos2::new(scale.right(), y),
-                Align2::RIGHT_CENTER,
-                scale_label(db),
-                font.clone(),
-                colour,
-            );
-        }
     }
 }
 
@@ -2344,7 +2391,6 @@ fn fitted_name(
 ///     name: &name,
 ///     gain: ch.volume(),
 ///     muted: ch.muted(),
-///     solo: is_soloed(&ch.id),
 ///     monitor: monitors.get(&ch.id).copied().unwrap_or(0),
 ///     colour: None,
 ///     mute_t,
@@ -2371,39 +2417,45 @@ pub fn strip(ui: &mut egui::Ui, rect: Rect, state: &mut StripState<'_>) -> Strip
             new_gain: None,
             mute_clicked: false,
             monitor_clicked: false,
+            menu: None,
         };
     };
 
     let meter = &mut *state.meter;
 
-    // Header row: the name on one line. It drops one size (body → micro) before it
-    // truncates, so "Desktop Audio" is never shown as "Desktop A…"; only a name that
-    // is still too wide at micro gets an ellipsis.
-    let dot_w = if state.colour.is_some() { 12.0 } else { 0.0 };
-    let name_w = (g.name.width() - dot_w).max(1.0);
+    // Header row: the tile, then the name on one line. It drops one size before it truncates.
+    let (icon, colour) = state.look;
+    let mut name_x = g.name.left();
+    if rect.width() >= STRIP_WIDE_W {
+        let tile = Rect::from_min_size(
+            Pos2::new(name_x, g.name.center().y - 12.0),
+            Vec2::splat(24.0),
+        );
+        icons::tile(
+            &p,
+            tile,
+            icon,
+            if state.active { colour } else { theme::muted() },
+        );
+        name_x = tile.right() + GAP_S;
+    }
     let name_colour = if state.active {
         theme::text()
     } else {
-        theme::muted().linear_multiply(0.7)
+        theme::muted()
     };
-    let name = fitted_name(ui, state.name, name_colour, name_w);
+    let name = fitted_name(ui, state.name, name_colour, g.name.right() - name_x);
     p.galley(
-        Pos2::new(g.name.left(), g.name.center().y - name.size().y * 0.5),
+        Pos2::new(name_x, g.name.center().y - name.size().y * 0.5),
         name,
         name_colour,
     );
-    if let Some(c) = state.colour {
-        let dot = Pos2::new(g.name.right() - 4.0, g.name.center().y);
-        p.circle_filled(dot, 4.0, c);
-        p.circle_stroke(
-            dot,
-            4.0,
-            Stroke::new(1.0, theme::bg().lerp_to_gamma(c, 0.45)),
-        );
-    }
 
-    // One 20 pt control row: mute, solo, monitor.
-    let [m_rect, s_rect, mon_rect] = g.control_slots();
+    let [m_rect, mon_rect, menu_rect] = g.control_slots();
+    let menu = menu_button(ui, menu_rect, state.id.with("menu"));
+    menu.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{} menu", state.name))
+    });
     let mute = mute_button(ui, m_rect, state.id.with("mute"), state.muted, state.mute_t);
     mute.widget_info(|| {
         egui::WidgetInfo::selected(
@@ -2411,21 +2463,6 @@ pub fn strip(ui: &mut egui::Ui, rect: Rect, state: &mut StripState<'_>) -> Strip
             true,
             state.muted,
             format!("{} mute", state.name),
-        )
-    });
-    let solo = solo_button(
-        ui,
-        s_rect,
-        state.id.with("solo"),
-        state.solo,
-        if state.solo { 1.0 } else { 0.0 },
-    );
-    solo.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::Role::CheckBox,
-            true,
-            state.solo,
-            format!("{} solo", state.name),
         )
     });
     let monitor = monitor_button(ui, mon_rect, state.id.with("monitor"), state.monitor);
@@ -2441,7 +2478,7 @@ pub fn strip(ui: &mut egui::Ui, rect: Rect, state: &mut StripState<'_>) -> Strip
     // The rack: fader, the dB scale, then the meter. The scale is right-aligned
     // against the meter's fixed column, so it reads the meter's own levels.
     if let Some(scale) = g.scale {
-        fader_scale(&p, scale, g.meters, theme::faint());
+        fader_scale(&p, scale, g.bar0, theme::muted());
     }
     let clip_on = state.active && meter.clipping();
     let pulse = if clip_on {
@@ -2517,32 +2554,28 @@ pub fn strip(ui: &mut egui::Ui, rect: Rect, state: &mut StripState<'_>) -> Strip
         )
     });
 
-    // The value under the fader: micro mono, tabular, right-aligned to the meter
-    // column's right edge so it grows leftwards and never shifts the layout.
-    let db_colour = if state.active {
-        theme::muted()
+    // The fader's value, or the word that matters more than the value.
+    let (value, value_colour) = if state.muted {
+        (
+            "Muted".to_string(),
+            theme::live().lerp_to_gamma(theme::text(), 0.35),
+        )
+    } else if state.active {
+        (db_text(db), theme::text())
     } else {
-        theme::muted().linear_multiply(0.4)
+        (db_text(db), theme::disabled(theme::text()))
     };
-    let db_g = wrapped(
-        ui,
-        &db_text(db),
-        theme::font_mono(theme::TYPE_MICRO),
-        db_colour,
-        g.db.width(),
-        1,
-    );
-    p.galley(
-        Pos2::new(
-            g.meters.right() - db_g.size().x,
-            g.db.center().y - db_g.size().y * 0.5,
-        ),
-        db_g,
-        db_colour,
+    p.text(
+        g.db.center(),
+        Align2::CENTER_CENTER,
+        value,
+        theme::font_display(theme::TYPE_BODY),
+        value_colour,
     );
 
     StripResponse {
         response: body,
+        menu: Some(menu),
         fader: f.response,
         new_gain: f.new_gain,
         mute_clicked: mute.clicked() || activated_by_key(ui, &mute),
@@ -2844,24 +2877,8 @@ mod tests {
     fn strip_width_clamps_to_its_constants() {
         assert_eq!(strip_width(0.0), STRIP_MIN_W);
         assert_eq!(strip_width(-50.0), STRIP_MIN_W);
-        assert_eq!(strip_width(1.0), STRIP_MIN_W);
-        assert_eq!(strip_width(90.0), 90.0);
-        assert_eq!(strip_width(STRIP_MAX_W + 40.0), STRIP_MAX_W);
+        assert_eq!(strip_width(130.0), 130.0);
         assert_eq!(strip_width(f32::INFINITY), STRIP_MAX_W);
-        // The floor is the three 20 pt keys + two 4 pt gaps + the card padding.
-        const { assert!(STRIP_MIN_W >= 3.0 * TOGGLE + 2.0 * GAP_XS + 2.0 * STRIP_PAD) };
-        // ...and the fader/scale/meter rack plus the padding (85 pt).
-        const {
-            assert!(
-                STRIP_MIN_W
-                    >= 2.0 * STRIP_PAD
-                        + FADER_COL_W
-                        + FADER_SCALE_GAP
-                        + SCALE_COL_W
-                        + SCALE_GAP
-                        + METER_COL_W
-            )
-        };
     }
 
     fn card(w: f32, h: f32) -> Rect {
@@ -2876,111 +2893,56 @@ mod tests {
             && b.top() < a.bottom() - 0.001
     }
 
-    #[test]
-    fn one_grid_is_shared_by_every_strip_width() {
-        for w in [STRIP_MIN_W, 86.0, STRIP_MAX_W] {
-            let inner = card(w, 240.0).shrink(STRIP_PAD);
-            let g = strip_layout(card(w, 240.0)).expect("an allowed strip holds the grid");
-            assert_eq!(g.name.height(), STRIP_NAME_H);
-            assert_eq!(g.controls.height(), STRIP_CONTROL_H);
-            assert_eq!(g.db.height(), STRIP_DB_H);
-            // Fixed rows sit on the 4/8 pt rhythm and never overlap.
-            assert!((g.controls.top() - (g.name.bottom() + GAP_XS)).abs() < 1e-4);
-            assert!((g.fader.top() - (g.controls.bottom() + GAP_S)).abs() < 1e-4);
-            assert!((g.db.top() - (g.meters.bottom() + GAP_S)).abs() < 1e-4);
-            assert!(!overlap(g.name, g.controls));
-            assert!(!overlap(g.controls, g.fader));
-            assert!(!overlap(g.controls, g.meters));
-            assert!(!overlap(g.fader, g.db));
-            assert!(!overlap(g.meters, g.db));
-            // Fixed columns: a wider card does not make the fader or the meter wider.
-            assert_eq!(g.fader.width(), FADER_COL_W);
-            assert_eq!(g.meters.width(), METER_COL_W);
-            let scale = g.scale.expect("every allowed strip width has the scale");
-            assert_eq!(scale.width(), SCALE_COL_W);
-            // The fader's column is 8 pt from the scale's label column...
-            assert!((scale.left() - (g.fader.right() + FADER_SCALE_GAP)).abs() < 1e-4);
-            assert!((FADER_SCALE_GAP - 8.0).abs() < 1e-6);
-            // ...so the 14 pt thumb (centred in 20) keeps 11 pt of air from a label.
-            let thumb_right = g.fader.center().x + 7.0;
-            assert!(scale.left() - thumb_right >= 8.0);
-            // Exactly the 4 pt gap from the labels to the meter, and no more.
-            assert!((g.meters.left() - (scale.right() + SCALE_GAP)).abs() < 1e-4);
-            assert!((SCALE_GAP - 4.0).abs() < 1e-6);
-            // The lamp is above the bars; the bars fill the meter column.
-            assert!(g.clip.bottom() <= g.bar0.top() + 1e-4);
-            assert!(g.bar0.right() <= g.bar1.left());
-            assert!(g.bar1.right() <= g.meters.right() + 1e-4);
-            // Nothing leaves the card's padding, so nothing clips mid-glyph.
-            for r in [
-                g.name, g.controls, g.fader, g.meters, g.db, g.clip, g.bar0, g.bar1,
-            ] {
-                assert!(
-                    r.left() >= inner.left() - 1e-4 && r.right() <= inner.right() + 1e-4,
-                    "{r:?} leaves the inner card {w}"
-                );
-                assert!(
-                    r.top() >= inner.top() - 1e-4 && r.bottom() <= inner.bottom() + 1e-4,
-                    "{r:?} leaves the inner card {w}"
-                );
-            }
-        }
-    }
+    const WIDTHS: [f32; 5] = [STRIP_MIN_W, 110.0, STRIP_WIDE_W, 148.0, STRIP_MAX_W];
 
     #[test]
-    fn the_control_row_holds_three_keys_without_overlap() {
-        for w in [STRIP_MIN_W, 86.0, STRIP_MAX_W] {
-            let inner = card(w, 240.0).shrink(STRIP_PAD);
-            let g = strip_layout(card(w, 240.0)).unwrap();
-            let [m, s, mon] = g.control_slots();
-            for r in [m, s, mon] {
-                assert_eq!(r.width(), TOGGLE);
-                assert_eq!(r.height(), TOGGLE);
-                assert!(r.right() <= inner.right() + 1e-4);
+    fn nothing_in_a_strip_overlaps_or_leaves_the_card() {
+        for w in WIDTHS {
+            for h in [124.0, 180.0, 300.0] {
+                let inner = card(w, h).shrink(STRIP_PAD);
+                let g = strip_layout(card(w, h)).expect("an allowed strip holds the grid");
+                let scale = g.scale.expect("every allowed strip width has the scale");
+                let [mute, monitor, menu] = g.control_slots();
+                let parts = [
+                    g.name, mute, monitor, menu, scale, g.bar0, g.bar1, g.fader, g.db,
+                ];
+                for (i, a) in parts.iter().enumerate() {
+                    assert!(
+                        a.left() >= inner.left() - 0.01
+                            && a.right() <= inner.right() + 0.01
+                            && a.top() >= inner.top() - 0.01
+                            && a.bottom() <= inner.bottom() + 0.01,
+                        "part {i} {a:?} leaves a {w}x{h} card"
+                    );
+                    assert!(a.width() >= 6.0 && a.height() >= 6.0, "part {i} at {w}x{h}");
+                    for (k, b) in parts.iter().enumerate().skip(i + 1) {
+                        assert!(!overlap(*a, *b), "parts {i} and {k} at {w}x{h}");
+                    }
+                }
+                assert!(g.clip.bottom() <= g.bar0.top());
             }
-            assert!(!overlap(m, s) && !overlap(s, mon));
-            assert!((s.left() - (m.right() + GAP_XS)).abs() < 1e-4);
-            assert!((mon.left() - (s.right() + GAP_XS)).abs() < 1e-4);
         }
     }
 
     #[test]
     fn faders_line_up_whatever_the_strip_height() {
-        let tall = strip_layout(card(86.0, 420.0)).unwrap();
-        let short = strip_layout(card(86.0, 240.0)).unwrap();
+        let tall = strip_layout(card(140.0, 420.0)).unwrap();
+        let short = strip_layout(card(140.0, 240.0)).unwrap();
         // Everything above the rack is pinned to the card's top...
         assert_eq!(tall.name, short.name);
         assert_eq!(tall.controls, short.controls);
         // ...so the fader starts at the same y and only its length changes.
         assert_eq!(tall.fader.top(), short.fader.top());
-        assert_eq!(tall.meters.top(), short.meters.top());
+        assert_eq!(tall.bar0.top(), short.bar0.top());
         assert!(tall.fader.height() > short.fader.height());
         // The readout is pinned to the bottom.
         assert!((tall.db.bottom() - (420.0 - STRIP_PAD)).abs() < 1e-4);
     }
 
-    /// The narrowest dock this lane can find evidence for: the mixer dock's own
-    /// ~250 pt note in this file. Two 86 pt strips plus their 4 pt gap and the dock
-    /// body padding must fit, and each strip must keep its 8 pt card padding.
     #[test]
     fn two_strips_fit_the_narrowest_mixer_dock() {
-        let dock = 250.0;
-        let body = dock - 2.0 * theme::pad();
-        let strip = strip_width(86.0);
-        assert!(
-            2.0 * strip + GAP_XS <= body,
-            "two strips and their gap need {} of {body}",
-            2.0 * strip + GAP_XS
-        );
-        let g = strip_layout(card(strip, 240.0)).unwrap();
-        let inner = card(strip, 240.0).shrink(STRIP_PAD);
-        assert_eq!(inner.left(), STRIP_PAD);
-        assert!(inner.width() >= 3.0 * TOGGLE + 2.0 * GAP_XS);
-        assert!(
-            inner.width() >= FADER_COL_W + FADER_SCALE_GAP + SCALE_COL_W + SCALE_GAP + METER_COL_W
-        );
-        // The scale still fits beside the fader and the meter at the app's width.
-        assert!(g.scale.is_some());
+        let body = 250.0 - 2.0 * theme::pad();
+        assert!(2.0 * STRIP_MIN_W + theme::SPACE_S <= body);
     }
 
     #[test]
@@ -3005,23 +2967,6 @@ mod tests {
         assert_eq!(ellipsis_prefix("Desktop Audio", nine), "Desktop…");
         // A stored trailing space is never a glyph of the name.
         assert_eq!(ellipsis_prefix("Desktop ", nine), "Desktop…");
-    }
-
-    /// The strip is `max(dock body height, 240)` tall in `app.rs`; the readout is the
-    /// last 16 pt inside the 8 pt padding, so at the smallest strip the app draws the
-    /// `0.0 dB` line is inside the card, and it stays inside on a shorter card.
-    #[test]
-    fn the_readout_is_inside_the_smallest_strip_the_app_draws() {
-        let g = strip_layout(card(86.0, 240.0)).unwrap();
-        assert!((g.db.bottom() - (240.0 - STRIP_PAD)).abs() < 1e-4);
-        assert!((g.db.top() - (g.meters.bottom() + GAP_S)).abs() < 1e-4);
-        assert!(g.fader.height() >= 16.0);
-        // A caller that hands the strip less than 240 still keeps every row inside it
-        // (the rack shrinks; the fixed rows do not move).
-        let g = strip_layout(card(86.0, 140.0)).unwrap();
-        assert!((g.db.bottom() - (140.0 - STRIP_PAD)).abs() < 1e-4);
-        assert!(g.db.top() > g.controls.bottom());
-        assert!(g.fader.height() > 0.0);
     }
 
     #[test]

@@ -1,5 +1,6 @@
-// Moved verbatim from settings_ui.rs (APP-SPLIT-PLAN-2, commit 2).
 use super::*;
+use crate::icons::Icon;
+use crate::kit;
 
 impl SettingsWindow {
     /// Consumes the next key press while a hotkey row is in capture mode. The event is removed from
@@ -49,243 +50,254 @@ impl SettingsWindow {
 
     pub(in crate::settings_ui) fn hotkeys_tab(&mut self, ui: &mut egui::Ui) {
         let issues = hotkey_issues(&self.draft.hotkeys);
-        let status = self.hotkey_status.clone();
         let capture = self.hotkey_capture;
-        let capture_error = self.hotkey_capture_error.clone();
-        let scenes = self.scenes.clone();
         let mut rebind: Option<usize> = None;
         let mut remove: Option<usize> = None;
-        let mut cancel = false;
-
-        ui.label(
-            RichText::new(
-                "Global hotkeys work even while a game has focus. Click Rebind and press the chord; \
-                 Esc cancels, Backspace clears.",
-            )
-            .font(theme::font_ui(theme::TYPE_MICRO))
-            .color(theme::muted()),
-        );
-        for (i, hk) in self.draft.hotkeys.iter_mut().enumerate() {
-            let capturing = capture == Some(i);
-            let row_error = if capturing {
-                capture_error.as_deref()
-            } else {
-                None
-            };
-            ui.push_id(i, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-                    if capturing {
-                        // The capture box is the focused control: 2 px accent ring, always on,
-                        // the same height as a keycap row so the row does not grow.
-                        let (rect, _) = ui.allocate_exact_size(
-                            egui::vec2(
-                                HOTKEY_KEY_W + theme::SPACE_S + HOTKEY_REBIND_W,
-                                theme::control_height(),
+        kit::note(ui, "They work even while your game is in front.");
+        ui.add_space(8.0);
+        if !self.draft.hotkeys.is_empty() {
+            card(ui, |ui| {
+                for (i, hk) in self.draft.hotkeys.iter_mut().enumerate() {
+                    let capturing = capture == Some(i);
+                    let registered = hotkey_registered(&self.hotkey_status, &hk.action);
+                    // The one thing worth saying about this shortcut, if anything is.
+                    let (what, ink) = if capturing {
+                        match &self.hotkey_capture_error {
+                            Some(e) => (e.clone(), theme::warn()),
+                            None => (
+                                "Press the keys you want. Esc cancels, Backspace clears".to_owned(),
+                                theme::accent(),
                             ),
-                            egui::Sense::hover(),
-                        );
-                        let p = ui.painter();
-                        let radius = egui::CornerRadius::same(theme::radius_control() as u8);
-                        p.rect_filled(rect, radius, theme::selected_fill());
-                        p.rect_stroke(
-                            rect,
-                            radius,
-                            egui::Stroke::new(2.0, theme::accent()),
-                            egui::StrokeKind::Inside,
-                        );
-                        p.text(
-                            rect.left_center() + egui::vec2(theme::SPACE_M, 0.0),
-                            egui::Align2::LEFT_CENTER,
-                            "Press a chord…",
-                            theme::font_ui(theme::TYPE_BODY),
-                            theme::accent(),
-                        );
-                        p.text(
-                            rect.right_center() - egui::vec2(theme::SPACE_M, 0.0),
-                            egui::Align2::RIGHT_CENTER,
-                            "Esc cancels · Backspace clears",
-                            theme::font_ui(theme::TYPE_MICRO),
-                            theme::muted(),
-                        );
-                        if button(
-                            ui,
-                            "Cancel",
-                            Btn::Ghost,
-                            true,
-                            theme::control_height_compact(),
-                            None,
-                        ) {
-                            cancel = true;
                         }
+                    } else if let Some(issue) = issues[i].first() {
+                        (issue.clone(), theme::warn())
+                    } else if registered == Some(false) && !hk.keys.trim().is_empty() {
+                        (
+                            "Windows didn't accept this one. Another app may use it".to_owned(),
+                            theme::warn(),
+                        )
                     } else {
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(HOTKEY_KEY_W, theme::control_height()),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                value_pill(ui, &settings_diff::hotkey_value(&hk.keys), false);
-                            },
-                        );
-                        if button_named(
-                            ui,
-                            "Rebind",
-                            Some(&format!("Rebind {}", hk.action.label())),
-                            Btn::Ghost,
-                            true,
-                            theme::control_height_compact(),
-                            Some("Click, then press the new chord."),
-                        ) {
-                            rebind = Some(i);
-                        }
-                    }
-                    ComboBox::from_id_salt("act")
-                        .selected_text(hk.action.label())
-                        .width(190.0)
-                        .show_ui(ui, |ui| {
-                            for a in ferrous_core::HotkeyAction::all() {
-                                let same = std::mem::discriminant(&a)
-                                    == std::mem::discriminant(&hk.action);
-                                if ui.selectable_label(same, a.label()).clicked() && !same {
-                                    hk.action = a;
-                                }
+                        (String::new(), theme::muted())
+                    };
+                    let name = action_name(&hk.action);
+                    let look = action_look(&hk.action);
+                    ui.push_id(i, |ui| {
+                        row_with(ui, Some(look), "", &name, &what, ink, None, |ui| {
+                            if kit::icon_button(
+                                ui,
+                                Icon::Trash,
+                                &format!("Remove hotkey {}", i + 1),
+                            )
+                            .clicked()
+                            {
+                                remove = Some(i);
                             }
-                        })
-                        .response
-                        .accessible_name(format!("Hotkey {} action", i + 1));
-                    match &mut hk.action {
-                        ferrous_core::HotkeyAction::SwitchScene { scene } => {
-                            ComboBox::from_id_salt("sc")
-                                .selected_text(scene.clone())
-                                .show_ui(ui, |ui| {
-                                    for (n, _) in &scenes {
-                                        ui.selectable_value(scene, n.clone(), n);
-                                    }
-                                })
-                                .response
-                                .accessible_name("Hotkey scene");
-                        }
-                        ferrous_core::HotkeyAction::ToggleSourceVisibility { scene, source } => {
-                            ComboBox::from_id_salt("sc")
-                                .selected_text(scene.clone())
-                                .show_ui(ui, |ui| {
-                                    for (n, _) in &scenes {
-                                        ui.selectable_value(scene, n.clone(), n);
-                                    }
-                                })
-                                .response
-                                .accessible_name("Hotkey scene");
-                            let items = scenes
-                                .iter()
-                                .find(|(n, _)| n == scene)
-                                .map(|(_, i)| i.clone())
-                                .unwrap_or_default();
-                            ComboBox::from_id_salt("src")
-                                .selected_text(source.clone())
-                                .show_ui(ui, |ui| {
-                                    for n in &items {
-                                        ui.selectable_value(source, n.clone(), n);
-                                    }
-                                })
-                                .response
-                                .accessible_name("Hotkey source");
-                        }
-                        ferrous_core::HotkeyAction::ToggleMute { channel } => {
-                            ui.add(egui::TextEdit::singleline(channel).desired_width(110.0))
-                                .accessible_name("Hotkey mixer channel");
-                        }
-                        _ => {}
-                    }
-                    match hotkey_registered(&status, &hk.action) {
-                        Some(true) => crate::widgets::pill(ui, "Registered", theme::ok()),
-                        Some(false) => crate::widgets::pill(ui, "Not registered", theme::warn()),
-                        None => {
-                            egui::Frame::new()
-                                .fill(theme::surface())
-                                .stroke(egui::Stroke::new(1.0, theme::line_soft()))
-                                .corner_radius(egui::CornerRadius::same(
-                                    theme::radius_control() as u8
-                                ))
-                                .inner_margin(egui::Margin::symmetric(6, 2))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new("state unknown")
-                                            .font(theme::font_ui(theme::TYPE_MICRO))
-                                            .color(theme::faint()),
-                                    );
-                                })
-                                .response
-                                .on_hover_text(
-                                    "The dialog cannot see Windows' global registration; app.rs \
-                                     reports it here (docs/SETTINGS-HOTKEYS.md §5).",
-                                );
-                        }
-                    }
-                    if icon_button(ui, "✖", &format!("Remove hotkey {}", i + 1), true) {
-                        remove = Some(i);
-                    }
-                });
-                // A conflict warning sits under its own row, indented to the action column,
-                // never in a list at the bottom of the tab.
-                for issue in &issues[i] {
-                    ui.horizontal(|ui| {
-                        ui.add_space(HOTKEY_KEY_W + theme::SPACE_S);
-                        ui.label(
-                            RichText::new(issue)
-                                .font(theme::font_ui(theme::TYPE_MICRO))
-                                .color(theme::warn()),
-                        );
-                    });
-                }
-                if let Some(error) = row_error {
-                    ui.horizontal(|ui| {
-                        ui.add_space(HOTKEY_KEY_W + theme::SPACE_S);
-                        ui.label(
-                            RichText::new(error)
-                                .font(theme::font_ui(theme::TYPE_MICRO))
-                                .color(theme::warn()),
-                        );
+                            egui::Popup::menu(&kit::icon_button(
+                                ui,
+                                Icon::Pencil,
+                                &format!("Hotkey {} action", i + 1),
+                            ))
+                            .show(|ui| action_menu(ui, &mut hk.action, &self.scenes));
+                            let words = if capturing { "Listening" } else { "Change" };
+                            let r = ui.add(
+                                egui::Button::new(words)
+                                    .selected(capturing)
+                                    .min_size(egui::vec2(84.0, kit::FIELD_H)),
+                            );
+                            if r.accessible_name(format!("Rebind {}", hk.action.label()))
+                                .clicked()
+                            {
+                                rebind = Some(i);
+                            }
+                            if !capturing {
+                                key_caps(ui, &hk.keys, !issues[i].is_empty());
+                            }
+                        });
                     });
                 }
             });
         }
-        if cancel {
-            self.hotkey_capture = None;
-            self.hotkey_capture_error = None;
-        }
         if let Some(i) = rebind {
-            self.hotkey_capture = Some(i);
+            // A second click stops listening.
+            self.hotkey_capture = if capture == Some(i) { None } else { Some(i) };
             self.hotkey_capture_error = None;
         }
         if let Some(i) = remove {
             self.draft.hotkeys.remove(i);
-            if self.hotkey_capture == Some(i) {
-                self.hotkey_capture = None;
+            self.hotkey_capture = None;
+        }
+        ui.add_space(6.0);
+        ui.scope(|ui| {
+            ui.set_max_width(200.0);
+            if kit::primary(ui, Some(Icon::Plus), "Add a hotkey").clicked() {
+                self.draft.hotkeys.push(ferrous_core::Hotkey {
+                    keys: String::new(),
+                    action: ferrous_core::HotkeyAction::ToggleRecording,
+                });
+                self.hotkey_capture = Some(self.draft.hotkeys.len() - 1);
             }
-        }
-        if button(
+        });
+        ui.add_space(8.0);
+        kit::note(
             ui,
-            "+ Add hotkey",
-            Btn::Secondary,
-            true,
-            theme::control_height(),
-            None,
-        ) {
-            self.draft.hotkeys.push(ferrous_core::Hotkey {
-                keys: String::new(),
-                action: ferrous_core::HotkeyAction::ToggleRecording,
-            });
-        }
-        ui.add_space(theme::SPACE_M);
-        ui.label(
-            RichText::new(
-                "Registered means Windows accepted the chord. While the window is hidden (close to \
-                 tray) the app does not drain key presses, so a hotkey may not fire; see \
-                 docs/APP-TRAY.md.",
-            )
-            .font(theme::font_ui(theme::TYPE_MICRO))
-            .color(theme::faint()),
+            "While Ferrous Studio is hidden in the tray, a hotkey may not work.",
         );
     }
+}
+
+/// What a shortcut does, in full.
+fn action_name(a: &ferrous_core::HotkeyAction) -> String {
+    use ferrous_core::HotkeyAction as H;
+    let or = |s: &str| {
+        if s.trim().is_empty() {
+            "(choose one)".to_owned()
+        } else {
+            s.to_owned()
+        }
+    };
+    match a {
+        H::ToggleRecording => "Start or stop recording".into(),
+        H::ToggleStreaming => "Start or stop streaming".into(),
+        H::ToggleReplayBuffer => "Start or stop the replay buffer".into(),
+        H::SaveReplay => "Save replay".into(),
+        H::SwitchScene { scene } => format!("Switch to {}", or(scene)),
+        H::Transition => "Studio Mode: go live with the preview".into(),
+        H::ToggleSourceVisibility { scene, source } => {
+            format!("Show or hide {} in {}", or(source), or(scene))
+        }
+        H::ToggleMute { channel } => format!("Mute {}", or(channel)),
+        H::PlaySound { .. } => "Play a sound".into(),
+        H::StopAllSounds => "Stop all sounds".into(),
+    }
+}
+
+fn action_look(a: &ferrous_core::HotkeyAction) -> (Icon, egui::Color32) {
+    use ferrous_core::HotkeyAction as H;
+    use theme::hue;
+    match a {
+        H::ToggleRecording => (Icon::Record, theme::rec()),
+        H::ToggleStreaming => (Icon::Broadcast, theme::live()),
+        H::ToggleReplayBuffer | H::SaveReplay => (Icon::Save, hue::amber()),
+        H::SwitchScene { .. } => (Icon::Scene, hue::violet()),
+        H::Transition => (Icon::Fade, hue::blue()),
+        H::ToggleSourceVisibility { .. } => (Icon::Eye, hue::teal()),
+        H::ToggleMute { .. } => (Icon::Mic, hue::cyan()),
+        H::PlaySound { .. } | H::StopAllSounds => (Icon::Megaphone, hue::pink()),
+    }
+}
+
+/// Picks what a shortcut does, and which scene, source or channel it does it to.
+fn action_menu(
+    ui: &mut egui::Ui,
+    action: &mut ferrous_core::HotkeyAction,
+    scenes: &[(String, Vec<String>)],
+) {
+    use ferrous_core::HotkeyAction as H;
+    ui.set_min_width(220.0);
+    for a in H::all() {
+        match a {
+            H::SwitchScene { .. } => {
+                ui.menu_button("Switch to a scene", |ui| {
+                    for (scene, _) in scenes {
+                        if ui.button(scene).clicked() {
+                            *action = H::SwitchScene {
+                                scene: scene.clone(),
+                            };
+                        }
+                    }
+                });
+            }
+            H::ToggleSourceVisibility { .. } => {
+                ui.menu_button("Show or hide a source", |ui| {
+                    for (scene, items) in scenes {
+                        ui.menu_button(scene, |ui| {
+                            for source in items {
+                                if ui.button(source).clicked() {
+                                    *action = H::ToggleSourceVisibility {
+                                        scene: scene.clone(),
+                                        source: source.clone(),
+                                    };
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+            H::ToggleMute { channel } => {
+                let now = match action {
+                    H::ToggleMute { channel } => channel.clone(),
+                    _ => channel,
+                };
+                let mut typed = now.clone();
+                ui.horizontal(|ui| {
+                    ui.label("Mute");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut typed)
+                            .hint_text("Mic/Aux")
+                            .desired_width(140.0),
+                    )
+                    .accessible_name("Hotkey mixer channel");
+                    let on = matches!(action, H::ToggleMute { .. });
+                    if (ui.button("Set").clicked() && !on) || (on && typed != now) {
+                        *action = H::ToggleMute {
+                            channel: typed.clone(),
+                        };
+                    }
+                });
+            }
+            a => {
+                let same = std::mem::discriminant(&a) == std::mem::discriminant(action);
+                if ui.selectable_label(same, action_name(&a)).clicked() {
+                    *action = a;
+                    ui.close();
+                }
+            }
+        }
+    }
+}
+
+/// The keys of a shortcut, each on its own cap.
+fn key_caps(ui: &mut egui::Ui, keys: &str, bad: bool) {
+    let caps: Vec<&str> = keys
+        .split('+')
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .collect();
+    if caps.is_empty() {
+        ui.label(
+            RichText::new("Not set")
+                .font(theme::font_ui(13.0))
+                .color(theme::muted()),
+        );
+        return;
+    }
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for cap in caps.iter().rev() {
+            let g = ui.painter().layout_no_wrap(
+                (*cap).to_owned(),
+                theme::font_display(13.0),
+                theme::text(),
+            );
+            let size = egui::vec2((g.size().x + 20.0).max(32.0), 28.0);
+            let (r, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            let p = ui.painter();
+            let edge = if bad {
+                theme::warn()
+            } else {
+                theme::line_soft()
+            };
+            p.rect_filled(r.translate(egui::vec2(0.0, 1.5)), 7.0, edge);
+            p.rect_filled(r, 7.0, theme::well());
+            p.rect_stroke(
+                r,
+                7.0,
+                egui::Stroke::new(1.0, edge),
+                egui::StrokeKind::Inside,
+            );
+            p.galley(r.center() - g.size() / 2.0, g, theme::text());
+        }
+    });
 }
 
 /// What a key press in the Hotkeys tab's capture mode produced.

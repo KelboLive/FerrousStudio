@@ -29,10 +29,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use egui::{pos2, vec2, Align2, Color32, Rect, Sense, Vec2};
+
 use crate::{
     api::Category,
     error::Result,
-    service::{ServiceEvent, TikTokService},
+    look::{button, button_width, line, mix, Button, Icon, Look, SOFT, SUB, WHITE},
+    service::{AccountState, LiveStatus, ServiceEvent, TikTokService},
 };
 
 pub use crate::service::{DockConfig, DockSettings, REAUTH, SHUTDOWN_END_WAIT};
@@ -47,6 +50,8 @@ pub struct TikTokDock {
     show_suggestions: bool,
     search_edited: Option<Instant>,
     last_searched: String,
+    /// The app's fonts, icons and colours.
+    pub look: Look,
 }
 
 impl TikTokDock {
@@ -72,6 +77,7 @@ impl TikTokDock {
             show_suggestions: false,
             search_edited: None,
             last_searched: String::new(),
+            look: Look::default(),
         }
     }
 
@@ -209,69 +215,68 @@ impl TikTokDock {
     // ───────────────────────── UI ─────────────────────────
 
     /// The TikTok LIVE panel. `host` says what the rest of Ferrous Studio is doing; the answer says
-    /// whether the person pressed Go LIVE or End LIVE (the app starts or stops the stream).
+    /// what the person pressed (the app starts or stops the stream).
     pub fn ui(&mut self, ui: &mut egui::Ui, host: &PanelHost) -> PanelAction {
         self.pump();
         self.maybe_search();
         let snapshot = self.service.snapshot();
         let mut settings = snapshot.settings.clone();
         let mut action = PanelAction::None;
-        let live = host.streaming && snapshot.status == crate::service::LiveStatus::Live;
-        ui.spacing_mut().item_spacing.y = 8.0;
+        let live = host.streaming && snapshot.status == LiveStatus::Live;
+        // Cards stretched over a wide dock put each label far from its control.
+        ui.set_max_width(ui.available_width().min(520.0));
+        ui.spacing_mut().item_spacing.y = 10.0;
+        let look = self.look.clone();
 
-        self.account_ui(ui, &snapshot.account, host.streaming, live, host);
-        if !snapshot.account.is_ready() {
-            self.status_ui(ui, &snapshot.status);
-            self.apply_settings(settings, &snapshot.settings);
+        let AccountState::Ready(info) = &snapshot.account else {
+            self.sign_in_ui(ui, &snapshot.account);
+            self.trouble_ui(ui, &snapshot.status);
             return action;
-        }
-        if live {
-            self.live_ui(ui, &settings, host);
-            if big_button(
-                ui,
-                "⏹  End LIVE",
-                egui::Color32::from_rgb(36, 35, 46),
-                egui::Color32::from_rgb(240, 150, 150),
-            )
-            .clicked()
-            {
-                action = PanelAction::EndLive;
+        };
+        self.account_card(ui, info, host, live);
+        match &snapshot.status {
+            _ if live => {
+                self.live_ui(ui, &settings, host);
+                let ink = Color32::from_rgb(255, 156, 148);
+                let r = wide_button(ui, &look, "End LIVE", Icon::Stop, look.card, ink, 46.0);
+                if r.clicked() {
+                    action = PanelAction::EndLive;
+                }
+                note(ui, &look, "Stops the stream and closes the room on TikTok.");
             }
-            hint(ui, "Stops the stream and ends the TikTok room");
-        } else {
-            let busy = snapshot.status.is_working() || host.streaming;
-            ui.add_enabled_ui(!busy, |ui| {
-                self.switch_card(ui, &mut settings);
-                self.details_ui(ui, &mut settings);
-            });
-            self.status_ui(ui, &snapshot.status);
-            let label = if snapshot.status == crate::service::LiveStatus::Starting {
-                "Creating your room…"
-            } else {
-                "📡  Go LIVE on TikTok"
-            };
-            let enabled = !busy && settings.enabled;
-            let r = ui
-                .add_enabled_ui(enabled, |ui| {
-                    big_button(
-                        ui,
-                        label,
-                        egui::Color32::from_rgb(226, 75, 74),
-                        egui::Color32::WHITE,
-                    )
-                })
-                .inner;
-            if r.clicked() {
-                action = PanelAction::GoLive;
+            LiveStatus::Starting => {
+                let what = "This usually takes a few seconds";
+                working(ui, &look, "Creating your room", what);
+                if wide_button(ui, &look, "Cancel", Icon::Close, look.card, WHITE, 42.0).clicked() {
+                    action = PanelAction::Cancel;
+                }
             }
-            hint(
-                ui,
-                if settings.enabled {
-                    "Same as Start Streaming · the room ends when you stop"
-                } else {
-                    "Turn on “Use TikTok for next stream” first"
-                },
-            );
+            LiveStatus::Ending => working(ui, &look, "Closing your room", "Almost done"),
+            _ => {
+                ui.add_enabled_ui(!host.streaming, |ui| {
+                    self.switch_card(ui, &mut settings);
+                    self.details_ui(ui, &mut settings);
+                });
+                self.trouble_ui(ui, &snapshot.status);
+                let ready = !host.streaming && settings.enabled && info.can_be_live;
+                let red = Color32::from_rgb(255, 83, 71);
+                let r = ui
+                    .add_enabled_ui(ready, |ui| {
+                        let ink = Color32::from_rgb(43, 4, 1);
+                        wide_button(ui, &look, "Go LIVE on TikTok", Icon::Stream, red, ink, 48.0)
+                    })
+                    .inner;
+                if r.clicked() {
+                    action = PanelAction::GoLive;
+                }
+                let why = match (host.streaming, info.can_be_live, settings.enabled) {
+                    (true, ..) => "You're streaming without TikTok. Stop the stream first.",
+                    (_, false, _) => "TikTok has to give this account LIVE access first.",
+                    (.., false) => "Turn on the switch above first.",
+                    _ => "Same as Start Streaming. The room closes when you stop.",
+                };
+                note(ui, &look, why);
+            }
         }
         self.apply_settings(settings, &snapshot.settings);
         action
@@ -283,185 +288,228 @@ impl TikTokDock {
         }
     }
 
-    fn account_ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        account: &crate::service::AccountState,
-        streaming: bool,
-        live: bool,
-        host: &PanelHost,
-    ) {
-        use crate::service::AccountState;
-        enum Act {
-            None,
-            Login,
-            Cancel,
-            SignOut,
-            Retry,
-        }
-        let mut act = Act::None;
-        card(ui, |ui| match account {
-            AccountState::SignedOut => {
-                ui.label(egui::RichText::new("Go live on TikTok from Ferrous Studio").strong());
-                hint(
-                    ui,
-                    "Sign in once with the Streamlabs account linked to your TikTok.",
-                );
-                if big_button(
-                    ui,
-                    "Sign in with Streamlabs",
-                    egui::Color32::from_rgb(83, 74, 183),
-                    egui::Color32::WHITE,
-                )
-                .clicked()
-                {
-                    act = Act::Login;
+    /// Not signed in: one thing to do, in the middle of the dock.
+    fn sign_in_ui(&mut self, ui: &mut egui::Ui, account: &AccountState) {
+        let look = self.look.clone();
+        let (title, text): (&str, String) = match account {
+            AccountState::SigningIn { .. } => (
+                "Finish signing in",
+                "Your browser has the sign-in page open. Come back here when you're done.".into(),
+            ),
+            AccountState::Checking => ("Checking your account", "This takes a moment.".into()),
+            AccountState::Failed(why) => ("Couldn't reach your account", why.clone()),
+            AccountState::Expired => ("Your sign-in ran out", REAUTH.into()),
+            _ => (
+                "Go live on TikTok from here",
+                "Sign in once with the Streamlabs account that is linked to your TikTok.".into(),
+            ),
+        };
+        ui.add_space((ui.available_height() * 0.5 - 150.0).clamp(12.0, 220.0));
+        ui.vertical_centered(|ui| {
+            ui.set_max_width(ui.available_width().min(340.0));
+            let (tile, _) = ui.allocate_exact_size(Vec2::splat(60.0), Sense::hover());
+            let p = ui.painter();
+            match account {
+                AccountState::SigningIn { .. } | AccountState::Checking => {
+                    spinner(ui, &look, tile.center(), 34.0);
+                }
+                AccountState::Failed(_) | AccountState::Expired => {
+                    p.rect_filled(tile, 18.0, Color32::from_rgb(70, 54, 28));
+                    look.icon(p, tile.center(), 32.0, Icon::Warn, AMBER);
+                }
+                _ => {
+                    p.rect_filled(tile, 18.0, Color32::from_rgb(86, 52, 64));
+                    look.icon(p, tile.center(), 34.0, Icon::Camera, PINK);
                 }
             }
-            AccountState::SigningIn { url } => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spinner();
-                    ui.label("Waiting for sign-in in your browser…");
-                });
-                ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            paragraph(ui, title, look.strong(18.0), WHITE);
+            ui.add_space(-4.0);
+            paragraph(ui, &text, look.text(14.0), SUB);
+            ui.add_space(6.0);
+            let accent = |ui: &mut egui::Ui, text, icon| {
+                wide_button(ui, &look, text, icon, look.accent, look.on_accent, 44.0).clicked()
+            };
+            let quiet = |ui: &mut egui::Ui, text, icon| {
+                wide_button(ui, &look, text, icon, look.card, WHITE, 40.0).clicked()
+            };
+            match account {
+                AccountState::SigningIn { url } => {
                     if let Some(url) = url {
-                        if pill(ui, "Copy link").clicked() {
+                        if quiet(ui, "Copy the sign-in link", Icon::External) {
                             ui.ctx().copy_text(url.clone());
                         }
                     }
-                    if pill(ui, "Cancel").clicked() {
-                        act = Act::Cancel;
+                    if quiet(ui, "Cancel", Icon::Close) {
+                        self.service.sign_out();
                     }
-                });
-            }
-            AccountState::Checking => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Checking your account…");
-                });
-            }
-            AccountState::Ready(info) => {
-                let name = info
-                    .user
-                    .as_ref()
-                    .and_then(|u| u.username.clone())
-                    .unwrap_or_else(|| "unknown".into());
-                ui.horizontal(|ui| {
-                    avatar(ui, &name, live);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(egui::RichText::new(format!("@{name}")).strong());
-                        if live {
-                            let t = host
-                                .live_since
-                                .map(|s| clock(s.elapsed()))
-                                .unwrap_or_default();
-                            ui.label(
-                                egui::RichText::new(format!("● LIVE · {t}"))
-                                    .small()
-                                    .color(egui::Color32::from_rgb(240, 150, 150)),
-                            );
-                            ui.ctx().request_repaint_after(Duration::from_secs(1));
-                        } else if info.can_be_live {
-                            ui.label(
-                                egui::RichText::new("✔ LIVE access")
-                                    .small()
-                                    .color(egui::Color32::from_rgb(93, 202, 165)),
-                            );
-                        } else {
-                            ui.label(
-                                egui::RichText::new("⚠ No LIVE access")
-                                    .small()
-                                    .color(egui::Color32::from_rgb(239, 159, 39)),
-                            );
-                        }
-                    });
-                    if !streaming {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if round_button(ui, "⎋").on_hover_text("Sign out").clicked() {
-                                act = Act::SignOut;
-                            }
-                        });
+                }
+                AccountState::Checking => {}
+                AccountState::Failed(_) => {
+                    if accent(ui, "Try again", Icon::Retry) {
+                        self.service.retry();
                     }
-                });
-                if !info.can_be_live {
-                    hint(
-                        ui,
-                        "This account has no TikTok LIVE access through Streamlabs yet.",
-                    );
-                    ui.hyperlink_to("Request access", ACCESS_URL);
+                    if quiet(ui, "Sign out", Icon::Close) {
+                        self.service.sign_out();
+                    }
+                }
+                // Trying again would send the token that was just refused.
+                AccountState::Expired => {
+                    if accent(ui, "Sign in again", Icon::External) {
+                        self.service.sign_in();
+                    }
+                    if quiet(ui, "Sign out", Icon::Close) {
+                        self.service.sign_out();
+                    }
+                }
+                _ => {
+                    if accent(ui, "Sign in with Streamlabs", Icon::External) {
+                        self.service.sign_in();
+                    }
                 }
             }
-            AccountState::Failed(msg) => {
-                ui.colored_label(egui::Color32::from_rgb(240, 120, 120), msg.as_str());
-                ui.horizontal(|ui| {
-                    if pill(ui, "Retry").clicked() {
-                        act = Act::Retry;
-                    }
-                    if pill(ui, "Sign out").clicked() {
-                        act = Act::SignOut;
-                    }
-                });
-            }
-            AccountState::Expired => {
-                ui.colored_label(egui::Color32::from_rgb(240, 120, 120), REAUTH);
-                ui.horizontal(|ui| {
-                    // Retry would replay the rejected token; only a fresh sign-in helps.
-                    if pill(ui, "Sign in again").clicked() {
-                        act = Act::Login;
-                    }
-                    if pill(ui, "Sign out").clicked() {
-                        act = Act::SignOut;
-                    }
-                });
-            }
         });
-        match act {
-            Act::None => {}
-            Act::Login => self.service.sign_in(),
-            Act::Cancel | Act::SignOut => self.service.sign_out(),
-            Act::Retry => self.service.retry(),
+    }
+
+    fn account_card(
+        &self,
+        ui: &mut egui::Ui,
+        info: &crate::api::AccountInfo,
+        host: &PanelHost,
+        live: bool,
+    ) {
+        let look = &self.look;
+        let name = info
+            .user
+            .as_ref()
+            .and_then(|u| u.username.as_deref())
+            .unwrap_or("your account");
+        let r = card(ui, look, 66.0);
+        let p = ui.painter();
+        let c = pos2(r.left() + 36.0, r.center().y);
+        p.circle_filled(c, 21.0, Color32::from_rgb(158, 198, 255));
+        if live {
+            p.circle_stroke(c, 24.0, egui::Stroke::new(2.4, PINK));
+        }
+        let letter: String = name
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().collect())
+            .unwrap_or_default();
+        let ink = Color32::from_rgb(14, 22, 44);
+        p.text(c, Align2::CENTER_CENTER, letter, look.strong(18.0), ink);
+        let mut right = r.right() - 14.0;
+        if !host.streaming {
+            let w = button_width(p, look, "Sign out", false, 13.5);
+            let b = Rect::from_center_size(pos2(right - w / 2.0, c.y), vec2(w, 34.0));
+            let quiet = Button {
+                text: "Sign out",
+                icon: None,
+                size: 13.5,
+                fill: mix(look.card, WHITE, 0.07),
+                ink: WHITE,
+                radius: 10.0,
+            };
+            if button(ui, p, look, ui.scope_id().with("sign-out"), b, quiet).clicked() {
+                self.service.sign_out();
+            }
+            right = b.left() - 10.0;
+        }
+        let x = r.left() + 68.0;
+        let left = Align2::LEFT_CENTER;
+        line(
+            p,
+            pos2(x, c.y - 10.0),
+            left,
+            &format!("@{name}"),
+            look.strong(15.0),
+            WHITE,
+            right - x,
+        );
+        let (text, ink) = if live {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+            let since = host.live_since.map(|s| clock(s.elapsed()));
+            (
+                format!("Live for {}", since.unwrap_or_else(|| "a moment".into())),
+                PINK,
+            )
+        } else if info.can_be_live {
+            ("Ready for LIVE".into(), GREEN)
+        } else {
+            ("No LIVE access yet".into(), AMBER)
+        };
+        line(
+            p,
+            pos2(x, c.y + 10.0),
+            left,
+            &text,
+            look.text(13.5),
+            ink,
+            right - x,
+        );
+        if !info.can_be_live {
+            note(
+                ui,
+                look,
+                "TikTok hasn't given this account LIVE access through Streamlabs yet.",
+            );
+            if wide_button(
+                ui,
+                look,
+                "Ask TikTok for access",
+                Icon::External,
+                look.card,
+                WHITE,
+                40.0,
+            )
+            .clicked()
+            {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(ACCESS_URL));
+            }
         }
     }
 
-    fn switch_card(&mut self, ui: &mut egui::Ui, settings: &mut DockSettings) {
-        card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("♪")
-                        .size(18.0)
-                        .color(egui::Color32::from_rgb(237, 147, 177)),
-                );
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.label(egui::RichText::new("Use TikTok for next stream").strong());
-                    hint(ui, "Creates the room and fills in the key");
-                });
-                // The toggle is the switch for the label beside it, so it sits a readable gap
-                // away rather than at the card's far edge where the pair reads as unrelated.
-                ui.add_space(12.0);
-                toggle(ui, &mut settings.enabled);
-            });
-        });
+    fn switch_card(&self, ui: &mut egui::Ui, settings: &mut DockSettings) {
+        let look = &self.look;
+        let r = card(ui, look, 60.0);
+        let what = (
+            "Use TikTok for the next stream",
+            "Creates the room and fills in the key",
+        );
+        switch(
+            ui,
+            look,
+            r.shrink2(vec2(14.0, 0.0)),
+            what,
+            &mut settings.enabled,
+        );
     }
 
     fn details_ui(&mut self, ui: &mut egui::Ui, settings: &mut DockSettings) {
-        ui.horizontal(|ui| {
-            hint(ui, "Title");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                hint(
-                    ui,
-                    &format!("{} characters", settings.title.chars().count()),
-                )
-            });
-        });
-        ui.add(field(&mut settings.title, "What's your LIVE about?"));
+        let look = self.look.clone();
+        let n = settings.title.chars().count();
+        let count = match n {
+            0 => String::new(),
+            1 => "1 character".into(),
+            _ => format!("{n} characters"),
+        };
+        label(ui, &look, "Title", &count);
+        field(
+            ui,
+            &look,
+            &mut settings.title,
+            "What's your LIVE about?",
+            None,
+        );
 
-        hint(ui, "Category");
-        let r = ui.add(field(
+        label(ui, &look, "Category", "");
+        let r = field(
+            ui,
+            &look,
             &mut settings.category_name,
-            "🔍  Search games and topics…",
-        ));
+            "Search games and topics",
+            Some(Icon::Search),
+        );
         if r.changed() {
             settings.category_id.clear(); // typed text invalidates the earlier pick
             self.search_edited = Some(Instant::now());
@@ -469,23 +517,55 @@ impl TikTokDock {
         }
         let mut picked = None;
         if self.show_suggestions && !self.suggestions.is_empty() {
-            card(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(160.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for c in &self.suggestions {
-                            let on = settings.category_id == c.game_mask_id
-                                && !c.game_mask_id.is_empty();
-                            if ui
-                                .selectable_label(on, format!("🎮  {}", c.full_name))
-                                .clicked()
-                            {
-                                picked = Some(c.clone());
+            let row = 34.0;
+            let shown = (self.suggestions.len() as f32).min(5.5);
+            egui::Frame::new()
+                .fill(look.card)
+                .corner_radius(12)
+                .inner_margin(egui::Margin::same(5))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    egui::ScrollArea::vertical()
+                        .max_height(row * shown)
+                        .auto_shrink([false, true])
+                        .show_rows(ui, row, self.suggestions.len(), |ui, rows| {
+                            for c in &self.suggestions[rows] {
+                                let size = vec2(ui.available_width(), row);
+                                let (r, hit) = ui.allocate_exact_size(size, Sense::click());
+                                let on = !c.game_mask_id.is_empty()
+                                    && settings.category_id == c.game_mask_id;
+                                hit.widget_info(|| {
+                                    egui::WidgetInfo::selected(
+                                        egui::Role::Button,
+                                        true,
+                                        on,
+                                        &c.full_name,
+                                    )
+                                });
+                                if on || hit.hovered() || hit.has_focus() {
+                                    ui.painter().rect_filled(
+                                        r,
+                                        9.0,
+                                        mix(look.card, look.accent, 0.28),
+                                    );
+                                }
+                                let at = pos2(r.left() + 10.0, r.center().y);
+                                let font = look.text(14.5);
+                                line(
+                                    ui.painter(),
+                                    at,
+                                    Align2::LEFT_CENTER,
+                                    &c.full_name,
+                                    font,
+                                    WHITE,
+                                    r.width() - 20.0,
+                                );
+                                if hit.clicked() {
+                                    picked = Some(c.clone());
+                                }
                             }
-                        }
-                    });
-            });
+                        });
+                });
         }
         if let Some(c) = picked {
             settings.category_name = c.full_name;
@@ -494,81 +574,112 @@ impl TikTokDock {
             self.show_suggestions = false;
         }
         if settings.category_id.is_empty() {
-            hint(ui, "No category picked: TikTok will use “Other”.");
-        }
-
-        ui.horizontal(|ui| {
-            ui.label("Mature content");
-            hint(ui, "· 18+ viewers only");
-            // Grouped with its label, not pinned to the far edge of a wide card.
-            ui.add_space(12.0);
-            toggle(ui, &mut settings.mature);
-        });
-    }
-
-    fn live_ui(&mut self, ui: &mut egui::Ui, settings: &DockSettings, host: &PanelHost) {
-        card(ui, |ui| {
-            hint(ui, "Room");
-            let title = if settings.title.trim().is_empty() {
-                "Untitled LIVE"
-            } else {
-                settings.title.as_str()
-            };
-            ui.label(egui::RichText::new(title).strong());
-            let cat = if settings.category_name.trim().is_empty() {
-                "Other"
-            } else {
-                settings.category_name.as_str()
-            };
-            hint(
+            label(
                 ui,
-                &format!("🎮 {cat}{}", if settings.mature { " · 18+" } else { "" }),
+                &look,
+                "Nothing picked yet, so TikTok will use \"Other\".",
+                "",
             );
-        });
-        let ok = egui::Color32::from_rgb(93, 202, 165);
-        let wait = egui::Color32::from_rgb(138, 136, 160);
-        for (done, text) in [
-            (true, "Room created"),
-            (true, "Key filled in"),
-            (host.stream_connected, "Stream connected to TikTok"),
-            (host.chat_connected, "Chat dock connected"),
-        ] {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(if done { "✔" } else { "…" }).color(if done {
-                        ok
-                    } else {
-                        wait
-                    }),
-                );
-                ui.label(egui::RichText::new(text).small().color(if done {
-                    ui.visuals().text_color()
-                } else {
-                    wait
-                }));
-            });
+        }
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
+        let what = ("Mature content", "Only viewers over 18 can watch");
+        switch(
+            ui,
+            &look,
+            r.shrink2(vec2(2.0, 0.0)),
+            what,
+            &mut settings.mature,
+        );
+    }
+
+    fn live_ui(&self, ui: &mut egui::Ui, settings: &DockSettings, host: &PanelHost) {
+        let look = &self.look;
+        let or = |text: &str, other: &str| match text.trim() {
+            "" => other.to_owned(),
+            t => t.to_owned(),
+        };
+        let r = card(ui, look, 82.0).shrink2(vec2(14.0, 0.0));
+        let p = ui.painter();
+        let left = Align2::LEFT_CENTER;
+        let at = |y: f32| pos2(r.left(), r.top() + y);
+        line(
+            p,
+            at(19.0),
+            left,
+            "Your room",
+            look.text(13.0),
+            SUB,
+            r.width(),
+        );
+        line(
+            p,
+            at(41.0),
+            left,
+            &or(&settings.title, "Untitled LIVE"),
+            look.strong(16.0),
+            WHITE,
+            r.width(),
+        );
+        let mut kind = or(&settings.category_name, "Other");
+        if settings.mature {
+            kind.push_str(", over 18 only");
+        }
+        line(p, at(63.0), left, &kind, look.text(13.5), SUB, r.width());
+
+        let steps = [
+            (true, "Room created", ""),
+            (true, "Stream key filled in", ""),
+            (
+                host.stream_connected,
+                "Stream connected to TikTok",
+                "Connecting to TikTok",
+            ),
+            (host.chat_connected, "Chat connected", "Connecting to chat"),
+        ];
+        let row = 30.0;
+        let r = card(ui, look, row * steps.len() as f32 + 14.0).shrink2(vec2(14.0, 7.0));
+        for (i, (done, yes, not_yet)) in steps.into_iter().enumerate() {
+            let y = r.top() + row * (i as f32 + 0.5);
+            let c = pos2(r.left() + 10.0, y);
+            if done {
+                look.icon(ui.painter(), c, 19.0, Icon::Ok, GREEN);
+            } else {
+                spinner(ui, look, c, 16.0);
+            }
+            let (text, ink) = if done { (yes, WHITE) } else { (not_yet, SUB) };
+            line(
+                ui.painter(),
+                pos2(r.left() + 30.0, y),
+                left,
+                text,
+                look.text(14.5),
+                ink,
+                r.width() - 30.0,
+            );
         }
     }
 
-    fn status_ui(&mut self, ui: &mut egui::Ui, status: &crate::service::LiveStatus) {
-        match status {
-            crate::service::LiveStatus::Idle | crate::service::LiveStatus::Live => {}
-            crate::service::LiveStatus::Starting => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Creating TikTok LIVE room…");
-                });
-            }
-            crate::service::LiveStatus::Ending => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Ending TikTok LIVE room…");
-                });
-            }
-            crate::service::LiveStatus::Error(e) => {
-                ui.colored_label(egui::Color32::from_rgb(240, 120, 120), e.as_str());
-            }
-        }
+    fn trouble_ui(&self, ui: &mut egui::Ui, status: &LiveStatus) {
+        let LiveStatus::Error(why) = status else {
+            return;
+        };
+        let look = &self.look;
+        let wide = ui.available_width();
+        let ink = Color32::from_rgb(255, 214, 208);
+        let g = ui
+            .painter()
+            .layout(why.clone(), look.text(14.0), ink, wide - 56.0);
+        let (r, _) = ui.allocate_exact_size(vec2(wide, g.size().y + 24.0), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(r, 14.0, Color32::from_rgb(66, 32, 32));
+        look.icon(
+            p,
+            pos2(r.left() + 24.0, r.center().y),
+            20.0,
+            Icon::Warn,
+            Color32::from_rgb(255, 128, 116),
+        );
+        p.galley(pos2(r.left() + 44.0, r.top() + 12.0), g, ink);
     }
 }
 
@@ -593,134 +704,208 @@ pub enum PanelAction {
     GoLive,
     /// End LIVE: stop the stream (the room ends with it).
     EndLive,
+    /// Give up on the room that is being created.
+    Cancel,
 }
 
 // ───────────────────────── look ─────────────────────────
 
-fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    egui::Frame::new()
-        .fill(ui.visuals().faint_bg_color.gamma_multiply(1.6))
-        .stroke(egui::Stroke::new(
-            1.0,
-            ui.visuals()
-                .widgets
-                .noninteractive
-                .bg_stroke
-                .color
-                .gamma_multiply(0.6),
-        ))
-        .corner_radius(12)
-        .inner_margin(egui::Margin::same(10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add(ui)
-        })
-        .inner
-}
+const PINK: Color32 = Color32::from_rgb(255, 122, 150);
+const GREEN: Color32 = Color32::from_rgb(70, 217, 146);
+const AMBER: Color32 = Color32::from_rgb(247, 201, 90);
 
-fn hint(ui: &mut egui::Ui, text: &str) {
-    ui.label(egui::RichText::new(text).small().weak());
-}
-
-fn field<'a>(text: &'a mut String, placeholder: &'a str) -> egui::TextEdit<'a> {
-    egui::TextEdit::singleline(text)
-        .hint_text(placeholder)
-        .desired_width(f32::INFINITY)
-        .margin(egui::Margin::symmetric(10, 8))
-}
-
-fn big_button(
-    ui: &mut egui::Ui,
-    text: &str,
-    fill: egui::Color32,
-    ink: egui::Color32,
-) -> egui::Response {
-    // A disabled primary action is unavailable, not "live": it takes the neutral control fill
-    // and weak ink, and egui's 40 % disabled alpha does the rest. Painting the red/tone fill
-    // under that fade still reads as an active accent.
-    let (fill, ink) = if ui.is_enabled() {
-        (fill, ink)
-    } else {
-        (
-            ui.visuals().widgets.inactive.bg_fill,
-            ui.visuals().weak_text_color(),
-        )
-    };
-    ui.add_sized(
-        [ui.available_width(), 40.0],
-        egui::Button::new(egui::RichText::new(text).strong().color(ink).size(14.0))
-            .fill(fill)
-            .corner_radius(12),
-    )
-}
-
-fn pill(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(egui::Button::new(egui::RichText::new(text).small()).corner_radius(99))
-}
-
-fn round_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add_sized([28.0, 28.0], egui::Button::new(text).corner_radius(99))
-}
-
-/// A sliding on/off switch.
-fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
-    let size = egui::vec2(38.0, 22.0);
-    let (rect, mut r) = ui.allocate_exact_size(size, egui::Sense::click());
-    if r.clicked() {
-        *on = !*on;
-        r.mark_changed();
-    }
-    let t = ui.ctx().animate_bool_responsive(r.id, *on);
-    let off = ui.visuals().widgets.inactive.bg_fill;
-    let fill = if ui.is_enabled() {
-        lerp_color(off, ui.visuals().selection.bg_fill, t)
-    } else {
-        off
-    };
-    let p = ui.painter();
-    p.rect_filled(rect, 11.0, fill);
-    let x = egui::lerp((rect.left() + 11.0)..=(rect.right() - 11.0), t);
-    p.circle_filled(
-        egui::pos2(x, rect.center().y),
-        8.0,
-        if *on {
-            egui::Color32::WHITE
-        } else {
-            ui.visuals().weak_text_color()
-        },
-    );
+/// A card as wide as the dock; what is on it is drawn by the caller.
+fn card(ui: &mut egui::Ui, look: &Look, height: f32) -> Rect {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    ui.painter().rect_filled(r, 14.0, look.card);
     r
 }
 
-fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
-    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-    egui::Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+/// A line of small print under a button.
+fn note(ui: &mut egui::Ui, look: &Look, text: &str) {
+    ui.vertical_centered(|ui| paragraph(ui, text, look.text(13.0), SUB));
 }
 
-/// A round initial for the account, ringed in red while live.
-fn avatar(ui: &mut egui::Ui, name: &str, live: bool) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
+fn paragraph(ui: &mut egui::Ui, text: &str, font: egui::FontId, ink: Color32) {
+    let text = egui::RichText::new(text).font(font).color(ink);
+    ui.add(egui::Label::new(text).wrap());
+}
+
+/// A field's name, with something about it at the other end.
+fn label(ui: &mut egui::Ui, look: &Look, text: &str, more: &str) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
     let p = ui.painter();
-    if live {
-        p.circle_stroke(
-            rect.center(),
-            19.0,
-            egui::Stroke::new(2.0, egui::Color32::from_rgb(226, 75, 74)),
-        );
-    }
-    p.circle_filled(rect.center(), 16.5, egui::Color32::from_rgb(83, 74, 183));
-    let initial = name
-        .chars()
-        .next()
-        .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_default();
-    p.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        initial,
-        egui::FontId::proportional(15.0),
-        egui::Color32::from_rgb(238, 237, 254),
+    let y = r.center().y + 3.0;
+    let right = line(
+        p,
+        pos2(r.right() - 2.0, y),
+        Align2::RIGHT_CENTER,
+        more,
+        look.text(13.0),
+        SUB,
+        r.width() * 0.6,
     );
+    let wide = right.left() - r.left() - 10.0;
+    line(
+        p,
+        pos2(r.left() + 2.0, y),
+        Align2::LEFT_CENTER,
+        text,
+        look.text(13.0),
+        SUB,
+        wide,
+    );
+}
+
+fn field(
+    ui: &mut egui::Ui,
+    look: &Look,
+    text: &mut String,
+    hint: &str,
+    icon: Option<Icon>,
+) -> egui::Response {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+    let slot = ui.painter().add(egui::Shape::Noop);
+    let mut inner = r.shrink2(vec2(13.0, 10.0));
+    if let Some(icon) = icon {
+        look.icon(
+            ui.painter(),
+            pos2(r.left() + 21.0, r.center().y),
+            16.0,
+            icon,
+            SUB,
+        );
+        inner.min.x += 24.0;
+    }
+    let edit = egui::TextEdit::singleline(text)
+        .hint_text(hint)
+        .font(look.text(15.0))
+        .text_color(WHITE)
+        .frame(egui::Frame::NONE)
+        .margin(egui::Margin::ZERO)
+        .desired_width(f32::INFINITY);
+    let out = ui.put(inner, edit);
+    let edge = if out.has_focus() {
+        egui::Stroke::new(1.6, look.accent)
+    } else {
+        egui::Stroke::new(1.0, mix(look.card, WHITE, 0.09))
+    };
+    let back = egui::epaint::RectShape::new(r, 12.0, look.field, edge, egui::StrokeKind::Inside);
+    ui.painter().set(slot, back);
+    out
+}
+
+fn wide_button(
+    ui: &mut egui::Ui,
+    look: &Look,
+    text: &str,
+    icon: Icon,
+    fill: Color32,
+    ink: Color32,
+    height: f32,
+) -> egui::Response {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    // Something that cannot be pressed yet is grey, not a faded red that still looks live.
+    let (fill, ink) = if ui.is_enabled() {
+        (fill, ink)
+    } else {
+        (look.card, SUB)
+    };
+    let b = Button {
+        text,
+        icon: Some(icon),
+        size: if height > 44.0 { 16.0 } else { 14.5 },
+        fill,
+        ink,
+        radius: 13.0,
+    };
+    button(ui, ui.painter(), look, ui.scope_id().with(text), r, b)
+}
+
+/// A setting that is on or off, over the whole of `r`: its name and what it does, then the switch.
+fn switch(ui: &mut egui::Ui, look: &Look, r: Rect, (name, what): (&str, &str), on: &mut bool) {
+    let mut hit = ui
+        .interact(r, ui.scope_id().with(name), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if hit.clicked() {
+        *on = !*on;
+        hit.mark_changed();
+    }
+    let (enabled, now) = (ui.is_enabled(), *on);
+    hit.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, now, name));
+    let t = ui.ctx().animate_bool_responsive(hit.id, *on);
+    let p = ui.painter();
+    let track = Rect::from_center_size(pos2(r.right() - 21.0, r.center().y), vec2(42.0, 25.0));
+    let off = mix(look.card, WHITE, if hit.hovered() { 0.22 } else { 0.15 });
+    p.rect_filled(track, 12.5, mix(off, look.accent, t));
+    if hit.has_focus() {
+        let ring = egui::Stroke::new(2.0, WHITE);
+        p.rect_stroke(track, 12.5, ring, egui::StrokeKind::Outside);
+    }
+    let x = egui::lerp((track.left() + 12.5)..=(track.right() - 12.5), t);
+    p.circle_filled(pos2(x, track.center().y), 9.0, mix(SOFT, WHITE, t));
+    let (left, y, wide) = (
+        Align2::LEFT_CENTER,
+        r.center().y,
+        track.left() - r.left() - 10.0,
+    );
+    line(
+        p,
+        pos2(r.left(), y - 9.0),
+        left,
+        name,
+        look.strong(14.5),
+        WHITE,
+        wide,
+    );
+    line(
+        p,
+        pos2(r.left(), y + 10.0),
+        left,
+        what,
+        look.text(13.0),
+        SUB,
+        wide,
+    );
+}
+
+fn working(ui: &mut egui::Ui, look: &Look, title: &str, what: &str) {
+    let r = card(ui, look, 60.0);
+    spinner(ui, look, pos2(r.left() + 30.0, r.center().y), 24.0);
+    let (left, x, y) = (Align2::LEFT_CENTER, r.left() + 56.0, r.center().y);
+    let wide = r.right() - 14.0 - x;
+    line(
+        ui.painter(),
+        pos2(x, y - 10.0),
+        left,
+        title,
+        look.strong(15.0),
+        WHITE,
+        wide,
+    );
+    line(
+        ui.painter(),
+        pos2(x, y + 10.0),
+        left,
+        what,
+        look.text(13.0),
+        SUB,
+        wide,
+    );
+}
+
+/// A ring with a gap, going round.
+fn spinner(ui: &egui::Ui, look: &Look, at: egui::Pos2, side: f32) {
+    let turn = (ui.input(|i| i.time) * 0.9).fract() as f32 * std::f32::consts::TAU;
+    let points = (0..=28)
+        .map(|i| {
+            let a = turn + i as f32 / 28.0 * 4.9;
+            at + (side / 2.0 - 1.5) * vec2(a.cos(), a.sin())
+        })
+        .collect();
+    let stroke = egui::Stroke::new((side * 0.11).max(2.0), mix(look.base, AMBER, 0.95));
+    ui.painter().add(egui::Shape::line(points, stroke));
+    ui.ctx().request_repaint_after(Duration::from_millis(33));
 }
 
 /// 1:24:07.

@@ -38,7 +38,13 @@ pub struct Snapshot {
     pub sys_mem_used: u64,
     pub sys_mem_total: u64,
     pub own: ProcStats,
+    /// The whole graphics card's utilisation (every program on it), from NVIDIA's driver: the figure
+    /// nvidia-smi reports. `None` without that driver. Windows' "GPU Engine" counters are never
+    /// substituted here: they read far above what the card is doing, and nothing downstream could
+    /// tell the two apart. They stay in [`ProcStats::gpu`] and [`Snapshot::own_gpu_engines`].
     pub gpu: Option<f32>,
+    /// The card's video-encoder (NVENC) utilisation, every program included, from NVIDIA's driver.
+    pub gpu_encoder: Option<f32>,
     /// Ferrous's own GPU use per engine type ("3D", "Copy", ...), from the GPU Engine counters.
     pub own_gpu_engines: HashMap<String, f32>,
     /// The graphics card's clock now and at its maximum (MHz), from NVIDIA's driver.
@@ -188,10 +194,13 @@ impl SystemMonitor {
                         ..Default::default()
                     };
                     #[cfg(windows)]
+                    {
+                        // Read whether or not Windows' counters answered: the two are independent.
+                        snap.gpu = nvml.as_ref().and_then(|n| n.percent());
+                        snap.gpu_encoder = nvml.as_ref().and_then(|n| n.encoder_percent());
+                    }
+                    #[cfg(windows)]
                     if let Some(g) = &gpu_sample {
-                        // The card's own figure when the driver gives one; Windows' per-engine counters
-                        // (g.total) read far higher than the card is really busy.
-                        snap.gpu = Some(nvml.as_ref().and_then(|n| n.percent()).unwrap_or(g.total));
                         snap.own_gpu_engines = g.own_engines.clone();
                         snap.vram_used = Some(g.vram_total);
                         snap.elevated = Some(elevated);
