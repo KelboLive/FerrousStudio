@@ -610,6 +610,7 @@ impl Conversions {
             jobs: tx,
             thread: Mutex::new(None),
         });
+        let tail = crate::tail::Tail::new(&device, &context, crate::tail::Settle::Convert);
         let converter = Converter {
             ring: Arc::downgrade(&ring),
             context,
@@ -624,6 +625,7 @@ impl Conversions {
             free11,
             resolved11,
             wait_event,
+            tail,
             _device: device,
         };
         // The converter owns its immediate context and raw fence handles; it is moved to its own
@@ -964,6 +966,7 @@ struct Converter {
     free11: ID3D11Fence,
     resolved11: ID3D11Fence,
     wait_event: HANDLE,
+    tail: Option<crate::tail::Tail>,
     _device: ID3D11Device,
 }
 
@@ -1069,6 +1072,7 @@ impl Converter {
         if !flush_off {
             unsafe { self.context.Flush() };
         }
+        crate::tail::show(&mut self.tail);
         ring.conversions.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }

@@ -8,7 +8,8 @@
 //!
 //! So [`after`] does that present: 16 x 16 pixels into a swap chain that is not attached to
 //! anything. It is ordered after the work on the graphics card, never waited for, and touches no
-//! picture of ours. `FERROUS_GPU_SETTLE=0` turns it off.
+//! picture of ours. The encoder's devices do the same for themselves in `ferrous_nvenc::tail`, which
+//! also reads the off switch, `FERROUS_GPU_SETTLE=0`.
 
 use std::time::{Duration, Instant};
 
@@ -58,12 +59,7 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 pub fn after(queue: &ID3D12CommandQueue) {
     let mut state = STATE.lock();
     let state = state.get_or_insert_with(|| State {
-        on: !std::env::var("FERROUS_GPU_SETTLE").is_ok_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "0" | "off" | "false"
-            )
-        }),
+        on: ferrous_nvenc::tail::settle() != ferrous_nvenc::tail::Settle::Off,
         settlers: Vec::new(),
         not_before: None,
         failures: 0,
