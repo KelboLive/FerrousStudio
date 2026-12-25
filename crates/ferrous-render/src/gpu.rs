@@ -10167,7 +10167,8 @@ mod tests {
         assert_eq!(main.pipe.filter_passes, 12);
     }
 
-    /// Random scenes on two canvases of one device, with sharing and without it: the same bytes.
+    /// Random scenes on two canvases of one device, with sharing and without it: the same bytes
+    /// (see `ROUNDING`).
     ///
     /// Sources change at different rates, come and go, swap places, repeat, change size and change
     /// filters, and either canvas may skip a frame. Any reuse of a texture that was, or is about to
@@ -10182,6 +10183,11 @@ mod tests {
             }
         }
     }
+
+    /// Windows' software renderer (WARP) rounds a see-through filtered pixel one step differently
+    /// now and then when the filter ran for the other canvas, with or without partial updates. A
+    /// picture that is out of date is off by far more, and everywhere else it has to be exact.
+    const ROUNDING: u8 = if cfg!(windows) { 1 } else { 0 };
 
     /// `said`: the sharing canvases are told which rows changed.
     fn share_random_scenes(seed: u64, said: bool) -> Result<(), String> {
@@ -10293,7 +10299,12 @@ mod tests {
                     l.frame = &unsaid[i];
                 }
                 let want = b.compose_into(&layers, Vec::new(), false);
-                if got.data != want.data {
+                let wrong = got
+                    .data
+                    .iter()
+                    .zip(want.data.iter())
+                    .any(|(a, b)| a.abs_diff(*b) > ROUNDING);
+                if wrong {
                     // A canvas that has drawn nothing yet settles which of the two is wrong.
                     let mut new = b
                         .new_sharing(got.width, got.height)
