@@ -1,0 +1,108 @@
+# Features
+
+Everything Ferrous Studio includes, by area. The [user guide](GUIDE.md) explains how to use it.
+
+## Sources
+
+- Display, window and game capture. Game capture follows your game and injects nothing into it.
+- A second display capture method (DXGI), for when the normal one doesn't suit a game or screen.
+- Sound from one application.
+- Webcams and capture cards.
+- Pictures, colours, media files and web addresses, and text (typed or from a file).
+- Web pages, for alerts and overlays, with transparency.
+- Ferrous Link from another PC.
+- Clones of a live source, with their own crop and filters and no second capture.
+- Plugin sources, including OBS plugin sources that run on your installed OBS.
+- HDR screens are converted to normal colours as they are captured.
+
+## Scenes and editing
+
+- Move, resize, crop and rotate on the preview, as in OBS.
+- Groups, nested scenes, undo and redo.
+- Studio mode, with a transition for each scene.
+- Cut, fade, fade to colour, swipe, slide, stinger (with track matte), 27 wipes and your own wipe pictures.
+- Multiview and full-screen projector windows.
+- Profiles and scene collections, and import of OBS scene collections.
+
+## Vertical canvas
+
+- A second 9:16 canvas with its own layout for every scene.
+- Stream or record the landscape picture, the vertical one, or both.
+- Vertical replay clips.
+
+## Filters
+
+- Picture: chroma key, background removal, colour correction, scroll and LUT.
+- Sound: noise suppression, gate, compressor, limiter, gain and VST3 effects.
+- Filters from plugins.
+
+## Audio
+
+- Desktop audio, microphone and a channel for each source, on 6 tracks.
+- Vertical or horizontal mixer, with peak hold and clip lights.
+- Headphone monitoring, delay for each source, and a limiter on the whole mix.
+- A stream volume check that says when you are too quiet or too loud.
+- Soundboard with hotkeys, starter sounds and automatic lowering of other sound.
+- GoXLR and GoXLR Mini channels.
+
+## Recording
+
+- MKV, MP4, fragmented MP4, MOV, TS and FLV, with several audio tracks.
+- A recording size of its own.
+- Replay buffer.
+- Presets, and a test that compares speed and quality on your PC.
+
+## Streaming
+
+- RTMP, RTMPS, SRT and WHIP, with automatic reconnect.
+- Several destinations at once.
+- A check for common problems before you go live.
+- TikTok LIVE: sign in, start and end the room, and see chat, gifts and follows.
+
+## Encoders
+
+- NVIDIA NVENC, AMD AMF and Intel Quick Sync (H.264, HEVC and AV1).
+- DirectX 12 Video, Vulkan Video and Media Foundation.
+- Software: x264, x265, SVT-AV1 and AOM.
+- On NVIDIA, the picture goes to the encoder without leaving the graphics card. Other encoders run through FFmpeg.
+- Each encoder is tried on your PC before it is offered.
+
+What has and hasn't run on real hardware is in [HARDWARE.md](HARDWARE.md).
+
+## Ferrous Link
+
+- Sends picture and sound between PCs on your network.
+- Finds the other PC by name.
+- JPEG, lossless with transparency, or hardware H.264/HEVC.
+- An optional PIN that encrypts the connection. Use the same version on both PCs.
+
+## Control
+
+- Hotkeys that work while you are in a game.
+- The obs-websocket 5 protocol, for Stream Deck, Touch Portal, Streamer.bot and TikFinity.
+- Virtual camera (Windows 11).
+- Search for any command, scene, source or setting with Ctrl+K.
+
+## Look and layout
+
+- Simple mode for the essentials, Advanced mode for everything.
+- Panels that can be moved, resized, floated and closed, with saved layouts and a layout lock.
+- Your own web page panels for chat, alerts and activity feeds.
+- Stats and performance panels.
+- Interface styles, interface size, high contrast, colour-blind meters and reduced motion.
+
+## Performance
+
+- Scenes and picture filters are drawn on the graphics card, with a processor fallback.
+- The window's frame rate can be capped without changing your video.
+- On Ryzen X3D processors, Ferrous Studio can move to the other cores while you play.
+
+## Plugins
+
+- A native plugin format: [PLUGINS.md](PLUGINS.md).
+- OBS plugin sources: [OBS_PLUGIN_BRIDGE.md](OBS_PLUGIN_BRIDGE.md).
+
+## Files
+
+Settings, scenes and plugins are in `%APPDATA%\Ferrous Studio`. Recordings go to your Videos folder unless you
+choose another.

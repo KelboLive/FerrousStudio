@@ -1,8 +1,7 @@
 # Contributing
 
 Ferrous Studio is a Windows recording and streaming studio written in Rust. The crate layout and
-the data path are described in the [README](README.md#architecture); the runtime view (ownership,
-threads, where to add a source/filter/encoder) is in
+the data path, and the runtime view (ownership, threads, where to add a source/filter/encoder), are in
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), and what has and hasn't run on real hardware is in
 [`docs/HARDWARE.md`](docs/HARDWARE.md).
 

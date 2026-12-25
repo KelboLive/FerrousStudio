@@ -72,6 +72,40 @@ Some crates are split by responsibility; these are the files to look in first:
 | `app/src/transitions_ui.rs` | the transition editor and luma-wipe thumbnails |
 | `app/src/widgets.rs` | shared small widgets (mixer buttons, pills, fit-to-screen) |
 
+### Crates
+
+```
+app/                 egui GUI: docks, settings, setup benchmark, wizards, remote-API bridge
+crates/
+  ferrous-core         scene model, settings, profiles/collections, OBS import, filter configs
+  ferrous-capture      sources: WGC, DirectShow/media (FFmpeg), text, browser (CDP), app audio, Link, plugins
+  ferrous-render       GPU (wgpu) and CPU compositors, video filters, transitions
+  ferrous-audio        WASAPI capture, mixer (6 tracks), audio filters, monitoring
+  ferrous-encode       encoder catalog, hardware probe, FFmpeg args, auto-config
+  ferrous-output       FFmpeg outputs: record, stream, replay segments, multitrack; MPEG-TS/IVF for GPU-encoded video
+  ferrous-nvenc        in-process NVENC fed from the compositor's texture (D3D12 -> D3D11 video processor -> NVENC)
+  ferrous-engine       render clock, source cache, outputs, destinations, links, perf accounting
+  ferrous-link         Ferrous Link sender/receiver, codecs, discovery, encryption
+  ferrous-remote       obs-websocket 5 protocol server
+  ferrous-plugin-api   stable C ABI for plugins
+  ferrous-plugins      plugin loader/host
+  ferrous-sysmon       system, process and Windows GPU counters
+  ferrous-bench        setup benchmark and ingest ranking
+  ferrous-vst3         VST3 host (load, process, parameters, state, editor window)
+  ferrous-vcam         virtual camera frame transport and Windows camera control
+  ferrous-vcam-source  the camera's Media Foundation source (COM DLL loaded by Windows' Frame Server)
+  ferrous-obs          OBS plugin bridge client and protocol
+tools/obs-host       ferrous-obs-host: runs OBS plugin sources on the real libobs
+plugins/example      example plugin (gradient source, invert filter, gain filter)
+plugins/vst3-test-gain  tiny VST3 effect used to test the VST3 host
+```
+
+On NVIDIA, the program picture is encoded inside Ferrous Studio straight from the GPU, as OBS does: the canvas is
+copied GPU to GPU into textures shared with a Direct3D 11 device, the GPU's video processor converts it to
+NV12 (BT.709), NVENC encodes it, and FFmpeg only muxes the compressed stream. Every other encoder goes
+through FFmpeg, the same way OBS uses libavcodec for most of its outputs, which gives one stable interface
+to every hardware and software encoder.
+
 ## Adding things
 
 - **A capture source**: implement it in `ferrous-capture`, add its `SourceConfig` in

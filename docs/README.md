@@ -1,11 +1,11 @@
 # Ferrous Studio documentation
 
-The repository [README](../README.md) covers what Ferrous Studio is, what it includes and how to
-install or build it. The documents here go deeper.
+The repository [README](../README.md) covers what Ferrous Studio is and how to install or build it. The documents here go deeper.
 
 | Document | What it covers |
 |---|---|
 | [GUIDE.md](GUIDE.md) | The practical user guide: first run, sources, audio, recording, streaming, the vertical canvas, Ferrous Link, Soundboard/TikTok docks and troubleshooting. |
+| [FEATURES.md](FEATURES.md) | Everything the app includes, by area. |
 | [PLUGINS.md](PLUGINS.md) | The native C-ABI plugin format: sources, filters, the host and the example plugin. |
 | [OBS_PLUGIN_BRIDGE.md](OBS_PLUGIN_BRIDGE.md) | Running OBS plugin sources through the real `libobs`, and what is and isn't supported yet. |
 | [OBS-PLUGIN-HOST.md](OBS-PLUGIN-HOST.md) | The Rust side of the OBS plugin host: the `obs_plugin` source model, live settings, restart/status rules, the out-of-process host protocol and its CPU-copy frame path. |

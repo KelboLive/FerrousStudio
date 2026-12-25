@@ -1,7 +1,7 @@
 # Ferrous Studio user guide
 
 This is the practical guide: what to click to get a picture, sound, a recording or a stream, and
-how to set up the two-PC Ferrous Link. The [README](../README.md) lists every feature; the
+how to set up the two-PC Ferrous Link. The [feature list](FEATURES.md) has everything it includes; the
 [troubleshooting page](#12-troubleshooting) at the end covers the common problems.
 
 Ferrous Studio starts in **Simple mode**: scenes, sources, the preview, the mixer and two big
