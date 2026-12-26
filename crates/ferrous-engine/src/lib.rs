@@ -4774,19 +4774,26 @@ impl Control {
         // The mode decides both the primary canvas and whether a companion is written. Also the
         // start-time refusal for `Vertical` without a vertical canvas.
         let plan = primary_plan(s, s.record.output_size)?;
+        let (format, audio_codec) = s.recording_container();
+        if (format, audio_codec) != (s.record.format, s.record.audio_codec) {
+            log::warn!(
+                "recording as {} with {}: {} with {} can't hold it",
+                format.label(),
+                audio_codec.label(),
+                s.record.format.label(),
+                s.record.audio_codec.label()
+            );
+        }
         self.shared.sysmon.set_disk_path(&s.record.folder);
         std::fs::create_dir_all(&s.record.folder)?;
-        let path = ferrous_output::recording_path(
-            &s.record.folder,
-            &s.record.filename_format,
-            s.record.format,
-        );
+        let path =
+            ferrous_output::recording_path(&s.record.folder, &s.record.filename_format, format);
         let ffmpeg = self.ffmpeg();
         let cfg = OutputConfig {
             ffmpeg: ffmpeg.clone(),
             target: Target::File {
                 path: path.clone(),
-                format: s.record.format,
+                format,
             },
             video: ferrous_core::VideoSettings {
                 base_width: plan.base.0,
@@ -4796,7 +4803,7 @@ impl Control {
                 ..s.video.clone()
             },
             encoder: s.effective_record_encoder().clone(),
-            audio_codec: s.record.audio_codec,
+            audio_codec,
             audio_bitrate_kbps: s.record.audio_bitrate_kbps,
             audio_tracks: ferrous_output::tracks_from_mask(s.record.audio_tracks),
         };
@@ -4848,7 +4855,7 @@ impl Control {
             let vcfg = OutputConfig {
                 target: Target::File {
                     path: vpath.clone(),
-                    format: s.record.format,
+                    format,
                 },
                 video: ferrous_core::VideoSettings {
                     base_width: vw,
@@ -5324,7 +5331,7 @@ impl Control {
                 count: s.replay.seconds.div_ceil(seg) + 3,
             },
             video: s.video.clone(),
-            encoder: s.effective_record_encoder().clone(),
+            encoder: s.replay_encoder(),
             audio_codec: ferrous_core::AudioCodec::Aac,
             audio_bitrate_kbps: s.record.audio_bitrate_kbps,
             audio_tracks: ferrous_output::tracks_from_mask(s.record.audio_tracks),

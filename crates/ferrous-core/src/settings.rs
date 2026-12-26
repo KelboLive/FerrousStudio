@@ -294,6 +294,49 @@ impl RecordingFormat {
             Self::Flv => "flv",
         }
     }
+
+    /// Whether a file of this type keeps sound in `codec`, with the FFmpeg this app ships. The rest
+    /// either refuse to be written, or (MPEG-TS) are written without a word and play silent.
+    /// `ferrous-output`'s `every_file_type_keeps_what_it_says` checks this against FFmpeg.
+    pub const fn holds_audio(self, codec: AudioCodec) -> bool {
+        match self {
+            Self::Mkv | Self::Mp4 | Self::FragmentedMp4 => true,
+            Self::Mov => matches!(codec, AudioCodec::Aac | AudioCodec::Pcm),
+            Self::MpegTs => matches!(codec, AudioCodec::Aac | AudioCodec::Opus),
+            Self::Flv => !matches!(codec, AudioCodec::Pcm),
+        }
+    }
+
+    /// `codec`, or the nearest one this file type can hold: lossless stays lossless where it can.
+    pub const fn audio_for(self, codec: AudioCodec) -> AudioCodec {
+        if self.holds_audio(codec) {
+            return codec;
+        }
+        match (self, codec) {
+            (Self::Mov, AudioCodec::Flac) => AudioCodec::Pcm,
+            (Self::Flv, AudioCodec::Pcm) => AudioCodec::Flac,
+            _ => AudioCodec::Aac,
+        }
+    }
+
+    /// Whether a file of this type keeps the picture `encoder` makes. Only AV1 is a problem.
+    pub fn holds_video(self, encoder: &str) -> bool {
+        !(is_av1(encoder) && matches!(self, Self::Mov | Self::MpegTs))
+    }
+
+    /// This file type, or the nearest one that can hold what `encoder` makes.
+    pub fn for_video(self, encoder: &str) -> RecordingFormat {
+        match self {
+            _ if self.holds_video(encoder) => self,
+            Self::Mov => Self::Mp4,
+            _ => Self::Mkv,
+        }
+    }
+}
+
+/// Whether an FFmpeg encoder name (`av1_nvenc`, `libsvtav1`, `libaom-av1`) makes AV1.
+pub fn is_av1(encoder: &str) -> bool {
+    encoder.contains("av1")
 }
 
 /// What the **primary** stream and recording are made for: the landscape canvas, the vertical one,
@@ -1689,6 +1732,38 @@ impl Settings {
             &self.record.encoder
         }
     }
+
+    /// The file type and sound format a recording really uses: the chosen ones, unless they can't go
+    /// together or can't hold the encoder's picture. Settings says so where they are chosen; this
+    /// covers a profile that was saved with such a pair, so it never costs a recording.
+    pub fn recording_container(&self) -> (RecordingFormat, AudioCodec) {
+        let encoder = &self.effective_record_encoder().encoder;
+        let format = self.record.format.for_video(encoder);
+        (format, format.audio_for(self.record.audio_codec))
+    }
+
+    /// The replay buffer's encoder: the recording's, but never AV1. The buffer is a ring of MPEG-TS
+    /// pieces, which can't hold it, and a clip saved from one could not be written. The same card's
+    /// HEVC encoder takes its place, or x264 for a software one.
+    pub fn replay_encoder(&self) -> EncoderSettings {
+        let mut e = self.effective_record_encoder().clone();
+        if !is_av1(&e.encoder) {
+            return e;
+        }
+        if let Some(card) = e.encoder.strip_prefix("av1_") {
+            e.encoder = format!("hevc_{card}");
+        } else {
+            e.encoder = "libx264".into();
+            // Software AV1 counts quality to 63, x264 to 51.
+            e.quality = e.quality * 51 / 63;
+        }
+        // Options written for the other encoder would stop this one from starting.
+        e.custom_args.clear();
+        if let Some(preset) = preset_correction(&e.encoder, &e.preset) {
+            e.preset = preset.into();
+        }
+        e
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -3002,6 +3077,51 @@ mod output_mode_tests {
                 serde_json::to_value(want).unwrap(),
                 serde_json::Value::from(text)
             );
+        }
+    }
+
+    #[test]
+    fn a_recording_never_uses_a_pair_that_cannot_be_saved() {
+        let mut s = Settings::default();
+        s.record.same_as_stream = false;
+        for encoder in ["h264_nvenc", "hevc_nvenc", "av1_nvenc", "libsvtav1"] {
+            s.record.encoder.encoder = encoder.into();
+            for format in RecordingFormat::ALL {
+                for codec in AudioCodec::ALL {
+                    (s.record.format, s.record.audio_codec) = (format, codec);
+                    let (f, c) = s.recording_container();
+                    assert!(f.holds_video(encoder) && f.holds_audio(c));
+                    if format.holds_video(encoder) && format.holds_audio(codec) {
+                        assert_eq!((f, c), (format, codec), "a good pair is left alone");
+                    }
+                }
+            }
+        }
+        s.record.encoder.encoder = "h264_nvenc".into();
+        (s.record.format, s.record.audio_codec) = (RecordingFormat::Mov, AudioCodec::Flac);
+        let lossless = (RecordingFormat::Mov, AudioCodec::Pcm);
+        assert_eq!(s.recording_container(), lossless);
+    }
+
+    #[test]
+    fn the_replay_buffer_never_uses_av1() {
+        let mut s = Settings::default();
+        s.record.same_as_stream = false;
+        for (from, to) in [
+            ("av1_nvenc", "hevc_nvenc"),
+            ("av1_amf", "hevc_amf"),
+            ("av1_qsv", "hevc_qsv"),
+            ("libsvtav1", "libx264"),
+            ("libaom-av1", "libx264"),
+            ("h264_nvenc", "h264_nvenc"),
+        ] {
+            s.record.encoder.encoder = from.into();
+            s.record.encoder.preset = "high_quality".into();
+            let e = s.replay_encoder();
+            assert_eq!(e.encoder, to);
+            if from != to {
+                assert_eq!(preset_correction(&e.encoder, &e.preset), None, "{to}");
+            }
         }
     }
 }

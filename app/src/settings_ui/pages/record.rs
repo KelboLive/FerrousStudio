@@ -6,6 +6,9 @@ impl SettingsWindow {
     pub(in crate::settings_ui) fn record_tab(&mut self, ui: &mut egui::Ui, probe: &ProbeState) {
         let focus = self.pending_field_path();
         let focus = focus.as_deref();
+        let encoder = self.draft.effective_record_encoder().encoder.clone();
+        // What this recording will really be: see `Settings::recording_container`.
+        let fits = self.draft.recording_container();
         title(ui, "Where recordings go");
         let r = &mut self.draft.record;
         card(ui, |ui| {
@@ -40,21 +43,23 @@ impl SettingsWindow {
                     );
                 },
             );
-            let risky = matches!(r.format, RecordingFormat::Mp4 | RecordingFormat::Mov);
-            let (what, ink) = if risky {
-                (
-                    "Can't be opened if the app or PC crashes while recording. MKV is safer",
-                    theme::warn(),
-                )
+            let (used, _) = fits;
+            let (what, ink) = if used == r.format {
+                ("Safe if your PC crashes".to_string(), theme::muted())
             } else {
-                ("Safe if your PC crashes", theme::muted())
+                let what = format!(
+                    "{} files can't hold AV1 video, so this records as {}",
+                    short(r.format),
+                    short(used)
+                );
+                (what, theme::warn())
             };
             row_with(
                 ui,
                 None,
                 "record.format",
                 "File type",
-                what,
+                &what,
                 ink,
                 focus,
                 |ui| {
@@ -66,7 +71,13 @@ impl SettingsWindow {
                         280.0,
                         |ui| {
                             for f in RecordingFormat::ALL {
-                                ui.selectable_value(&mut r.format, f, f.label());
+                                ui.add_enabled_ui(f.holds_video(&encoder), |ui| {
+                                    let pick = ui.selectable_value(&mut r.format, f, f.label());
+                                    if pick.clicked() {
+                                        r.audio_codec = f.audio_for(r.audio_codec);
+                                    }
+                                    pick.on_disabled_hover_text("Can't hold AV1 video");
+                                });
                             }
                         },
                     );
@@ -117,7 +128,21 @@ impl SettingsWindow {
                     tracks(ui, &mut r.audio_tracks);
                 },
             );
-            row(ui, "record.audio_codec", "Sound format", "", focus, |ui| {
+            let (used, _) = fits;
+            let sound = used.audio_for(r.audio_codec);
+            let (what, ink) = if sound == r.audio_codec {
+                (String::new(), theme::muted())
+            } else {
+                let what = format!(
+                    "{} files can't hold {}, so this records as {}",
+                    short(used),
+                    plain(r.audio_codec),
+                    plain(sound)
+                );
+                (what, theme::warn())
+            };
+            let path = "record.audio_codec";
+            row_with(ui, None, path, "Sound format", &what, ink, focus, |ui| {
                 let opus_ok = matches!(probe, ProbeState::Done(p) if p.audio.opus);
                 pick(
                     ui,
@@ -127,11 +152,17 @@ impl SettingsWindow {
                     220.0,
                     |ui| {
                         for c in AudioCodec::ALL {
-                            let ok = c != AudioCodec::Opus
+                            let here = c != AudioCodec::Opus
                                 || opus_ok
                                 || !matches!(probe, ProbeState::Done(_));
-                            ui.add_enabled_ui(ok, |ui| {
+                            let why = if here {
+                                format!("{} files can't hold this", short(used))
+                            } else {
+                                "Your FFmpeg can't make this".to_string()
+                            };
+                            ui.add_enabled_ui(here && used.holds_audio(c), |ui| {
                                 ui.selectable_value(&mut r.audio_codec, c, c.label())
+                                    .on_disabled_hover_text(why);
                             });
                         }
                     },
@@ -179,7 +210,13 @@ impl SettingsWindow {
                     );
                 },
             );
-            row(ui, "replay.format", "Clip file type", "", focus, |ui| {
+            let av1 = ferrous_core::settings::is_av1(&encoder);
+            let what = if av1 {
+                "Clips use HEVC or H.264 instead of AV1, which the replay buffer can't hold"
+            } else {
+                ""
+            };
+            row(ui, "replay.format", "Clip file type", what, focus, |ui| {
                 pick(
                     ui,
                     "rpfmt",
@@ -210,4 +247,20 @@ impl SettingsWindow {
             }
         });
     }
+}
+
+/// A file type as people call it.
+fn short(format: RecordingFormat) -> &'static str {
+    match format {
+        RecordingFormat::Mkv => "MKV",
+        RecordingFormat::Mp4 | RecordingFormat::FragmentedMp4 => "MP4",
+        RecordingFormat::Mov => "MOV",
+        RecordingFormat::MpegTs => "MPEG-TS",
+        RecordingFormat::Flv => "FLV",
+    }
+}
+
+/// A sound format without the note its label carries.
+fn plain(codec: AudioCodec) -> &'static str {
+    codec.label().split(' ').next().unwrap_or_default()
 }

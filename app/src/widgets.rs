@@ -379,7 +379,7 @@ pub fn hint(label: &str) -> Option<&'static str> {
         "FFmpeg path" => "The ffmpeg.exe used for encoding. The bundled copy is used when this is empty.",
         "File name" => "Naming pattern for recordings. Date and time codes such as %CCYY-%MM-%DD are filled in.",
         "Folder" => "Where recordings and replay clips are saved.",
-        "Format" => "The container for recordings. MKV survives a crash; MP4 is the most compatible but can be lost if Ferrous Studio closes unexpectedly (fragmented MP4 is safer).",
+        "Format" => "The kind of file recordings are saved as. All of them can still be opened after a crash. MP4 plays in the most places; MKV takes every sound format.",
         "Frame rate" => "Frames per second for the canvas and everything encoded. 60 looks smoother in games but costs more of everything.",
         "GPU priority" => "Asks Windows to schedule Ferrous Studio's GPU work ahead of other programs, which helps when a game uses the whole GPU.",
         "Keep the last" => "How many seconds the replay buffer holds. Save Replay writes this much of the past to a file.",
