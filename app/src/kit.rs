@@ -487,7 +487,21 @@ pub fn slider<N: egui::emath::Numeric>(
     unit: Unit,
     reset: Option<N>,
 ) -> egui::Response {
+    slider_to(ui, name, value, range.clone(), range, unit, reset)
+}
+
+/// [`slider`] whose track covers only the `easy` part: a typed value can go anywhere in `range`.
+pub fn slider_to<N: egui::emath::Numeric>(
+    ui: &mut Ui,
+    name: &str,
+    value: &mut N,
+    range: std::ops::RangeInclusive<N>,
+    easy: std::ops::RangeInclusive<N>,
+    unit: Unit,
+    reset: Option<N>,
+) -> egui::Response {
     let (lo, hi) = (range.start().to_f64(), range.end().to_f64());
+    let easy = (easy.start().to_f64(), easy.end().to_f64());
     let before = value.to_f64();
     let mut now = before;
     let w = ui.available_width();
@@ -514,7 +528,7 @@ pub fn slider<N: egui::emath::Numeric>(
         let r = end.add(
             egui::DragValue::new(&mut shown)
                 .range((lo * unit.scale)..=(hi * unit.scale))
-                .speed((hi - lo) * unit.scale / 300.0)
+                .speed((easy.1 - easy.0) * unit.scale / 300.0)
                 .fixed_decimals(unit.decimals)
                 .suffix(unit.suffix),
         );
@@ -531,15 +545,7 @@ pub fn slider<N: egui::emath::Numeric>(
         theme::muted(),
         drawn.left() - head.left() - 8.0,
     );
-    let mut resp = track(
-        ui,
-        w,
-        name,
-        &mut now,
-        (lo, hi),
-        unit,
-        reset.map(|v| v.to_f64()),
-    );
+    let mut resp = track(ui, w, name, &mut now, easy, unit, reset.map(|v| v.to_f64()));
     if now != before {
         *value = N::from_f64(now);
         resp.mark_changed();

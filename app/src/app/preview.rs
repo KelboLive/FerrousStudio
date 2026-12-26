@@ -765,18 +765,14 @@ impl FerrousApp {
     /// The big button and the usual ways over.
     fn studio_controls(&mut self, ui: &mut egui::Ui, row: bool) {
         ui.spacing_mut().item_spacing = Vec2::splat(8.0);
-        let all = TransitionKind::all();
-        let kinds: Vec<(Icon, &str, TransitionKind)> = all
-            .into_iter()
-            .filter_map(|k| {
-                Some(match k {
-                    TransitionKind::Fade => (Icon::Fade, "Fade", k),
-                    TransitionKind::Cut => (Icon::Cut, "Cut", k),
-                    TransitionKind::Stinger { .. } => (Icon::Media, "Stinger", k),
-                    _ => return None,
-                })
-            })
-            .collect();
+        let kinds = [
+            TransitionKind::Fade,
+            TransitionKind::Cut,
+            TransitionKind::Stinger {
+                path: Default::default(),
+                cut_point_ms: 500,
+            },
+        ];
         let gap = 8.0;
         let (big, small) = if row {
             let w = (ui.available_width() - gap * kinds.len() as f32) / (kinds.len() as f32 + 1.4);
@@ -807,18 +803,23 @@ impl FerrousApp {
         }
         let ink = theme::on_accent();
         let mut words = r.center();
-        if !row {
-            let at = Rect::from_center_size(r.center() - Vec2::new(0.0, 16.0), Vec2::splat(24.0));
+        // Too narrow for the word, the icon stands for it.
+        let wordless = r.width() < 92.0;
+        if !row || wordless {
+            let up = if wordless { 0.0 } else { 16.0 };
+            let at = Rect::from_center_size(r.center() - Vec2::new(0.0, up), Vec2::splat(24.0));
             icons::paint(p, at, Icon::Swap, ink);
-            words.y += 16.0;
+            words.y += up;
         }
-        p.text(
-            words,
-            Align2::CENTER_CENTER,
-            "Transition",
-            theme::font_display(if row { theme::TYPE_BODY } else { 18.0 }),
-            ink,
-        );
+        if !wordless {
+            p.text(
+                words,
+                Align2::CENTER_CENTER,
+                "Transition",
+                theme::font_display(if row { theme::TYPE_BODY } else { 18.0 }),
+                ink,
+            );
+        }
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Transition"));
         if resp
             .on_hover_text("Sends the next scene to your viewers.")
@@ -828,7 +829,8 @@ impl FerrousApp {
         }
         let now = &mut self.scenes.transition;
         let ms = now.duration_ms;
-        for (icon, name, kind) in kinds {
+        for kind in kinds {
+            let ((icon, hue), name) = (super::transitions::transition_look(&kind), kind.label());
             let on = std::mem::discriminant(&kind) == std::mem::discriminant(&now.kind);
             let (r, resp) = ui.allocate_exact_size(small, Sense::click());
             let p = ui.painter();
@@ -856,23 +858,27 @@ impl FerrousApp {
                 p.rect_stroke(r, radius, theme::focus_ring(), StrokeKind::Inside);
             }
             let at = Rect::from_center_size(
-                egui::pos2(r.left() + 20.0, r.center().y),
-                Vec2::splat(16.0),
+                egui::pos2(
+                    if r.width() < 64.0 {
+                        r.center().x
+                    } else {
+                        r.left() + 20.0
+                    },
+                    r.center().y,
+                ),
+                Vec2::splat(24.0),
             );
-            icons::paint(
-                p,
-                at,
-                icon,
-                if on { theme::accent() } else { theme::muted() },
-            );
-            crate::kit::one_line(
-                p,
-                egui::pos2(at.right() + 9.0, r.center().y),
-                name,
-                theme::font_display(theme::TYPE_BODY),
-                theme::text(),
-                r.right() - at.right() - 17.0,
-            );
+            icons::wash_tile(p, at, icon, hue);
+            if r.width() >= 64.0 {
+                crate::kit::one_line(
+                    p,
+                    egui::pos2(at.right() + 9.0, r.center().y),
+                    name,
+                    theme::font_display(theme::TYPE_BODY),
+                    theme::text(),
+                    r.right() - at.right() - 17.0,
+                );
+            }
             if on && !matches!(kind, TransitionKind::Cut) && r.width() > 140.0 {
                 p.text(
                     egui::pos2(r.right() - 10.0, r.center().y),

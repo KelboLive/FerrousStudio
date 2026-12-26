@@ -199,18 +199,21 @@ pub(super) fn open_folder(path: &std::path::Path) {
     let _ = std::process::Command::new("xdg-open").arg(path).spawn();
 }
 
-/// What sits in an action row's 20 pt icon gutter.
+/// The longest everyday label in the action columns: it sets one text size for every row.
+const WIDEST_ACTION: &str = "Start Virtual Camera";
+
+/// What sits in an action row's icon gutter.
 #[derive(Clone, Copy)]
 pub(super) enum Lead {
-    /// A vector icon, in the ink the caller means (red for the record dot).
+    /// An icon on a tile washed in its own colour, as the Sources list has them.
     Icon(Icon, Color32),
     /// Nothing: the label still starts after the gutter, so the column holds.
     None,
 }
 
 /// The one secondary action style: surface fill and a hairline at rest, the
-/// hover/pressed fills, the accent tint plus rail when selected, the icon in the
-/// 20 pt gutter and the label 8 pt after it, disabled ink at 40 %.
+/// hover/pressed fills, a wash and ring of the icon's colour while it runs, the icon tile in
+/// its gutter and the label 8 pt after it, disabled ink at 40 %.
 pub(super) fn secondary_action(
     ui: &mut egui::Ui,
     lead: Lead,
@@ -250,7 +253,12 @@ pub(super) fn secondary_action_with(
     } else if hover {
         theme::hover_fill()
     } else if selected {
-        theme::selected_fill()
+        match lead {
+            Lead::Icon(_, hue) if !theme::high_contrast() => {
+                theme::surface().lerp_to_gamma(hue, 0.13)
+            }
+            _ => theme::selected_fill(),
+        }
     } else {
         theme::control_fill()
     };
@@ -266,14 +274,20 @@ pub(super) fn secondary_action_with(
         theme::selection_rail(p, rect, radius, theme::accent());
     }
     theme::raise(p, rect, radius);
+    if let (true, Lead::Icon(_, hue)) = (selected, lead) {
+        let ring = Stroke::new(1.0, hue.gamma_multiply(0.45));
+        p.rect_stroke(rect, radius, ring, StrokeKind::Inside);
+    }
     if resp.has_focus() {
         p.rect_stroke(rect, radius, theme::focus_ring(), StrokeKind::Inside);
     }
     // In a narrow dock the padding gives way first, then the label shrinks a step and at last ends
     // in "…" (see `fitted_label`). It never runs past the button's edge.
-    let pad = ((rect.width() - 120.0) / 4.0).clamp(theme::SPACE_XS, theme::SPACE_M);
-    let text_left = rect.left() + pad + theme::icon_column() + pad.min(theme::SPACE_S);
-    let mut room = rect.right() - pad - text_left;
+    let pad = icons::lead_pad(rect.width());
+    let lead_w = icons::lead_gutter(rect.width());
+    let text_left = rect.left() + pad + lead_w + pad;
+    let whole = rect.right() - pad - text_left;
+    let mut room = whole;
     if !trail.is_empty() {
         let galley = p.layout_no_wrap(trail.to_owned(), theme::font_display(theme::TYPE_BODY), ink);
         let at = egui::pos2(
@@ -285,18 +299,13 @@ pub(super) fn secondary_action_with(
     }
     let gutter = Rect::from_min_size(
         egui::pos2(rect.left() + pad, rect.top()),
-        Vec2::new(theme::icon_column(), size.y),
+        Vec2::new(lead_w, size.y),
     );
     match lead {
-        Lead::Icon(icon, tint) => icons::paint(
-            p,
-            Rect::from_center_size(gutter.center(), Vec2::splat(18.0)),
-            icon,
-            if enabled { tint } else { theme::disabled(tint) },
-        ),
+        Lead::Icon(icon, hue) => icons::lead_tile(p, gutter, icon, hue, enabled),
         Lead::None => {}
     }
-    let galley = widgets::fitted_label(p, label, room.max(1.0), ink);
+    let galley = widgets::fitted_label_as(p, label, (WIDEST_ACTION, whole), room.max(1.0), ink);
     let cut = galley.text() != label;
     p.galley(
         egui::pos2(text_left, rect.center().y - galley.size().y / 2.0),
@@ -311,7 +320,7 @@ pub(super) fn secondary_action_with(
     resp
 }
 
-/// A disclosure row on the action grid: the chevron in the 20 pt gutter, the
+/// A disclosure row on the action grid: the chevron in the icon gutter, the
 /// label where action labels start, hover as a fill, the focus ring. The caller
 /// owns the open state (it is per-dock temp data).
 pub(super) fn disclosure_row(
@@ -341,7 +350,9 @@ pub(super) fn disclosure_row(
     }
     // The chevron: two arms of one 4 pt step, pointing right when closed and
     // down when open.
-    let cx = rect.left() + theme::SPACE_M + theme::icon_column() / 2.0;
+    let lead_w = icons::lead_gutter(rect.width());
+    let pad = icons::lead_pad(rect.width());
+    let cx = rect.left() + pad + lead_w / 2.0;
     let cy = rect.center().y;
     let a = theme::SPACE_XS;
     let stroke = Stroke::new(1.7, ink);
@@ -377,10 +388,7 @@ pub(super) fn disclosure_row(
         );
     }
     p.text(
-        egui::pos2(
-            rect.left() + theme::SPACE_M + theme::icon_column() + theme::SPACE_S,
-            cy,
-        ),
+        egui::pos2(rect.left() + pad + lead_w + pad, cy),
         Align2::LEFT_CENTER,
         label,
         theme::font_ui(theme::TYPE_BODY),

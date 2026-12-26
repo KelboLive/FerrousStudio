@@ -186,10 +186,10 @@ pub enum Tone {
     Ghost,
 }
 
-/// A label that fits `room`: **body** when the whole label fits, **micro** when only that fits, and
-/// micro with a trailing `…` when neither does.
+/// A label that fits `room`: **body** when the whole label fits, else a point smaller, else **micro**,
+/// and micro with a trailing `…` when none does.
 ///
-/// Both sizes are the ramp's integers. The button used to shrink the font continuously
+/// The sizes are integers. The button used to shrink the font continuously
 /// (`font * room / width`), so a splitter drag re-rasterised the glyphs at a new *fractional* size
 /// on every frame and the label visibly squashed; and it could still overrun at the 11 pt floor.
 /// Discrete sizes never look like rubber, and the ellipsis is the only way the text can be cut.
@@ -199,11 +199,25 @@ pub(crate) fn fitted_label(
     room: f32,
     colour: Color32,
 ) -> std::sync::Arc<egui::Galley> {
+    fitted_label_as(painter, text, (text, room), room, colour)
+}
+
+/// [`fitted_label`] for one of a column of labels: the `widest` one, in the room a plain row has,
+/// decides the size for all of them, so a narrow dock never shows two sizes side by side.
+pub(crate) fn fitted_label_as(
+    painter: &egui::Painter,
+    text: &str,
+    widest: (&str, f32),
+    room: f32,
+    colour: Color32,
+) -> std::sync::Arc<egui::Galley> {
     let at =
         |s: &str, size: f32| painter.layout_no_wrap(s.to_owned(), theme::font_ui(size), colour);
-    let body = at(text, theme::TYPE_BODY);
-    if body.size().x <= room {
-        return body;
+    for size in [theme::TYPE_BODY, 13.0] {
+        let line = at(text, size);
+        if line.size().x <= room && at(widest.0, size).size().x <= widest.1 {
+            return line;
+        }
     }
     let micro = at(text, theme::TYPE_MICRO);
     if micro.size().x <= room {
@@ -221,20 +235,9 @@ pub(crate) fn fitted_label(
     at(&format!("{}…", text[..end].trim_end()), theme::TYPE_MICRO)
 }
 
-/// The full action button: an optional icon (or record dot), a centred label, and
-/// hover, pressed, disabled and keyboard-focus states.
-pub fn action_button(
-    ui: &mut egui::Ui,
-    icon: Option<Icon>,
-    label: &str,
-    tone: Tone,
-    active: bool,
-    height: f32,
-) -> egui::Response {
-    action_button_with(ui, icon, label, "", tone, active, height)
-}
-
-/// [`action_button`] with a short value at its right end (a running time).
+/// The full action button: an optional icon (or record dot), the label, a short value at the right
+/// end (a running time), and hover, pressed and keyboard-focus states. It keeps the same gutter as
+/// the shell's secondary actions, so it lines up over a column of them.
 pub fn action_button_with(
     ui: &mut egui::Ui,
     icon: Option<Icon>,
@@ -299,18 +302,14 @@ pub fn action_button_with(
     // integer sizes (see `fitted_label`): body when it fits, micro when only that fits, micro with
     // an ellipsis when neither does.
     let lead = if icon.is_some() {
-        18.0
+        icons::lead_gutter(rect.width())
     } else if dot.is_some() {
         16.0
     } else {
         0.0
     };
-    let pad = ((rect.width() - 120.0) / 4.0).clamp(0.0, theme::SPACE_M);
-    let gap = if lead > 0.0 {
-        theme::SPACE_S + pad / 6.0
-    } else {
-        0.0
-    };
+    let pad = icons::lead_pad(rect.width());
+    let gap = if lead > 0.0 { pad } else { 0.0 };
     let room = (rect.width() - lead - gap - 2.0 * pad).max(1.0);
     let galley = fitted_label(p, label, room, ink);
     if !trail.is_empty() && galley.size().x + 70.0 < room {
@@ -325,12 +324,14 @@ pub fn action_button_with(
     let left = rect.left() + pad;
     let cy = rect.center().y;
     match (icon, dot) {
-        (Some(icon), _) => icons::paint(
-            p,
-            egui::Rect::from_center_size(egui::pos2(left + lead / 2.0, cy), Vec2::splat(18.0)),
-            icon,
-            ink,
-        ),
+        // The same tile as the rows under it, washed in the button's ink: a colour would not read
+        // on a filled button.
+        (Some(icon), _) => {
+            let tile =
+                egui::Rect::from_center_size(egui::pos2(left + lead / 2.0, cy), Vec2::splat(lead));
+            p.rect_filled(tile, (lead * 0.30).round(), ink.gamma_multiply(0.16));
+            icons::paint(p, tile.shrink(lead * 0.2), icon, ink);
+        }
         (None, Some(color)) => icons::paint(
             p,
             egui::Rect::from_center_size(egui::pos2(left + lead / 2.0, cy), Vec2::splat(18.0)),

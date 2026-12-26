@@ -50,6 +50,48 @@ pub fn tile(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
     );
 }
 
+/// The gutter an action row keeps for its icon tile: the same in every row of a column, whatever
+/// each row's height, so the labels line up. A narrow dock gives some of it to the label.
+pub fn lead_gutter(row_width: f32) -> f32 {
+    if row_width < 150.0 {
+        20.0
+    } else {
+        26.0
+    }
+}
+
+/// The space either side of an action row's tile, and at its right end: what is over and under the
+/// tile in a full-height row, so it sits evenly in its corner.
+pub fn lead_pad(row_width: f32) -> f32 {
+    ((row_width - 120.0) / 4.0).clamp(crate::theme::SPACE_XS, crate::theme::SPACE_S)
+}
+
+/// The [`wash_tile`] at the left of an action row, centred in `gutter`. A row that can't be used has
+/// a colourless one, as a hidden source does.
+pub fn lead_tile(painter: &egui::Painter, gutter: Rect, icon: Icon, color: Color32, enabled: bool) {
+    let side = gutter.width().min(gutter.height() - 8.0);
+    let color = if enabled {
+        color
+    } else {
+        crate::theme::faint()
+    };
+    let rect = Rect::from_center_size(gutter.center(), Vec2::splat(side));
+    wash_tile(painter, rect, icon, color);
+}
+
+/// [`tile`] for a button: the wash lies over the button's own fill, so it stays clean when that
+/// lights up on hover or selection.
+pub fn wash_tile(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
+    let radius = (rect.width() * 0.30).round();
+    painter.rect_filled(rect, radius, color.gamma_multiply(0.20));
+    paint(
+        painter,
+        Rect::from_center_size(rect.center(), rect.size() * 0.60),
+        icon,
+        color,
+    );
+}
+
 /// [`tile`] laid out in line.
 pub fn tile_ui(ui: &mut egui::Ui, side: f32, icon: Icon, color: Color32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), egui::Sense::hover());

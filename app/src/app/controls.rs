@@ -217,7 +217,7 @@ impl FerrousApp {
             let gap = theme::row_gap();
             ui.spacing_mut().item_spacing.y = gap;
             let extra = if self.transitions_open { 0.0 } else { 1.0 };
-            let share = (ui.available_height() - gap * (6.0 + extra)) / (7.6 + extra);
+            let share = (ui.available_height() - gap * (7.0 + extra)) / (7.6 + extra);
             let row_h = share.floor().clamp(theme::control_height_compact(), 42.0);
             self.controls_row_h = row_h;
             let action_h = (row_h * 1.3).round().min(50.0);
@@ -261,7 +261,7 @@ impl FerrousApp {
             } else {
                 "Start Recording"
             };
-            // Everything else is one button style, icon in the 20 pt gutter.
+            // Everything else is one button style, icon tile in the gutter.
             if secondary_action_with(
                 ui,
                 Lead::Icon(
@@ -284,6 +284,8 @@ impl FerrousApp {
             if !self.transitions_open {
                 self.more_disclosure(ui);
             }
+            // What runs, then what opens: a double gap keeps the two apart.
+            ui.add_space(gap);
             self.settings_and_recordings(ui);
         });
     }
@@ -423,21 +425,13 @@ impl FerrousApp {
     /// Settings and the recordings folder, on the same rows as everything above them.
     fn settings_and_recordings(&mut self, ui: &mut egui::Ui) {
         let size = Vec2::new(ui.available_width(), self.controls_row_h);
-        let row = |ui: &mut egui::Ui, icon, label| {
-            secondary_action(
-                ui,
-                Lead::Icon(icon, theme::muted()),
-                label,
-                false,
-                true,
-                size,
-            )
-            .clicked()
+        let row = |ui: &mut egui::Ui, icon, hue, label| {
+            secondary_action(ui, Lead::Icon(icon, hue), label, false, true, size).clicked()
         };
-        if row(ui, Icon::Gear, "Settings") {
+        if row(ui, Icon::Gear, theme::hue::violet(), "Settings") {
             self.settings_win.open_with(&self.settings, &self.scenes);
         }
-        if row(ui, Icon::Folder, "Recordings folder") {
+        if row(ui, Icon::Folder, theme::hue::amber(), "Recordings folder") {
             open_folder(&self.settings.record.folder);
         }
     }
@@ -478,7 +472,7 @@ impl FerrousApp {
     }
 
     /// Instant replay and the virtual camera, stacked full width in the design. Both are the one
-    /// secondary action style, so their icons line up in the 20 pt gutter.
+    /// secondary action style, so their icons line up in the gutter.
     fn replay_and_vcam(&mut self, ui: &mut egui::Ui) {
         let row_h = self.controls_row_h;
         let replay = self.engine.is_replay_active();
@@ -493,7 +487,7 @@ impl FerrousApp {
             ui,
             Lead::Icon(
                 if replay { Icon::Stop } else { Icon::Clock },
-                theme::muted(),
+                theme::hue::cyan(),
             ),
             label,
             replay,
@@ -506,7 +500,7 @@ impl FerrousApp {
         .clicked();
         let save = secondary_action(
             ui,
-            Lead::Icon(Icon::Save, theme::muted()),
+            Lead::Icon(Icon::Save, theme::hue::green()),
             "Save Replay",
             false,
             replay,
@@ -534,7 +528,7 @@ impl FerrousApp {
         };
         let r = secondary_action(
             ui,
-            Lead::Icon(Icon::Webcam, theme::muted()),
+            Lead::Icon(Icon::Webcam, theme::hue::blue()),
             &label,
             vcam.is_some(),
             true,
