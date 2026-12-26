@@ -343,6 +343,15 @@ impl FerrousApp {
             if let Some(m) = mate {
                 self.layout.set_anchor(d, m);
             }
+            let name = match d {
+                crate::layout::Dock::Custom(id) => {
+                    let docks = &self.settings.ui.custom_docks;
+                    let own = docks.iter().find(|c| c.id == id);
+                    own.map_or_else(|| d.title().to_string(), |c| c.name.clone())
+                }
+                _ => d.title().to_string(),
+            };
+            self.toast_closed(d, &name);
         }
         // A mode change that happened while the tree was shown (the switch lives in a canvas
         // header, inside it) edits the live tree now; one frame later the new canvas is on screen.

@@ -254,14 +254,15 @@ impl FerrousApp {
             }
             hit
         };
-        if row(ui, self.history.can_undo(), Icon::Undo, "Undo", "Ctrl+Z") {
+        let undo = named("Undo", self.history.undo_label());
+        if row(ui, self.history.can_undo(), Icon::Undo, &undo, "Ctrl+Z") {
             self.undo_edit();
         }
         if row(
             ui,
             self.history.can_redo(),
             Icon::Redo,
-            "Redo",
+            &named("Redo", self.history.redo_label()),
             "Ctrl+Shift+Z",
         ) {
             self.redo_edit();
@@ -310,6 +311,16 @@ impl FerrousApp {
             self.source_action(id, a, vert);
         }
     }
+}
+
+/// "Undo" and what it takes back, cut where it would make the menu too wide.
+fn named(verb: &str, what: Option<String>) -> String {
+    let Some(what) = what else {
+        return verb.into();
+    };
+    let long = what.chars().count() > 34;
+    let what: String = what.chars().take(if long { 33 } else { 34 }).collect();
+    format!("{verb} {}{}", what.trim_end(), if long { "…" } else { "" })
 }
 
 /// The search field's look: it opens the command search (Ctrl+K), where the typing happens.

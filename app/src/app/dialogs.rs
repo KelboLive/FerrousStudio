@@ -1034,6 +1034,7 @@ impl FerrousApp {
                                     ToastAction::Fix(f) => f.label().to_string(),
                                     ToastAction::Open { label, .. } => label.clone(),
                                     ToastAction::TallLayout => "Use it".to_string(),
+                                    ToastAction::Reopen(_) => "↶ Undo".to_string(),
                                 };
                                 ui.horizontal(|ui| {
                                     if ui.button(label).clicked() {
@@ -1057,6 +1058,7 @@ impl FerrousApp {
         }
         match clicked {
             Some(ToastAction::Undo) => self.undo_edit(),
+            Some(ToastAction::Reopen(d)) => self.layout.open(d),
             Some(ToastAction::TallLayout) => {
                 self.settings.ui.tall_layout = Some(true);
                 self.shape_layout(false, true);

@@ -19,6 +19,8 @@ pub(super) enum ToastAction {
         label: String,
         url: String,
     },
+    /// Opens a panel that was just closed.
+    Reopen(crate::layout::Dock),
     /// Switch to the stacked layout for a tall window.
     TallLayout,
 }
@@ -33,6 +35,19 @@ impl FerrousApp {
             detail: None,
             error: false,
             action: Some(ToastAction::Undo),
+            at: Instant::now(),
+        });
+    }
+
+    /// "Closed Audio Mixer", with a way back.
+    pub(super) fn toast_closed(&mut self, dock: crate::layout::Dock, name: &str) {
+        self.toasts
+            .retain(|t| !matches!(t.action, Some(ToastAction::Reopen(_))));
+        self.toasts.push(Toast {
+            text: format!("Closed {name}. It is also in the Docks menu."),
+            detail: None,
+            error: false,
+            action: Some(ToastAction::Reopen(dock)),
             at: Instant::now(),
         });
     }

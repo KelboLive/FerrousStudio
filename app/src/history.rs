@@ -16,7 +16,7 @@ use std::mem::size_of;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ferrous_core::{Scene, SceneCollection};
+use ferrous_core::{Scene, SceneCollection, SceneItem};
 
 const LIMIT: usize = 100;
 /// Accounted-byte ceiling for every retained entry (`undo` + `redo` + `base`). The oldest undo
@@ -27,7 +27,13 @@ const BYTE_LIMIT: usize = 32 * 1024 * 1024;
 /// How often the collection is compared with the last snapshot.
 const CHECK_EVERY: Duration = Duration::from_millis(150);
 
+/// The faders that are not in a scene (desktop sound, the microphone, a GoXLR's channels): each
+/// channel's id, name and volume.
+pub type Faders = Vec<(String, String, f32)>;
+
 pub struct History {
+    /// The faders as they are now; see [`History::note_faders`].
+    faders: Faders,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     base: Snapshot,
@@ -43,13 +49,18 @@ struct Snapshot {
     /// schema marker (`SceneCollection::skeleton`).
     skeleton: SceneCollection,
     scenes: Vec<Arc<Scene>>,
+    faders: Faders,
 }
 
 impl Snapshot {
     /// Build a snapshot from the live collection, reusing the previous entry's `Arc` for every
     /// scene that is deeply equal. Comparison is by index: a scene inserted/removed/reordered
     /// clones the scenes from that point on, which is correct (and one rare step).
-    fn from_collection(now: &SceneCollection, previous: Option<&Snapshot>) -> Self {
+    fn from_collection(
+        now: &SceneCollection,
+        faders: &Faders,
+        previous: Option<&Snapshot>,
+    ) -> Self {
         let scenes = now
             .scenes
             .iter()
@@ -62,6 +73,7 @@ impl Snapshot {
         Self {
             skeleton: now.skeleton(),
             scenes,
+            faders: faders.clone(),
         }
     }
 
@@ -86,12 +98,135 @@ fn same(now: &SceneCollection, base: &Snapshot) -> bool {
             .all(|(live, saved)| live == saved.as_ref())
 }
 
+/// [`same`], apart from what is muted.
+fn same_but_mutes(now: &SceneCollection, base: &Snapshot) -> bool {
+    now.transition == base.skeleton.transition
+        && now.scenes.len() == base.scenes.len()
+        && now.scenes.iter().zip(&base.scenes).all(|(live, saved)| {
+            if live == saved.as_ref() {
+                return true;
+            }
+            let mut live = live.clone();
+            for (a, b) in live.items.iter_mut().zip(&saved.items) {
+                a.audio_muted = b.audio_muted;
+            }
+            live == **saved
+        })
+}
+
+fn same_faders(a: &Faders, b: &Faders) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(a, b)| a.0 == b.0 && (a.2 - b.2).abs() < 1e-4)
+}
+
+/// The edit that made `new` out of `old`, in words that follow "Undo" and "Undid".
+fn describe(old: &Snapshot, new: &Snapshot) -> String {
+    let moved =
+        |(a, b): &(&(String, String, f32), &(String, String, f32))| (a.2 - b.2).abs() > 1e-4;
+    if let Some((a, _)) = old.faders.iter().zip(&new.faders).find(moved) {
+        return format!("the volume of “{}”", a.1);
+    }
+    if old.skeleton.transition != new.skeleton.transition {
+        return "the transition change".into();
+    }
+    let missing = |from: &Snapshot, other: &Snapshot| {
+        from.scenes
+            .iter()
+            .find(|s| !other.scenes.iter().any(|o| o.name == s.name))
+            .map(|s| s.name.clone())
+    };
+    match old.scenes.len().cmp(&new.scenes.len()) {
+        std::cmp::Ordering::Less => {
+            let name = missing(new, old).unwrap_or_default();
+            return format!("adding the scene “{name}”");
+        }
+        std::cmp::Ordering::Greater => {
+            let name = missing(old, new).unwrap_or_default();
+            return format!("deleting the scene “{name}”");
+        }
+        std::cmp::Ordering::Equal => {}
+    }
+    let changed: Vec<(&Scene, &Scene)> = old
+        .scenes
+        .iter()
+        .zip(&new.scenes)
+        .filter(|(a, b)| a != b)
+        .map(|(a, b)| (a.as_ref(), b.as_ref()))
+        .collect();
+    let [(a, b)] = changed[..] else {
+        return if missing(old, new).is_none() {
+            "moving a scene".into()
+        } else {
+            "the last change".into()
+        };
+    };
+    if a.name != b.name {
+        return format!("renaming the scene “{}”", a.name);
+    }
+    let what = describe_items(&a.items, &b.items);
+    // Somewhere else than on the canvas, nothing would seem to happen.
+    if new.scenes.len() > 1 {
+        format!("{what} in “{}”", b.name)
+    } else {
+        what
+    }
+}
+
+fn describe_items(old: &[SceneItem], new: &[SceneItem]) -> String {
+    let only = |a: &[SceneItem], b: &[SceneItem]| -> Vec<String> {
+        a.iter()
+            .filter(|i| !b.iter().any(|o| o.id == i.id))
+            .map(|i| i.name.clone())
+            .collect()
+    };
+    for (verb, names) in [("adding", only(new, old)), ("removing", only(old, new))] {
+        match &names[..] {
+            [] => {}
+            [one] => return format!("{verb} “{one}”"),
+            many => return format!("{verb} {} sources", many.len()),
+        }
+    }
+    let changed: Vec<(&SceneItem, &SceneItem)> = old
+        .iter()
+        .filter_map(|a| new.iter().find(|b| b.id == a.id).map(|b| (a, b)))
+        .filter(|(a, b)| a != b)
+        .collect();
+    let [(a, b)] = changed[..] else {
+        return if changed.is_empty() {
+            "the change of order".into()
+        } else {
+            format!("the change to {} sources", changed.len())
+        };
+    };
+    let name = &b.name;
+    if a.name != b.name {
+        format!("renaming “{}”", a.name)
+    } else if a.visible != b.visible {
+        let verb = if b.visible { "showing" } else { "hiding" };
+        format!("{verb} “{name}”")
+    } else if a.locked != b.locked {
+        let verb = if b.locked { "locking" } else { "unlocking" };
+        format!("{verb} “{name}”")
+    } else if a.transform != b.transform {
+        format!("moving “{name}”")
+    } else if a.audio_volume != b.audio_volume {
+        format!("the volume of “{name}”")
+    } else if a.video_filters != b.video_filters || a.audio_filters != b.audio_filters {
+        format!("the filters of “{name}”")
+    } else {
+        format!("the change to “{name}”")
+    }
+}
+
 impl History {
     pub fn new(now: &SceneCollection) -> Self {
         Self {
             undo: Vec::new(),
             redo: Vec::new(),
-            base: Snapshot::from_collection(now, None),
+            base: Snapshot::from_collection(now, &Faders::new(), None),
+            faders: Faders::new(),
             checked: Instant::now(),
             byte_limit: BYTE_LIMIT,
             evicted: 0,
@@ -102,8 +237,62 @@ impl History {
     pub fn reset(&mut self, now: &SceneCollection) {
         self.undo.clear();
         self.redo.clear();
-        self.base = Snapshot::from_collection(now, None);
+        self.base = Snapshot::from_collection(now, &self.faders, None);
         self.evicted = 0;
+    }
+
+    /// The faders outside the scenes, before [`Self::observe`], [`Self::undo`] or [`Self::redo`].
+    /// A channel seen for the first time, or gone, is not an edit.
+    pub fn note_faders(&mut self, now: Faders) {
+        let ids = |f: &Faders| f.iter().map(|(id, ..)| id.clone()).collect::<Vec<_>>();
+        if ids(&now) != ids(&self.base.faders) {
+            self.base.faders.clone_from(&now);
+        }
+        self.faders = now;
+    }
+
+    /// Where the last undo or redo put the faders.
+    pub fn faders(&self) -> &Faders {
+        &self.base.faders
+    }
+
+    fn unchanged(&self, now: &SceneCollection) -> bool {
+        same(now, &self.base) && same_faders(&self.faders, &self.base.faders)
+    }
+
+    /// Takes the live state as the newest step. Muting is not one: it is done while on air, by
+    /// hotkeys too, and an undo must never put a microphone back on.
+    fn settle(&mut self, now: &SceneCollection) {
+        if self.unchanged(now) {
+            return;
+        }
+        let step =
+            !same_but_mutes(now, &self.base) || !same_faders(&self.faders, &self.base.faders);
+        let next = Snapshot::from_collection(now, &self.faders, Some(&self.base));
+        let old = std::mem::replace(&mut self.base, next);
+        if step {
+            self.undo.push(old);
+            if self.undo.len() > LIMIT {
+                self.undo.remove(0);
+            }
+            self.redo.clear();
+            self.trim();
+        }
+    }
+
+    /// What an undo would take back, to follow "Undo": "hiding “Webcam”".
+    pub fn undo_label(&self) -> Option<String> {
+        self.undo.last().map(|old| describe(old, &self.base))
+    }
+
+    /// What a redo would do again.
+    pub fn redo_label(&self) -> Option<String> {
+        self.redo.last().map(|next| describe(&self.base, next))
+    }
+
+    /// Whether [`Self::observe`] would look now.
+    pub fn due(&self) -> bool {
+        self.checked.elapsed() >= CHECK_EVERY
     }
 
     /// Call every frame. `busy` while the user is still dragging or typing.
@@ -112,16 +301,7 @@ impl History {
             return;
         }
         self.checked = Instant::now();
-        if !same(now, &self.base) {
-            let next = Snapshot::from_collection(now, Some(&self.base));
-            let old = std::mem::replace(&mut self.base, next);
-            self.undo.push(old);
-            if self.undo.len() > LIMIT {
-                self.undo.remove(0);
-            }
-            self.redo.clear();
-            self.trim();
-        }
+        self.settle(now);
     }
 
     pub fn can_undo(&self) -> bool {
@@ -134,6 +314,8 @@ impl History {
 
     /// Restores the previous snapshot into `now`, keeping the live scene.
     pub fn undo(&mut self, now: &mut SceneCollection) -> bool {
+        // A change made a moment ago may not be a step yet: it is the one to take back.
+        self.settle(now);
         let Some(prev) = self.undo.pop() else {
             return false;
         };
@@ -141,6 +323,7 @@ impl History {
     }
 
     pub fn redo(&mut self, now: &mut SceneCollection) -> bool {
+        self.settle(now);
         let Some(next) = self.redo.pop() else {
             return false;
         };
@@ -148,22 +331,26 @@ impl History {
     }
 
     fn step(&mut self, now: &mut SceneCollection, target: Snapshot, undoing: bool) -> bool {
-        // Edits not yet snapshotted go onto the opposite stack with the rest. Building `from`
-        // before replacing `base` is what keeps the pre-undo live state in the redo stack.
-        let from = if same(now, &self.base) {
-            None
-        } else {
-            Some(Snapshot::from_collection(now, Some(&self.base)))
-        };
-        let old_base = std::mem::replace(&mut self.base, target);
-        let pushed = from.unwrap_or(old_base);
+        let from = std::mem::replace(&mut self.base, target);
         if undoing {
             &mut self.redo
         } else {
             &mut self.undo
         }
-        .push(pushed);
-        let target = self.base.materialize();
+        .push(from);
+        let mut target = self.base.materialize();
+        // What is muted stays muted, and the other way round.
+        let muted: std::collections::HashMap<u64, bool> = now
+            .scenes
+            .iter()
+            .flat_map(|s| &s.items)
+            .map(|i| (i.id, i.audio_muted))
+            .collect();
+        for item in target.scenes.iter_mut().flat_map(|s| &mut s.items) {
+            if let Some(m) = muted.get(&item.id) {
+                item.audio_muted = *m;
+            }
+        }
         let live = now.current;
         *now = target;
         now.current = live.min(now.scenes.len().saturating_sub(1));
@@ -182,7 +369,11 @@ impl History {
         let mut add = |s: &Snapshot| {
             total += size_of::<Snapshot>()
                 + s.scenes.capacity() * size_of::<Arc<Scene>>()
-                + s.skeleton.transition.heap_bytes();
+                + s.skeleton.transition.heap_bytes()
+                + s.faders
+                    .iter()
+                    .map(|f| f.0.capacity() + f.1.capacity() + size_of_val(f))
+                    .sum::<usize>();
             for scene in &s.scenes {
                 if seen.insert(Arc::as_ptr(scene)) {
                     total += size_of::<Scene>() + 2 * size_of::<usize>() + scene.heap_bytes();
@@ -343,6 +534,92 @@ mod tests {
         c.scenes[0].items.retain(|i| i.id != id);
         settle(&mut h, &c);
         assert!(!h.can_redo());
+    }
+
+    /// An edit is taken back at once, not after the history has looked at it.
+    #[test]
+    fn an_edit_made_a_moment_ago_is_the_one_undone() {
+        let mut c = project(2);
+        let mut h = History::new(&c);
+        c.scenes[0].items[0].visible = false;
+        assert!(h.undo(&mut c), "with nothing before it");
+        assert!(c.scenes[0].items[0].visible);
+        c.scenes[0].items[0].visible = false;
+        settle(&mut h, &c);
+        c.scenes[0].items[1].visible = false;
+        assert!(h.undo(&mut c));
+        assert!(!c.scenes[0].items[0].visible && c.scenes[0].items[1].visible);
+    }
+
+    /// Muting is no step, and an undo leaves it as it is.
+    #[test]
+    fn an_undo_never_unmutes() {
+        let mut c = project(1);
+        let mut h = History::new(&c);
+        c.scenes[0].items[0].audio_muted = true;
+        settle(&mut h, &c);
+        assert!(!h.can_undo());
+        c.scenes[0].items[0].visible = false;
+        settle(&mut h, &c);
+        c.scenes[0].items[0].audio_muted = false;
+        settle(&mut h, &c);
+        c.scenes[0].items[0].audio_muted = true;
+        assert!(h.undo(&mut c));
+        assert!(c.scenes[0].items[0].visible && c.scenes[0].items[0].audio_muted);
+        settle(&mut h, &c);
+        assert!(h.can_redo(), "the mute that stayed is not a new edit");
+    }
+
+    #[test]
+    fn a_fader_outside_the_scenes_is_undone_and_named() {
+        let fader = |v| vec![("mic".to_string(), "Mic/Aux".to_string(), v)];
+        let mut c = project(1);
+        let mut h = History::new(&c);
+        h.note_faders(fader(1.0));
+        settle(&mut h, &c);
+        assert!(!h.can_undo(), "seeing a channel is not an edit");
+        h.note_faders(fader(0.5));
+        settle(&mut h, &c);
+        assert_eq!(h.undo_label().as_deref(), Some("the volume of “Mic/Aux”"));
+        assert!(h.undo(&mut c));
+        assert_eq!(h.faders()[0].2, 1.0);
+        h.note_faders(fader(1.0));
+        assert!(h.redo(&mut c));
+        assert_eq!(h.faders()[0].2, 0.5);
+    }
+
+    #[test]
+    fn an_undo_says_what_it_takes_back() {
+        type Edit = fn(&mut SceneCollection);
+        let edits: [(Edit, &str); 6] = [
+            (
+                |c| c.scenes[0].items[0].visible = false,
+                "hiding “Source 0” in “Scene 0”",
+            ),
+            (
+                |c| c.scenes[1].items[0].transform.x = 9.0,
+                "moving “Source 1” in “Scene 1”",
+            ),
+            (
+                |c| c.scenes[0].items[0].audio_volume = 0.3,
+                "the volume of “Source 0” in “Scene 0”",
+            ),
+            (
+                |c| drop(c.scenes[0].items.remove(1)),
+                "removing “Source 2” in “Scene 0”",
+            ),
+            (|c| drop(c.scenes.remove(1)), "deleting the scene “Scene 1”"),
+            (|c| c.transition.duration_ms += 50, "the transition change"),
+        ];
+        for (edit, words) in edits {
+            let mut c = project(10);
+            let mut h = History::new(&c);
+            edit(&mut c);
+            settle(&mut h, &c);
+            assert_eq!(h.undo_label().as_deref(), Some(words));
+            assert!(h.undo(&mut c));
+            assert_eq!(h.redo_label().as_deref(), Some(words));
+        }
     }
 
     #[test]
