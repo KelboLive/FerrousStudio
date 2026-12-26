@@ -852,7 +852,8 @@ pub fn apply(ctx: &egui::Context) {
         s.spacing.icon_spacing = SPACE_S;
         s.spacing.indent = SPACE_L;
         s.spacing.slider_width = 130.0;
-        s.spacing.menu_margin = egui::Margin::same(SPACE_M as i8);
+        // The rows inside add their own 8 points.
+        s.spacing.menu_margin = egui::Margin::same(SPACE_S as i8);
         s.spacing.window_margin = egui::Margin::same(SPACE_M as i8);
         // A scroll region keeps its thumb visible while the content overflows. egui's floating
         // default hides it until the pointer enters (dormant opacity 0), which reads as "nothing

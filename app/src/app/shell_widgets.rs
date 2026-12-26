@@ -1,29 +1,7 @@
 // Moved verbatim from app/mod.rs (APP-SPLIT-PLAN-2, commit 3).
 use super::*;
 
-/// Kind, duration and the kind's own options.
-pub(super) fn transition_editor(ui: &mut egui::Ui, salt: &str, t: &mut ferrous_core::Transition) {
-    egui::ComboBox::from_id_salt(salt)
-        .selected_text(t.kind.label())
-        .width(ui.available_width())
-        .height(400.0)
-        .show_ui(ui, |ui| {
-            for k in TransitionKind::all() {
-                let same = std::mem::discriminant(&k) == std::mem::discriminant(&t.kind);
-                if ui.selectable_label(same, k.label()).clicked() && !same {
-                    t.kind = k;
-                }
-            }
-        });
-    ui.add(
-        egui::DragValue::new(&mut t.duration_ms)
-            .range(0..=10_000)
-            .speed(10)
-            .suffix(" ms"),
-    );
-    transition_options(ui, &mut t.kind);
-}
-
+/// What the kind of transition in use can be set to.
 pub(super) fn transition_options(ui: &mut egui::Ui, kind: &mut TransitionKind) {
     match kind {
         TransitionKind::FadeToColor { bgra } => {

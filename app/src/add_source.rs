@@ -79,7 +79,7 @@ impl Kind {
         }
     }
 
-    fn look(&self) -> (Icon, Color32) {
+    pub(crate) fn look(&self) -> (Icon, Color32) {
         use theme::hue;
         match self {
             Kind::AppAudio => (Icon::Speaker, hue::amber()),

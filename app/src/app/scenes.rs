@@ -268,40 +268,32 @@ impl FerrousApp {
                     let count = self.scenes.scenes.len();
                     r.context_menu(|ui| {
                         ui.set_min_width(210.0);
-                        if ui.button("Rename").clicked() {
+                        if ui.button(menu_text(Icon::Rename, "Rename")).clicked() {
                             self.rename = Some(Rename::Scene(i, self.scenes.scenes[i].name.clone()));
                             ui.close();
                         }
-                        if ui.button("Duplicate").on_hover_text("Copies the scene. Screens, cameras and other live sources become clones of the originals, so nothing is captured twice.").clicked() {
+                        if ui.button(menu_text(Icon::Copy, "Duplicate")).on_hover_text("Copies the scene. Screens, cameras and other live sources become clones of the originals, so nothing is captured twice.").clicked() {
                             if let Some(at) = self.scenes.duplicate_scene(i) {
                                 self.history_note_scene_added(at);
                             }
                             ui.close();
                         }
                         ui.separator();
-                        if ui.add_enabled(i > 0, egui::Button::new("Move up")).clicked() {
+                        if ui.add_enabled(i > 0, egui::Button::new(menu_text(Icon::ArrowUp, "Move up"))).clicked() {
                             self.scenes.move_scene(i, -1);
                             ui.close();
                         }
-                        if ui.add_enabled(i + 1 < count, egui::Button::new("Move down")).clicked() {
+                        if ui.add_enabled(i + 1 < count, egui::Button::new(menu_text(Icon::ArrowDown, "Move down"))).clicked() {
                             self.scenes.move_scene(i, 1);
                             ui.close();
                         }
                         ui.separator();
-                        ui.menu_button("Transition", |ui| {
-                            ui.set_min_width(250.0);
-                            let mut own = self.scenes.scenes[i].transition.is_some();
-                            if ui.checkbox(&mut own, "Use a different transition for this scene").on_hover_text("Used whenever this scene goes live.").changed() {
-                                self.scenes.scenes[i].transition = own.then(|| self.scenes.transition.clone());
-                            }
-                            if let Some(t) = &mut self.scenes.scenes[i].transition {
-                                transition_editor(ui, "scene_tkind", t);
-                            } else {
-                                ui.label(RichText::new("Following the main transition.").small().color(theme::muted()));
-                            }
-                        });
+                        if ui.button(menu_text(Icon::Fade, "Transition…")).on_hover_text("How this scene comes in, if not like the others.").clicked() {
+                            self.scene_transition = Some(self.scenes.scenes[i].name.clone());
+                            ui.close();
+                        }
                         ui.separator();
-                        if ui.add_enabled(count > 1, egui::Button::new(RichText::new("Delete").color(theme::live()))).on_hover_text("Ctrl+Z brings it back.").clicked() {
+                        if ui.add_enabled(count > 1, egui::Button::new(RichText::new(menu_text(Icon::Trash, "Delete")).color(theme::live()))).on_hover_text("Ctrl+Z brings it back.").clicked() {
                             let name = self.scenes.scenes[i].name.clone();
                             self.scenes.remove_scene(i);
                             self.studio_scene = self.studio_scene.min(self.scenes.scenes.len() - 1);

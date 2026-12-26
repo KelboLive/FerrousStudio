@@ -168,6 +168,66 @@ pub fn field(ui: &mut Ui, edit: egui::TextEdit<'_>) -> egui::Response {
     .inner
 }
 
+/// A menu that holds something to fill in. An ordinary one closes at any click inside it, so its
+/// text box could never be typed in; this one closes at a click outside, at Esc, or when what it
+/// holds calls `ui.close()`. Works as a button and as an entry of another menu.
+///
+/// Never put a drop-down or a colour button in a menu: those are popups too, and egui keeps one open
+/// at a time, so opening it closes the menu.
+pub fn form_menu<'a>(ui: &mut Ui, label: impl egui::IntoAtoms<'a>, add: impl FnOnce(&mut Ui)) {
+    use egui::containers::menu::{is_in_menu, MenuButton, MenuConfig, SubMenuButton};
+    let config = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    if is_in_menu(ui) {
+        SubMenuButton::new(label).config(config).ui(ui, add);
+    } else {
+        MenuButton::new(label).config(config).ui(ui, add);
+    }
+}
+
+/// Things in a menu that are not rows of it (checkboxes, choices, words), in line with the rows'
+/// words.
+pub fn menu_group<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(8, 0))
+        .show(ui, add)
+        .inner
+}
+
+/// A name to type and the button that uses it, in one row. True when it should be used: the button,
+/// or Enter in the field. An empty name can't be.
+pub fn name_row(ui: &mut Ui, name: &mut String, hint: &str, button: &str) -> bool {
+    ui.horizontal(|ui| {
+        let ready = !name.trim().is_empty();
+        let words = egui::WidgetText::from(button).into_galley(
+            ui,
+            None,
+            f32::INFINITY,
+            egui::TextStyle::Button,
+        );
+        let end = words.size().x + 24.0;
+        let w = (ui.available_width() - end - ui.spacing().item_spacing.x).max(80.0);
+        let typed = ui
+            .allocate_ui(vec2(w, FIELD_H), |ui| {
+                ui.set_width(w);
+                field(ui, egui::TextEdit::singleline(name).hint_text(hint))
+            })
+            .inner;
+        let enter = typed.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        // Filled here: a menu draws its buttons as bare rows.
+        let fill = if ready {
+            theme::selected_fill()
+        } else {
+            theme::control_fill()
+        };
+        let b = egui::Button::new(button)
+            .fill(fill)
+            .min_size(vec2(end, FIELD_H));
+        let clicked = ui.add_enabled(ready, b).clicked();
+        ready && (clicked || enter)
+    })
+    .inner
+}
+
 /// A drop-down as wide as its column; `add` fills the list.
 pub fn dropdown(
     ui: &mut Ui,
@@ -727,6 +787,124 @@ pub fn empty(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn click(at: egui::Pos2) -> Vec<egui::RawInput> {
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        [
+            vec![egui::Event::PointerMoved(at)],
+            vec![button(true)],
+            vec![button(false)],
+            vec![],
+        ]
+        .into_iter()
+        .map(|events| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 700.0))),
+            events,
+            ..Default::default()
+        })
+        .collect()
+    }
+
+    /// The text box of a menu, and of a menu in a menu, takes a click and then typing. A click
+    /// outside puts the menu away.
+    #[test]
+    fn a_menu_with_a_text_box_can_be_typed_in() {
+        for nested in [false, true] {
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx);
+            let mut name = String::new();
+            let mut spots = (Rect::NOTHING, Rect::NOTHING, None);
+            let mut frame = |input: egui::RawInput| {
+                spots.2 = None;
+                let mut out = ctx.run_ui(input, |ui| {
+                    let inner = |ui: &mut Ui| {
+                        ui.set_width(300.0);
+                        name_row(ui, &mut name, "Name", "Save");
+                        spots.2 = Some(ui.min_rect());
+                    };
+                    let r = ui.scope(|ui| {
+                        if nested {
+                            ui.menu_button("Menu", |ui| {
+                                let r = ui.scope(|ui| form_menu(ui, "More", inner)).response;
+                                spots.1 = r.rect;
+                            });
+                        } else {
+                            form_menu(ui, "Menu", inner);
+                        }
+                    });
+                    spots.0 = r.response.rect;
+                });
+                out.textures_delta.clear();
+                spots
+            };
+            let mut at = frame(egui::RawInput::default());
+            for input in click(at.0.center()) {
+                at = frame(input);
+            }
+            if nested {
+                for input in click(at.1.center()) {
+                    at = frame(input);
+                }
+            }
+            let form = at.2.expect("the menu is open");
+            for input in click(form.left_center() + vec2(60.0, 0.0)) {
+                at = frame(input);
+            }
+            assert!(
+                at.2.is_some(),
+                "nested {nested}: a click in the box closed it"
+            );
+            at = frame(egui::RawInput {
+                events: vec![egui::Event::Text("Mine".into())],
+                ..Default::default()
+            });
+            assert!(at.2.is_some());
+            for input in click(pos2(900.0, 650.0)) {
+                at = frame(input);
+            }
+            assert!(
+                at.2.is_none(),
+                "nested {nested}: a click outside leaves it open"
+            );
+            assert_eq!(name, "Mine");
+        }
+    }
+
+    /// One-line text sits in the middle of its box, whatever makes the box tall.
+    #[test]
+    fn text_sits_in_the_middle_of_its_box() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        for typed in ["", "Hello"] {
+            let mut boxes = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut text = typed.to_owned();
+                boxes.push(
+                    ui.add(egui::TextEdit::singleline(&mut text).hint_text("Hint"))
+                        .rect,
+                );
+            });
+            out.textures_delta.clear();
+            let want = if typed.is_empty() { "Hint" } else { typed };
+            let at = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == want => {
+                    Some(t.pos.y + t.galley.rect.center().y)
+                }
+                _ => None,
+            });
+            let at = at.expect("the text is drawn");
+            let mid = boxes[0].center().y;
+            assert!(
+                (at - mid).abs() < 1.5,
+                "{want}: at {at}, the box is centred on {mid}"
+            );
+        }
+    }
 
     #[test]
     fn every_control_draws_narrow_and_wide_and_leaves_values_alone() {

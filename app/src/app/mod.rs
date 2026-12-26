@@ -189,6 +189,8 @@ pub struct FerrousApp {
     /// The canvas last clicked (true: vertical) takes the arrow keys, until a click elsewhere.
     keys_on_canvas: Option<bool>,
     rename: Option<Rename>,
+    /// The scene whose own transition is being set, by name.
+    scene_transition: Option<String>,
     /// The audio mixer channel being renamed (its id) and the name being typed.
     mixer_rename: Option<(String, String)>,
     /// Source right-click Copy / Copy Filters.
@@ -563,6 +565,7 @@ impl FerrousApp {
             crop_view: None,
             keys_on_canvas: None,
             rename: None,
+            scene_transition: None,
             mixer_rename: None,
             clip_item: None,
             clip_filters: None,
@@ -1840,6 +1843,7 @@ impl eframe::App for FerrousApp {
         self.audio_props_window(&ctx);
         self.source_windows(&ctx);
         self.edit_transform_window(&ctx);
+        self.scene_transition_window(&ctx);
         self.import_report_window(&ctx);
         self.obs_wizard_window(&ctx);
         self.session_prompt_window(&ctx);

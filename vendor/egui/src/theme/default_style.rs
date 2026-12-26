@@ -160,7 +160,9 @@ impl StyleProvider<TextEditStyle> for DefaultStyle {
                 min_size: Vec2::new(0.0, style.spacing.interact_size.y),
                 gap: style.spacing.icon_spacing,
                 text_style: text,
-                align2: Some(Align2::LEFT_TOP),
+                // Ferrous patch: `None`, so the widget's own default applies (one line in the
+                // middle, several from the top). `LEFT_TOP` here overrode it.
+                align2: None,
                 ..Default::default()
             },
             hint_text_color: style.visuals.weak_text_color(),

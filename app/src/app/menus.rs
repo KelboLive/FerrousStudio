@@ -107,6 +107,7 @@ impl FerrousApp {
                     ui.close();
                 }
                 ui.separator();
+                crate::kit::menu_group(ui, |ui| {
                 ui.label(RichText::new("Monitoring windows").strong());
                 if ui.checkbox(&mut self.projector_open, "Program projector").on_hover_text("A window with the live program. Drag it to another monitor and double-click it for full screen.").changed() {
                     ui.close();
@@ -114,9 +115,11 @@ impl FerrousApp {
                 if ui.checkbox(&mut self.multiview_open, "Multiview (all scenes)").on_hover_text("Every scene at once; click one to switch. Starts the sources of scenes that aren't live while it's open.").changed() {
                     ui.close();
                 }
+                });
             });
             if !simple {
-                ui.menu_button(menu("Docks"), |ui| {
+                // It stays open, so several can be switched in one go.
+                crate::kit::form_menu(ui, menu("Docks"), |ui| {
                     if crate::docks::view_menu(
                         ui,
                         &mut self.layout,

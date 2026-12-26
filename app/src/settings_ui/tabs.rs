@@ -195,6 +195,11 @@ pub(super) const INDEX: &[(&str, Tab, &str)] = &[
     ),
 ];
 
+/// The icon and colour of a page by its key, for the command palette.
+pub(crate) fn tab_look(key: &str) -> (crate::icons::Icon, egui::Color32) {
+    Tab::from_key(key).look()
+}
+
 impl Tab {
     pub(super) fn key(self) -> &'static str {
         match self {

@@ -28,6 +28,13 @@ after the pointer has been still for the configured delay. Without that wake a v
 or fully idle app could miss the moment the pointer stops. Re-arming 16.7 ms per pass pinned the
 window at 60 fps and overrode a lower `ui.max_fps` cap whenever a tooltip was hovered.
 
+`src/theme/default_style.rs`: a text field's style no longer sets `align2`. It was `LEFT_TOP`, which
+overrode the widget's own default, so the text of every one-line field taller than its line sat at
+the top of the box. `kit::tests::text_sits_in_the_middle_of_its_box` covers it.
+
+`src/containers/menu.rs`, `menu_style`: menu rows keep 8 points either side of their words, not 2, so
+the words of a lit row don't touch its edge.
+
 The change is marked with a `Ferrous patch` comment. Re-vendoring a newer egui means re-applying
 that edit and re-checking the pointer-cost measurement in `docs/RUN-HANDOFF.md`.
 

@@ -10,30 +10,7 @@ impl FerrousApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::splat(theme::SPACE_S);
-                transition_tiles(ui, &mut self.scenes.transition.kind);
-                ui.add_space(theme::SPACE_XS);
-                let transition = &mut self.scenes.transition;
-                if !matches!(transition.kind, TransitionKind::Cut) {
-                    let r = kit::slider_to(
-                        ui,
-                        "Duration",
-                        &mut transition.duration_ms,
-                        0..=10_000,
-                        0..=2000,
-                        kit::Unit::of(" ms"),
-                        Some(300),
-                    );
-                    // A drag lands on round numbers; typing takes any.
-                    if r.changed() && r.is_pointer_button_down_on() {
-                        transition.duration_ms = (transition.duration_ms + 25) / 50 * 50;
-                    }
-                }
-                transition_options(ui, &mut transition.kind);
-                let size = Vec2::new(
-                    ui.available_width(),
-                    theme::control_height() + theme::SPACE_XS,
-                );
-                more_transitions(ui, &mut transition.kind, size);
+                let size = transition_controls(ui, &mut self.scenes.transition);
                 let label = if self.studio_mode {
                     "Exit Studio Mode"
                 } else {
@@ -54,6 +31,78 @@ impl FerrousApp {
                 }
             });
     }
+}
+
+impl FerrousApp {
+    /// A scene's own transition, from its right-click menu.
+    pub(super) fn scene_transition_window(&mut self, ctx: &egui::Context) {
+        let Some(name) = &self.scene_transition else {
+            return;
+        };
+        let main = self.scenes.transition.clone();
+        // Renamed or deleted meanwhile: there is nothing to set any more.
+        let Some(scene) = self.scenes.scenes.iter_mut().find(|s| s.name == *name) else {
+            self.scene_transition = None;
+            return;
+        };
+        let mut open = true;
+        egui::Window::new("Scene transition")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_pos(ctx.content_rect().center() - Vec2::new(170.0, 200.0))
+            .show(ctx, |ui| {
+                ui.set_width(340.0);
+                ui.spacing_mut().item_spacing = Vec2::splat(theme::SPACE_S);
+                ui.label(RichText::new(&scene.name).font(theme::font_display(theme::TYPE_BODY)));
+                let mut own = scene.transition.is_some();
+                kit::switch(ui, &mut own, "Give this scene its own transition");
+                if own != scene.transition.is_some() {
+                    scene.transition = own.then_some(main);
+                }
+                match &mut scene.transition {
+                    Some(t) => {
+                        transition_controls(ui, t);
+                    }
+                    None => {
+                        kit::note(ui, "It uses the same transition as your other scenes.");
+                    }
+                }
+            });
+        let esc = !egui::Popup::is_any_open(ctx) && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if !open || esc {
+            self.scene_transition = None;
+        }
+    }
+}
+
+/// The kind of transition, how long it takes and what else it can be set to. Returns the size of its
+/// rows, for one that follows.
+fn transition_controls(ui: &mut egui::Ui, transition: &mut ferrous_core::Transition) -> Vec2 {
+    transition_tiles(ui, &mut transition.kind);
+    ui.add_space(theme::SPACE_XS);
+    if !matches!(transition.kind, TransitionKind::Cut) {
+        let r = kit::slider_to(
+            ui,
+            "Duration",
+            &mut transition.duration_ms,
+            0..=10_000,
+            0..=2000,
+            kit::Unit::of(" ms"),
+            Some(300),
+        );
+        // A drag lands on round numbers; typing takes any.
+        if r.changed() && r.is_pointer_button_down_on() {
+            transition.duration_ms = (transition.duration_ms + 25) / 50 * 50;
+        }
+    }
+    transition_options(ui, &mut transition.kind);
+    let size = Vec2::new(
+        ui.available_width(),
+        theme::control_height() + theme::SPACE_XS,
+    );
+    more_transitions(ui, &mut transition.kind, size);
+    size
 }
 
 /// The icon and colour a transition has wherever it is shown.

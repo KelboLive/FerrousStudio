@@ -16,7 +16,7 @@ impl FerrousApp {
             }
         }
         ui.separator();
-        if ui.button("New").clicked() {
+        if ui.button(menu_text(Icon::Plus, "New")).clicked() {
             let name = self.library.unique_name(
                 kind,
                 if kind == Kind::Profile {
@@ -38,7 +38,7 @@ impl FerrousApp {
             self.switch_library(kind, name);
             ui.close();
         }
-        if widgets::tip(ui.button("Duplicate"), "Duplicate").clicked() {
+        if widgets::tip(ui.button(menu_text(Icon::Copy, "Duplicate")), "Duplicate").clicked() {
             let name = self.library.unique_name(kind, &format!("{current} copy"));
             match kind {
                 Kind::Profile => {
@@ -51,16 +51,15 @@ impl FerrousApp {
             self.switch_library(kind, name);
             ui.close();
         }
-        ui.menu_button("Rename", |ui| {
+        crate::kit::form_menu(ui, menu_text(Icon::Rename, "Rename"), |ui| {
+            ui.set_width(300.0);
             let id = egui::Id::new(("rename_lib", kind == Kind::Profile));
             let mut buf = ui
                 .data_mut(|d| d.get_temp::<String>(id))
                 .unwrap_or_else(|| current.clone());
-            let r = ui.text_edit_singleline(&mut buf);
+            let go = crate::kit::name_row(ui, &mut buf, "Name", "Rename");
             ui.data_mut(|d| d.insert_temp(id, buf.clone()));
-            if (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                || widgets::tip(ui.button("Rename"), "Rename").clicked()
-            {
+            if go {
                 self.save_scenes_if_changed(true);
                 match self.library.rename(kind, &current, &buf) {
                     Ok(new) => {
@@ -77,7 +76,10 @@ impl FerrousApp {
             }
         });
         if ui
-            .add_enabled(names.len() > 1, egui::Button::new("Remove"))
+            .add_enabled(
+                names.len() > 1,
+                egui::Button::new(menu_text(Icon::Trash, "Remove")),
+            )
             .clicked()
         {
             if let Err(e) = self.library.remove(kind, &current) {
@@ -94,7 +96,10 @@ impl FerrousApp {
         }
         if kind == Kind::Collection {
             ui.separator();
-            if ui.button("Import from OBS Studio…").clicked() {
+            if ui
+                .button(menu_text(Icon::Import, "Import from OBS Studio…"))
+                .clicked()
+            {
                 self.obs_wizard = Some(crate::obs_import::Wizard::open());
                 ui.close();
             }

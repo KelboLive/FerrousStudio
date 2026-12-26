@@ -335,7 +335,7 @@ pub(super) fn source_menu(ui: &mut egui::Ui, m: MenuState) -> Option<SourceActio
         );
     });
     ui.menu_button(menu_text(Icon::Color, "Appearance"), |ui| {
-        ui.menu_button("Set Color", |ui| {
+        crate::kit::form_menu(ui, "Set Color", |ui| {
             ui.horizontal(|ui| {
                 for (c, name) in ROW_COLORS {
                     let col = Color32::from_rgb(c[0], c[1], c[2]);
@@ -350,13 +350,16 @@ pub(super) fn source_menu(ui: &mut egui::Ui, m: MenuState) -> Option<SourceActio
                     }
                 }
             });
-            let mut custom = m.color.unwrap_or([255, 255, 255]);
-            ui.horizontal(|ui| {
-                ui.label("Custom");
-                if ui.color_edit_button_srgb(&mut custom).changed() {
-                    pick.set(Some(SourceAction::SetColor(Some(custom))));
-                }
-            });
+            ui.add_space(theme::SPACE_XS);
+            // In place: a colour button would open a popup of its own, and that closes the menu.
+            let [r, g, b] = m.color.unwrap_or([255, 255, 255]);
+            let mut custom = Color32::from_rgb(r, g, b);
+            ui.spacing_mut().slider_width = 216.0;
+            let opaque = egui::color_picker::Alpha::Opaque;
+            if egui::color_picker::color_picker_color32(ui, &mut custom, opaque) {
+                let c = [custom.r(), custom.g(), custom.b()];
+                pick.set(Some(SourceAction::SetColor(Some(c))));
+            }
             if ui
                 .add_enabled(m.color.is_some(), egui::Button::new("Reset"))
                 .clicked()

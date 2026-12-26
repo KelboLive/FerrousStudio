@@ -139,7 +139,7 @@ fn scan_isolated(exe: Option<&Path>, bundle: &Path) -> Result<Vec<ClassInfo>, St
 /// The "+ VST3" menu next to "+ Add filter".
 pub fn add_menu(ui: &mut egui::Ui) -> Option<AudioFilter> {
     let mut picked = None;
-    ui.menu_button("+ VST3", |ui| {
+    crate::kit::form_menu(ui, "+ VST3", |ui| {
         start_scan(false);
         ui.set_min_width(280.0);
         let l = LIB.lock();
@@ -161,7 +161,10 @@ pub fn add_menu(ui: &mut egui::Ui) -> Option<AudioFilter> {
         let filter_id = egui::Id::new("vst3_search");
         let mut q: String = ui.data(|d| d.get_temp(filter_id)).unwrap_or_default();
         if l.classes.len() > 8 {
-            ui.add(egui::TextEdit::singleline(&mut q).hint_text("Search plugins"));
+            crate::kit::field(
+                ui,
+                egui::TextEdit::singleline(&mut q).hint_text("Search plugins"),
+            );
             ui.data_mut(|d| d.insert_temp(filter_id, q.clone()));
         }
         let ql = q.to_lowercase();

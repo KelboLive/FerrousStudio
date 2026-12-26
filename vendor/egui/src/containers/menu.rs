@@ -23,7 +23,8 @@ use epaint::{Shape, Stroke};
 ///
 /// Mainly removes the background stroke and the inactive background fill.
 pub fn menu_style(style: &mut Style) {
-    style.spacing.button_padding = vec2(2.0, 0.0);
+    // Ferrous patch: was 2.0, which left the words touching the edge of a lit row.
+    style.spacing.button_padding = vec2(8.0, 0.0);
     style.visuals.widgets.active.bg_stroke = Stroke::NONE;
     style.visuals.widgets.open.bg_stroke = Stroke::NONE;
     style.visuals.widgets.hovered.bg_stroke = Stroke::NONE;

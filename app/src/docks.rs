@@ -14,6 +14,7 @@ use ferrous_link::protocol::CodecKind;
 use ferrous_link::sender::SenderCodec;
 use ferrous_sysmon::Snapshot;
 
+use crate::kit;
 pub use crate::layout::Dock;
 use crate::layout::{self, Layout, Preset, PRESETS};
 use crate::theme;
@@ -38,6 +39,10 @@ fn menu_rhythm(ui: &mut egui::Ui) {
 /// right-click menu).
 pub fn preview_menu(ui: &mut egui::Ui, settings: &mut UiSettings) {
     menu_rhythm(ui);
+    kit::menu_group(ui, |ui| preview_choices(ui, settings));
+}
+
+fn preview_choices(ui: &mut egui::Ui, settings: &mut UiSettings) {
     ui.checkbox(
         &mut settings.preview_enabled,
         RichText::new("Enable preview").color(theme::text()),
@@ -84,71 +89,39 @@ pub fn view_menu(
     settings: &mut UiSettings,
     new_name: &mut String,
 ) -> bool {
-    ui.set_min_width(260.0);
-    ui.set_max_width(300.0);
+    ui.set_width(436.0);
     menu_rhythm(ui);
     let custom: Vec<(layout::Dock, String)> = settings
         .custom_docks
         .iter()
         .map(|c| (layout::Dock::Custom(c.id), c.name.clone()))
         .collect();
-    let all = layout::ALL
+    let all: Vec<(layout::Dock, String)> = layout::ALL
         .iter()
         .map(|d| (*d, d.title().to_string()))
-        .chain(custom);
-    for (d, title) in all {
-        let open = l.is_open(d);
+        .chain(custom)
+        .collect();
+    let gap = 6.0;
+    let size = Vec2::new((ui.available_width() - gap) / 2.0, 38.0);
+    for pair in all.chunks(2) {
         ui.horizontal(|ui| {
-            let mut shown = open;
-            // Reopening is always allowed; closing only if `can_close` (a canvas needs the other open).
-            let r = ui.add_enabled(
-                !open || l.can_close(d),
-                egui::Checkbox::new(&mut shown, RichText::new(title).color(theme::text())),
-            );
-            if r.changed() {
-                if shown {
-                    l.open(d)
-                } else {
-                    l.close(d)
-                }
+            ui.spacing_mut().item_spacing.x = gap;
+            for (d, title) in pair {
+                dock_card(ui, l, *d, title, size);
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if open {
-                    let mut floating = l.is_floating(d);
-                    if ui
-                        .toggle_value(&mut floating, RichText::new("float").color(theme::muted()))
-                        .on_hover_text(
-                            "Show in its own window (or drag its tab out of the main window)",
-                        )
-                        .changed()
-                    {
-                        if floating {
-                            let at = ui.ctx().content_rect().center() - egui::vec2(170.0, 190.0);
-                            l.float(d, at);
-                        } else {
-                            l.dock_back(d);
-                        }
-                    }
-                }
-            });
         });
+        ui.add_space(gap - 2.0);
     }
     ui.separator();
+    let entry = |icon: crate::icons::Icon, text: &str| format!("{}  {text}", icon.glyph());
     let edit_custom = ui
-        .button(format!(
-            "{}  Custom browser docks…",
-            crate::icons::Icon::Browser.glyph()
-        ))
+        .button(entry(crate::icons::Icon::Browser, "Custom browser docks…"))
         .on_hover_text("Add docks that show a web page: chat, alerts, activity feeds")
         .clicked();
     if edit_custom {
         ui.close();
     }
-    ui.separator();
-    ui.checkbox(&mut settings.lock_layout, "Lock docks")
-        .on_hover_text("Prevent docks from being dragged or closed by accident");
-    ui.separator();
-    ui.menu_button("Layout presets", |ui| {
+    ui.menu_button(entry(crate::icons::Icon::Grid, "Layout presets"), |ui| {
         for p in PRESETS {
             if ui.button(p.label()).clicked() {
                 *l = Layout::from_preset(p);
@@ -157,19 +130,25 @@ pub fn view_menu(
             }
         }
     });
-    ui.menu_button("Saved layouts", |ui| {
+    kit::form_menu(ui, entry(crate::icons::Icon::Save, "Saved layouts"), |ui| {
+        ui.set_width(300.0);
         if settings.saved_layouts.is_empty() {
-            ui.label(
-                RichText::new("No saved layouts yet")
-                    .font(theme::font_ui(theme::TYPE_MICRO))
-                    .color(theme::faint()),
-            );
+            ui.label(RichText::new("No saved layouts yet").color(theme::muted()));
         }
         let mut remove = None;
         for (name, data) in &settings.saved_layouts {
             ui.horizontal(|ui| {
+                let w = ui.available_width() - kit::FIELD_H - ui.spacing().item_spacing.x;
+                let open = egui::Button::new(name)
+                    .min_size(Vec2::new(w, kit::FIELD_H))
+                    .truncate();
                 if ui
-                    .button(RichText::new(name).color(theme::text()))
+                    .scope(|ui| {
+                        ui.set_max_width(w);
+                        ui.add(open)
+                    })
+                    .inner
+                    .on_hover_text("Use this layout")
                     .clicked()
                 {
                     if let Some(tree) = layout::parse(data) {
@@ -178,11 +157,7 @@ pub fn view_menu(
                     }
                     ui.close();
                 }
-                if ui
-                    .small_button("🗑")
-                    .on_hover_text("Delete this layout")
-                    .clicked()
-                {
+                if kit::icon_button(ui, crate::icons::Icon::Trash, "Delete this layout").clicked() {
                     remove = Some(name.clone());
                 }
             });
@@ -191,32 +166,140 @@ pub fn view_menu(
             settings.saved_layouts.remove(&n);
         }
         ui.separator();
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(new_name)
-                    .hint_text("Layout name")
-                    .desired_width(140.0),
-            );
-            if ui
-                .add_enabled(
-                    !new_name.trim().is_empty(),
-                    egui::Button::new("Save current"),
-                )
-                .clicked()
-            {
-                settings
-                    .saved_layouts
-                    .insert(new_name.trim().to_string(), layout::serialize(&l.tree));
-                new_name.clear();
-            }
-        });
+        if kit::name_row(ui, new_name, "Layout name", "Save current") {
+            settings
+                .saved_layouts
+                .insert(new_name.trim().to_string(), layout::serialize(&l.tree));
+            new_name.clear();
+        }
     });
-    if ui.button("Reset to default layout").clicked() {
+    let reset = entry(crate::icons::Icon::Undo, "Reset to default layout");
+    if ui.button(reset).clicked() {
         *l = Layout::from_preset(Preset::Ferrous);
         settings.lock_layout = false;
         ui.close();
     }
+    ui.separator();
+    kit::menu_group(ui, |ui| {
+        kit::switch(ui, &mut settings.lock_layout, "Lock docks in place");
+    });
     edit_custom
+}
+
+/// The icon and colour a dock has in the menu.
+fn dock_look(d: Dock) -> (crate::icons::Icon, Color32) {
+    use crate::icons::Icon;
+    use theme::hue;
+    match d {
+        Dock::Preview => (Icon::Display, hue::cyan()),
+        Dock::Vertical => (Icon::Phone, hue::pink()),
+        Dock::Scenes => (Icon::Scene, hue::green()),
+        Dock::Sources => (Icon::Layers, hue::blue()),
+        Dock::Controls => (Icon::Record, theme::rec()),
+        Dock::Mixer => (Icon::Faders, hue::cyan()),
+        Dock::Transitions => (Icon::Fade, hue::violet()),
+        Dock::Properties => (Icon::Sliders, hue::amber()),
+        Dock::Stats => (Icon::Chart, hue::green()),
+        Dock::Performance => (Icon::Gauge, hue::teal()),
+        Dock::TikTok => (Icon::Broadcast, hue::pink()),
+        Dock::TikTokChat => (Icon::Chat, hue::pink()),
+        Dock::Soundboard => (Icon::Music, hue::amber()),
+        Dock::Custom(_) => (Icon::Browser, hue::teal()),
+    }
+}
+
+/// A dock in the menu: lit in its colour while it is shown, a click shows or hides it. While it is
+/// shown, the button at its right takes it out into a window of its own and back.
+fn dock_card(ui: &mut egui::Ui, l: &mut Layout, d: Dock, title: &str, size: Vec2) {
+    use crate::icons::{self, Icon};
+    let open = l.is_open(d);
+    // Showing one is always possible; hiding only if `can_close` (a canvas needs the other open).
+    let free = !open || l.can_close(d);
+    let floating = open && l.is_floating(d);
+    let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+    let out =
+        egui::Rect::from_center_size(Pos2::new(r.right() - 20.0, r.center().y), Vec2::splat(26.0));
+    let pop = open.then(|| ui.interact(out, resp.id.with("pop"), Sense::click()));
+    let on_pop = pop.as_ref().is_some_and(|p| p.hovered());
+    let (icon, hue) = dock_look(d);
+    let p = ui.painter();
+    let base = if open {
+        theme::surface().lerp_to_gamma(hue, 0.07)
+    } else {
+        theme::control_fill().gamma_multiply(0.55)
+    };
+    let lit = resp.hovered() && free && !on_pop;
+    let fill = if lit {
+        base.lerp_to_gamma(Color32::WHITE, 0.06)
+    } else {
+        base
+    };
+    let radius = theme::radius_control();
+    p.rect_filled(r, radius, fill);
+    let edge = if resp.has_focus() {
+        theme::focus_ring()
+    } else if open {
+        Stroke::new(1.0, hue.gamma_multiply(0.24))
+    } else {
+        Stroke::NONE
+    };
+    p.rect_stroke(r, radius, edge, egui::StrokeKind::Inside);
+    let tile =
+        egui::Rect::from_center_size(Pos2::new(r.left() + 20.0, r.center().y), Vec2::splat(26.0));
+    icons::wash_tile(p, tile, icon, if open { hue } else { theme::faint() });
+    let from = Pos2::new(tile.right() + 8.0, r.center().y);
+    let right = if open { out.left() } else { r.right() };
+    kit::one_line(
+        p,
+        from,
+        title,
+        theme::font_ui(13.5),
+        if open { theme::text() } else { theme::muted() },
+        right - from.x - 4.0,
+    );
+    if let Some(pop) = pop {
+        if on_pop {
+            p.rect_filled(out, 7.0, theme::hover_fill());
+        }
+        let ink = match (floating, on_pop) {
+            (true, _) => hue,
+            (_, true) => theme::text(),
+            _ => theme::muted(),
+        };
+        let side = Icon::External;
+        icons::paint(p, out.shrink(5.0), side, ink);
+        let tip = if floating {
+            "Put it back in the main window"
+        } else {
+            "Show it in its own window"
+        };
+        pop.widget_info(|| {
+            let name = format!("{title}: {tip}");
+            egui::WidgetInfo::labeled(egui::Role::Button, true, name)
+        });
+        if pop.on_hover_text(tip).clicked() {
+            if floating {
+                l.dock_back(d);
+            } else {
+                let at = ui.ctx().content_rect().center() - egui::vec2(170.0, 190.0);
+                l.float(d, at);
+            }
+            return;
+        }
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, free, open, title));
+    let resp = if free {
+        resp
+    } else {
+        resp.on_hover_text("One canvas always stays open")
+    };
+    if resp.clicked() && free {
+        if open {
+            l.close(d);
+        } else {
+            l.open(d);
+        }
+    }
 }
 
 // ---------------------------------------------------------------- graphs

@@ -2,9 +2,11 @@
 //! Every action, scene, source type and setting is reachable by name, so
 //! nobody has to know where anything lives.
 
-use eframe::egui::{self, Align2, Key, RichText};
+use eframe::egui::{self, pos2, Align2, Color32, Key, Rect, RichText, Sense, Vec2};
 
 use crate::add_source::Kind;
+use crate::icons::{self, Icon};
+use crate::kit;
 use crate::theme;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -96,17 +98,20 @@ impl Palette {
         if enter {
             chosen = hits.get(self.selected).map(|i| i.cmd.clone());
         }
-        egui::Window::new("Command palette")
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_TOP, [0.0, 80.0])
-            .fixed_size([520.0, 0.0])
+        // Over a light shade that takes the clicks: one anywhere else puts the palette away and does
+        // nothing more, so the search box in the top bar doesn't open it again.
+        let id = egui::Id::new("command_palette");
+        let area = egui::Modal::default_area(id).anchor(Align2::CENTER_TOP, [0.0, 80.0]);
+        let shown = egui::Modal::new(id)
+            .area(area)
+            .backdrop_color(Color32::from_black_alpha(90))
+            .frame(egui::Frame::window(&ctx.global_style()))
             .show(ctx, |ui| {
-                let r = ui.add(
+                ui.set_width(520.0);
+                let r = kit::field(
+                    ui,
                     egui::TextEdit::singleline(&mut self.query)
-                        .hint_text("🔍 Type a command, scene, source or setting…")
-                        .desired_width(f32::INFINITY),
+                        .hint_text("Type a command, scene, source or setting…"),
                 );
                 if self.just_opened {
                     r.request_focus();
@@ -116,58 +121,93 @@ impl Palette {
                     self.selected = 0;
                 }
                 ui.add_space(theme::SPACE_XS);
+                ui.spacing_mut().item_spacing.y = 2.0;
                 if hits.is_empty() {
-                    ui.label(
-                        RichText::new(
-                            "Nothing matches. Try “record”, “mic”, “scene” or “bitrate”.",
-                        )
-                        .small()
-                        .color(theme::muted()),
+                    kit::note(
+                        ui,
+                        "Nothing matches. Try “record”, “mic”, “scene” or “bitrate”.",
                     );
                 }
                 for (n, it) in hits.iter().enumerate() {
-                    let row = ui.horizontal(|ui| {
-                        let sel = n == self.selected;
-                        let r = ui.add_sized(
-                            [ui.available_width() - 110.0, theme::control_height()],
-                            egui::Button::selectable(sel, &it.label),
-                        );
-                        if sel {
-                            // Selected is a tint plus the left rail, everywhere.
-                            theme::selection_rail(
-                                ui.painter(),
-                                r.rect,
-                                theme::radius_control(),
-                                theme::accent(),
-                            );
-                        }
-                        // Same size as the row's label: at 11 pt beside 12 pt the
-                        // boxes centre and the baselines disagree (§6.4's defect).
-                        ui.label(
-                            RichText::new(it.group)
-                                .font(theme::font_ui(theme::TYPE_BODY))
-                                .color(theme::muted()),
-                        );
-                        r
-                    });
-                    if row.inner.clicked() {
+                    let row = item_row(ui, it, n == self.selected);
+                    if row.clicked() {
                         chosen = Some(it.cmd.clone());
                     }
-                    if row.inner.hovered() && ui.input(|i| i.pointer.delta().length() > 0.0) {
+                    if row.hovered() && ui.input(|i| i.pointer.delta().length() > 0.0) {
                         self.selected = n;
                     }
                 }
+                ui.add_space(theme::SPACE_XS);
                 ui.label(
-                    RichText::new("↑↓ choose · Enter run · Esc close")
-                        .small()
+                    RichText::new("Up and Down choose, Enter runs, Esc closes")
+                        .font(theme::font_ui(theme::TYPE_MICRO))
                         .color(theme::muted()),
                 );
             });
-        if esc || chosen.is_some() {
+        let away = shown.should_close();
+        if esc || away || chosen.is_some() {
             self.open = false;
         }
         chosen
     }
+}
+
+/// What a command looks like: the icon and colour the same thing has elsewhere in the app.
+fn look(cmd: &Cmd) -> (Icon, Color32) {
+    use theme::hue;
+    match cmd {
+        Cmd::ToggleRecording => (Icon::Record, theme::rec()),
+        Cmd::ToggleStreaming => (Icon::Broadcast, hue::violet()),
+        Cmd::ToggleReplay => (Icon::Clock, hue::cyan()),
+        Cmd::SaveReplay => (Icon::Save, hue::green()),
+        Cmd::OpenSettings => (Icon::Gear, hue::violet()),
+        Cmd::SettingsTab(tab) => crate::settings_ui::tab_look(tab),
+        Cmd::AddSource(kind) => kind.look(),
+        Cmd::SwitchScene(_) => (Icon::Scene, hue::green()),
+        Cmd::NewScene => (Icon::Plus, hue::green()),
+        Cmd::ToggleMode => (Icon::Switch, hue::teal()),
+        Cmd::Undo => (Icon::Undo, hue::blue()),
+        Cmd::Redo => (Icon::Redo, hue::blue()),
+        Cmd::OpenRecordings => (Icon::Folder, hue::amber()),
+        Cmd::Tour => (Icon::Star, hue::amber()),
+        Cmd::Troubleshooting => (Icon::Wrench, hue::amber()),
+        Cmd::ReportProblem => (Icon::Megaphone, hue::pink()),
+        Cmd::PasteImage => (Icon::Image, hue::green()),
+        Cmd::DuplicateSource => (Icon::Copy, hue::blue()),
+        Cmd::ToggleSourceVisible => (Icon::Eye, hue::cyan()),
+        Cmd::RemoveSource => (Icon::Trash, hue::pink()),
+        Cmd::StudioMode => (Icon::Studio, hue::blue()),
+        Cmd::Presets => (Icon::Lightning, hue::amber()),
+        Cmd::EricCheck => (Icon::Headset, hue::pink()),
+    }
+}
+
+/// One command: its icon, its name, and the group's name at the right.
+fn item_row(ui: &mut egui::Ui, it: &Item, on: bool) -> egui::Response {
+    let size = Vec2::new(ui.available_width(), 36.0);
+    let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+    let p = ui.painter();
+    if on {
+        p.rect_filled(r, theme::radius_control(), theme::selected_fill());
+        theme::selection_rail(p, r, theme::radius_control(), theme::accent());
+    }
+    let (icon, hue) = look(&it.cmd);
+    let tile = Rect::from_center_size(pos2(r.left() + 20.0, r.center().y), Vec2::splat(26.0));
+    icons::wash_tile(p, tile, icon, hue);
+    let font = theme::font_ui(theme::TYPE_BODY);
+    let end = pos2(r.right() - 10.0, r.center().y);
+    let tag = p.text(
+        end,
+        Align2::RIGHT_CENTER,
+        it.group,
+        font.clone(),
+        theme::muted(),
+    );
+    let from = pos2(tile.right() + 10.0, r.center().y);
+    let room = tag.left() - from.x - 10.0;
+    kit::one_line(p, from, &it.label, font, theme::text(), room);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &it.label));
+    resp
 }
 
 /// How well `query` matches `text` (higher is better); `None` if it doesn't.
@@ -258,6 +298,50 @@ mod tests {
                 "",
             ),
         ]
+    }
+
+    /// A click beside it puts it away and runs nothing; one on a row runs that row.
+    #[test]
+    fn a_click_outside_closes_it() {
+        let run = |at: egui::Pos2| {
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx);
+            let mut p = Palette::default();
+            p.toggle();
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let mut ran = None;
+            for events in [
+                vec![],
+                vec![],
+                vec![egui::Event::PointerMoved(at)],
+                vec![button(true)],
+                vec![button(false)],
+                vec![],
+            ] {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        pos2(0.0, 0.0),
+                        Vec2::new(1000.0, 700.0),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    if let Some(cmd) = p.show(ui.ctx(), &items()) {
+                        ran = Some(cmd);
+                    }
+                });
+                out.textures_delta.clear();
+            }
+            (p.open, ran)
+        };
+        assert_eq!(run(pos2(60.0, 600.0)), (false, None));
+        assert_eq!(run(pos2(500.0, 160.0)), (false, Some(Cmd::ToggleRecording)));
     }
 
     #[test]
