@@ -6,8 +6,6 @@
 //! says what is wrong in plain words and, where one click can fix it, offers
 //! that click. Raw engine errors get the same treatment in [`friendly`].
 
-#![allow(dead_code)] // the probe API is wired into app.rs by its owning lane (docs/archive/APP-ERIC.md)
-
 use std::collections::HashMap;
 use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::Path;
@@ -454,6 +452,7 @@ pub enum ProbeResult {
 }
 
 impl ProbeResult {
+    #[cfg(test)]
     pub fn text(&self) -> &str {
         match self {
             Self::Ok(t) | Self::Warn(t) | Self::Fail(t) | Self::Skipped(t) => t,
@@ -817,6 +816,7 @@ pub fn start(host: &dyn Host, settings: &Settings, budget: Duration) -> Job {
 
 /// Runs every probe and waits (on this thread) until all have answered or their bounds expire.
 /// The call is bounded by `budget`; use [`start`] from a UI thread and poll the [`Job`].
+#[cfg(test)]
 pub fn run_probes(host: &dyn Host, settings: &Settings, budget: Duration) -> Vec<Probe> {
     let mut job = start(host, settings, budget);
     loop {
@@ -1342,7 +1342,6 @@ fn advice_for(probe: &Probe, severity: EricSeverity, detail: String) -> EricAdvi
 
 /// The live shell adapter: the engine's mixer, the cached encoder probe and the app's scene
 /// verdict. `scene` is the first `scene-*` advice from `helper::check_my_setup` (or `None`).
-#[allow(dead_code)] // the app.rs lane constructs this in its "Check my setup" hook
 pub struct LiveHost<'a> {
     pub engine: &'a ferrous_engine::Engine,
     pub probe: Option<&'a ferrous_encode::ProbeResult>,

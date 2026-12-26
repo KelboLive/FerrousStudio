@@ -15,25 +15,7 @@ impl FerrousApp {
             return;
         }
         // The inputs borrow `self`; collect the result before touching `self` again.
-        let result = {
-            let probe = self.probe.lock().clone();
-            let ffmpeg = ferrous_encode::ffmpeg::locate(&self.settings.ffmpeg_path);
-            let status = self.engine.status();
-            let inputs = crate::diagnostics::Inputs {
-                settings: &self.settings,
-                probe: &probe,
-                monitors: &self.monitors,
-                scenes: &self.scenes.scenes,
-                renderer: &status.renderer,
-                fps: status.fps,
-                lagged_frames: status.lagged_frames,
-                recording: status.recording.active,
-                recording_path: status.recording_path.as_deref(),
-                streaming: status.streaming.active,
-                ffmpeg: &ffmpeg,
-            };
-            crate::report::save_bundle(&inputs)
-        };
+        let result = self.with_diagnostics(crate::report::save_bundle);
         match result {
             Ok(path) => {
                 self.toast(format!("Diagnostics saved to {}", path.display()), false);

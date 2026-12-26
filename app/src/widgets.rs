@@ -181,20 +181,6 @@ pub fn focus_stroke() -> egui::Stroke {
     theme::focus_ring()
 }
 
-/// How a big action button is drawn.
-#[derive(Clone, Copy, PartialEq, Eq)]
-// Primary is the only tone the chrome still uses; the other two are the framed
-// fallback for call sites that have not moved to the shell's secondary action.
-#[allow(dead_code)]
-pub enum Tone {
-    /// Start Streaming / Transition: accent filled, red while live.
-    Primary,
-    /// Start Recording: surface with a red dot; the outline turns red while recording.
-    Record,
-    /// Save Replay, virtual camera, Studio Mode.
-    Ghost,
-}
-
 /// A label that fits `room`: **body** when the whole label fits, else a point smaller, else **micro**,
 /// and micro with a trailing `…` when none does.
 ///
@@ -244,7 +230,7 @@ pub(crate) fn fitted_label_as(
     at(&format!("{}…", text[..end].trim_end()), theme::TYPE_MICRO)
 }
 
-/// The full action button: an optional icon (or record dot), the label, a short value at the right
+/// The full action button: an optional icon, the label, a short value at the right
 /// end (a running time), and hover, pressed and keyboard-focus states. It keeps the same gutter as
 /// the shell's secondary actions, so it lines up over a column of them.
 pub fn action_button_with(
@@ -252,7 +238,6 @@ pub fn action_button_with(
     icon: Option<Icon>,
     label: &str,
     trail: &str,
-    tone: Tone,
     active: bool,
     height: f32,
 ) -> egui::Response {
@@ -272,31 +257,19 @@ pub fn action_button_with(
             c.lerp_to_gamma(Color32::WHITE, 0.06 * lit)
         }
     };
-    let (ink, dot) = match tone {
-        Tone::Primary if active => {
-            p.rect_filled(rect, radius, lift(theme::live()));
-            (theme::on(theme::live()), None)
+    let ink = if active {
+        p.rect_filled(rect, radius, lift(theme::live()));
+        theme::on(theme::live())
+    } else {
+        // Solid accent: the one filled control, so it always means "the main action". The shell's one
+        // shadow lifts it, and is dropped in high contrast where a soft halo only muddies the edge.
+        let mut shadow = theme::shadow();
+        if theme::high_contrast() {
+            shadow.color = Color32::TRANSPARENT;
         }
-        Tone::Primary => {
-            // Solid accent: the one filled control, so it always means "the main action". The
-            // shell's one shadow lifts it, and is dropped in high contrast where a soft halo only
-            // muddies the edge.
-            let mut shadow = theme::shadow();
-            if theme::high_contrast() {
-                shadow.color = Color32::TRANSPARENT;
-            }
-            p.add(shadow.as_shape(rect, radius));
-            p.rect_filled(rect, radius, lift(theme::accent()));
-            (theme::on_accent(), None)
-        }
-        Tone::Record => {
-            p.rect_filled(rect, radius, lift(theme::control_fill()));
-            (theme::text(), Some(theme::rec()))
-        }
-        Tone::Ghost => {
-            p.rect_filled(rect, radius, lift(theme::control_fill()));
-            (theme::text(), None)
-        }
+        p.add(shadow.as_shape(rect, radius));
+        p.rect_filled(rect, radius, lift(theme::accent()));
+        theme::on_accent()
     };
     if resp.has_focus() {
         p.rect_stroke(rect, radius, focus_stroke(), egui::StrokeKind::Inside);
@@ -304,14 +277,12 @@ pub fn action_button_with(
 
     theme::raise(p, rect, theme::radius_control());
 
-    // Icon (or dot) in a fixed gutter, then the label: a column of these buttons lines up its icons
+    // Icon in a fixed gutter, then the label: a column of these buttons lines up its icons
     // and its words. Too narrow for the gutter, the padding goes first. The label keeps the ramp's
     // integer sizes (see `fitted_label`): body when it fits, micro when only that fits, micro with
     // an ellipsis when neither does.
     let lead = if icon.is_some() {
         icons::lead_gutter(rect.width())
-    } else if dot.is_some() {
-        16.0
     } else {
         0.0
     };
@@ -330,22 +301,13 @@ pub fn action_button_with(
     }
     let left = rect.left() + pad;
     let cy = rect.center().y;
-    match (icon, dot) {
-        // The same tile as the rows under it, washed in the button's ink: a colour would not read
-        // on a filled button.
-        (Some(icon), _) => {
-            let tile =
-                egui::Rect::from_center_size(egui::pos2(left + lead / 2.0, cy), Vec2::splat(lead));
-            p.rect_filled(tile, (lead * 0.30).round(), ink.gamma_multiply(0.16));
-            icons::paint(p, tile.shrink(lead * 0.2), icon, ink);
-        }
-        (None, Some(color)) => icons::paint(
-            p,
-            egui::Rect::from_center_size(egui::pos2(left + lead / 2.0, cy), Vec2::splat(18.0)),
-            if active { Icon::Stop } else { Icon::Record },
-            color,
-        ),
-        (None, None) => {}
+    // The same tile as the rows under it, washed in the button's ink: a colour would not read on a
+    // filled button.
+    if let Some(icon) = icon {
+        let tile =
+            egui::Rect::from_center_size(egui::pos2(left + lead / 2.0, cy), Vec2::splat(lead));
+        p.rect_filled(tile, (lead * 0.30).round(), ink.gamma_multiply(0.16));
+        icons::paint(p, tile.shrink(lead * 0.2), icon, ink);
     }
     p.galley(
         egui::pos2(left + lead + gap, cy - galley.size().y / 2.0),

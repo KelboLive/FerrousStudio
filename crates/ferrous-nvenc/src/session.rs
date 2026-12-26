@@ -41,7 +41,6 @@ use crate::encoder::{GpuEncoder, Pending};
 use crate::fabric::{ConversionKey, Conversions};
 use crate::share::{
     AttachError, AttachOptions, ConfigHash, Consumer, ConsumerHub, GroupMeta, SessionControl,
-    SessionRegistry,
 };
 use crate::{Config, Sink, Stats};
 
@@ -52,9 +51,6 @@ pub struct GroupOptions {
     /// example a recording restarted while streaming) can reuse it. `None` closes immediately.
     pub idle_grace: Option<Duration>,
 }
-
-/// A registry of shared NVENC sessions keyed by encoding identity.
-pub type NvencRegistry = SessionRegistry<SessionGroup>;
 
 /// The session's control half, shared with the fan-out hub through a weak reference.
 struct EncoderControl {

@@ -305,7 +305,6 @@ impl FerrousApp {
                 Some(Icon::Broadcast),
                 label,
                 &time(st.streaming.active, st.streaming.elapsed),
-                Tone::Primary,
                 streaming,
                 action_h,
             )

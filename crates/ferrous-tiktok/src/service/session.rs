@@ -147,11 +147,7 @@ pub enum LiveStatus {
     Error(String),
 }
 
-impl LiveStatus {
-    pub fn is_working(&self) -> bool {
-        matches!(self, Self::Starting | Self::Ending)
-    }
-}
+impl LiveStatus {}
 
 /// The public room feed state (requires the `live` feature).
 #[cfg(feature = "live")]
@@ -687,7 +683,7 @@ impl Shared {
                 self.publish_state();
 
                 let shared = self.clone();
-                let recovered = live.clone();
+                let recovered = live;
                 self.rt.spawn(async move {
                     let result = recovered.lock().await.recover_orphan().await;
                     shared.finish_recover(result);

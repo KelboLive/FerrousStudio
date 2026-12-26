@@ -129,7 +129,7 @@ a 4090 is a small annoyance, an `Ok` on a machine that drops frames is a broken 
 
 ## 5. Where the verdict is used
 
-* **Onboarding, step 2** (`app/src/onboarding.rs`): every canvas offer carries its verdict; a
+* **Onboarding, step 2** (never shipped, removed in 1.2.0): every canvas offer carries its verdict; a
   non-`Ok` offer shows the model's reason underneath. **4K is listed only when the verdict is `Ok`**
   — not today — and the sheet says why with the model's own words
   (`four_k_note` → `HardwareFacts::capability(3840, 2160, 60, encoder)`). The answer to "Do you have

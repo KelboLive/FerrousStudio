@@ -307,7 +307,6 @@ impl SettingsWindow {
 
     /// Re-captures the baseline from the current draft. `app.rs` calls this after the engine has
     /// accepted an Apply (the one hook this lane needs); opening the dialog does the same thing.
-    #[allow(dead_code)] // the app.rs lane's Apply handler calls this (docs/archive/SETTINGS-DIFF.md §6)
     pub fn rebase_baseline(&mut self) {
         self.baseline = Some(settings_diff::Baseline::capture(&self.draft));
         self.show_diff = false;

@@ -269,11 +269,12 @@ impl Tab {
     }
 }
 
-pub(super) fn tab_name(t: Tab) -> &'static str {
-    t.label()
-}
-
 /// Every setting as `(name, tab key, extra search words)`, for the command palette.
 pub fn index() -> Vec<(&'static str, &'static str, &'static str)> {
     INDEX.iter().map(|(n, t, w)| (*n, t.key(), *w)).collect()
+}
+
+#[cfg(test)]
+pub(super) fn tab_name(t: Tab) -> &'static str {
+    t.label()
 }

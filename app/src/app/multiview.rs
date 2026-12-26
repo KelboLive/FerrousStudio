@@ -71,16 +71,9 @@ impl FerrousApp {
                         if self.multiview_dock.columns != columns {
                             self.multiview_dock.columns = columns;
                         }
-                        let canvas = (cw as u32, ch as u32);
                         let present_sheet = self.render_state.is_some()
                             && self.engine.window_multiview_sheet_supported();
-                        let dock_open = self.multiview_open
-                            && self.multiview_visible
-                            && !Self::window_hidden(ui.ctx());
-                        let status = self.engine.multiview_status();
-                        let _ = (canvas, status);
                         let view = crate::docks::multiview::MultiviewView {
-                            open: dock_open,
                             present_sheet,
                             programme: self.program_texture(),
                             sheet: self.window_multiview.map(|(_, texture)| {

@@ -461,7 +461,7 @@ impl FfmpegSource {
 
         let video_thread = {
             let (latest, alive, stop, errors) =
-                (latest.clone(), alive.clone(), stop.clone(), errors.clone());
+                (latest.clone(), alive.clone(), stop.clone(), errors);
             let serial = serial.clone();
             thread::spawn(move || {
                 let mut out = stdout;

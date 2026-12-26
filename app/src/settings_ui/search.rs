@@ -1,24 +1,6 @@
 // Moved verbatim from settings_ui.rs (APP-SPLIT-PLAN-2, commit 1).
 use super::*;
 
-/// Entries matching every word of `query`. The palette exports [`INDEX`]; this helper is kept for
-/// its name-and-words test (the Settings box uses [`settings_diff::search`]).
-#[allow(dead_code)]
-pub(super) fn search_hits(query: &str) -> Vec<(&'static str, Tab)> {
-    let words: Vec<String> = query.split_whitespace().map(|w| w.to_lowercase()).collect();
-    if words.is_empty() {
-        return Vec::new();
-    }
-    INDEX
-        .iter()
-        .filter(|(name, tab, extra)| {
-            let hay = format!("{} {} {}", name, tab_name(*tab), extra).to_lowercase();
-            words.iter().all(|w| hay.contains(w.as_str()))
-        })
-        .map(|(n, t, _)| (*n, *t))
-        .collect()
-}
-
 /// Cross-tab results: `Section · Label` plus the value formatted by the diff panel's formatter.
 pub(super) fn search_results_ui(
     ui: &mut egui::Ui,
@@ -148,6 +130,24 @@ pub(super) fn search_results_ui(
             *chosen = Some(hit.field.clone());
         }
     }
+}
+
+/// Entries matching every word of `query`. The palette exports [`INDEX`]; this helper is kept for
+/// its name-and-words test (the Settings box uses [`settings_diff::search`]).
+#[cfg(test)]
+pub(super) fn search_hits(query: &str) -> Vec<(&'static str, Tab)> {
+    let words: Vec<String> = query.split_whitespace().map(|w| w.to_lowercase()).collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    INDEX
+        .iter()
+        .filter(|(name, tab, extra)| {
+            let hay = format!("{} {} {}", name, tab_name(*tab), extra).to_lowercase();
+            words.iter().all(|w| hay.contains(w.as_str()))
+        })
+        .map(|(n, t, _)| (*n, *t))
+        .collect()
 }
 
 #[cfg(test)]

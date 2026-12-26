@@ -21,7 +21,7 @@ recommended  h264_nvenc, preset p5, both outputs
 
 A machine with no NVIDIA driver gets `libx264` / `veryfast` and everything else the same.
 
-## 1. The first run (`app/src/onboarding.rs`)
+## 1. The first run (planned; setup today is `app/src/setup.rs`)
 
 Three steps, shown only for a **new** profile (`ferrous_core::settings::profile_exists` is false and
 `ui.onboarding_done` is false) and never again after Finish or Skip. An existing profile is never

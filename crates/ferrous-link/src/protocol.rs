@@ -309,11 +309,6 @@ impl<W: Write> MessageWriter<W> {
         self.staged.len()
     }
 
-    /// Payload bytes accepted by `send` (framing and AEAD tags excluded).
-    pub fn payload_bytes(&self) -> u64 {
-        self.bytes
-    }
-
     /// Capacity of the reused record buffer (it grows to the largest batch and stops there).
     pub fn staged_capacity(&self) -> usize {
         self.staged.capacity()

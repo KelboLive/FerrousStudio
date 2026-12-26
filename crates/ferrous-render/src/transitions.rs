@@ -143,36 +143,45 @@ fn crop(f: &VideoFrame, x: u32, y: u32, w: u32, h: u32) -> VideoFrame {
     VideoFrame::new(w, h, out)
 }
 
+/// The brightness of a rectangle of a frame, read where it is.
+fn matte_of(f: &VideoFrame, x: u32, y: u32, w: u32, h: u32) -> Matte {
+    let mut luma = vec![0u8; (w * h) as usize];
+    luma.par_chunks_exact_mut(w.max(1) as usize)
+        .enumerate()
+        .for_each(|(row, out)| {
+            let s = (((y as usize + row) * f.width as usize) + x as usize) * 4;
+            let px = f.data[s..s + w as usize * 4].as_chunks::<4>().0;
+            for (o, p) in out.iter_mut().zip(px) {
+                *o = luma_of(p);
+            }
+        });
+    Matte {
+        width: w,
+        height: h,
+        luma,
+    }
+}
+
 /// Splits one video frame into its optional picture and its matte.
 pub fn split_matte(f: &VideoFrame, layout: MatteLayout) -> (Option<VideoFrame>, Matte) {
-    let to_matte = |m: &VideoFrame| Matte {
-        width: m.width,
-        height: m.height,
-        luma: m
-            .data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|p| luma_of(p))
-            .collect(),
-    };
+    let whole = || matte_of(f, 0, 0, f.width, f.height);
     match layout {
-        MatteLayout::Luma => (None, to_matte(f)),
+        MatteLayout::Luma => (None, whole()),
         MatteLayout::Horizontal if f.width >= 2 => {
             let w = f.width / 2;
             (
                 Some(crop(f, 0, 0, w, f.height)),
-                to_matte(&crop(f, w, 0, w, f.height)),
+                matte_of(f, w, 0, w, f.height),
             )
         }
         MatteLayout::Vertical if f.height >= 2 => {
             let h = f.height / 2;
             (
                 Some(crop(f, 0, 0, f.width, h)),
-                to_matte(&crop(f, 0, h, f.width, h)),
+                matte_of(f, 0, h, f.width, h),
             )
         }
-        _ => (None, to_matte(f)),
+        _ => (None, whole()),
     }
 }
 

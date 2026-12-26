@@ -1298,7 +1298,7 @@ fn setup_session(
     )));
     let callback_handler = handler.clone();
     let callback_pool = pool.clone();
-    let callback_device = d3d.clone();
+    let callback_device = d3d;
     #[cfg(test)]
     let callback_counters = shared.counters.clone();
     let frame_token = pool.FrameArrived(&TypedEventHandler::<

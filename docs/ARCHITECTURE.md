@@ -72,9 +72,9 @@ Each part owns one job. Knowing what it must *not* do is usually the quickest wa
 Also in the repository: `plugins/example` (start your own plugin from this), `plugins/vst3-test-gain` (for tests),
 `fuzz` (robustness tests) and `vendor` (copies of egui with small changes, each described in its `FERROUS-PATCH.md`).
 
-These crates are built and tested but **not part of the app**: `ferrous-ffgpu`, `ferrous-mf-encode`,
-`ferrous-multiview`, `ferrous-remote-dispatch` and `ferrous-webdock`. They are left over from experiments and an earlier
-interface. Don't build on them without asking.
+Two crates are unfinished experiments, built and tested but **not part of the app**: `ferrous-ffgpu` (FFmpeg decoding
+straight to the graphics card) and `ferrous-mf-encode` (Windows' own hardware encoders). Don't build on them without
+asking.
 
 ## Finding your way in the code
 

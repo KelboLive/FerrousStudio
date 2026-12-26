@@ -137,11 +137,6 @@ impl TikTokDock {
         self.service.stream_stopped();
     }
 
-    /// For app shutdown, from a non-async thread. Ends the room and waits (max 10 s).
-    pub fn end_blocking(&mut self) {
-        let _ = self.end_blocking_within(Duration::from_secs(10));
-    }
-
     /// End the room, waiting at most `wait` for Streamlabs to answer. Returns true when the room is
     /// confirmed ended (or there was none); on timeout the session id stays in memory and on disk so
     /// `recover_orphan` can close it next launch.

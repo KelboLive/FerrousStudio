@@ -309,6 +309,8 @@ pub struct AudioChannel {
     /// Extra gain multiplier the Soundboard applies to duck this channel while a pad plays
     /// (1.0 = no ducking). Separate from `volume` so ducking doesn't fight the user's fader.
     duck: AtomicF32,
+    /// What the last tick multiplied by, so a change can be a ramp. NaN before the first one.
+    applied_gain: AtomicF32,
 }
 
 impl AudioChannel {
@@ -332,6 +334,7 @@ impl AudioChannel {
             buffer: Arc::new(SampleRing::new()),
             permanent,
             duck: AtomicF32::new(1.0),
+            applied_gain: AtomicF32::new(f32::NAN),
         }
     }
     pub fn volume(&self) -> f32 {
@@ -1071,13 +1074,6 @@ impl Mixer {
         MASTER_LIMITER_THRESHOLD_DB
     }
 
-    /// Whether the master limiter is engaged. Always true: the limiter has no bypass, so a mix
-    /// that stays under the ceiling passes through it bit-identically (gain 1.0) instead of being
-    /// switched in and out.
-    pub fn master_limiter_enabled(&self) -> bool {
-        true
-    }
-
     /// The master limiter's current gain reduction in dB, `0.0` when it is not limiting. Measured
     /// on the program bus (track 1) after the master fader and mute; the value holds the highest
     /// reduction of the last tick and decays with the meter ballistics (~300 ms), so a 30 Hz
@@ -1111,11 +1107,6 @@ impl Mixer {
         self.loudness.report()
     }
 
-    /// One track's reading (0-based; out of range is an empty reading).
-    pub fn track_loudness(&self, track: usize) -> LoudnessSnapshot {
-        self.loudness.snapshot(track)
-    }
-
     /// The master reading: track 1 after the master fader. See [`Mixer::loudness`].
     pub fn master_loudness(&self) -> LoudnessSnapshot {
         let mut snapshot = self.loudness.snapshot(MASTER_SLOT);
@@ -1124,14 +1115,6 @@ impl Mixer {
         snapshot.limiter_reduction_db = self.limiter_reduction_db();
         snapshot.limiter_threshold_db = self.master_limiter_threshold_db();
         snapshot
-    }
-
-    /// Clears the integrated, short-term, peak and loudness-range windows of every track and the
-    /// master. Takes effect on the analysis thread within one 10 ms tick while audio is flowing
-    /// (within one publish interval when it is not); reading `None` from then on means "nothing
-    /// measured since the reset".
-    pub fn reset_loudness(&self) {
-        self.loudness.reset();
     }
 
     /// Whether the mix tick feeds the loudness meter (default on). Off costs one atomic load per
@@ -1143,6 +1126,12 @@ impl Mixer {
     /// See [`Mixer::loudness_enabled`].
     pub fn set_loudness_enabled(&self, on: bool) {
         self.loudness.set_enabled(on);
+    }
+
+    /// Forgets what was measured so far, on every track and the master. For a new stream or recording:
+    /// the average since the app was opened says nothing about it.
+    pub fn reset_loudness(&self) {
+        self.loudness.reset();
     }
 
     /// Chunks the meter never analysed (the analysis thread fell behind, or the meter was off).
@@ -1173,10 +1162,6 @@ impl Mixer {
         self.loudness.queued()
     }
 
-    /// The devices the engine is capturing from right now.
-    pub fn selected_devices(&self) -> SelectedDevices {
-        self.devices.lock().clone()
-    }
     /// The device currently feeding `kind`; `None` means the system default (or none is open).
     pub fn selected_device(&self, kind: DeviceKind) -> Option<String> {
         let devices = self.devices.lock();
@@ -1902,12 +1887,8 @@ impl AudioEngine {
         };
 
         let mix_thread = {
-            let (stop, mixer, subs, mon) = (
-                stop.clone(),
-                mixer.clone(),
-                subscribers.clone(),
-                monitor.clone(),
-            );
+            let (stop, mixer, subs, mon) =
+                (stop.clone(), mixer.clone(), subscribers.clone(), monitor);
             thread::Builder::new()
                 .name("audio-mixer".into())
                 .spawn(move || mix_loop(stop, mixer, subs, mon))
@@ -2221,9 +2202,25 @@ impl MixPass {
                 ch.volume() * ch.duck()
             };
             let mut pk = 0f32;
-            for s in self.scratch.iter_mut() {
-                *s *= gain;
-                pk = pk.max(s.abs());
+            // A gain that changed gets there over this tick (10 ms): in one step it is a click on
+            // mute and a rasp while a fader is dragged.
+            let from = ch.applied_gain.get();
+            ch.applied_gain.set(gain);
+            if from == gain || from.is_nan() {
+                for s in self.scratch.iter_mut() {
+                    *s *= gain;
+                    pk = pk.max(s.abs());
+                }
+            } else {
+                let step = (gain - from) / (n / CHANNELS) as f32;
+                let mut g = from;
+                for frame in self.scratch.chunks_exact_mut(CHANNELS) {
+                    g += step;
+                    for s in frame {
+                        *s *= g;
+                        pk = pk.max(s.abs());
+                    }
+                }
             }
             // Balance sits after the fader and before the meters, the monitor sum and the track
             // sends, so every sink hears the same pan and the meters show what is sent. At centre
@@ -3199,6 +3196,13 @@ mod mix_tests {
         assert_eq!(sides(&pass.monitor), (0.5, 0.0));
     }
 
+    /// Forget the gains of the last tick, so the next one starts at its own instead of ramping.
+    fn settle(channels: &[Arc<AudioChannel>]) {
+        for ch in channels {
+            ch.applied_gain.set(f32::NAN);
+        }
+    }
+
     #[test]
     fn a_soloed_channel_silences_the_others_and_two_solos_mix_both() {
         let mixer = Mixer::default();
@@ -3210,6 +3214,7 @@ mod mix_tests {
         a.set_solo(true);
         feed(&a, 0.25);
         feed(&b, 0.5);
+        settle(&channels);
         pass.tick(&mixer, &channels, 0b1, false);
         all(&pass.chunks[0], 0.25);
         // Solo did not touch mute: b is silent but still unmuted.
@@ -3218,6 +3223,7 @@ mod mix_tests {
         b.set_solo(true);
         feed(&a, 0.25);
         feed(&b, 0.5);
+        settle(&channels);
         pass.tick(&mixer, &channels, 0b1, false);
         all(&pass.chunks[0], 0.75);
     }
@@ -3236,6 +3242,7 @@ mod mix_tests {
         feed(&a, 0.25);
         feed(&b, 0.5);
         feed(&c, 0.1);
+        settle(&channels);
         pass.tick(&mixer, &channels, 0b1, false);
         all(&pass.chunks[0], 0.75);
 
@@ -3244,6 +3251,7 @@ mod mix_tests {
         feed(&a, 0.25);
         feed(&b, 0.5);
         feed(&c, 0.1);
+        settle(&channels);
         pass.tick(&mixer, &channels, 0b1, false);
         all(&pass.chunks[0], 0.25);
         assert!(
@@ -3256,6 +3264,7 @@ mod mix_tests {
         feed(&a, 0.25);
         feed(&b, 0.5);
         feed(&c, 0.1);
+        settle(&channels);
         pass.tick(&mixer, &channels, 0b1, false);
         all(&pass.chunks[0], 0.75);
         assert!(c.muted(), "the muted channel stays muted after solo clears");
@@ -3340,6 +3349,7 @@ mod mix_tests {
         a.set_solo(true);
         feed(&a, 0.25);
         feed(&b, 0.5);
+        settle(&channels);
         pass.tick(&mixer, &channels, 0b111, false);
         all(&pass.chunks[0], 0.25);
         all(&pass.chunks[1], 0.0);
@@ -3351,6 +3361,7 @@ mod mix_tests {
         a.set_solo(false);
         feed(&a, 0.25);
         feed(&b, 0.5);
+        settle(&channels);
         pass.tick(&mixer, &channels, 0b111, false);
         all(&pass.chunks[0], 0.25);
         all(&pass.chunks[1], 0.5);
@@ -3712,6 +3723,36 @@ mod mix_tests {
         let mut samples = vec![0.5f32; 4];
         assert_eq!(limiter.process(&mut samples, 0.0), 1.0);
         assert_eq!(samples, vec![0.5f32; 4]);
+    }
+
+    /// A mute, an unmute and a fader move get there over one tick, without a step anywhere, and a
+    /// gain that stays put is applied exactly.
+    #[test]
+    fn a_gain_change_is_a_ramp_not_a_step() {
+        let mixer = Mixer::default();
+        let ch = channel(&mixer, "ch");
+        let channels = vec![ch.clone()];
+        let mut pass = MixPass::new();
+        let mut last = 0.5f32;
+        let mut run = |level: f32| {
+            ch.push(&[0.5f32; N]);
+            pass.tick(&mixer, &channels, 1, false);
+            for frame in pass.chunks[0].chunks_exact(CHANNELS) {
+                assert!((frame[0] - last).abs() < 0.005, "{last} to {}", frame[0]);
+                last = frame[0];
+            }
+            assert!((last - 0.5 * level).abs() < 1e-4, "ended at {last}");
+            pass.chunks[0].to_vec()
+        };
+        assert!(run(1.0).iter().all(|s| *s == 0.5));
+        ch.set_muted(true);
+        run(0.0);
+        assert!(run(0.0).iter().all(|s| *s == 0.0));
+        ch.set_muted(false);
+        run(1.0);
+        ch.set_volume(0.25);
+        run(0.25);
+        assert!(run(0.25).iter().all(|s| *s == 0.125));
     }
 
     /// Mix cost per 10 ms tick; `cargo test --release -p ferrous-audio mix_tick_cost -- --ignored
@@ -4595,8 +4636,8 @@ mod alloc_audit {
         ch.push(&feed);
         pass.tick(&mixer, &channels, 1, false);
         assert!(
-            pass.chunks[0].iter().all(|s| (*s - 0.25).abs() < 1e-6),
-            "the fader change took effect on the next tick"
+            (pass.chunks[0].last().unwrap() - 0.25).abs() < 1e-4,
+            "the fader change is complete by the end of the next tick"
         );
     }
 

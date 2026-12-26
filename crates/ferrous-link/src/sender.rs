@@ -1882,8 +1882,7 @@ impl LinkSender {
                         },
                     )?);
                 }
-                let (stats, force_key) = (stats.clone(), force_key.clone());
-                let qstate = qstate.clone();
+                let stats = stats.clone();
                 stats
                     .quality
                     .store(qstate.effective() as u32, Ordering::Relaxed);
@@ -1966,8 +1965,7 @@ impl LinkSender {
                 )?);
             }
             LinkCodec::Lossless => {
-                let (clients, stats, force_key) =
-                    (clients.clone(), stats.clone(), force_key.clone());
+                let (clients, stats, force_key) = (clients.clone(), stats.clone(), force_key);
                 let (w, h) = (cfg.width, cfg.height);
                 threads.push(thread::Builder::new().name("link-encode".into()).spawn(
                     move || {
@@ -2753,7 +2751,7 @@ fn add_client(
     let (pong_tx, pong_queued) = (tx.clone(), queued.clone());
     let _ = reader.set_read_timeout(Some(Duration::from_millis(200)));
     let stop = Arc::new(AtomicBool::new(false));
-    let reader_stop = stop.clone();
+    let reader_stop = stop;
     let reader_alive = alive.clone();
     let (reader_clients, reader_stats) = (clients.clone(), stats.clone());
     thread::spawn(move || {

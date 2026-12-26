@@ -355,21 +355,11 @@ impl Config {
         }
     }
 
-    /// The whole chosen identity in one line: rate control, preset, keyframe cadence and the
-    /// latency knobs (look-ahead, B-frames, multipass, NV12 pool). Used with
-    /// [`Config::profile_label`] by the encoder's once-per-session log line, so a log shows what the
-    /// session actually encodes at instead of what the caller asked for.
-    ///
-    /// Includes the `FERROUS_NVENC_LOOKAHEAD` override, exactly like [`Config::latency_settings`].
-    pub fn session_settings(&self) -> String {
-        let env = std::env::var("FERROUS_NVENC_LOOKAHEAD").ok();
-        self.session_settings_with(env.as_deref())
-    }
-
     /// [`Config::session_settings`] with the environment override supplied, for tests.
     ///
     /// This is the *requested* line (no GPU, so no driver limits); the session itself logs the
     /// [`AppliedConfig`] built with them, which is the same strings plus any cap the driver applied.
+    #[cfg(test)]
     fn session_settings_with(&self, env: Option<&str>) -> String {
         AppliedConfig::from_config(
             self,

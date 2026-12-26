@@ -543,13 +543,6 @@ pub fn list_types() -> anyhow::Result<(Vec<TypeInfo>, Vec<TypeInfo>)> {
     Host::spawn(None)?.list()
 }
 
-/// [`list_types`] plus the libobs version the host reported.
-pub fn list_types_with_version() -> anyhow::Result<(Vec<TypeInfo>, Vec<TypeInfo>, String)> {
-    let host = Host::spawn(None)?;
-    let (inputs, filters) = host.list()?;
-    Ok((inputs, filters, host.version()))
-}
-
 /// An OBS plugin source running in its own host.
 pub struct ObsSource {
     pub host: Arc<Host>,
@@ -615,16 +608,6 @@ impl ObsSource {
     pub fn latest_frame(&self) -> Option<VideoFrame> {
         self.host.latest.lock().clone()
     }
-}
-
-/// The running host for a scene item, or `None` when the item has none (not an OBS source, not
-/// started yet, restarting, gave up, or removed). Never blocks beyond the registry lock.
-///
-/// A host that has died but not yet been dropped is also `None`: the source's worker removes its
-/// entry when it notices, and a caller must not send a request to a process that cannot answer.
-pub fn live_host(item_id: u64) -> Option<Arc<Host>> {
-    let host = registry().lock().get(&item_id).and_then(|w| w.upgrade())?;
-    host.is_alive().then_some(host)
 }
 
 /// Live hosts by scene item, so the properties panel can talk to the running plugin.

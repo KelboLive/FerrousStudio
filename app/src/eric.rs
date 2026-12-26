@@ -12,8 +12,6 @@
 //! Accessibility: the figure is allocated with [`egui::Sense::hover`] and given no widget info, so it
 //! never enters the accessibility tree. His words are ordinary labels.
 
-#![allow(dead_code)] // the app.rs lane wires Prefs::from_settings (see docs/archive/APP-ERIC.md)
-
 use std::time::Duration;
 
 use eframe::egui::{self, pos2, vec2, Color32, Mesh, Pos2, Rect, Shape, Stroke, Vec2};
@@ -697,10 +695,6 @@ fn blink_curve(now: f64, start: Option<f64>) -> f32 {
     1.0
 }
 
-fn blink_active(now: f64, start: Option<f64>) -> bool {
-    start.is_some_and(|s| (0.0..BLINK_SECS).contains(&(now - s)))
-}
-
 // ---------------------------------------------------------------------------------------------
 // Mood → face
 
@@ -1284,7 +1278,6 @@ mod tests {
             t += 1.0 / 60.0;
         }
         assert!(blinked, "a calm Eric should still blink");
-        assert!(blink_active(20.0, Some(19.95)));
     }
 
     #[test]

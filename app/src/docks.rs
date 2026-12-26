@@ -2589,32 +2589,14 @@ pub fn perf_dock(
 /// no timer: the app repaints on the engine's frame notification, which is also the sheet's
 /// cadence.
 ///
-/// **Two halves, split on purpose.** [`MultiviewDock::sync`] is the only writer (apply the
-/// request, or withdraw it, from the caller's `visible`/`present_sheet` answers);
-/// [`multiview_dock`] is the painter and writes nothing at all, so the dock cannot open a grid for
-/// a picture nobody draws. `Engine::set_multiview_sheet_displayed` is the shell's own statement
-/// about its window and is made by `app.rs` next to these calls, never here.
-///
-/// **Wiring (owed: `app.rs` is outside this change).** The classic shell has no Multiview *dock*:
-/// its only multiview UI is the separate viewport window in `app.rs` (`multiview_window`). The body
-/// is ready for `App::dock_contents` once a `Dock::Multiview` variant exists; the exact diff is in
-/// `docs/archive/wip/perf/MULTIVIEW-DESIGN.md` 10.7 ("The app-side diff"). Until it is wired:
-/// `present_sheet` is false, no grid is requested (a sheet nobody presents would compose once and
-/// start the off-air tile sources for no picture), and every tile honestly draws the programme the
-/// shell already has. With it wired, a live sheet is drawn with **one** texture and a per-cell uv,
-/// and the cells come from the request the engine applied, never from this file's config.
-#[allow(dead_code)] // Unwired until app.rs gains the call site above; every path here is tested.
+/// [`MultiviewDock::sync`] is the only writer: it applies the request, or withdraws it, from the caller's
+/// `visible` and `present_sheet`. The window that draws it is `app/multiview.rs`.
 pub mod multiview {
-    use eframe::egui::{self, Align2, Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
-    use ferrous_core::SceneCollection;
+    use eframe::egui::{self, Pos2, Rect};
     use ferrous_engine::{
         Engine, MultiviewFit, MultiviewGrid, MultiviewStatus, MultiviewTileRequest,
         MultiviewTileSource,
     };
-
-    use crate::theme;
-
-    use super::empty_state;
 
     /// The engine's bound (`ferrous-multiview`'s 6 x 6): a larger grid is a refused config.
     pub const MAX_TILES: u32 = 36;
@@ -2638,23 +2620,12 @@ pub mod multiview {
     pub enum MultiviewTile {
         /// The scene's first drawable item (tier (b)'s shape; not a scene composition).
         Scene(String),
-        /// One scene item, by id.
-        Item(u64),
     }
 
     impl MultiviewTile {
         fn source(&self) -> MultiviewTileSource {
             match self {
                 Self::Scene(name) => MultiviewTileSource::Scene(name.clone()),
-                Self::Item(id) => MultiviewTileSource::Item(*id),
-            }
-        }
-
-        /// The tile's label: the scene name, or the item id. Never a scene composite's name.
-        pub fn label(&self) -> String {
-            match self {
-                Self::Scene(name) => name.clone(),
-                Self::Item(id) => format!("item {id}"),
             }
         }
     }
@@ -2688,18 +2659,6 @@ pub mod multiview {
     }
 
     impl MultiviewDock {
-        /// One tile per scene, in scene order, in the grid shape the classic Multiview window
-        /// draws (2/3/4 columns by count).
-        pub fn from_scenes(scenes: &SceneCollection) -> Self {
-            Self::new(
-                scenes
-                    .scenes
-                    .iter()
-                    .map(|s| MultiviewTile::Scene(s.name.clone()))
-                    .collect(),
-            )
-        }
-
         /// A dock over `tiles` with the design's defaults: `contain`, 30 fps, a tile picture
         /// `canvas / 4` wide (derived at request time).
         pub fn new(tiles: Vec<MultiviewTile>) -> Self {
@@ -2712,16 +2671,6 @@ pub mod multiview {
                 tiles,
                 applied: None,
             }
-        }
-
-        /// The cells as text, for the accessibility tree: the tile picture itself is an image, so
-        /// its cell state is exposed as `Multiview cell 1: Scene 1` rather than as a picture role.
-        pub fn accessible_cells(&self) -> Vec<String> {
-            self.tiles
-                .iter()
-                .enumerate()
-                .map(|(index, tile)| format!("Multiview cell {}: {}", index + 1, tile.label()))
-                .collect()
         }
 
         /// Bumps the request serial: the next frame redraws every tile even if its inputs compare
@@ -2831,13 +2780,6 @@ pub mod multiview {
             }
         }
 
-        /// Withdraws the grid. Call it on the dock's close/hide path, including when the dock is
-        /// not being drawn; it is the one engine call a closed dock can make, and only if it had
-        /// a request applied.
-        pub fn withdraw<S: MultiviewSink + ?Sized>(&mut self, engine: &S) {
-            let _ = self.apply(engine, &Plan::Withdraw);
-        }
-
         /// The dock's one write per frame: applies this frame's request (or withdraws it) from the
         /// caller's answers and hands back the status the engine reports.
         ///
@@ -2891,8 +2833,6 @@ pub mod multiview {
     /// What the shell can hand the dock this frame.
     #[derive(Clone, Copy, Debug, Default)]
     pub struct MultiviewView {
-        /// The dock is open and its tab is current (and, if floating, not minimised/hidden).
-        pub open: bool,
         /// The shell can present the engine's tile sheet at all (the window-texture hook exists
         /// and its registration is wired), even before the first sheet frame lands.
         pub present_sheet: bool,
@@ -3043,13 +2983,6 @@ pub mod multiview {
         }
     }
 
-    /// The dock's own visibility rule: open, its tab current (`open`), the window not minimised,
-    /// and the body actually on screen. "Covered by another window" is not knowable from egui and
-    /// is not claimed (`MULTIVIEW-DESIGN.md` 9.6 item 5).
-    pub fn dock_visible(open: bool, minimised: bool, on_screen: bool) -> bool {
-        open && !minimised && on_screen
-    }
-
     /// Where each tile's picture is on the engine's one sheet texture, when it has one to show.
     pub fn live_pictures(
         engine: &Engine,
@@ -3067,210 +3000,6 @@ pub mod multiview {
             texture,
             cells.iter().map(|c| (c.index as usize, at(c))).collect(),
         ))
-    }
-
-    /// Draws the dock from what it is given: the shell's [`MultiviewView`] and what the engine
-    /// **reports** (`Engine::multiview_grid`, `Engine::multiview_status`). It writes nothing — the
-    /// request is [`MultiviewDock::sync`]'s job and "the dock is on screen" is
-    /// `Engine::set_multiview_sheet_displayed`'s, both called by `app.rs` — it acquires no ring and
-    /// starts no timer, so the painter is a pure function of state plus a few `painter.image` calls.
-    pub fn multiview_dock(
-        ui: &mut egui::Ui,
-        dock: &MultiviewDock,
-        engine: &Engine,
-        canvas: (u32, u32),
-        view: MultiviewView,
-    ) -> MultiviewStatus {
-        let minimised = ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false));
-        let visible = dock_visible(view.open, minimised, ui.is_rect_visible(ui.max_rect()));
-        let applied = engine.multiview_grid();
-        let status = engine.multiview_status();
-        if !visible {
-            return status;
-        }
-
-        let picture = tile_picture(&view, applied.as_ref(), &status);
-        // The fallback and the schematic use the dock's own shape (the grid it asks for); a live
-        // sheet uses the cells of the request the engine applied (see `sheet_cells`).
-        let (columns, rows, count) = dock.shape();
-        let sheet_up = picture.live_sheet().is_some();
-
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-            if sheet_up {
-                chip(ui, "live tile sheet", theme::ok()).on_hover_text(
-                    "Each tile is the source the tile names, composed alone at tile size by the \
-                     engine and sampled from one sheet texture. A scene tile is that scene's first \
-                     drawable source, not a composition of the whole scene.",
-                );
-            } else if view.present_sheet && view.programme.is_some() {
-                chip(ui, "programme", theme::accent()).on_hover_text(
-                    "Every tile shows the programme canvas. This is the honest fallback: the \
-                     engine's per-tile sheet is requested, but no sheet frame the dock can draw \
-                     has arrived yet, so the tiles are not labelled as per-scene pictures.",
-                );
-            } else if view.programme.is_some() {
-                chip(ui, "programme", theme::accent()).on_hover_text(
-                    "Every tile shows the programme canvas. This is the honest fallback: this \
-                     shell cannot present the engine's per-tile sheet yet, so the tiles are not \
-                     labelled as per-scene pictures.",
-                );
-            } else {
-                chip(ui, "schematic", theme::muted()).on_hover_text(
-                    "What the grid will show: one cell per tile. No picture is available yet.",
-                );
-            }
-            if count > 0 {
-                ui.label(
-                    RichText::new(format!(
-                        "{columns}x{rows} \u{b7} {count} tiles \u{b7} {} fps",
-                        dock.max_fps.clamp(1, 240)
-                    ))
-                    .font(theme::font_mono(theme::TYPE_MICRO))
-                    .color(theme::faint()),
-                );
-            }
-            if let Some(ms) = status.per_tile_gpu_ms() {
-                ui.label(
-                    RichText::new(format!("{ms:.4} ms/tile"))
-                        .font(theme::font_mono(theme::TYPE_MICRO))
-                        .color(theme::faint()),
-                )
-                .on_hover_text(
-                    "The sheet pass's GPU time divided by the cells it drew (the measured tier-(b) \
-                     cost is 0.0021 ms/tile at 480x270).",
-                );
-            }
-        });
-
-        if !sheet_up {
-            let note = if !picture.waiting {
-                // The shell never asked for a sheet (it cannot present one): no note is owed.
-                "programme in every tile: this shell cannot present the engine's tile sheet yet"
-            } else if status.reason.is_some() {
-                "waiting for the tile sheet"
-            } else if view.sheet.is_some() {
-                // A texture is in hand but the engine does not corroborate it (another layout, a
-                // fresh request, a device rebuild): never draw it as if it were live.
-                "waiting for the tile sheet: the picture in hand belongs to another layout"
-            } else {
-                "waiting for the tile sheet's first frame"
-            };
-            ui.add(
-                egui::Label::new(
-                    RichText::new(note)
-                        .font(theme::font_ui(theme::TYPE_MICRO))
-                        .color(theme::faint()),
-                )
-                .truncate(),
-            );
-            if let Some(reason) = status.reason.as_deref().filter(|_| picture.waiting) {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(reason)
-                            .font(theme::font_ui(theme::TYPE_MICRO))
-                            .color(theme::warn()),
-                    )
-                    .truncate(),
-                );
-            }
-        }
-
-        if count == 0 {
-            // One scene becomes one tile, so no tiles means nothing to watch yet. Say it in the
-            // picture area instead of drawing a single empty cell.
-            empty_state(ui, "No tiles yet: each scene becomes one tile.");
-            return status;
-        }
-        let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
-        if rect.width() < 8.0 || rect.height() < 8.0 {
-            return status;
-        }
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, theme::radius_card(), theme::bg());
-
-        if let Some((texture, size, cells)) = picture.live_sheet() {
-            // Letterboxed by the sheet's **own** aspect (the size the engine composed), and each
-            // cell draws its own uv of the one texture: no layout is derived here.
-            let sheet_rect = letterbox(rect, size.0.max(1) as f32 / size.1.max(1) as f32);
-            let scale = sheet_rect.width() / size.0.max(1) as f32;
-            let to_screen = |x: u32, y: u32, w: u32, h: u32| {
-                Rect::from_min_size(
-                    sheet_rect.min + Vec2::new(x as f32, y as f32) * scale,
-                    Vec2::new(w as f32, h as f32) * scale,
-                )
-            };
-            for cell in cells {
-                let dest = to_screen(cell.dest[0], cell.dest[1], cell.dest[2], cell.dest[3]);
-                let uv = Rect::from_min_max(
-                    Pos2::new(cell.uv[0], cell.uv[1]),
-                    Pos2::new(cell.uv[2], cell.uv[3]),
-                );
-                painter.image(texture, dest, uv, Color32::WHITE);
-                // The same hairline a card draws, so a grid of pictures still reads as cells.
-                painter.rect_stroke(
-                    dest,
-                    0.0,
-                    Stroke::new(1.0, theme::line_soft()),
-                    egui::StrokeKind::Inside,
-                );
-                if let Some(tile) = dock.tiles.get(cell.index as usize) {
-                    tile_tag(&painter, dest, &tile.label());
-                }
-            }
-            return status;
-        }
-
-        // The sheet's fallback shape is `columns` canvas-quarter tiles by `rows` of them, so the
-        // area's aspect is the canvas's times `columns / rows`.
-        let aspect = (columns as f32 * canvas.0 as f32) / (rows as f32 * canvas.1.max(1) as f32);
-        let fallback_rect = letterbox(rect, aspect);
-        match picture.source {
-            // Stopgap: the programme, drawn whole in every cell. The chip above says so.
-            TileSource::Programme(programme) => {
-                let full = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-                for (index, dest) in cell_places(columns, rows, fallback_rect, count) {
-                    painter.image(programme, dest, full, Color32::WHITE);
-                    painter.rect_stroke(
-                        dest,
-                        0.0,
-                        Stroke::new(1.0, theme::line_soft()),
-                        egui::StrokeKind::Inside,
-                    );
-                    if let Some(tile) = dock.tiles.get(index as usize) {
-                        tile_tag(&painter, dest, &tile.label());
-                    }
-                }
-            }
-            TileSource::Schematic => {
-                for (index, dest) in cell_places(columns, rows, fallback_rect, count) {
-                    let cell = dest.shrink(1.0);
-                    painter.rect_filled(cell, theme::radius_control(), theme::surface());
-                    painter.rect_stroke(
-                        cell,
-                        theme::radius_control(),
-                        Stroke::new(1.0, theme::line_soft()),
-                        egui::StrokeKind::Inside,
-                    );
-                    let Some(tile) = dock.tiles.get(index as usize) else {
-                        continue;
-                    };
-                    if cell.width() > 70.0 {
-                        painter.text(
-                            cell.center(),
-                            Align2::CENTER_CENTER,
-                            tile.label(),
-                            theme::font_ui(theme::TYPE_MICRO),
-                            theme::muted(),
-                        );
-                    }
-                }
-            }
-            // `live_sheet` returned above: a sheet never reaches the fallback.
-            TileSource::Sheet { .. } => {}
-        }
-
-        status
     }
 
     /// The dock's default column count for `n` tiles: the classic Multiview window's 2/3/4.
@@ -3334,83 +3063,6 @@ pub mod multiview {
             requested
         };
         (width & !1).clamp(MIN_TILE_W, MAX_TILE_W)
-    }
-
-    /// `area` letterboxed to `aspect` (width / height), centred.
-    fn letterbox(area: Rect, aspect: f32) -> Rect {
-        let aspect = if aspect.is_finite() && aspect > 0.0 {
-            aspect
-        } else {
-            1.0
-        };
-        let size = if area.width() / area.height().max(1.0) > aspect {
-            Vec2::new(area.height() * aspect, area.height())
-        } else {
-            Vec2::new(area.width(), area.width() / aspect)
-        };
-        Rect::from_center_size(area.center(), size)
-    }
-
-    /// `count` equal cells of `area`, row-major, as `(index, rect)`.
-    fn cell_places(columns: u32, rows: u32, area: Rect, count: u32) -> Vec<(u32, Rect)> {
-        let columns = columns.max(1);
-        let rows = rows.max(1);
-        let cell = Vec2::new(area.width() / columns as f32, area.height() / rows as f32);
-        (0..count.min(columns.saturating_mul(rows)))
-            .map(|index| {
-                let column = index % columns;
-                let row = index / columns;
-                (
-                    index,
-                    Rect::from_min_size(
-                        area.min + Vec2::new(column as f32 * cell.x, row as f32 * cell.y),
-                        cell,
-                    ),
-                )
-            })
-            .collect()
-    }
-
-    /// A tinted status chip: the Stats dock's own [`super::pill`], so every chip in the shell has
-    /// one radius, one padding and one type size.
-    fn chip(ui: &mut egui::Ui, text: &str, tone: Color32) -> egui::Response {
-        super::pill(ui, text, tone)
-    }
-
-    /// A tile's name tag, top-left, on a translucent plate. The plate is capped to at most 55 % of
-    /// the cell's width and a quarter of its height, and a longer name elides with `…`, so a label
-    /// can never cover most of the picture it names. Skipped when the cell is too small to hold a
-    /// micro line plus its inset, so a long scene name can never spill into its neighbour. Micro
-    /// type in the UI face and a plate dark enough to read over any picture.
-    fn tile_tag(painter: &egui::Painter, rect: Rect, label: &str) {
-        let inset = theme::SPACE_XS;
-        let pad = Vec2::splat(theme::SPACE_XS);
-        // 64 x 32 is the smallest cell that can hold a plate at all; below a quarter of the height
-        // the plate would dominate the picture, so it is dropped instead.
-        if rect.width() < 64.0 || rect.height() < 32.0 {
-            return;
-        }
-        let max_w = (rect.width() * 0.55).max(32.0);
-        let mut job = egui::text::LayoutJob::simple(
-            label.to_owned(),
-            theme::font_ui(theme::TYPE_MICRO),
-            Color32::WHITE,
-            max_w,
-        );
-        job.wrap.max_rows = 1;
-        job.wrap.break_anywhere = true;
-        job.wrap.overflow_character = Some('\u{2026}');
-        let galley = painter.layout_job(job);
-        let size = galley.size() + pad * 2.0;
-        if size.y > rect.height() * 0.25
-            || size.x + 2.0 * inset > rect.width()
-            || size.y + 2.0 * inset > rect.height()
-        {
-            return;
-        }
-        let tag = Rect::from_min_size(rect.min + Vec2::splat(inset), size);
-        painter.rect_filled(tag, theme::radius_control(), Color32::from_black_alpha(200));
-        painter.galley(tag.min + pad, galley, Color32::WHITE);
     }
 
     #[cfg(test)]
@@ -3496,23 +3148,6 @@ pub mod multiview {
         }
 
         #[test]
-        fn rows_follow_the_tile_count_and_item_tiles_keep_their_id() {
-            let dock = MultiviewDock::new(vec![
-                MultiviewTile::Scene("A".into()),
-                MultiviewTile::Item(42),
-                MultiviewTile::Scene("C".into()),
-                MultiviewTile::Item(7),
-                MultiviewTile::Scene("E".into()),
-            ]);
-            assert_eq!(dock.columns, 3);
-            let grid = dock.request((1920, 1080)).unwrap();
-            assert_eq!((grid.columns, grid.rows), (3, 2));
-            assert_eq!(grid.sheet_size((1920, 1080)), Some((1440, 540)));
-            assert_eq!(grid.tiles[1].source, MultiviewTileSource::Item(42));
-            assert_eq!(grid.tiles[4].index, 4);
-        }
-
-        #[test]
         fn a_grid_is_capped_at_thirty_six_tiles_and_six_columns() {
             let mut dock = MultiviewDock::new(
                 (0..40)
@@ -3572,19 +3207,6 @@ pub mod multiview {
             dock.columns = 2;
             assert_eq!(dock.shape(), (2, 3, 5));
             assert_eq!(MultiviewDock::new(Vec::new()).shape(), (1, 1, 0));
-        }
-
-        #[test]
-        fn a_closed_hidden_or_minimised_dock_is_not_visible() {
-            assert!(dock_visible(true, false, true));
-            for (open, minimised, on_screen) in [
-                (false, false, true),
-                (true, true, true),
-                (true, false, false),
-                (false, false, false),
-            ] {
-                assert!(!dock_visible(open, minimised, on_screen));
-            }
         }
 
         /// The idle proof, executable: a sink sees exactly the calls the dock makes. A closed
@@ -3752,7 +3374,6 @@ pub mod multiview {
             programme: Option<egui::TextureId>,
         ) -> MultiviewView {
             MultiviewView {
-                open: true,
                 present_sheet: true,
                 programme,
                 sheet,
@@ -3910,29 +3531,6 @@ pub mod multiview {
                 first.live_sheet().unwrap().2,
                 second.live_sheet().unwrap().2
             );
-        }
-
-        #[test]
-        fn the_sheet_is_letterboxed_not_stretched() {
-            let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 400.0));
-            let rect = letterbox(area, 16.0 / 9.0);
-            assert!((rect.width() - 400.0).abs() < 1e-3);
-            assert!((rect.height() - 225.0).abs() < 1e-3);
-            assert!((rect.center() - area.center()).length() < 1e-3);
-        }
-
-        #[test]
-        fn the_dock_takes_one_tile_per_scene() {
-            let mut scenes = SceneCollection::default();
-            scenes.scenes.push(ferrous_core::Scene::new("Second"));
-            let dock = MultiviewDock::from_scenes(&scenes);
-            assert_eq!(dock.tiles.len(), 2);
-            assert_eq!(
-                dock.tiles[0],
-                MultiviewTile::Scene(scenes.scenes[0].name.clone())
-            );
-            assert_eq!(dock.tiles[1], MultiviewTile::Scene("Second".into()));
-            assert_eq!(dock.columns, 2);
         }
 
         #[test]
@@ -4549,21 +4147,6 @@ mod tests {
             tone: LinkTone::Ok,
         };
         assert_eq!(link_state_sentence(&live), "Link state: live");
-    }
-
-    #[test]
-    fn multiview_cells_are_text_not_pictures() {
-        let dock = multiview::MultiviewDock::new(vec![
-            multiview::MultiviewTile::Scene("Scene 1".into()),
-            multiview::MultiviewTile::Item(7),
-        ]);
-        assert_eq!(
-            dock.accessible_cells(),
-            vec![
-                "Multiview cell 1: Scene 1".to_string(),
-                "Multiview cell 2: item 7".to_string(),
-            ]
-        );
     }
 
     #[test]

@@ -1190,16 +1190,6 @@ impl Output {
         Self::start_with(cfg, audio, None, Some(cancel))
     }
 
-    /// An output whose video is compressed by Ferrous itself (`format`: `h264`, `hevc` or `obu`);
-    /// feed it through the returned sink. FFmpeg only muxes and sends.
-    pub fn start_encoded(
-        cfg: OutputConfig,
-        audio: Vec<AudioFeed>,
-        format: &str,
-    ) -> anyhow::Result<(Self, PacketSink)> {
-        Self::start_encoded_with_keyframe(cfg, audio, format, None)
-    }
-
     /// [`start_encoded`](Self::start_encoded) with a handle to the external encoder's existing
     /// force-keyframe control.
     ///
@@ -2035,15 +2025,6 @@ impl Output {
     /// The class of the first failure, if any (see [`FailureClass`]).
     pub fn failure_class(&self) -> Option<FailureClass> {
         self.stats.failure_class()
-    }
-
-    /// Whether frames must carry BGRA pixels when the picture comes from a compositor that makes
-    /// no NV12 at all (the vertical canvas, which never fuses): every FFmpeg-encoded output needs
-    /// them; a GPU-encoded output never looks at CPU pixels.
-    ///
-    /// The program picture asks [`Self::needs_bgra_at`] with the size the NV12 pass writes.
-    pub fn needs_bgra_from_cpu(&self) -> bool {
-        !self.encoded
     }
 
     /// Whether frames pushed to this output need BGRA pixels when the compositor's NV12 pass is

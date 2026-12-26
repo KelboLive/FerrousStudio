@@ -405,39 +405,6 @@ pub fn meter_colour(fraction: f32) -> Color32 {
     ramp_stop_colour(RAMP.len() - 1)
 }
 
-/// Which ramp zone a level is *in*, at the start of each solid colour: amber from ramp 0.66
-/// (**-20.4 dBFS**), red from ramp 0.90 (**-6.0 dBFS**). Only for the solid secondary cues (the
-/// hold tick, the dim scale and the hatching); the fill itself is the continuous [`meter_colour`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code)] // public zone API and its tests; the hold tick is now one dark token for all zones
-pub enum Zone {
-    Good,
-    Warn,
-    Bad,
-}
-
-#[allow(dead_code)]
-pub fn meter_zone(db: f32) -> Zone {
-    let t = db_to_meter(db);
-    if t >= RAMP[4] {
-        Zone::Bad
-    } else if t >= RAMP[2] {
-        Zone::Warn
-    } else {
-        Zone::Good
-    }
-}
-
-/// A zone's solid colour, for cues that must not blend into the ramp.
-#[allow(dead_code)]
-pub fn zone_colour(zone: Zone) -> Color32 {
-    match zone {
-        Zone::Good => ramp_stop_colour(0),
-        Zone::Warn => ramp_stop_colour(2),
-        Zone::Bad => ramp_stop_colour(4),
-    }
-}
-
 /// One side of the meter.
 #[allow(clippy::too_many_arguments)]
 fn bar(
@@ -1106,7 +1073,6 @@ pub fn fmt_db(gain: f32) -> String {
 // `mixer::loudness::master_loudness(ui, reading, clock)`. `allow(dead_code)` is
 // temporary: the call site is in `app.rs` (owned by the main session), so until
 // that one line lands this is a complete but unreferenced widget.
-#[allow(dead_code)]
 /// The master limiter reduction bar's full scale, in dB. The Qt shell uses 12 dB
 /// (`ui-qt/mixerbridge.h`: `kLimiterFullScaleDb`), and the audio crate's limiter reports its
 /// measured reduction in dB with no ceiling of its own.
@@ -1119,15 +1085,6 @@ pub const LIMITER_WAKE_STEP_DB: f32 = 0.01;
 /// The lit fraction of the limiter bar: `0..=1`, clamped beyond full scale.
 pub fn limiter_fraction(reduction_db: f32) -> f32 {
     (reduction_db.max(0.0) / LIMITER_FULL_SCALE_DB).clamp(0.0, 1.0)
-}
-
-/// One point of the warn → live ramp. The lit bar's own left edge is the meter's warm amber
-/// (`#ffc04d`, the Qt `mockWarn`) and its right edge the meter's red (`#ff4d6d`, `mockLive`); this
-/// is the same sRGB blend rule the meter uses, not two flat rectangles. The row paints it with
-/// `theme::gradient_rect`; this function pins the endpoints for the tests.
-#[allow(dead_code)]
-pub fn limiter_ramp_colour(t: f32) -> Color32 {
-    theme::meter_warn().lerp_to_gamma(theme::meter_bad(), t.clamp(0.0, 1.0))
 }
 
 /// The reduction as speech: `Limiter, 3.2 dB of reduction`, `Limiter, 0.0 dB of reduction`.
@@ -2875,16 +2832,6 @@ mod tests {
         // The dB scale is the bar length: 1 dB is 1/60 of it, so the conversions round-trip.
         assert!((db_to_meter(db_at(RAMP[2])) - RAMP[2]).abs() < 1e-5);
         assert!((db_to_meter(db_at(RAMP[4])) - RAMP[4]).abs() < 1e-5);
-        // A tenth of a dB either side of each point lands in the right zone.
-        assert_eq!(meter_zone(-20.5), Zone::Good);
-        assert_eq!(meter_zone(-20.3), Zone::Warn);
-        assert_eq!(meter_zone(-6.1), Zone::Warn);
-        assert_eq!(meter_zone(-5.9), Zone::Bad);
-        assert_eq!(meter_zone(MIN_DB), Zone::Good);
-        assert_eq!(meter_zone(0.0), Zone::Bad);
-        assert_eq!(zone_colour(Zone::Good), theme::meter_good());
-        assert_eq!(zone_colour(Zone::Warn), theme::meter_warn());
-        assert_eq!(zone_colour(Zone::Bad), theme::meter_bad());
     }
 
     #[test]
@@ -3311,16 +3258,6 @@ mod tests {
         assert_eq!(limiter_fraction(12.0), 1.0);
         assert_eq!(limiter_fraction(20.0), 1.0);
         assert_eq!(limiter_fraction(-3.0), 0.0);
-    }
-
-    #[test]
-    fn limiter_ramp_starts_at_warn_and_ends_at_live() {
-        assert_eq!(limiter_ramp_colour(0.0), theme::meter_warn());
-        assert_eq!(limiter_ramp_colour(1.0), theme::meter_bad());
-        // The middle is a blend, not one of the two ends.
-        let middle = limiter_ramp_colour(0.5);
-        assert_ne!(middle, theme::meter_warn());
-        assert_ne!(middle, theme::meter_bad());
     }
 
     #[test]

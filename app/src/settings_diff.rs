@@ -383,7 +383,7 @@ impl CachedDiff {
 
 /// Diffs two documents. Used by the tests to exercise the epsilon, ordered-array, set, label and
 /// cost rules without building a `Settings`.
-#[allow(dead_code)] // the panel consumes `diff`, which is this with the schema defaults added
+#[cfg(test)]
 pub fn diff_values(baseline: &Value, live: &Value) -> Vec<Change> {
     diff_with(baseline, live, None)
 }
@@ -482,21 +482,6 @@ pub fn grouped(changes: &[Change]) -> Vec<(Section, Vec<(usize, &Change)>)> {
     out
 }
 
-/// Restores one path from the snapshot. Returns false when the path cannot be put back (the
-/// draft no longer has the shape the snapshot had).
-#[allow(dead_code)] // kept for single-leaf reverts; the panel uses `revert_change`
-pub fn revert_one(draft: &mut Settings, baseline: &Baseline, path: &str) -> bool {
-    let Ok(mut tree) = serde_json::to_value(&*draft) else {
-        return false;
-    };
-    let applied = match baseline.value_at(path) {
-        Some(old) => set_at(&mut tree, path, old.clone()),
-        // A key the draft gained since the snapshot: put the document back by removing it.
-        None => remove_at(&mut tree, path),
-    };
-    applied && apply_tree(draft, &tree)
-}
-
 /// Restores every leaf a row covers (a resolution pair is two leaves).
 pub fn revert_change(draft: &mut Settings, baseline: &Baseline, change: &Change) -> bool {
     let Ok(mut tree) = serde_json::to_value(&*draft) else {
@@ -520,12 +505,6 @@ pub fn revert_all(draft: &mut Settings, baseline: &Baseline) -> bool {
     // `#[serde(skip)]` runtime fields.
     *draft = baseline.settings().clone();
     true
-}
-
-/// The cost of changing `path`, if any. Public for the tests and for the documentation table.
-#[allow(dead_code)] // the panel reads `Change::cost`; tests and the docs table use this directly
-pub fn cost_for(path: &str) -> Option<Cost> {
-    cost_for_segments(&split_path(path))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1575,7 +1554,6 @@ fn keywords_for(path: &str) -> Vec<String> {
 
 /// The value as one string: `4,500 kbps`, `1920 × 1080 (1080p)`, `CBR`, `On`, `Ctrl + F9`.
 /// Unknown numeric keys fall back to `key: value` rather than guessing a unit.
-#[allow(dead_code)] // the formatter table in docs/archive/SETTINGS-DIFF.md and the tests call this directly
 pub fn format_value(key_path: &str, value: &Value) -> String {
     value_parts(key_path, Some(value)).text
 }
@@ -2314,6 +2292,27 @@ fn cost_for_segments(segments: &[String]) -> Option<Cost> {
 
 fn encoder_at(segments: &[String], index: usize) -> Option<Cost> {
     (segments.get(index).map(String::as_str) == Some("encoder")).then_some(Cost::Encoder)
+}
+
+/// Restores one path from the snapshot. Returns false when the path cannot be put back (the
+/// draft no longer has the shape the snapshot had).
+#[cfg(test)]
+pub fn revert_one(draft: &mut Settings, baseline: &Baseline, path: &str) -> bool {
+    let Ok(mut tree) = serde_json::to_value(&*draft) else {
+        return false;
+    };
+    let applied = match baseline.value_at(path) {
+        Some(old) => set_at(&mut tree, path, old.clone()),
+        // A key the draft gained since the snapshot: put the document back by removing it.
+        None => remove_at(&mut tree, path),
+    };
+    applied && apply_tree(draft, &tree)
+}
+
+/// The cost of changing `path`, if any. Public for the tests and for the documentation table.
+#[cfg(test)]
+pub fn cost_for(path: &str) -> Option<Cost> {
+    cost_for_segments(&split_path(path))
 }
 
 #[cfg(test)]

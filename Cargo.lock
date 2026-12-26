@@ -2085,14 +2085,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ferrous-multiview"
-version = "1.1.6"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "ferrous-nvenc"
 version = "0.1.0"
 dependencies = [
@@ -2174,18 +2166,6 @@ dependencies = [
  "rustls",
  "serde_json",
  "sha2",
- "tungstenite",
-]
-
-[[package]]
-name = "ferrous-remote-dispatch"
-version = "1.1.6"
-dependencies = [
- "crossbeam-channel",
- "ferrous-core",
- "ferrous-remote",
- "serde",
- "serde_json",
  "tungstenite",
 ]
 
@@ -2289,17 +2269,6 @@ dependencies = [
  "serde_json",
  "vst3",
  "windows",
-]
-
-[[package]]
-name = "ferrous-webdock"
-version = "1.1.6"
-dependencies = [
- "cc",
- "log",
- "raw-window-handle",
- "windows",
- "wry",
 ]
 
 [[package]]

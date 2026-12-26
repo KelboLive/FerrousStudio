@@ -36,6 +36,11 @@ const LARGE_PX: u32 = 320;
 /// Gifts still to be thanked, and gifts marked on the graph.
 const THANKS_MAX: usize = 100;
 const PINS_MAX: usize = 60;
+/// Big gifts waiting for their turn at the top.
+const BIG_MAX: usize = 20;
+/// People who came in lately, and how long "lately" is.
+const JOINS_MAX: usize = 500;
+const LATELY: Duration = Duration::from_secs(60);
 /// Viewers remembered as having written before, for the "New here" mark.
 const KNOWN_MAX: usize = 20_000;
 /// How long a big gift holds the top before it joins the ones still to be thanked.
@@ -771,11 +776,13 @@ impl LiveChat {
                     self.stats.likes + u64::from(count)
                 };
                 self.likes.push_back((Instant::now(), count));
+                self.forget_old();
                 self.view.like(self.settings.hearts && self.animate);
                 self.push(Kind::Like { viewer, count });
             }
             Event::Join { viewer } => {
                 self.joins.push_back((Instant::now(), viewer.clone()));
+                self.forget_old();
                 self.push(Kind::Join(viewer));
             }
             Event::Follow { viewer } => {
@@ -794,6 +801,19 @@ impl LiveChat {
     }
 
     /// A finished gift: to be thanked, marked on the graph, and on top of everything if it is big.
+    /// Drops joins and likes older than a minute. Done as they arrive as well as when they are drawn:
+    /// a panel that is not on screen still hears all of them.
+    fn forget_old(&mut self) {
+        while self.joins.len() > JOINS_MAX
+            || self.joins.front().is_some_and(|j| j.0.elapsed() > LATELY)
+        {
+            self.joins.pop_front();
+        }
+        while self.likes.front().is_some_and(|l| l.0.elapsed() > LATELY) {
+            self.likes.pop_front();
+        }
+    }
+
     fn received(&mut self, t: Thanks) {
         let diamonds = t.diamonds();
         self.view.gift(diamonds);
@@ -808,6 +828,11 @@ impl LiveChat {
         let big = self.settings.big_gift;
         if big > 0 && diamonds >= u64::from(big) {
             self.big.push_back(t.clone());
+            // Shown one after another while the panel is drawn; nothing empties it while it isn't.
+            if self.big.len() > BIG_MAX {
+                self.big.pop_front();
+                self.big_since = None;
+            }
         }
         // More of the same from the same person is one thank-you.
         let same = self
@@ -1230,6 +1255,31 @@ mod tests {
             rt.handle().clone(),
             ChatSettings::default(),
         )
+    }
+
+    /// A panel nobody looks at still hears everything; it must not keep all of it.
+    #[test]
+    fn a_hidden_panel_forgets_old_joins_likes_and_gifts() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut c = chat(&rt);
+        let old = Instant::now() - LATELY * 2;
+        for i in 0..5_000 {
+            c.joins.push_back((old, viewer(i)));
+            c.likes.push_back((old, 1));
+        }
+        c.apply(Event::Join { viewer: viewer(1) });
+        c.apply(Event::Like {
+            viewer: viewer(1),
+            count: 1,
+            room_total: 0,
+        });
+        assert_eq!((c.joins.len(), c.likes.len()), (1, 1));
+        for i in 0..2_000 {
+            c.apply(Event::Join { viewer: viewer(i) });
+        }
+        assert_eq!(c.joins.len(), JOINS_MAX);
     }
 
     fn viewer(id: i64) -> Viewer {

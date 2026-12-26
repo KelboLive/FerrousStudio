@@ -1217,13 +1217,7 @@ impl LiveChat {
 
     /// The line at the bottom: who came in, and how fast the hearts are coming.
     fn joined(&mut self, ui: &egui::Ui, rect: Rect, pad: f32) {
-        let minute = Duration::from_secs(60);
-        while self.joins.front().is_some_and(|j| j.0.elapsed() > minute) || self.joins.len() > 500 {
-            self.joins.pop_front();
-        }
-        while self.likes.front().is_some_and(|l| l.0.elapsed() > minute) {
-            self.likes.pop_front();
-        }
+        self.forget_old();
         let p = ui.painter();
         let (look, y) = (&self.look, rect.center().y);
         let size = 13.5 * self.settings.text_scale.min(1.2);

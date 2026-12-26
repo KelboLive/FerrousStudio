@@ -229,6 +229,7 @@ pub(crate) trait LinkQualitySource: Send + Sync {
     /// The live session state and counters. Read with [`Self::quality`] so the UI never combines a
     /// fresh `connected` with an older window (or the reverse).
     fn state(&self) -> LinkReceiverState;
+    #[cfg(test)]
     fn reset_quality(&self);
 }
 
@@ -287,6 +288,7 @@ impl LinkQualitySource for ferrous_link::ReceiverStats {
         }
     }
 
+    #[cfg(test)]
     fn reset_quality(&self) {
         ferrous_link::ReceiverStats::reset_quality(self);
     }
@@ -2628,6 +2630,14 @@ struct Shared {
 }
 
 impl Shared {
+    /// Tells the window a new picture is ready. The lock is let go before the call.
+    fn notify_frame(&self) {
+        let notify = self.frame_notify.lock().clone();
+        if let Some(notify) = notify {
+            notify();
+        }
+    }
+
     /// Forget every window-preview picture: the program canvas, the vertical canvas and the
     /// multiview sheet.
     ///
@@ -3594,26 +3604,6 @@ impl Engine {
         self.control().expected_sessions()
     }
 
-    /// Records a device that has already been opened live in the settings snapshot.
-    ///
-    /// The FFI's live device switch ([`ferrous_audio::Mixer::set_device`]) opens the new stream
-    /// without restarting anything, so the snapshot must be updated to match or the next save /
-    /// `apply_settings` would revert the user's choice. This is bookkeeping only: no stream is
-    /// reopened, the mixer keeps running and the render pipeline is untouched. Because the
-    /// snapshot and the live devices agree afterwards, applying the same document does not see an
-    /// audio-device change and does not restart the audio engine.
-    pub fn set_audio_device_setting(
-        &mut self,
-        kind: ferrous_audio::DeviceKind,
-        device: Option<String>,
-    ) {
-        match kind {
-            ferrous_audio::DeviceKind::Input => self.settings.audio.mic_device = device,
-            ferrous_audio::DeviceKind::Output => self.settings.audio.desktop_device = device,
-            ferrous_audio::DeviceKind::Monitor => self.settings.audio.monitor_device = device,
-        }
-    }
-
     /// Applies new settings.
     ///
     /// # Output lifetime
@@ -3830,19 +3820,6 @@ impl Engine {
                 || studio::forced_available())
     }
 
-    /// The transition the render loop is playing, or an inactive reading between switches.
-    ///
-    /// One lock, cloned: safe on the GUI thread, never blocks the render thread for more than the
-    /// copy. The snapshot is updated once per rendered frame; `progress` is frame-clock, so it
-    /// jumps by `1 / duration_frames` per frame rather than following wall time.
-    pub fn transition_snapshot(&self) -> TransitionStatus {
-        let mut status = self.shared.transition.lock().clone();
-        if status.aborted.is_none() && self.shared.transition_aborted.load(Ordering::Relaxed) {
-            status.aborted = Some("device-lost");
-        }
-        status
-    }
-
     /// Studio mode, read in one go (flag, preview, program, recovery).
     pub fn studio_snapshot(&self) -> StudioSnapshot {
         let (enabled, preview, program) = {
@@ -3881,25 +3858,6 @@ impl Engine {
         })
     }
 
-    /// Sets the preview scene by name; studio mode must be on and the scene must exist.
-    pub fn set_studio_preview(&self, name: &str) -> Result<(), StudioError> {
-        self.studio_update(|studio, scenes| studio.set_preview(scenes, name))
-    }
-
-    /// Step 1 of a take: what it will do. The caller then makes the preview scene the program
-    /// (through the collection, so the usual transition plays) and calls
-    /// [`Self::studio_take_finish`].
-    pub fn studio_take_plan(&self) -> Result<TakePlan, StudioError> {
-        let scenes = self.shared.scenes.lock();
-        self.shared.studio.lock().take_plan(&scenes)
-    }
-
-    /// Step 2 of a take: the preview becomes the scene that was the program.
-    pub fn studio_take_finish(&self, previous_program: &str) {
-        let _ =
-            self.studio_update(|studio, scenes| Ok(studio.finish_take(scenes, previous_program)));
-    }
-
     /// Called from the render thread whenever a new preview frame is ready.
     pub fn set_frame_notify(&self, f: Arc<dyn Fn() + Send + Sync>) {
         *self.shared.frame_notify.lock() = Some(f);
@@ -3913,16 +3871,6 @@ impl Engine {
     /// Turns the UI previews on or off and sets their rate and size.
     pub fn set_preview_config(&self, cfg: PreviewConfig) {
         *self.shared.preview_cfg.lock() = cfg;
-    }
-
-    /// Requests the shareable D3D12 preview ring for the program target (`Some`) or turns that
-    /// target off (`None`). The old single-target call; [`Self::set_shared_target`] is the same for
-    /// any target.
-    ///
-    /// Cheap and asynchronous: the render thread creates or retires the ring on its next frame.
-    /// The normal window/CPU preview paths are unchanged.
-    pub fn set_shared_preview(&self, cfg: Option<SharedPreviewConfig>) {
-        self.set_shared_target(CanvasTarget::Program, cfg);
     }
 
     /// Requests the shareable ring for one target (`Some`) or turns it off (`None`). `"vertical"`
@@ -3944,11 +3892,6 @@ impl Engine {
         }
     }
 
-    /// The shareable preview settings currently requested for the program target, if any.
-    pub fn shared_preview_config(&self) -> Option<SharedPreviewConfig> {
-        self.shared_preview_config_for(CanvasTarget::Program)
-    }
-
     /// The shareable preview settings currently requested for `target`, if any.
     pub fn shared_preview_config_for(&self, target: CanvasTarget) -> Option<SharedPreviewConfig> {
         self.shared.shared_preview_cfg.lock()[target.index()]
@@ -3964,12 +3907,6 @@ impl Engine {
         self.shared.shared_preview.lock()[target.index()]
             .as_ref()
             .map(|published| published.preview.clone())
-    }
-
-    /// Acquires the latest program generation. Every successful call must be paired with
-    /// [`Engine::release_shared_preview`] for the returned `generation`.
-    pub fn acquire_shared_preview(&self) -> Option<SharedPreview> {
-        self.acquire_shared_target(CanvasTarget::Program)
     }
 
     /// Acquires the latest generation of `target` for one consumer. Every successful call must be
@@ -4161,11 +4098,6 @@ impl Engine {
         self.shared.multiview_displayed.store(on, Ordering::Relaxed);
     }
 
-    /// Whether the shell last said it is drawing the sheet ([`Self::set_multiview_sheet_displayed`]).
-    pub fn multiview_sheet_displayed(&self) -> bool {
-        self.shared.multiview_displayed.load(Ordering::Relaxed)
-    }
-
     /// What this machine can do, for the first-run sheet and for a new profile's defaults
     /// ([`ferrous_core::Settings::recommended`]): the adapter the compositor draws on (its name and
     /// vendor, from the renderer's own description) and whether NVIDIA's encoder API is present.
@@ -4325,47 +4257,6 @@ impl Engine {
             .collect()
     }
 
-    /// Both published halves of the Link telemetry at one instant: the running senders
-    /// ([`Engine::link_stats`]) and the running receivers with their live state and counters
-    /// ([`Engine::link_receivers`]). This is the pair the Stats dock binds; the two narrow accessors
-    /// remain for callers that only need one side, and the FFI's `link` array already combines them.
-    pub fn link_telemetry(&self) -> (Vec<LinkSenderStats>, Vec<LinkReceiverQuality>) {
-        (self.link_stats(), self.link_receivers())
-    }
-
-    /// One running Ferrous Link receiver's live state and connection-quality window, by scene item
-    /// id or name.
-    ///
-    /// `source` is a scene item id (`"7"`) or an item name (`"Gaming PC"`, case-insensitive). The
-    /// state (`connected`, error, fps/RTT/latency, dropped counters) and the quality window are
-    /// measured by the receiver; this only reads what the render thread published. The window
-    /// survives a disconnect, so read `state.connected` before trusting it.
-    /// Returns [`LinkQualityError::UnknownSource`] when no item matches,
-    /// [`LinkQualityError::NotALinkReceiver`] when the item is not a link receiver, and
-    /// [`LinkQualityError::NotRunning`] when it is one but its source isn't running.
-    pub fn link_receiver_quality(
-        &self,
-        source: &str,
-    ) -> Result<LinkReceiverQuality, LinkQualityError> {
-        let scenes = self.shared.scenes.lock().clone();
-        let receivers = self.shared.link_receivers.lock().clone();
-        let (item, stats) = resolve_link_receiver(&scenes, &receivers, source)?;
-        Ok(link_receiver_quality_of(item, &*stats))
-    }
-
-    /// Forgets one running Link receiver's quality window (jitter, loss, late, decode percentiles
-    /// and the timestamp reference). The lifetime frame counters and the advertised frame rate are
-    /// untouched, so measuring continues at the same cadence.
-    ///
-    /// Fails like [`Engine::link_receiver_quality`]; nothing is reset when it fails.
-    pub fn reset_link_receiver_quality(&self, source: &str) -> Result<(), LinkQualityError> {
-        let scenes = self.shared.scenes.lock().clone();
-        let receivers = self.shared.link_receivers.lock().clone();
-        let (_, stats) = resolve_link_receiver(&scenes, &receivers, source)?;
-        stats.reset_quality();
-        Ok(())
-    }
-
     /// Every running Link receiver and its quality window, ordered by scene item id (the shape
     /// `ferrous_outputs_get_json`'s `link` array adds as `receiver_quality` entries).
     pub fn link_receivers(&self) -> Vec<LinkReceiverQuality> {
@@ -4401,11 +4292,6 @@ impl Engine {
     /// changes, so nothing is sampled while no dock needs it. Cheap and safe to call every UI frame.
     pub fn set_system_monitor_active(&self, active: bool) {
         self.shared.sysmon.set_active(active);
-    }
-
-    /// Whether the system monitor is currently sampling.
-    pub fn is_system_monitor_active(&self) -> bool {
-        self.shared.sysmon.is_active()
     }
 
     /// Turns GPU pass timestamp collection on or off. It is off by default, so a composition does
@@ -4787,6 +4673,9 @@ impl Control {
         }
         self.shared.sysmon.set_disk_path(&s.record.folder);
         std::fs::create_dir_all(&s.record.folder)?;
+        if !self.is_streaming() {
+            self.audio.mixer.reset_loudness();
+        }
         let path =
             ferrous_output::recording_path(&s.record.folder, &s.record.filename_format, format);
         let ffmpeg = self.ffmpeg();
@@ -5046,6 +4935,9 @@ impl Control {
         } else {
             Some(primary_plan(s, None)?)
         };
+        if !self.is_streaming() {
+            self.audio.mixer.reset_loudness();
+        }
         let mut report = StreamStartReport::default();
         let mut extras = Vec::new();
         for d in enabled {
@@ -5559,7 +5451,7 @@ impl Control {
         if let Some(out) = main {
             let events = self.shared.events.clone();
             let shared = self.shared.clone();
-            let finaliser = finaliser.clone();
+            let finaliser = finaliser;
             thread::spawn(move || {
                 wait_for_encoder_flush(&flush, "stream");
                 let report = out.stop_report();
@@ -6400,9 +6292,7 @@ impl PreviewWorker {
                             _ => *shared.studio_preview.lock() = p,
                         }
                     }
-                    if let Some(f) = shared.frame_notify.lock().clone() {
-                        f();
-                    }
+                    shared.notify_frame();
                 }
             });
         Self { jobs, wake }
@@ -7413,6 +7303,7 @@ fn render_loop(
     // The applied video generation whose deferral was already logged (R7 follow-up): a live output
     // keeps the canvas pinned, and the retry must not print a line every frame.
     let mut video_deferral_logged: Option<u64> = None;
+    let (mut wipes, mut wipes_size) = (WipeMaps::default(), (0, 0));
 
     while !shared.stop.load(Ordering::Relaxed) {
         // A lost GPU device: no GPU work of any kind on it from here on (no record, submit, map, unmap,
@@ -7730,6 +7621,10 @@ fn render_loop(
             // A fixed path may be deep again after this edit; report it once more.
             nest_warnings.reported.clear();
         }
+        if collection_changed || wipes_size != compositor.size() {
+            wipes_size = compositor.size();
+            wipes.want(&scenes, wipes_size);
+        }
         if collection_changed || last_sync.elapsed() >= Duration::from_millis(250) {
             let program_idx = scenes.current.min(scenes.scenes.len().saturating_sub(1));
             let mut link_targets: Vec<_> = shared
@@ -7838,22 +7733,7 @@ fn render_loop(
                 let stinger = match &cfg.kind {
                     ferrous_core::TransitionKind::Stinger { path, .. }
                     | ferrous_core::TransitionKind::Matte { path, .. } => {
-                        ferrous_capture::create_source(
-                            &SourceConfig::Media {
-                                input: path.display().to_string(),
-                                looping: false,
-                                hw_decode: true,
-                            },
-                            &ferrous_capture::SourceContext {
-                                ffmpeg: env.ffmpeg.clone(),
-                                audio: None,
-                                item_id: 0,
-                                fps: video.fps,
-                                notice: None,
-                            },
-                        )
-                        .map_err(|e| log::warn!("stinger: {e}"))
-                        .ok()
+                        Some(StingerClip::open(path, &env.ffmpeg, video.fps))
                     }
                     _ => None,
                 };
@@ -8447,6 +8327,12 @@ fn render_loop(
         // Progress is decided before the compose so the GPU mix can own the incoming scene. When it
         // runs, composing `to` here would be a third full compose and a read-back nobody reads; the
         // mix composes both scenes into its two scratch pictures instead.
+        // The clock starts with the clip's first picture, so its cut point falls where it was set.
+        if let Some(t) = &mut transition {
+            if t.stinger.as_mut().is_some_and(|c| c.waiting()) {
+                t.start_frame = render_frame;
+            }
+        }
         let transition_at = transition.as_ref().map(|t| {
             let elapsed = render_frame.saturating_sub(t.start_frame);
             (
@@ -9108,9 +8994,7 @@ fn render_loop(
                 serial,
             });
             vpreview_src = None;
-            if let Some(f) = shared.frame_notify.lock().clone() {
-                f();
-            }
+            shared.notify_frame();
         } else if let (true, Some((w, h, rgba))) = (preview_due, v_gpu_preview) {
             serial += 1;
             *shared.vertical_preview.lock() = Some(Arc::new(PreviewFrame {
@@ -9120,9 +9004,7 @@ fn render_loop(
                 serial,
             }));
             vpreview_src = None;
-            if let Some(f) = shared.frame_notify.lock().clone() {
-                f();
-            }
+            shared.notify_frame();
         } else if let Some(v) = vcanvas.as_ref().filter(|v| !v.data.is_empty()) {
             if preview_due && !same_buffer(&vpreview_src, v) {
                 vpreview_src = Some(v.data.clone());
@@ -9186,12 +9068,16 @@ fn render_loop(
             }
             // Kept for a device rebuild to repeat (see `last_cpu_frame`): a picture an FFmpeg-process
             // output can use (BGRA, or the GPU's NV12).
-            if canvas.byte_len() > 0 || canvas.nv12.is_some() {
+            // Only an output needs its last picture again (after the graphics card was reset).
+            if !outputs_active {
+                last_cpu_frame = None;
+                last_vcpu_frame = None;
+            } else if canvas.byte_len() > 0 || canvas.nv12.is_some() {
                 last_cpu_frame = Some(canvas.clone());
             }
             if let Some(v) = vcanvas
                 .as_ref()
-                .filter(|v| v.byte_len() > 0 || v.nv12.is_some())
+                .filter(|v| outputs_active && (v.byte_len() > 0 || v.nv12.is_some()))
             {
                 last_vcpu_frame = Some(v.clone());
             }
@@ -9271,9 +9157,7 @@ fn render_loop(
                 serial,
             });
             preview_src = None;
-            if let Some(f) = shared.frame_notify.lock().clone() {
-                f();
-            }
+            shared.notify_frame();
         } else if let (true, Some((w, h, rgba)), true) =
             (main_due, gpu_preview, !in_transition || gpu_mix_used)
         {
@@ -9285,9 +9169,7 @@ fn render_loop(
                 serial,
             }));
             preview_src = None;
-            if let Some(f) = shared.frame_notify.lock().clone() {
-                f();
-            }
+            shared.notify_frame();
         } else if main_due && !canvas.data.is_empty() && !same_buffer(&preview_src, &canvas) {
             preview_src = Some(canvas.data.clone());
             serial += 1;
@@ -9321,9 +9203,7 @@ fn render_loop(
                     }
                 }
             }
-            if let Some(f) = shared.frame_notify.lock().clone() {
-                f();
-            }
+            shared.notify_frame();
         }
 
         // Studio mode: the preview scene goes to its own ring when that target is live, and to
@@ -9411,9 +9291,7 @@ fn render_loop(
                         generation,
                         serial,
                     });
-                    if let Some(f) = shared.frame_notify.lock().clone() {
-                        f();
-                    }
+                    shared.notify_frame();
                 }
             }
             Some(idx) if !preview_ring_ready && preview_due => {
@@ -9711,9 +9589,7 @@ fn render_loop(
                             serial,
                         }));
                     }
-                    if let Some(f) = shared.frame_notify.lock().clone() {
-                        f();
-                    }
+                    shared.notify_frame();
                 }
             }
         } else if !shared.multiview_thumbs.lock().is_empty() {
@@ -9818,9 +9694,7 @@ fn render_loop(
                                 rgba,
                                 serial,
                             }));
-                            if let Some(f) = shared.frame_notify.lock().clone() {
-                                f();
-                            }
+                            shared.notify_frame();
                         }
                     }
                 }
@@ -10887,7 +10761,121 @@ struct ActiveTransition {
     /// `duration_frames` (drawn frames, not wall clock and not missed deadlines).
     start_frame: u64,
     duration_frames: u32,
-    stinger: Option<Box<dyn Source>>,
+    stinger: Option<StingerClip>,
+}
+
+/// Has the picture a luma wipe follows made before the transition that needs it: working one out, or
+/// reading one from a file, takes longer than a frame.
+#[derive(Default)]
+struct WipeMaps {
+    made: Vec<(String, Option<PathBuf>, (u32, u32))>,
+}
+
+impl WipeMaps {
+    fn want(&mut self, scenes: &SceneCollection, size: (u32, u32)) {
+        let used = scenes.scenes.iter().filter_map(|s| s.transition.as_ref());
+        let mut all = Vec::new();
+        for t in used.chain([&scenes.transition]) {
+            if let ferrous_core::TransitionKind::Luma { wipe, image, .. } = &t.kind {
+                let key = (wipe.clone(), image.clone(), size);
+                if !all.contains(&key) {
+                    all.push(key);
+                }
+            }
+        }
+        let new: Vec<_> = all
+            .iter()
+            .filter(|k| !self.made.contains(k))
+            .cloned()
+            .collect();
+        self.made = all;
+        if new.is_empty() {
+            return;
+        }
+        let _ = thread::Builder::new().name("wipes".into()).spawn(move || {
+            for (wipe, image, (w, h)) in new {
+                ferrous_render::transitions::luma_map(&wipe, image.as_deref(), w, h);
+            }
+        });
+    }
+}
+
+/// The video of a stinger or a matte. It is opened and closed on threads of its own: opening a file
+/// asks Windows or FFmpeg about it, and either way round it can take longer than a frame.
+struct StingerClip {
+    source: Option<Box<dyn Source>>,
+    opening: Option<Receiver<Box<dyn Source>>>,
+    since: Instant,
+}
+
+impl StingerClip {
+    /// How long the outgoing scene waits for the first picture before the transition runs without it.
+    const PATIENCE: Duration = Duration::from_millis(1500);
+
+    fn open(path: &Path, ffmpeg: &Path, fps: u32) -> Self {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let config = SourceConfig::Media {
+            input: path.display().to_string(),
+            looping: false,
+            hw_decode: true,
+        };
+        let ctx = ferrous_capture::SourceContext {
+            ffmpeg: ffmpeg.to_path_buf(),
+            audio: None,
+            item_id: 0,
+            fps,
+            notice: None,
+        };
+        let spawned = thread::Builder::new()
+            .name("stinger".into())
+            .spawn(
+                move || match ferrous_capture::create_source(&config, &ctx) {
+                    // The transition may be over by now: the source is then closed here.
+                    Ok(source) => drop(tx.send(source)),
+                    Err(e) => log::warn!("stinger: {e}"),
+                },
+            );
+        if let Err(e) = &spawned {
+            log::warn!("stinger: {e}");
+        }
+        Self {
+            source: None,
+            opening: spawned.is_ok().then_some(rx),
+            since: Instant::now(),
+        }
+    }
+
+    fn latest_frame(&mut self) -> Option<VideoFrame> {
+        if let Some(rx) = &self.opening {
+            match rx.try_recv() {
+                Ok(source) => {
+                    self.source = Some(source);
+                    self.opening = None;
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+                Err(crossbeam_channel::TryRecvError::Disconnected) => self.opening = None,
+            }
+        }
+        self.source.as_mut()?.latest_frame()
+    }
+
+    /// Nothing to show yet, but there will be.
+    fn waiting(&mut self) -> bool {
+        self.latest_frame().is_none()
+            && (self.opening.is_some() || self.source.as_ref().is_some_and(|s| s.is_alive()))
+            && self.since.elapsed() < Self::PATIENCE
+    }
+}
+
+impl Drop for StingerClip {
+    fn drop(&mut self) {
+        if let Some(source) = self.source.take() {
+            // If no thread can be had the closure is dropped here, and the source with it.
+            let _ = thread::Builder::new()
+                .name("stinger-stop".into())
+                .spawn(move || drop(source));
+        }
+    }
 }
 
 /// A frame waiting for its source's video filters.
@@ -11020,7 +11008,7 @@ fn blend_transition_cpu(
     to: &VideoFrame,
     p: f32,
     elapsed_ms: u64,
-    stinger: &mut Option<Box<dyn Source>>,
+    stinger: &mut Option<StingerClip>,
     compositor: &mut Renderer,
     base: (u32, u32),
 ) -> VideoFrame {
@@ -11533,7 +11521,7 @@ fn cursor_sprite(
 ) -> Option<ferrous_render::Sprite> {
     let overlay = c.source.as_ref()?.cursor_overlay()?;
     let placement = cursor_transform(transform, (frame.width, frame.height), &overlay)?;
-    let image = overlay.image.clone();
+    let image = overlay.image;
     let reuse = c
         .cursor
         .as_ref()
@@ -12622,6 +12610,7 @@ fn start_config_source(
 
 /// Finds the scene item `query` names (by id or case-insensitive name) and the running receiver
 /// published for it.
+#[cfg(test)]
 fn resolve_link_receiver<'a>(
     scenes: &'a SceneCollection,
     receivers: &LinkReceivers,
@@ -14007,6 +13996,96 @@ fn restart(shared: &Shared, audio: &AudioEngine, r: Restart) {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod stinger_clip_tests {
+    use super::*;
+
+    /// A two-second clip made by FFmpeg, or `None` where there is no FFmpeg.
+    fn clip(name: &str) -> Option<(PathBuf, PathBuf)> {
+        let ffmpeg = ferrous_encode::ffmpeg::locate("");
+        let path = std::env::temp_dir().join(format!("{name}-{}.mkv", std::process::id()));
+        let made = ferrous_encode::ffmpeg::command(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc=s=320x180:r=30:d=2")
+            .args(["-c:v", "ffv1"])
+            .arg(&path)
+            .status()
+            .is_ok_and(|s| s.success());
+        made.then_some((ffmpeg, path))
+    }
+
+    /// Opening and closing a clip never holds up the thread that draws, and the transition waits
+    /// for the first picture instead of running past it.
+    #[test]
+    fn a_clip_opens_and_closes_off_the_render_thread() {
+        let Some((ffmpeg, path)) = clip("ferrous-stinger") else {
+            eprintln!("no FFmpeg here: skipped");
+            return;
+        };
+        let asked = Instant::now();
+        let mut c = StingerClip::open(&path, &ffmpeg, 60);
+        let open = asked.elapsed();
+        assert!(c.waiting(), "nothing can have been decoded yet");
+        let mut frames = 0;
+        while c.waiting() {
+            frames += 1;
+            thread::sleep(Duration::from_millis(5));
+        }
+        let first = asked.elapsed();
+        assert!(c.latest_frame().is_some() || first >= StingerClip::PATIENCE);
+        let closing = Instant::now();
+        drop(c);
+        let close = closing.elapsed();
+        eprintln!("open {open:?}, first picture {first:?} ({frames} looks), close {close:?}");
+        assert!(open < Duration::from_millis(50), "{open:?}");
+        assert!(close < Duration::from_millis(50), "{close:?}");
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// A file that is not there must not hold the outgoing scene for the whole patience.
+    #[test]
+    fn a_missing_clip_is_given_up_on() {
+        let ffmpeg = ferrous_encode::ffmpeg::locate("");
+        let mut c = StingerClip::open(Path::new("/no/such/clip.webm"), &ffmpeg, 60);
+        let asked = Instant::now();
+        while c.waiting() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(asked.elapsed() <= StingerClip::PATIENCE + Duration::from_millis(200));
+        assert!(c.latest_frame().is_none());
+    }
+
+    /// What the render loop used to wait for: opening and closing in one go.
+    #[test]
+    #[ignore = "benchmark: prints how long a clip holds up its caller"]
+    fn opening_inline_cost() {
+        let Some((ffmpeg, path)) = clip("ferrous-stinger-inline") else {
+            return;
+        };
+        let config = SourceConfig::Media {
+            input: path.display().to_string(),
+            looping: false,
+            hw_decode: true,
+        };
+        let ctx = ferrous_capture::SourceContext {
+            ffmpeg,
+            audio: None,
+            item_id: 0,
+            fps: 60,
+            notice: None,
+        };
+        for _ in 0..4 {
+            let t = Instant::now();
+            let source = ferrous_capture::create_source(&config, &ctx).unwrap();
+            let open = t.elapsed();
+            thread::sleep(Duration::from_millis(400));
+            let t = Instant::now();
+            drop(source);
+            println!("inline: open {open:?}, close {:?}", t.elapsed());
         }
     }
 }

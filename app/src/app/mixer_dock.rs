@@ -81,6 +81,10 @@ impl FerrousApp {
                 }
             }
         }
+        if self.strips.len() > channels.len() {
+            self.strips
+                .retain(|id, _| channels.iter().any(|c| c.id == *id));
+        }
         // Advance every strip's ballistics once per frame.
         for ch in &channels {
             let st = self.strips.entry(ch.id.clone()).or_default();

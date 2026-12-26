@@ -29,7 +29,6 @@ mod layout;
 mod mixer;
 mod obs_import;
 mod obs_ui;
-mod onboarding;
 mod palette;
 mod preflight;
 mod presets;

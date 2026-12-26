@@ -2154,7 +2154,7 @@ impl GpuCompositor {
                 let ring = Arc::clone(&self.encoders[gi].ring);
                 let session = SessionGroup::new_on_ring(
                     ring,
-                    config.clone(),
+                    config,
                     options.hold_static,
                     GroupOptions { idle_grace: None },
                 )?;
@@ -2277,7 +2277,7 @@ impl GpuCompositor {
             };
             let session = SessionGroup::new_on_ring(
                 Arc::clone(&ring),
-                config.clone(),
+                config,
                 options.hold_static,
                 GroupOptions { idle_grace: None },
             )?;

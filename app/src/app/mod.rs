@@ -17,7 +17,7 @@ use ferrous_engine::{Engine, EngineEvent};
 use crate::icons::{self, Icon};
 use crate::settings_ui::{self, ProbeState, SettingsAction, SettingsWindow, SharedProbe};
 use crate::theme;
-use crate::widgets::{self, fmt_duration, Tone};
+use crate::widgets::{self, fmt_duration};
 
 thread_local! {
     /// How long the last `ui()` pass took on this thread, in milliseconds.
@@ -705,6 +705,14 @@ impl FerrousApp {
         else {
             return;
         };
+        match self.with_diagnostics(|inputs| crate::diagnostics::save(inputs, &path)) {
+            Ok(()) => self.toast(format!("Diagnostics saved to {}", path.display()), false),
+            Err(e) => self.toast(format!("Couldn't save diagnostics: {e}"), true),
+        }
+    }
+
+    /// Gathers what a diagnostics file says about this PC and this session, and hands it to `save`.
+    fn with_diagnostics<R>(&self, save: impl FnOnce(&crate::diagnostics::Inputs) -> R) -> R {
         let probe = self.probe.lock().clone();
         let ffmpeg = ferrous_encode::ffmpeg::locate(&self.settings.ffmpeg_path);
         let status = self.engine.status();
@@ -721,10 +729,7 @@ impl FerrousApp {
             streaming: status.streaming.active,
             ffmpeg: &ffmpeg,
         };
-        match crate::diagnostics::save(&inputs, &path) {
-            Ok(()) => self.toast(format!("Diagnostics saved to {}", path.display()), false),
-            Err(e) => self.toast(format!("Couldn't save diagnostics: {e}"), true),
-        }
+        save(&inputs)
     }
 
     fn canvas_size(&self) -> (f32, f32) {

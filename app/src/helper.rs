@@ -15,8 +15,6 @@
 //! Wiring into `app/src/app.rs` is in `docs/archive/APP-ERIC.md`; this module deliberately has no
 //! dependency on the app shell apart from `theme`/`widgets`, so it can be checked on its own.
 
-#![allow(dead_code)] // the app.rs lane adds the hooks (see docs/archive/APP-ERIC.md)
-
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -60,51 +58,44 @@ impl Severity {
 /// `settings_ui::index()` by test.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
-    General,
     Stream,
     Recording,
     Video,
     Audio,
     Hotkeys,
-    Link,
     Advanced,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 8] = [
-        Self::General,
+    #[cfg(test)]
+    pub const ALL: [SettingsTab; 6] = [
         Self::Stream,
         Self::Recording,
         Self::Video,
         Self::Audio,
         Self::Hotkeys,
-        Self::Link,
         Self::Advanced,
     ];
 
     /// The key `SettingsWindow::open_at` takes.
     pub fn key(self) -> &'static str {
         match self {
-            Self::General => "general",
             Self::Stream => "stream",
             Self::Recording => "recording",
             Self::Video => "video",
             Self::Audio => "audio",
             Self::Hotkeys => "hotkeys",
-            Self::Link => "link",
             Self::Advanced => "advanced",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::General => "General",
             Self::Stream => "Stream",
             Self::Recording => "Recording",
             Self::Video => "Video",
             Self::Audio => "Audio",
             Self::Hotkeys => "Hotkeys",
-            Self::Link => "Ferrous Link",
             Self::Advanced => "Advanced",
         }
     }
@@ -141,16 +132,6 @@ pub enum Fix {
 }
 
 impl Fix {
-    pub fn label(&self) -> &str {
-        match self {
-            Self::Settings { label, .. }
-            | Self::AddSource { label }
-            | Self::Source { label, .. }
-            | Self::Unmute { label, .. }
-            | Self::None { label } => label,
-        }
-    }
-
     /// The hover text: the exact destination of the click.
     pub fn hint(&self) -> String {
         match self {
@@ -221,30 +202,6 @@ pub struct SourceState {
     /// A display capture's monitor index.
     pub display: Option<usize>,
 }
-
-/// Every rule id, for docs and for the test that keeps a quip on each one.
-pub const RULE_IDS: &[&str] = &[
-    "destination",
-    "key-space",
-    "scene-empty",
-    "scene-hidden",
-    "scene-unavailable",
-    "ffmpeg",
-    "encoder",
-    "twitch-codec",
-    "bitrate-low",
-    "bitrate-high",
-    "4k-software",
-    "audio-muted",
-    "audio-unrouted",
-    "canvas-scale",
-    "fps-high",
-    "keyframe",
-    "vertical-off",
-    "record-same",
-    "replay-headroom",
-    "no-hotkeys",
-];
 
 /// The pre-stream check. Honours "Don't show this again": blockers always survive, warnings and
 /// tips do not. Use [`check_my_setup`] for the on-demand palette entry, which ignores the flag.
@@ -1395,6 +1352,31 @@ fn plain(advice: &[Advice]) -> &'static str {
         "You can go live like this, but it could be better."
     }
 }
+
+/// Every rule id, for docs and for the test that keeps a quip on each one.
+#[cfg(test)]
+pub const RULE_IDS: &[&str] = &[
+    "destination",
+    "key-space",
+    "scene-empty",
+    "scene-hidden",
+    "scene-unavailable",
+    "ffmpeg",
+    "encoder",
+    "twitch-codec",
+    "bitrate-low",
+    "bitrate-high",
+    "4k-software",
+    "audio-muted",
+    "audio-unrouted",
+    "canvas-scale",
+    "fps-high",
+    "keyframe",
+    "vertical-off",
+    "record-same",
+    "replay-headroom",
+    "no-hotkeys",
+];
 
 #[cfg(test)]
 mod tests {

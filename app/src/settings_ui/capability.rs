@@ -140,7 +140,7 @@ pub fn canvas_verdicts(draft: &Settings, facts: &HardwareFacts) -> Vec<(&'static
 
 /// The warning rows the Video tab shows: one line per canvas/output the model is not `Ok` about,
 /// carrying the model's own sentence (which names the number and the file).
-#[allow(dead_code)] // the long-form sentence stays covered by the capability tests
+#[cfg(test)]
 pub fn capability_rows(draft: &Settings, facts: &HardwareFacts) -> Vec<String> {
     let v = &draft.video;
     canvas_verdicts(draft, facts)

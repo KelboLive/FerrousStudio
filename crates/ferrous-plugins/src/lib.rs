@@ -250,28 +250,6 @@ pub fn load_file(path: &Path) -> anyhow::Result<Vec<String>> {
     Ok(ids)
 }
 
-/// Loads every library in `dirs`, logging (not failing on) bad ones.
-///
-/// The engine no longer calls this on the launch path; it exists for tools, tests and the
-/// synchronous path a caller may want when it deliberately wants every plugin loaded at once.
-pub fn load_dirs(dirs: &[PathBuf]) -> Vec<String> {
-    let mut problems = Vec::new();
-    for p in library_files(dirs) {
-        match load_library(&p) {
-            Ok(plugins) => {
-                log::info!(
-                    "loaded plugins {:?} from {}",
-                    plugins.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
-                    p.display()
-                );
-                publish(&p, plugins);
-            }
-            Err(e) => problems.push(format!("{}: {e}", p.display())),
-        }
-    }
-    problems
-}
-
 /// Every published plugin. On a warm start these come from the scan cache, so the list is
 /// complete without the libraries being loaded.
 pub fn list() -> Vec<(String, String, Kind)> {

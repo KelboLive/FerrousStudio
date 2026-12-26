@@ -3952,7 +3952,7 @@ fn session(
             stats.clone(),
             offset.clone(),
             hello.fps,
-            pace.clone(),
+            pace,
         );
         let codec = hello.codec;
         let stalled_flag = decode_stalled.clone();

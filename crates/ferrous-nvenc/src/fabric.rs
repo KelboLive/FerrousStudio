@@ -675,7 +675,10 @@ impl Conversions {
             let mut claims = self.depth_claims.lock();
             claims.push((id, depth));
         }
-        if let Err(e) = self.grow_to(crate::desired_depth(&self.depth_claims.lock())) {
+        // Let go of the lock before the `if`: held in its condition it lasts through the body, which
+        // takes it again.
+        let want = crate::desired_depth(&self.depth_claims.lock());
+        if let Err(e) = self.grow_to(want) {
             // Undo the claim: the session never started, so it must not hold the ceiling up.
             self.depth_claims.lock().retain(|(claim, _)| *claim != id);
             return Err(e);

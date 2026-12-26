@@ -269,13 +269,6 @@ impl Cache {
     }
 }
 
-/// Remembers whether instantiating `cid` from `bundle` found an editor, so a later scan can show
-/// it without loading. Best effort: nothing is written when the cache has no entry for the
-/// bundle, when the binary changed since the scan, or when the value is already known.
-pub fn record_editor(bundle: &Path, cid: &str, has_editor: bool) {
-    record_editor_at(&default_path(), bundle, cid, has_editor);
-}
-
 /// [`record_editor`] against an explicit cache file. `true` when the file was rewritten.
 pub fn record_editor_at(path: &Path, bundle: &Path, cid: &str, has_editor: bool) -> bool {
     let Some(stamp) = Stamp::of_bundle(bundle) else {
