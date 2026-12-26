@@ -119,6 +119,7 @@ impl Source {
         context: &ID3D11DeviceContext,
         from: Level,
     ) -> Option<Self> {
+        crate::priority::apply(device);
         if level() < from {
             return None;
         }

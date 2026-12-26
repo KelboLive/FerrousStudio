@@ -6358,6 +6358,8 @@ impl Drop for KeepAwake {
 /// the fallback. No-op elsewhere.
 fn raise_gpu_priority() {
     #[cfg(windows)]
+    ferrous_render::ferrous_nvenc::priority::go_first();
+    #[cfg(windows)]
     unsafe {
         #[link(name = "gdi32")]
         extern "system" {

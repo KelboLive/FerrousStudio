@@ -41,6 +41,8 @@ pub mod encoder;
 #[cfg(windows)]
 pub mod fabric;
 #[cfg(windows)]
+pub mod priority;
+#[cfg(windows)]
 pub mod session;
 #[cfg(windows)]
 pub mod settle;

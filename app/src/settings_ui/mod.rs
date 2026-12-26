@@ -121,7 +121,7 @@ fn settings_floor(work_area: Option<Vec2>) -> Vec2 {
 /// the process's GPU scheduling priority when the setting is applied while turning on
 /// (`video_actions().gpu_priority`, `raise_gpu_priority()`); Windows has no call that lowers it
 /// again, so turning it off only takes effect on restart.
-const GPU_PRIORITY_TIP: &str = "Helps when a game uses the whole GPU and Ferrous Studio reports rendering lag (frames missed in the Stats dock). Works best when Ferrous Studio runs as administrator, and with Windows Game Mode on. Turn it off if you would rather the game get the GPU and Ferrous tolerate a dropped frame. Applies immediately: turning it on raises the process's GPU scheduling priority when you press OK. Windows has no call that lowers it again, so turning it off takes effect on restart.";
+const GPU_PRIORITY_TIP: &str = "Helps when a game uses the whole GPU and Ferrous Studio reports rendering lag (frames missed in the Stats dock). Works best when Ferrous Studio runs as administrator, and with Windows Game Mode on. Turn it off if you would rather the game get the GPU and Ferrous tolerate a dropped frame. Applies immediately: turning it on raises the process's GPU scheduling priority when you press OK. Restart Ferrous Studio for the full effect. Windows has no call that lowers it again, so turning it off takes effect on restart.";
 
 /// The GPU-frames hover, named once so the test asserts the shipped sentence (and the old promise
 /// is asserted absent). Since C8/L9 the picture-on-GPU decision is per picture and the adapter

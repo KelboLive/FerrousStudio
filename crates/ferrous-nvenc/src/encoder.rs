@@ -888,6 +888,9 @@ enum Plan {
 /// The most pictures a session keeps on their way: NVENC's deepest look-ahead and then some.
 const MAX_SLOTS: usize = 40;
 
+/// Ring slots added when the card is too busy to convert in time.
+const SLACK: usize = 3;
+
 /// The input and bitstream rings, with the lifetime rules that keep them safe.
 ///
 /// This is deliberately hardware-free so the rules can be tested without an NVIDIA GPU.
@@ -1083,6 +1086,8 @@ struct Worker {
     /// This session's depth claim on the shared ring (E9), released after the last unmap so a
     /// finished recording gives its spare slots back to the group.
     depth_claim: Option<u64>,
+    /// Pictures dropped because the card did not get to them (see [`Worker::make_slack`]).
+    dropped: u64,
     _api: Arc<Api>,
     /// The session's own D3D11 device and its immediate context (NVENC drives both).
     _device: ID3D11Device,
@@ -1195,6 +1200,7 @@ impl Worker {
             report,
             output: config.output,
             depth_claim: Some(depth_claim),
+            dropped: 0,
             _api: api,
             settle: crate::settle::Source::context(&device, &context, crate::settle::Level::All),
             _device: device,
@@ -1265,6 +1271,7 @@ impl Worker {
             // The ring dropped this frame (no NV12 slot free in time): encode the last picture again
             // so the timeline stays exact, exactly like a frame the render thread skipped.
             self.stats.skipped.fetch_add(1, Ordering::Relaxed);
+            self.make_slack();
             return self.repeat(pts);
         };
         // The ring may have grown while this frame was waiting (another session joined): make sure
@@ -1280,6 +1287,29 @@ impl Worker {
         self.encode(input, bitstream, pts)?;
         self.stats.frames.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Lets more conversions wait for the card at once, the second time a picture was dropped.
+    ///
+    /// With a game in front each one waits long, and the ring's one spare slot means one at a time.
+    /// Only the ring gets deeper, not the session: when the card keeps up, nothing is later for it.
+    fn make_slack(&mut self) {
+        self.dropped += 1;
+        if self.dropped != 2 {
+            return;
+        }
+        match self.ring.claim_depth(self.bitstreams.len() + SLACK) {
+            Ok(claim) => {
+                if let Some(previous) = self.depth_claim.replace(claim) {
+                    self.ring.release_depth(previous);
+                }
+                log::info!(
+                    "GPU encoder: the card is busy; {} pictures may wait for it now",
+                    self.ring.depth()
+                );
+            }
+            Err(e) => log::warn!("GPU encoder: no room for more pictures: {e:#}"),
+        }
     }
 
     /// Wait for the group's conversion of `value` and return the shared slot holding it.
@@ -1357,7 +1387,8 @@ impl Worker {
             old - 1
         );
         // The new claim first, so the ring never shrinks in between.
-        let claim = self.ring.claim_depth(slots)?;
+        let slack = if self.dropped >= 2 { SLACK } else { 0 };
+        let claim = self.ring.claim_depth(slots + slack)?;
         if let Some(previous) = self.depth_claim.replace(claim) {
             self.ring.release_depth(previous);
         }
