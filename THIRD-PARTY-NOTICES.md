@@ -111,13 +111,13 @@ needs the runtime installed.
 ## FFmpeg
 
 - Project: FFmpeg - <https://ffmpeg.org>
-- Build: BtbN/FFmpeg-Builds `autobuild-2026-11-29-12-41`, `N-129398-gbfce5ca571`, win64-gpl
+- Build: BtbN/FFmpeg-Builds `autobuild-2026-11-30-12-45`, `N-129410-g7deb6639f9`, win64-gpl
 - License: GNU General Public License v3.0 only (`GPL-3.0-only`)
 - Shipped as: the separate executable `ffmpeg.exe` beside the application (and in the installer
   payload). The application never links against FFmpeg; it starts the process and writes raw frames
   to its standard input, so FFmpeg remains a separate program.
-- Corresponding source: <https://github.com/FFmpeg/FFmpeg/tree/bfce5ca571> and the build scripts at
-  <https://github.com/BtbN/FFmpeg-Builds/tree/autobuild-2026-11-29-12-41>. The pinned build, the
+- Corresponding source: <https://github.com/FFmpeg/FFmpeg/tree/7deb6639f9> and the build scripts at
+  <https://github.com/BtbN/FFmpeg-Builds/tree/autobuild-2026-11-30-12-45>. The pinned build, the
   asset SHA-256 and the source offer are recorded in `docs/FFMPEG_SOURCE.md` and in the payload's
   `licenses/FFmpeg-SOURCE.txt`.
 

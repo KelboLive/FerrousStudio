@@ -29,7 +29,7 @@ KelboLive will provide the complete corresponding source for this build on reque
 
 The bundled third-party components have their own offers beside this file:
 
-- **FFmpeg** `N-129398-gbfce5ca571` (GPLv3): `licenses/FFmpeg-SOURCE.txt` and
+- **FFmpeg** `N-129410-g7deb6639f9` (GPLv3): `licenses/FFmpeg-SOURCE.txt` and
   `docs/FFMPEG_SOURCE.md`.
 - **Microsoft WebView2 loader** (BSD-3-Clause): `licenses/WebView2-LICENSE.txt` and
   `licenses/WebView2-NOTICE.txt` (the Evergreen runtime is not bundled).

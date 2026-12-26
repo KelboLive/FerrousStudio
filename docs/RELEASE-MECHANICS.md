@@ -59,7 +59,7 @@ A distributed binary needs the **Corresponding Source** for the exact build. Tha
 | Build instructions | GPLv3 §6 wants the scripts/instructions needed to build | `CLAUDE.md` (commands), `docs/QT-CI.md` (pins and CI steps), `docs/QT-PACKAGING.md` (payload) | Point at them from the release note; they are in the tag |
 | Qt 6.8.3 source | LGPLv3 §4 / GPLv3 §6: offer corresponding source for the shipped library | no step in the packaging scripts patches Qt; `licenses/Qt-SOURCE.md` in the payload and `THIRD-PARTY-NOTICES.md:75-81` carry the links and a written offer | Nothing new: ship the payload's `licenses/Qt-SOURCE.md`; **confirm** the `D:\Qt\6.8.3` install is the unmodified official package; keep the offer contact monitored |
 | KDDockWidgets 2.5.1 source | KDDW is GPL (not LGPL), so its source is owed like ours | **Verified:** upstream tag `v2.5.1`, clean tree, and `CMakeCache` names that source; the staged DLL's SHA-256 equals the build and install trees (see §1.4) | Link upstream `v2.5.1`; a fresh-clone rebuild matching the same hash would close the last gap |
-| FFmpeg `N-129398-gbfce5ca571` | GPLv3 §6: source for the shipped binary | `docs/FFMPEG_SOURCE.md` and the payload's `licenses/FFmpeg-SOURCE.txt`: upstream commit + BtbN build scripts + asset SHA-256 | Already published; confirm the offer wording (§2.4) |
+| FFmpeg `N-129410-g7deb6639f9` | GPLv3 §6: source for the shipped binary | `docs/FFMPEG_SOURCE.md` and the payload's `licenses/FFmpeg-SOURCE.txt`: upstream commit + BtbN build scripts + asset SHA-256 | Already published; confirm the offer wording (§2.4) |
 | Qt/KDDW/FFmpeg licence **texts** | Must accompany the binary | payload `licenses/` (`installer/licenses/COMPONENTS.md` is the index) | Nothing: `tools/check-payload.ps1` fails the package if a component loses its text |
 
 `tools/package-qt.ps1` obtains the Qt texts from the Qt install's `LICENSES/` directory or the repo
@@ -194,7 +194,7 @@ only reads the dialog still cannot find the source.
 
 What the tree proves:
 
-- The binary is the pinned BtbN `win64-gpl` build `N-129398-gbfce5ca571`
+- The binary is the pinned BtbN `win64-gpl` build `N-129410-g7deb6639f9`
   (`docs/FFMPEG_SOURCE.md:6-11`; asset SHA-256 `4908ee…`).
 - Its **own** configuration line, read by running the staged binary, contains
   `--enable-gpl --enable-version3` (checked 2026-12-07). `--enable-gpl` selects the GPL parts;

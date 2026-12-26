@@ -501,11 +501,11 @@ Test-Path target\qt-package\FerrousStudio-Qt\licenses\ffmpeg-LICENSE.txt
 Test-Path target\qt-package\FerrousStudio-Qt\licenses\FFmpeg-SOURCE.txt
 ```
 
-- **Pass:** the first line names the pinned build `N-129398-gbfce5ca571`; the SHA-256 is recorded;
+- **Pass:** the first line names the pinned build `N-129410-g7deb6639f9`; the SHA-256 is recorded;
   both licence/source files exist. The measured pinned exe hash is
   `2b2e9be5267f086cbf3922d2aba9e53c116515d915b4f9f0af395feadedf67de`; a mismatch means a different
   build got staged (the script also falls back to `dist\ffmpeg.exe` and then `PATH`, and warns on
-  `PATH`). The CI `4908ee18…` value is the asset **zip**, not the exe.
+  `PATH`). The CI `18fbb8bf…` value is the asset **zip**, not the exe.
 - `ffprobe.exe` is not shipped and is not needed at runtime.
 - **Status: PARTIAL** — packaged 2026-12-07; re-run on the frozen payload and record the exe hash.
 
@@ -914,7 +914,7 @@ Select-String -Path target\qt-package\FerrousStudio-Qt\licenses\COMPONENTS.md -P
 Decide and record **before** publishing (`BETA-RELEASE.md` §8.7, `QT-LICENSING.md` §5):
 
 - [ ] The exact Ferrous tag/commit, the Qt pin (6.8.3, `win64_msvc2022_64`, source URL) and the FFmpeg
-      build (`N-129398-gbfce5ca571`, asset `ffmpeg-N-129398-gbfce5ca571-win64-gpl.zip`).
+      build (`N-129410-g7deb6639f9`, asset `ffmpeg-N-129410-g7deb6639f9-win64-gpl.zip`).
 - [ ] `licenses/Qt-SOURCE.md` and `licenses/FFmpeg-SOURCE.txt` name the live source location for **this**
       build and a three-year written offer with a working contact. The packaged `Qt-SOURCE.md` names
       `<https://github.com/KelboLive/FerrousStudio/issues>` (not the draft `licensing@…` address in
@@ -1014,7 +1014,7 @@ Branch:             ui/modern-shell
 Exe SHA-256:        <ferrous_qt.exe>
 Zip:                FerrousStudio-Qt-<version>-win64.zip   <SHA-256>   <bytes>
 Setup:              FerrousStudio-Qt-<version>-Setup.exe    <SHA-256>   <bytes>
-Bundled FFmpeg:     N-129398-gbfce5ca571                    <SHA-256>
+Bundled FFmpeg:     N-129410-g7deb6639f9                    <SHA-256>
 Build host:         <CPU / GPU / driver / Windows build / display mode + DPI>
 Owner decisions:    version scheme (BETA-RELEASE §8.1) = ______ ; publish path (§8.2) = ______ ;
                     scope of Studio Mode / projectors / GPU transitions = ______ ;

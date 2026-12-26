@@ -5,15 +5,15 @@ The build is pinned so a release always contains the same binary:
 
 | | |
 |---|---|
-| BtbN build | `autobuild-2026-11-29-12-41` |
-| FFmpeg version | `N-129398-gbfce5ca571` |
-| Asset | `ffmpeg-N-129398-gbfce5ca571-win64-gpl.zip` |
-| SHA-256 | `4908ee18e6ec01cc995f5aa33d105dc67522905f7a6ddd59ccf53ade35f220d4` |
+| BtbN build | `autobuild-2026-11-30-12-45` |
+| FFmpeg version | `N-129410-g7deb6639f9` |
+| Asset | `ffmpeg-N-129410-g7deb6639f9-win64-gpl.zip` |
+| SHA-256 | `18fbb8bf7aea6afd9defd850778e71f5944131b7cab49f5e32931fe8826a3822` |
 
 Corresponding source:
 
-- FFmpeg: <https://github.com/FFmpeg/FFmpeg/tree/bfce5ca571>
-- Build scripts and configuration: <https://github.com/BtbN/FFmpeg-Builds/tree/autobuild-2026-11-29-12-41>
+- FFmpeg: <https://github.com/FFmpeg/FFmpeg/tree/7deb6639f9>
+- Build scripts and configuration: <https://github.com/BtbN/FFmpeg-Builds/tree/autobuild-2026-11-30-12-45>
 
 FFmpeg is licensed under the GNU General Public License v3; the full text is shipped next to the
 binaries as `ffmpeg/LICENSE.txt`. The corresponding source for this build is available at the URLs
