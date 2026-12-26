@@ -175,3 +175,54 @@ pub(crate) fn button_width(p: &Painter, look: &Look, text: &str, icon: bool, siz
         .x;
     w + if icon { size * 1.65 } else { 0.0 } + size * 2.1
 }
+
+/// A text box that fills `r`, its words in the middle of the height. The app's style gives every text
+/// box a least height; one put into less room than that hangs out at the bottom, and its words with it.
+pub(crate) fn text_in(ui: &mut egui::Ui, r: Rect, edit: egui::TextEdit<'_>) -> egui::Response {
+    let edit = edit
+        .desired_width(r.width())
+        .min_size(r.size())
+        .align(Align2::LEFT_CENTER);
+    ui.put(r, edit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_in_a_text_box_are_in_the_middle_of_it() {
+        let ctx = egui::Context::default();
+        // As the app has it: no control is lower than this.
+        ctx.all_styles_mut(|s| s.spacing.interact_size.y = 36.0);
+        let r = Rect::from_min_size(egui::pos2(20.0, 30.0), egui::vec2(200.0, 40.0));
+        let mut text = String::from("Call of Duty");
+        let mut out = None;
+        for _ in 0..2 {
+            let mut pass = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let edit = egui::TextEdit::singleline(&mut text)
+                    .font(egui::FontId::proportional(15.0))
+                    .frame(egui::Frame::NONE)
+                    .margin(egui::Margin::ZERO);
+                let got = text_in(ui, r, edit).rect;
+                assert!((got.height() - r.height()).abs() < 0.5, "{got:?}");
+            });
+            pass.textures_delta.clear();
+            out = Some(pass);
+        }
+        let shapes = out.expect("two passes").shapes;
+        let words = shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Call of Duty" => {
+                    Some(Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                _ => None,
+            })
+            .expect("the words are drawn");
+        assert!(
+            (words.center().y - r.center().y).abs() < 1.5,
+            "{words:?} in {r:?}"
+        );
+    }
+}

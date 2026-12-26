@@ -34,7 +34,7 @@ use egui::{pos2, vec2, Align2, Color32, Rect, Sense, Vec2};
 use crate::{
     api::Category,
     error::Result,
-    look::{button, button_width, line, mix, Button, Icon, Look, SOFT, SUB, WHITE},
+    look::{button, button_width, line, mix, text_in, Button, Icon, Look, SOFT, SUB, WHITE},
     service::{AccountState, LiveStatus, ServiceEvent, TikTokService},
 };
 
@@ -761,7 +761,7 @@ fn field(
 ) -> egui::Response {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
     let slot = ui.painter().add(egui::Shape::Noop);
-    let mut inner = r.shrink2(vec2(13.0, 10.0));
+    let mut inner = r.shrink2(vec2(13.0, 0.0));
     if let Some(icon) = icon {
         look.icon(
             ui.painter(),
@@ -777,9 +777,8 @@ fn field(
         .font(look.text(15.0))
         .text_color(WHITE)
         .frame(egui::Frame::NONE)
-        .margin(egui::Margin::ZERO)
-        .desired_width(f32::INFINITY);
-    let out = ui.put(inner, edit);
+        .margin(egui::Margin::ZERO);
+    let out = text_in(ui, inner, edit);
     let edge = if out.has_focus() {
         egui::Stroke::new(1.6, look.accent)
     } else {

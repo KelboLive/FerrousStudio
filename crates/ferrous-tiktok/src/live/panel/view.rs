@@ -1399,12 +1399,12 @@ impl LiveChat {
                 .font(look.text(15.0))
                 .text_color(WHITE)
                 .frame(egui::Frame::NONE)
-                .margin(egui::Margin::ZERO)
-                .desired_width(f32::INFINITY);
-            let r = ui.put(
+                .margin(egui::Margin::ZERO);
+            let r = crate::look::text_in(
+                ui,
                 field
                     .with_min_x(field.left() + 30.0)
-                    .shrink2(vec2(4.0, 10.0)),
+                    .shrink2(vec2(4.0, 0.0)),
                 edit,
             );
             let user = match self.settings.username.trim() {
