@@ -69,6 +69,8 @@ struct Parts {
     /// The adapter the device is on (as the ring reports it), compared with the compositor's every
     /// picture.
     luid: Option<i64>,
+    /// For the pictures that are read back; the others settle in the ring.
+    settle: Option<ferrous_nvenc::settle::Source>,
 }
 
 /// NV12 to BGRA on the decoder's own device, into textures the compositor opens directly.
@@ -352,6 +354,9 @@ impl MfDecoder {
                 );
             }
             self.parts.ctx.Unmap(&staging, 0);
+            if let Some(settle) = &mut self.parts.settle {
+                settle.done();
+            }
             Ok(Decoded::Nv12(v))
         }
     }
@@ -513,7 +518,13 @@ impl Parts {
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
         // The adapter the device actually landed on: the compositor's check, for every picture.
         let luid = crate::gpu_ring::adapter_luid(&device).ok();
+        let settle = ferrous_nvenc::settle::Source::context(
+            &device,
+            &ctx,
+            ferrous_nvenc::settle::Level::Convert,
+        );
         Ok(Self {
+            settle,
             mft,
             ctx,
             device,

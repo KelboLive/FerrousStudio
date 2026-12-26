@@ -104,6 +104,9 @@ pub struct Ring {
     fence: Option<(Arc<FenceGuard>, ID3D11DeviceContext4)>,
     fence_value: u64,
     next: usize,
+    /// Every capture, camera and Link picture on the card comes through here, each from a device of its
+    /// own that never shows anything: without this, Windows counts those devices as busy.
+    settle: Option<ferrous_nvenc::settle::Source>,
 }
 
 /// A fence other devices can open and wait on, if this device can make one.
@@ -217,6 +220,11 @@ impl Ring {
             luid: adapter_luid(device)?,
             query: query.ok_or_else(windows::core::Error::empty)?,
             fence,
+            settle: ferrous_nvenc::settle::Source::context(
+                device,
+                context,
+                ferrous_nvenc::settle::Level::Convert,
+            ),
             fence_value: 0,
             next: 0,
         })
@@ -288,6 +296,9 @@ impl Ring {
             });
         } else {
             self.wait_for_copy(context)?;
+        }
+        if let Some(settle) = &mut self.settle {
+            settle.done();
         }
         let slot = &mut self.slots[i];
         slot.seq += 1;
