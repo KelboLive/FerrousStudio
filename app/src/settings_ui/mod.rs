@@ -168,6 +168,8 @@ pub struct SettingsWindow {
     pub open: bool,
     draft: Settings,
     tab: Tab,
+    /// The page drawn last; when `tab` is another one, that page starts at its top.
+    drawn: Option<Tab>,
     /// The streaming place whose settings are open: 0 is the main service, then each destination.
     edit_place: Option<usize>,
     /// The Ferrous Link output whose settings are open.
@@ -241,6 +243,7 @@ impl SettingsWindow {
             open: false,
             draft: Settings::default(),
             tab: Tab::Home,
+            drawn: None,
             edit_place: None,
             edit_link: None,
             levels: [None; 2],
@@ -284,6 +287,7 @@ impl SettingsWindow {
         self.draft = current.clone();
         // Home is the landing page; a rail click or a caller's tab moves on from here.
         self.tab = Tab::Home;
+        self.drawn = None;
         self.search.clear();
         // The pending-changes bar is "since you opened this"; a fresh open is a fresh baseline.
         self.baseline = Some(settings_diff::Baseline::capture(current));
@@ -524,9 +528,14 @@ impl SettingsWindow {
                                 let used = (ui.cursor().top() - band_top).max(0.0);
                                 let scroll_h = (body_h - used).max(140.0);
                                 let body_w = ui.available_width();
-                                egui::ScrollArea::vertical()
-                                    .id_salt(("settings_body", self.tab.key()))
-                                    .max_width(body_w)
+                                let mut body = egui::ScrollArea::vertical()
+                                    .id_salt(("settings_body", self.tab.key()));
+                                // egui remembers where every page was left. A page that is opened
+                                // starts at its top; a jump to a setting still scrolls from there.
+                                if self.drawn.replace(self.tab) != Some(self.tab) {
+                                    body = body.vertical_scroll_offset(0.0);
+                                }
+                                body.max_width(body_w)
                                     .max_height(scroll_h)
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
@@ -982,6 +991,68 @@ mod egui_surface_tests {
         assert!(w.search.is_empty());
         let out = run_settings(&ctx, &mut w, Vec::new());
         assert!(!texts(&out).iter().any(|(t, _)| t.starts_with("Nothing")));
+    }
+
+    /// A page left scrolled down is at its top when it is opened again, from the rail or by opening
+    /// Settings anew, and stays where it is scrolled to until then.
+    #[test]
+    fn a_page_opens_at_its_top() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut w = window_with(fixture(), Tab::Recording);
+        let settle = |w: &mut SettingsWindow| {
+            let mut out = run_settings(&ctx, w, Vec::new());
+            for _ in 0..20 {
+                out = run_settings(&ctx, w, Vec::new());
+            }
+            out
+        };
+        // A text the page has once, right of the rail, clear of the header and the footer.
+        let window = |ctx: &egui::Context| {
+            ctx.memory(|m| m.area_rect(egui::Id::new(WINDOW_ID)))
+                .expect("the window is open")
+        };
+        let out = settle(&mut w);
+        let area = window(&ctx);
+        let all = texts(&out);
+        let once = |t: &str| all.iter().filter(|(o, _)| o == t).count() == 1;
+        let (mark, top) = texts(&out)
+            .into_iter()
+            .filter(|(t, r)| {
+                t.len() > 3
+                    && once(t)
+                    && r.left() > area.left() + RAIL_W + 40.0
+                    && r.center().y > area.center().y
+                    && r.bottom() < area.bottom() - 90.0
+            })
+            .map(|(t, r)| (t, r.top()))
+            .next()
+            .expect("the page has text");
+        let at = |out: &egui::FullOutput| {
+            texts(out)
+                .into_iter()
+                .find(|(t, r)| *t == mark && r.left() > area.left() + RAIL_W + 40.0)
+                .map(|(_, r)| r.top())
+        };
+        let moved = |y: Option<f32>| y.is_none_or(|y| (y - top).abs() > 20.0);
+        let down = |w: &mut SettingsWindow| {
+            let over = area.center() + egui::vec2(RAIL_W / 2.0, 0.0);
+            let _ = run_settings(&ctx, w, wheel(over, -400.0));
+            assert!(moved(at(&settle(w))), "the wheel scrolls the page");
+        };
+        down(&mut w);
+        w.tab = Tab::Video;
+        let _ = settle(&mut w);
+        w.tab = Tab::Recording;
+        let y = at(&settle(&mut w));
+        assert!(
+            !moved(y),
+            "back from another page: {mark} was at {top}, now {y:?}"
+        );
+        down(&mut w);
+        w.open_with(&fixture(), &Default::default());
+        w.tab = Tab::Recording;
+        assert!(!moved(at(&settle(&mut w))), "opened again");
     }
 
     /// Every "Fix it" opens a page that has the setting it promises, with a ring around it. The
