@@ -711,10 +711,9 @@ impl SettingsWindow {
                     self.search_selected = 0;
                 }
                 let w = (ui.available_width() - theme::SPACE_S).clamp(160.0, SEARCH_W);
-                let hint = format!(
-                    "{}  Search every setting",
-                    crate::icons::Icon::Search.glyph()
-                );
+                // In front of the text, not part of the hint: the cursor starts after it, and it
+                // stays while something is typed.
+                let glass = crate::icons::Icon::Search.glyph().to_string();
                 let search = ui
                     .allocate_ui_with_layout(
                         egui::vec2(w, crate::kit::FIELD_H),
@@ -723,7 +722,9 @@ impl SettingsWindow {
                             ui.set_width(w);
                             crate::kit::field(
                                 ui,
-                                egui::TextEdit::singleline(&mut self.search).hint_text(hint),
+                                egui::TextEdit::singleline(&mut self.search)
+                                    .prefix(glass)
+                                    .hint_text("Search every setting"),
                             )
                         },
                     )

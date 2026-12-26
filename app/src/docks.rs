@@ -138,7 +138,7 @@ pub fn view_menu(
         for (name, data) in &settings.saved_layouts {
             ui.horizontal(|ui| {
                 let w = ui.available_width() - kit::FIELD_H - ui.spacing().item_spacing.x;
-                let open = egui::Button::new(name)
+                let open = egui::Button::new((name.as_str(), egui::Atom::grow()))
                     .min_size(Vec2::new(w, kit::FIELD_H))
                     .truncate();
                 if ui
