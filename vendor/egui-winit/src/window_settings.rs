@@ -66,7 +66,9 @@ impl WindowSettings {
         let fullscreen = window.fullscreen().is_some();
         let maximized = window.is_maximized();
         let normal_geometry = last_normal_geometry
-            .filter(|_| fullscreen || maximized)
+            // Ferrous patch: a minimized window on Windows is 0x0 at (-32000, -32000); saving that
+            // opened the app tiny the next time.
+            .filter(|_| fullscreen || maximized || window.is_minimized() == Some(true))
             .unwrap_or_else(|| WindowGeometry::from_window(egui_zoom_factor, window));
         Self {
             normal_geometry,

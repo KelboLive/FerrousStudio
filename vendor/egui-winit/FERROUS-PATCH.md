@@ -33,6 +33,9 @@ cost ~40 % GPU while a gaming mouse moved. The companion `egui` patch (skipping 
 pass for pointer-only input, including `MouseMoved`) is in
 [`../egui/FERROUS-PATCH.md`](../egui/FERROUS-PATCH.md).
 
+`window_settings.rs` keeps the last normal size and place when the window is saved while minimized.
+Windows reports a minimized window as 0x0 at (-32000, -32000), and the next start opened that small.
+
 Everything else is upstream. Re-vendoring a newer egui-winit means re-applying those edits; the
 `cargo test -p egui-winit` suite checks the gate.
 
