@@ -807,12 +807,8 @@ impl SettingsWindow {
     }
 
     /// The theme being picked while the window is open (previewed live).
-    pub fn theme_preview(&self) -> Option<(&str, u8, u8)> {
-        self.open.then_some((
-            self.draft.ui.theme.as_str(),
-            self.draft.ui.glass,
-            self.draft.ui.motion,
-        ))
+    pub fn theme_preview(&self) -> Option<&str> {
+        self.open.then_some(self.draft.ui.theme.as_str())
     }
 }
 

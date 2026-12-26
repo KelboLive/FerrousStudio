@@ -177,7 +177,6 @@ mod a11y_tests {
         stop("", "search.results", "Search results", Role::Button),
         // General.
         stop("general", "ui.theme", "Interface style", Role::Button),
-        stop("general", "ui.glass", "Panel style", Role::Combo),
         stop("general", "ui.max_fps", "Window frame rate", Role::Combo),
         stop("general", "ui.ui_scale", "Interface size", Role::Button),
         stop(
@@ -564,7 +563,7 @@ mod a11y_tests {
             assert!(ids.insert(stop.id), "{} appears twice", stop.id);
         }
         // Deterministic per-tab lengths: changing the table must update these on purpose.
-        assert_eq!(chain("general").len(), 25);
+        assert_eq!(chain("general").len(), 24);
         assert_eq!(chain("stream").len(), 31);
         assert_eq!(chain("recording").len(), 35);
         assert_eq!(chain("video").len(), 29);

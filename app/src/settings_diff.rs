@@ -1028,7 +1028,6 @@ const LABELS: &[(&str, &str)] = &[
     ("ui.eric_animated", "Animate Eric"),
     ("ui.eric_dismissed", "Eric's warnings and tips"),
     ("ui.eric_quips", "Eric's quips"),
-    ("ui.glass", "Panel style"),
     ("ui.high_contrast", "High-contrast colours"),
     ("ui.max_fps", "Window frame rate"),
     ("ui.meter_patterns", "Colour-blind-friendly meters"),
@@ -1533,11 +1532,6 @@ fn keywords_for(path: &str) -> Vec<String> {
             add_keyword(&mut out, word);
         }
     }
-    if last == "glass" {
-        for word in ["solid", "frosted", "full", "glass", "panel"] {
-            add_keyword(&mut out, word);
-        }
-    }
     if last == "motion" {
         for word in ["off", "reduced", "full", "animations", "motion"] {
             add_keyword(&mut out, word);
@@ -1852,13 +1846,6 @@ fn number_value(path: &[String], number: &serde_json::Number) -> FieldValue {
             1 => "Monitor only",
             2 => "Monitor and output",
             _ => "Off",
-        });
-    }
-    if last == "glass" {
-        return plain(match value as i64 {
-            1 => "Frosted",
-            2 => "Full",
-            _ => "Solid",
         });
     }
     if last == "motion" {
@@ -2903,8 +2890,8 @@ mod tests {
             ("cpu_mode", json!("always"), "Always"),
             ("cpu_mode", json!("off"), "Off"),
             ("ui.theme", json!("graphite"), "Ferrous"),
-            ("ui.theme", json!("glass"), "Studio Glass"),
-            ("ui.theme", json!("broadcast"), "Broadcast"),
+            ("ui.theme", json!("glass"), "Nebula"),
+            ("ui.theme", json!("broadcast"), "Midnight"),
             ("soundboard.pads.0.mode", json!("OneShot"), "One shot"),
             ("soundboard.pads.0.mode", json!("Loop"), "Loop"),
             ("soundboard.pads.0.mode", json!("Hold"), "Hold"),

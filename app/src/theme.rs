@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use eframe::egui::{self, Color32, CornerRadius, Stroke, Visuals};
 
@@ -6,33 +6,12 @@ const fn rgb(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
-/// A translucent colour for the static palettes. `Color32` stores premultiplied
-/// alpha, so the const constructor has to do the premultiplication.
-const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied_const(r, g, b, a)
-}
-
-/// The three interface styles. Every dock shares one shell; only the palette and
-/// the header weight change (the geometry is one language, see `docs/archive/UI-POLISH.md`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Shell {
-    /// Neutral greys, crisp hairlines, blue accent (default).
-    Graphite,
-    /// Translucent panels over a static violet/teal glow.
-    Glass,
-    /// Near-black console with a red tally light.
-    Broadcast,
-}
-
-/// A soft coloured glow behind the panels: centre and radius as fractions of the
-/// window, colour, strength (0-255). Only the Glass shell uses these.
-pub struct Blob(pub f32, pub f32, pub f32, pub u32, pub u8);
-
+/// An interface style. Only the colours differ: every style has the same shapes, so a change to the
+/// design reaches all of them.
 pub struct Palette {
     pub id: &'static str,
     pub name: &'static str,
     pub tagline: &'static str,
-    pub shell: Shell,
     pub bg: Color32,
     pub panel: Color32,
     pub surface: Color32,
@@ -45,17 +24,6 @@ pub struct Palette {
     pub accent2: Color32,
     /// Ink that reads on top of the accent / accent2 gradient.
     pub on_accent: Color32,
-    /// Glows drawn behind translucent panels (Glass only).
-    pub blobs: &'static [Blob],
-    /// Dock and control geometry, in points. One value in every shell: the radius
-    /// scale in `docs/archive/UI-POLISH.md` §2 (card / control). Kept per-shell so the
-    /// Settings style preview can draw a palette without a global lookup.
-    pub radius: f32,
-    pub radius_sm: f32,
-    /// Dock header height, in points.
-    pub tab: f32,
-    /// Dock body padding, in points.
-    pub pad: f32,
 }
 
 pub static PALETTES: &[Palette] = &[
@@ -63,7 +31,6 @@ pub static PALETTES: &[Palette] = &[
         id: "graphite",
         name: "Ferrous",
         tagline: "clean, solid panels and one clear accent",
-        shell: Shell::Graphite,
         bg: rgb(0x0e0f13),
         panel: rgb(0x1a1c22),
         surface: rgb(0x272a32),
@@ -76,66 +43,41 @@ pub static PALETTES: &[Palette] = &[
         accent: rgb(0x8fa3ff),
         accent2: rgb(0xb592ff),
         on_accent: rgb(0x0c1130),
-        blobs: &[],
-        radius: 14.0,
-        radius_sm: 10.0,
-        tab: 40.0,
-        pad: 12.0,
     },
+    // The ids are the ones saved in profiles, from when these were Studio Glass and Broadcast.
     Palette {
         id: "glass",
-        name: "Studio Glass",
-        tagline: "violet and teal light through frosted panels",
-        shell: Shell::Glass,
-        bg: rgb(0x05030c),
-        panel: rgb(0x17112a),
-        surface: rgb(0x241d42),
-        // 17% lavender, as in the concept: a hairline of light, not an outline.
-        border: rgba(185, 167, 255, 43),
-        text: rgb(0xf1ecff),
-        muted: rgb(0xb4a7d1),
-        // AA against surface #241d42: #8b7aa9 was 4.10:1.
-        faint: rgb(0x9886b6),
-        accent: rgb(0xc084fc),
+        name: "Nebula",
+        tagline: "deep plum panels and a violet accent",
+        bg: rgb(0x0f0c17),
+        panel: rgb(0x1c1828),
+        surface: rgb(0x2a253a),
+        border: rgb(0x4a4263),
+        text: rgb(0xf5f2fb),
+        muted: rgb(0xbdb4d1),
+        faint: rgb(0xa599bd),
+        accent: rgb(0xb794ff),
         accent2: rgb(0x5eead4),
-        on_accent: rgb(0x170a2b),
-        blobs: &[
-            Blob(0.10, -0.05, 0.50, 0x8b5cf6, 77),
-            Blob(0.95, 0.05, 0.42, 0x2dd4bf, 41),
-            Blob(0.70, 1.10, 0.56, 0xec4899, 36),
-        ],
-        radius: 10.0,
-        radius_sm: 6.0,
-        tab: 34.0,
-        pad: 12.0,
+        on_accent: rgb(0x1a0b33),
     },
     Palette {
         id: "broadcast",
-        name: "Broadcast",
-        tagline: "a near-black console with a red tally light",
-        shell: Shell::Broadcast,
-        bg: rgb(0x0a0a0b),
-        panel: rgb(0x141416),
-        surface: rgb(0x1e1e22),
-        border: rgb(0x2d2d34),
-        text: rgb(0xffffff),
-        muted: rgb(0x9c9ca6),
-        // AA against surface #1e1e22: #6a6a74 was 3.11:1.
-        faint: rgb(0x888892),
-        accent: rgb(0xff3b30),
-        accent2: rgb(0xff8a3d),
-        on_accent: rgb(0xffffff),
-        blobs: &[],
-        radius: 10.0,
-        radius_sm: 6.0,
-        tab: 34.0,
-        pad: 12.0,
+        name: "Midnight",
+        tagline: "near black, for dark rooms and OLED screens",
+        bg: rgb(0x000000),
+        panel: rgb(0x0b0d11),
+        surface: rgb(0x191c23),
+        border: rgb(0x343a47),
+        text: rgb(0xf4f6fa),
+        muted: rgb(0xadb4c2),
+        faint: rgb(0x949cab),
+        accent: rgb(0x4cc3ff),
+        accent2: rgb(0x8fa3ff),
+        on_accent: rgb(0x00202f),
     },
 ];
 
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
-/// Glass effects: 0 solid, 1 light, 2 full (Studio Glass only).
-static GLASS: AtomicU8 = AtomicU8::new(2);
 
 /// Accessibility switches, set every frame from the settings.
 static CONTRAST: AtomicBool = AtomicBool::new(false);
@@ -209,31 +151,16 @@ fn p() -> &'static Palette {
     &PALETTES[CURRENT.load(Ordering::Relaxed).min(PALETTES.len() - 1)]
 }
 
-/// Picks the style by id and glass level (0 solid, 1 light, 2 full).
-/// Call `apply` afterwards.
-///
-/// `_motion` is accepted for callers and saved settings written before the
-/// backdrop became static; it no longer changes anything.
-pub fn set(id: &str, glass: u8, _motion: u8) {
+/// Picks the style by id. Call `apply` afterwards.
+pub fn set(id: &str) {
     CURRENT.store(index_of(id), Ordering::Relaxed);
-    GLASS.store(glass.min(2), Ordering::Relaxed);
 }
 
 /// The index for a saved id. Old ids are mapped by the same function that normalises a profile on
-/// load; unknown ids fall back to Studio Glass, like the runtime palette lookup.
+/// load; unknown ids fall back to Nebula, like the runtime palette lookup.
 fn index_of(id: &str) -> usize {
     let (id, _) = ferrous_core::migrate_theme_id(id);
     PALETTES.iter().position(|t| t.id == id).unwrap_or(1)
-}
-
-/// The panels are glass: the Glass style is selected, glass effects are on, and
-/// high contrast has not flattened the backdrop.
-pub fn glassy() -> bool {
-    !high_contrast() && p().shell == Shell::Glass && GLASS.load(Ordering::Relaxed) > 0
-}
-
-fn full_glass() -> bool {
-    !high_contrast() && p().shell == Shell::Glass && GLASS.load(Ordering::Relaxed) >= 2
 }
 
 pub fn bg() -> Color32 {
@@ -290,7 +217,7 @@ pub fn accent2() -> Color32 {
 }
 
 /// Tertiary ink: version numbers, row metadata, empty states. Deliberately not
-/// used for body text so the contrast hierarchy survives the glass film.
+/// used for body text so the contrast hierarchy holds.
 pub fn faint() -> Color32 {
     if high_contrast() {
         return muted();
@@ -299,8 +226,6 @@ pub fn faint() -> Color32 {
 }
 
 /// Ink that reads on top of the accent gradient (primary actions, the logo).
-/// The per-style value beats guessing from luminance: the Glass accent is light
-/// enough that black is barely legible, while Graphite needs almost-black.
 pub fn on_accent() -> Color32 {
     if high_contrast() {
         return on(accent());
@@ -309,16 +234,12 @@ pub fn on_accent() -> Color32 {
 }
 
 /// A hairline one step softer than [`border`]: card outlines, tab-body strokes
-/// and toolbar rules. Glass uses the concept's 17% lavender hairline.
+/// and toolbar rules.
 pub fn line_soft() -> Color32 {
     if high_contrast() {
         return border();
     }
-    if p().shell == Shell::Glass {
-        rgba(185, 167, 255, 43)
-    } else {
-        shade(border(), 0.6)
-    }
+    shade(border(), 0.6)
 }
 
 /// Multiply a colour's RGB while keeping its alpha (unlike `gamma_multiply`,
@@ -414,7 +335,7 @@ pub fn status_bar_height() -> f32 {
 
 /// Dock bodies, cards, tab bodies: the 10 pt step.
 pub fn radius_card() -> f32 {
-    p().radius
+    14.0
 }
 
 /// Outer corner radius for docks, cards and panels: the card step.
@@ -424,7 +345,7 @@ pub fn radius() -> f32 {
 
 /// Inner radius for rows, buttons and chips: the control step.
 pub fn radius_sm() -> f32 {
-    p().radius_sm
+    10.0
 }
 
 /// Controls, rows, chips, inputs: the 6 pt step.
@@ -452,22 +373,17 @@ pub const TYPE_FIGURE: f32 = 22.0;
 
 /// Dock tab header height.
 pub fn tab_height() -> f32 {
-    p().tab
+    40.0
 }
 
 /// Dock body padding.
 pub fn pad() -> f32 {
-    p().pad
+    SPACE_M
 }
 
 /// Gap between cards, rows and controls.
 pub fn gap() -> f32 {
     SPACE_S
-}
-
-/// Header labels are SHOUTED only in the Broadcast style.
-pub fn uppercase_headers() -> bool {
-    p().shell == Shell::Broadcast
 }
 
 // ------------------------------------------------------------------- states
@@ -483,30 +399,14 @@ pub const DISABLED_ALPHA: f32 = 0.4;
 /// Width of the selected row's left rail, in points.
 pub const SELECTED_RAIL: f32 = 2.0;
 
-/// Alpha of the Glass control film. The Glass shells stack translucent white
-/// over the panel rather than an opaque surface, so "lift" is more film.
-const GLASS_FILM: f32 = 13.0;
-
-/// The fill of a control at rest: the opaque raised surface on the flat shells,
-/// the concept's white film on Glass.
+/// The fill of a control at rest: the raised surface.
 pub fn control_fill() -> Color32 {
-    if glassy() {
-        Color32::from_rgba_unmultiplied(255, 255, 255, GLASS_FILM as u8)
-    } else {
-        surface()
-    }
+    surface()
 }
 
-/// `pct` of lift above the control fill: more white on the flat shells, more
-/// film on Glass (where the fill is translucent white and "darker" means less
-/// of it).
+/// `pct` of white above the control fill.
 fn lift_fill(fill: Color32, pct: f32) -> Color32 {
-    if glassy() {
-        let a = GLASS_FILM + 120.0 * pct;
-        Color32::from_rgba_unmultiplied(255, 255, 255, a.round() as u8)
-    } else {
-        fill.lerp_to_gamma(Color32::WHITE, pct)
-    }
+    fill.lerp_to_gamma(Color32::WHITE, pct)
 }
 
 /// Hover: the control fill lifted ~6 %.
@@ -531,7 +431,7 @@ pub fn selected_fill() -> Color32 {
 /// The light along a raised control's top edge. One hairline instead of a shadow: it costs a single
 /// line and reads at any size.
 pub fn raise(painter: &egui::Painter, rect: egui::Rect, radius: f32) {
-    if glassy() || high_contrast() {
+    if high_contrast() {
         return;
     }
     painter.hline(
@@ -589,8 +489,8 @@ pub fn disabled(c: Color32) -> Color32 {
 /// inside `rect`, with the row's own left corner radius, so it never changes the
 /// layout.
 pub fn selection_rail(painter: &egui::Painter, rect: egui::Rect, radius: f32, color: Color32) {
-    // The Ferrous style marks a selection by its fill alone; high contrast needs the rail as well.
-    if p().shell == Shell::Graphite && !high_contrast() {
+    // A selection is marked by its fill alone; high contrast needs the rail as well.
+    if !high_contrast() {
         return;
     }
     let rail = egui::Rect::from_min_max(
@@ -687,24 +587,12 @@ pub fn font_ui(size: f32) -> egui::FontId {
     crate::fonts::font(size, crate::fonts::UI)
 }
 
-/// A section heading as this style writes it: as given, or in capitals in Broadcast.
-pub fn header_case(name: &str) -> String {
-    if uppercase_headers() {
-        name.to_uppercase()
-    } else {
-        name.to_string()
-    }
-}
-
 /// Small section label (micro, faint) used above groups of settings and rows.
 pub fn label(ui: &mut egui::Ui, name: &str) {
-    // Broadcast labels read white on near-black; the other styles use the
-    // faint tertiary ink from the concept's `.label` rule.
-    let color = if uppercase_headers() { text() } else { faint() };
     ui.label(
-        egui::RichText::new(header_case(name))
+        egui::RichText::new(name)
             .font(font_ui(TYPE_MICRO))
-            .color(color),
+            .color(faint()),
     );
 }
 
@@ -743,59 +631,22 @@ pub fn peak_hold_tick() -> Color32 {
     Color32::from_black_alpha(235)
 }
 
-/// Fill for the window chrome (top bar, status bar, dock area): a 2-3% white
-/// film on Glass, solid on the flat shells.
+/// Fill for the window chrome (top bar, status bar, dock area). One continuous surface: the bars, the
+/// docks and the gaps between them are the same panel, divided by hairlines. Only the picture area
+/// is darker.
 pub fn chrome() -> Color32 {
-    if glassy() {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 7)
-    } else if p().shell == Shell::Graphite {
-        // One continuous surface: the bars, the docks and the gaps between them are the same
-        // panel, divided by hairlines. Only the picture area is darker.
-        panel()
-    } else {
-        bg()
-    }
+    panel()
 }
 
-/// The body fill of a dock or card. On Glass it is the concept's white film
-/// (`rgba(255,255,255,.055 -> .018)`) rather than an opaque violet panel; on
-/// Solid and the flat shells it is the ordinary panel colour.
+/// The body fill of a dock or card.
 pub fn panel_fill() -> Color32 {
-    if glassy() {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 10)
-    } else {
-        panel()
-    }
+    panel()
 }
 
-/// A card that is not inside a dock floats over arbitrary content, so it cannot use the docked
-/// card's translucent glass fill: at alpha 10 whatever is behind it shows through and the two
-/// texts interleave. This is the near-opaque fill egui gives its own windows (0.92), so a floating
-/// card reads like a dialog. Docked cards keep [`panel_fill`] and the blob backdrop.
-fn floating_fill() -> Color32 {
-    if glassy() {
-        glass_alpha(panel(), 0.92)
-    } else {
-        panel()
-    }
-}
-
-/// A quiet wash of `c` at strength `a`, for a badge's background. Glass themes make it see-through;
-/// flat ones mix it into the panel colour, so ink in `c`'s own hue still reads on top of it.
+/// A quiet wash of `c` at strength `a`, for a badge's background, mixed into the panel colour so ink in
+/// `c`'s own hue still reads on top of it.
 pub fn tint(c: Color32, a: f32) -> Color32 {
-    if glassy() {
-        c.gamma_multiply(a)
-    } else {
-        panel().lerp_to_gamma(c, a)
-    }
-}
-
-fn glass_alpha(c: Color32, a: f32) -> Color32 {
-    if glassy() {
-        c.gamma_multiply(a)
-    } else {
-        c
-    }
+    panel().lerp_to_gamma(c, a)
 }
 
 /// Text colour that reads on top of `c`.
@@ -814,15 +665,11 @@ pub fn apply(ctx: &egui::Context) {
 
     let mut v = Visuals::dark();
     let r = radius_control() as u8;
-    v.panel_fill = glass_alpha(panel(), 0.5);
+    v.panel_fill = panel();
     // Menus and dialogs sit above the panels, so they are a step lighter.
-    v.window_fill = if glassy() {
-        glass_alpha(panel(), 0.92)
-    } else {
-        panel().lerp_to_gamma(surface(), 0.7)
-    };
-    v.extreme_bg_color = glass_alpha(bg(), 0.7);
-    v.faint_bg_color = glass_alpha(surface(), 0.6);
+    v.window_fill = panel().lerp_to_gamma(surface(), 0.7);
+    v.extreme_bg_color = bg();
+    v.faint_bg_color = surface();
     v.override_text_color = Some(text());
     // One separator per surface (docs/archive/UI-POLISH.md §5): a floating surface has a
     // fill and the one shadow, never a border as well.
@@ -919,66 +766,6 @@ pub fn apply(ctx: &egui::Context) {
     });
 }
 
-/// Paints the selected style's backdrop behind everything: nothing for Graphite
-/// and Broadcast (their panels are opaque), soft static glows for Studio Glass.
-///
-/// Call first each frame. Nothing moves, so the window stops asking to repaint
-/// itself - the old animated backdrops were a constant GPU cost while the app
-/// was sitting idle behind a game.
-pub fn paint_backdrop(ctx: &egui::Context) {
-    let t = p();
-    if !glassy() {
-        return;
-    }
-    let area = ctx.content_rect();
-    let paint = ctx.layer_painter(egui::LayerId::background());
-    paint.rect_filled(area, 0.0, t.bg);
-    let scale = area.width().max(area.height());
-    let strength = if full_glass() { 1.0 } else { 0.6 };
-    for b in t.blobs {
-        let c = rgb(b.3);
-        let centre = egui::pos2(
-            area.left() + b.0 * area.width(),
-            area.top() + b.1 * area.height(),
-        );
-        let radius = b.2 * scale;
-        let mut mesh = egui::Mesh::default();
-        let a = (f32::from(b.4) * strength).min(255.0);
-        let col = |alpha: f32| Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha as u8);
-        mesh.colored_vertex(centre, col(a));
-        // Three stops (core -> shoulder -> edge) keep the glow diffuse instead of
-        // a bright hotspot with a hard falloff. No `N` vertex at the edge is
-        // visible: it is fully transparent.
-        const N: usize = 40;
-        for (r_frac, alpha) in [(0.35, a * 0.55), (0.68, a * 0.20), (1.0, 0.0)] {
-            for i in 0..N {
-                let ang = i as f32 / N as f32 * std::f32::consts::TAU;
-                mesh.colored_vertex(
-                    centre + egui::vec2(ang.cos(), ang.sin()) * radius * r_frac,
-                    col(alpha),
-                );
-            }
-        }
-        let n = N as u32;
-        // Fan from the core to the first ring.
-        for i in 0..n {
-            mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n);
-        }
-        // Quad strips between the successive falloff rings.
-        for ring in 0..2u32 {
-            let inner = 1 + ring * n;
-            let outer = inner + n;
-            for i in 0..n {
-                let next = (i + 1) % n;
-                let (a1, a2) = (inner + i, inner + next);
-                let (b1, b2) = (outer + i, outer + next);
-                mesh.add_triangle(a1, a2, b2);
-                mesh.add_triangle(a1, b2, b1);
-            }
-        }
-        paint.add(egui::Shape::mesh(mesh));
-    }
-}
 thread_local! {
     static IN_DOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -997,112 +784,15 @@ pub fn is_in_dock() -> bool {
 }
 
 /// Card-like frame used for the dock sections.
-pub fn card() -> Card {
+pub fn card() -> egui::Frame {
     if is_in_dock() {
-        return Card(egui::Frame::new());
+        return egui::Frame::new();
     }
-    Card(
-        egui::Frame::new()
-            .fill(floating_fill())
-            .stroke(Stroke::new(1.0, line_soft()))
-            .corner_radius(CornerRadius::same(radius() as u8))
-            .inner_margin(egui::Margin::same(pad() as i8)),
-    )
-}
-
-/// A [`egui::Frame`] that, on glass themes, adds the light sheen and bright
-/// top-left edge afterwards.
-pub struct Card(egui::Frame);
-
-impl Card {
-    pub fn show<R>(
-        self,
-        ui: &mut egui::Ui,
-        f: impl FnOnce(&mut egui::Ui) -> R,
-    ) -> egui::InnerResponse<R> {
-        let r = self.0.show(ui, f);
-        if full_glass() {
-            // Inside a dock the tab body already supplies the film: a second glass wash on the
-            // card would paint a full-surface gradient over a dock whose content is one row,
-            // which reads as a panel with content. The dock background is the one surface
-            // there; the card's sheen belongs to the non-dock (floating) form.
-            if !is_in_dock() {
-                glass_body(ui.painter(), r.response.rect, radius());
-                sheen(ui.painter(), r.response.rect, radius());
-            }
-        }
-        r
-    }
-}
-
-/// The top-to-bottom white film of a glass body. It is deliberately subtle: it
-/// sits on top of the flat [`panel_fill`] applied to the same rect, so calling
-/// it once in the dock body painter is enough. No-op on the flat shells.
-pub fn glass_body(painter: &egui::Painter, rect: egui::Rect, radius: f32) {
-    if !glassy() {
-        return;
-    }
-    let top = Color32::from_rgba_unmultiplied(255, 255, 255, 6);
-    let bottom = Color32::TRANSPARENT;
-    let height = rect.height().max(1.0);
-    rounded_gradient(painter, rect, radius, |p| {
-        top.lerp_to_gamma(bottom, ((p.y - rect.top()) / height).clamp(0.0, 1.0))
-    });
-    // A hairline of light along the top, and a fainter one down the left: the
-    // same read as `sheen`, without the diagonal wash.
-    let r = radius.min(rect.height() / 2.0).min(rect.width() / 2.0);
-    let edge = Color32::from_rgba_unmultiplied(255, 255, 255, 14);
-    painter.line_segment(
-        [
-            rect.left_top() + egui::vec2(r, 0.5),
-            rect.right_top() + egui::vec2(-r, 0.5),
-        ],
-        Stroke::new(1.0, edge),
-    );
-    painter.line_segment(
-        [
-            rect.left_top() + egui::vec2(0.5, r),
-            rect.left_bottom() + egui::vec2(0.5, -r),
-        ],
-        Stroke::new(1.0, edge.gamma_multiply(0.5)),
-    );
-}
-
-/// Light falling across a glass panel from the top-left, with a subtle edge.
-pub fn sheen(paint: &egui::Painter, rect: egui::Rect, radius: f32) {
-    let hi = Color32::from_rgba_unmultiplied(255, 255, 255, 8);
-    let lo = Color32::TRANSPARENT;
-    let mut m = egui::Mesh::default();
-    let inner = rect.shrink(radius * 0.5);
-    for (pt, c) in [
-        (inner.left_top(), hi),
-        (inner.right_top(), lo),
-        (inner.right_bottom(), lo),
-        (inner.left_bottom(), lo),
-    ] {
-        m.colored_vertex(pt, c);
-    }
-    m.add_triangle(0, 1, 2);
-    m.add_triangle(0, 2, 3);
-    paint.add(egui::Shape::mesh(m));
-
-    // White, not accent-tinted: the concept's top-left edge is a reflection,
-    // not another piece of state.
-    let edge = Color32::from_rgba_unmultiplied(255, 255, 255, 16);
-    paint.line_segment(
-        [
-            rect.left_top() + egui::vec2(radius, 0.5),
-            rect.right_top() + egui::vec2(-radius, 0.5),
-        ],
-        Stroke::new(1.0, edge),
-    );
-    paint.line_segment(
-        [
-            rect.left_top() + egui::vec2(0.5, radius),
-            rect.left_bottom() + egui::vec2(0.5, -radius),
-        ],
-        Stroke::new(1.0, edge.gamma_multiply(0.5)),
-    );
+    egui::Frame::new()
+        .fill(panel())
+        .stroke(Stroke::new(1.0, line_soft()))
+        .corner_radius(CornerRadius::same(radius() as u8))
+        .inner_margin(egui::Margin::same(pad() as i8))
 }
 
 /// A convex rounded rect filled by a colour function: one fan from the centre to the perimeter, and
@@ -1182,7 +872,7 @@ pub fn gradient_down(
 
 /// A card standing on a dock body (a mixer strip, a stat tile).
 pub fn card_fill() -> Color32 {
-    if glassy() || high_contrast() {
+    if high_contrast() {
         return bg();
     }
     panel().lerp_to_gamma(surface(), 0.62)
@@ -1190,41 +880,36 @@ pub fn card_fill() -> Color32 {
 
 /// The dark well a meter, track or switch is cut into.
 pub fn well() -> Color32 {
-    if glassy() || high_contrast() {
+    if high_contrast() {
         return bg();
     }
     bg().lerp_to_gamma(panel(), 0.18)
 }
 
 /// Applies the chosen style when it changes. Cheap enough to call every frame.
-pub fn sync(ctx: &egui::Context, id: &str, glass: u8, motion: u8) {
-    static LAST: std::sync::Mutex<Option<(String, u8, u8)>> = std::sync::Mutex::new(None);
+pub fn sync(ctx: &egui::Context, id: &str) {
+    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     let mut last = LAST.lock().unwrap();
-    if last
-        .as_ref()
-        .is_some_and(|(i, g, m)| i == id && *g == glass && *m == motion)
-    {
+    if last.as_deref() == Some(id) {
         return;
     }
-    set(id, glass, motion);
+    set(id);
     apply(ctx);
     ctx.request_repaint();
-    *last = Some((id.to_string(), glass, motion));
+    *last = Some(id.to_string());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Every style keeps the same proportions: controls rounder than nothing and tighter than
-    /// cards, one dock padding, and headers tall enough for their tools.
+    /// Controls rounder than nothing and tighter than cards, one dock padding, and headers tall
+    /// enough for their tools.
     #[test]
-    fn the_geometry_scale_holds_in_every_style() {
-        for p in PALETTES {
-            assert!(p.radius_sm < p.radius, "{} control radius", p.id);
-            assert!((34.0..=40.0).contains(&p.tab), "{} tab height", p.id);
-            assert_eq!(p.pad, 12.0, "{} dock padding", p.id);
-        }
+    fn the_geometry_scale_holds() {
+        assert!(radius_sm() < radius());
+        assert!((34.0..=40.0).contains(&tab_height()));
+        assert_eq!(pad(), 12.0);
     }
 
     /// The spacing tokens are the documented scale, in order, and the two fixed

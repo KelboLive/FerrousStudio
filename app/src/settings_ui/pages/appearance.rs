@@ -18,7 +18,7 @@ impl SettingsWindow {
                     match theme::PALETTES.get(i) {
                         Some(t) => {
                             let on = ui_.theme == t.id && !contrast;
-                            let inks = [t.bg, t.panel, t.accent];
+                            let inks = [t.bg, t.panel, t.surface, t.muted, t.accent];
                             let r = look_card(ui, w, t.name, inks, on).on_hover_text(t.tagline);
                             if r.clicked() {
                                 ui_.theme = t.id.to_string();
@@ -29,8 +29,10 @@ impl SettingsWindow {
                             }
                         }
                         None => {
-                            let yellow = egui::Color32::from_rgb(255, 224, 74);
-                            let inks = [egui::Color32::BLACK, egui::Color32::WHITE, yellow];
+                            let grey = egui::Color32::from_gray;
+                            // The accent is the chosen style's, as it is in the app.
+                            let accent = theme::accent();
+                            let inks = [grey(0), grey(10), grey(120), grey(255), accent];
                             let r = look_card(ui, w, "High contrast", inks, contrast)
                                 .on_hover_text("Black background, white text and strong outlines. Easier on tired or low-vision eyes.");
                             if r.clicked() {
@@ -45,16 +47,6 @@ impl SettingsWindow {
         }
         ui.add_space(4.0);
         card(ui, |ui| {
-            if self.draft.ui.theme == "glass" {
-                let what = "Frosted and Full let the backdrop glow through";
-                row(ui, "ui.glass", "Panels", what, focus, |ui| {
-                    let labels = ["Solid", "Frosted", "Full"];
-                    let now = usize::from(self.draft.ui.glass.min(2));
-                    if let Some(i) = segments(ui, "glass", "Panel style", &labels, now) {
-                        self.draft.ui.glass = i as u8;
-                    }
-                });
-            }
             let what = "Ctrl with + or \u{2212} changes it anywhere, Ctrl+0 puts it back";
             row(ui, "ui.ui_scale", "Size of everything", what, focus, |ui| {
                 let sizes = [0.85, 1.0, 1.25, 1.5, 2.0];
@@ -187,34 +179,17 @@ fn look_card(
     ui: &mut egui::Ui,
     w: f32,
     name: &str,
-    [bg, panel, accent]: [egui::Color32; 3],
+    [bg, panel, raised, ink, accent]: [egui::Color32; 5],
     on: bool,
 ) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 104.0), egui::Sense::click());
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 120.0), egui::Sense::click());
     let radius = theme::radius_card();
     let p = ui.painter();
     p.rect_filled(r, radius, theme::card_fill());
     theme::raise(p, r, radius);
-    let inner = egui::Rect::from_min_size(r.min + egui::vec2(8.0, 8.0), egui::vec2(w - 16.0, 62.0));
-    p.rect_filled(inner, theme::radius_control(), bg);
-    let blocks = inner.shrink(8.0);
-    let gap = 5.0;
-    let last = blocks.width() * 0.18;
-    let first = blocks.width() * 0.27;
-    let at = |x: f32, w: f32| {
-        egui::Rect::from_min_size(
-            egui::pos2(blocks.left() + x, blocks.top()),
-            egui::vec2(w, blocks.height()),
-        )
-    };
-    let lift = panel.lerp_to_gamma(egui::Color32::WHITE, 0.07);
-    p.rect_filled(at(0.0, first), 5.0, lift);
-    p.rect_filled(
-        at(first + gap, blocks.width() - first - last - 2.0 * gap),
-        5.0,
-        lift,
-    );
-    p.rect_filled(at(blocks.width() - last, last), 5.0, accent);
+    let screen =
+        egui::Rect::from_min_size(r.min + egui::vec2(8.0, 8.0), egui::vec2(w - 16.0, 78.0));
+    miniature(p, screen, [bg, panel, raised, ink, accent]);
     let c = egui::pos2(r.center().x, r.bottom() - 17.0);
     p.text(
         c,
@@ -245,4 +220,70 @@ fn look_card(
         )
     });
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The app in small, in a style's own colours: the top bar, the picture, and the panels under it.
+fn miniature(
+    p: &egui::Painter,
+    r: egui::Rect,
+    [bg, panel, raised, ink, accent]: [egui::Color32; 5],
+) {
+    use egui::{pos2, vec2, Rect};
+    let block = |x: f32, y: f32, w: f32, h: f32, round: f32, c: egui::Color32| {
+        p.rect_filled(
+            Rect::from_min_size(r.min + vec2(x, y), vec2(w, h)),
+            round,
+            c,
+        );
+    };
+    let line = ink.gamma_multiply(0.75);
+    p.rect_filled(r, 6.0, panel);
+    block(6.0, 5.0, 5.0, 5.0, 1.5, accent);
+    for i in 0..3 {
+        block(15.0 + i as f32 * 13.0, 6.5, 9.0, 2.0, 1.0, line);
+    }
+    block(r.width() - 12.0, 5.5, 4.0, 4.0, 1.0, line);
+    // The picture: dusk over a hill.
+    let (top, tall) = (14.0, 32.0);
+    block(0.0, top, r.width(), tall, 0.0, bg);
+    let view = Rect::from_center_size(
+        pos2(r.center().x, r.top() + top + tall / 2.0),
+        vec2(48.0, 27.0),
+    );
+    let (sky, dusk) = (
+        egui::Color32::from_rgb(0x2b, 0x3f, 0x78),
+        egui::Color32::from_rgb(0xd9, 0x8a, 0x6b),
+    );
+    theme::gradient_down(p, view, sky, dusk, 3.0);
+    p.circle_filled(
+        view.center() + vec2(9.0, -4.0),
+        4.0,
+        egui::Color32::from_rgb(0xf4, 0xc9, 0x93),
+    );
+    // Three panels: a list with a chosen row, two volume strips, and the button.
+    let y = top + tall + 5.0;
+    let third = (r.width() - 24.0) / 3.0;
+    let chosen = raised.lerp_to_gamma(accent, 0.3);
+    for (i, c) in [chosen, raised, raised].into_iter().enumerate() {
+        block(6.0, y + i as f32 * 8.0, third, 6.0, 2.0, c);
+    }
+    let x = 12.0 + third;
+    for i in 0..2 {
+        let strip = (third - 4.0) / 2.0;
+        let at = x + i as f32 * (strip + 4.0);
+        block(at, y, strip, 22.0, 2.5, raised);
+        block(at + strip / 2.0 - 1.0, y + 7.0, 2.0, 12.0, 1.0, accent);
+        block(
+            at + strip / 2.0 - 3.5,
+            y + 5.0,
+            7.0,
+            3.5,
+            1.2,
+            egui::Color32::from_gray(225),
+        );
+    }
+    let x = 18.0 + third * 2.0;
+    block(x, y, third, 9.0, 2.5, accent);
+    block(x, y + 11.5, third, 4.5, 2.0, raised);
+    block(x, y + 18.0, third, 4.5, 2.0, raised);
 }

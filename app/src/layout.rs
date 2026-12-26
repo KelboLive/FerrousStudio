@@ -656,7 +656,7 @@ pub fn parse(s: &str) -> Option<DockState<Dock>> {
 
 /// Dock chrome matched to the Ferrous theme, with accent-coloured snap guides.
 ///
-/// Every shell (Graphite, Glass, Broadcast) shares this one tab header: the same
+/// Every style shares this one tab header: the same
 /// 34px bar, a clean active label marked by a 2px accent underline rather than a
 /// pill, muted inactive labels and a tinted hover. Only the radii and colours
 /// differ per shell, because the theme tokens they come from do; the tab body

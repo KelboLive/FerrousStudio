@@ -179,7 +179,7 @@ shell's default arrangement.
 | `simple_mode` | `true` | `true` | A new user starts with scenes, sources, preview, mixer and the big buttons. |
 | `layout` / `advanced_layout` | `null` | `null` | The default arrangement, not a saved tree. |
 | `docks` / `saved_layouts` | empty | empty | Nothing hidden or rearranged yet. |
-| `theme` / `glass` / `motion` / `ui_scale` | graphite / 2 / 0 / 1.0 | same | The shipped look: Graphite, full effects, reduced motion off, 100 % scale. |
+| `theme` / `animations` / `ui_scale` | graphite / true / 1.0 | same | The shipped look: Ferrous, short fades on, 100 % scale. `glass` and `motion` are no longer used. |
 | `high_contrast` / `meter_patterns` | `false` | `false` | Accessibility options are opt-in. |
 | `lock_layout` / `mixer_vertical` | `false` / `true` | same | Nothing locked; the mixer in OBS's vertical strip layout. |
 | `perf_current_scene_only` | `false` | `false` | Show every source's cost until asked to filter. |

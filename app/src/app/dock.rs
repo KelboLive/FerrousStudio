@@ -480,9 +480,6 @@ impl egui_stack::TabViewer for DockViewer<'_> {
             let room = super::canvas_switch::header_room(bar);
             self.app.output_switch(ui, room, *tab);
         }
-        // The tab body paints the flat glass film; this adds the concept's top-to-bottom falloff
-        // and lit top/left edge before the content, so it sits behind rows and controls.
-        theme::glass_body(ui.painter(), ui.max_rect(), theme::radius());
         if let crate::layout::Dock::Custom(id) = *tab {
             self.app.custom_dock(ui, id);
         } else if tab.is_canvas() {

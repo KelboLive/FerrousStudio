@@ -1768,16 +1768,8 @@ impl eframe::App for FerrousApp {
                 log::info!("{msg}");
             });
         }
-        let (tid, tglass, tmotion) = match self.settings_win.theme_preview() {
-            Some((i, g, m)) => (i.to_string(), g, m),
-            None => (
-                self.settings.ui.theme.clone(),
-                self.settings.ui.glass,
-                self.settings.ui.motion,
-            ),
-        };
-        theme::sync(&ctx, &tid, tglass, tmotion);
-        theme::paint_backdrop(&ctx);
+        let style = self.settings_win.theme_preview();
+        theme::sync(&ctx, style.unwrap_or(&self.settings.ui.theme));
         self.tick(&ctx);
         self.poll_hotkeys(&ctx);
         self.sync_multiview(&ctx);

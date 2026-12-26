@@ -1286,10 +1286,10 @@ pub struct UiSettings {
     pub tall_layout: Option<bool>,
     /// Ask before a running stream is stopped by a click or a hotkey.
     pub confirm_stop: bool,
-    /// Interface style id (`graphite`, `glass` or `broadcast`). Old ids are mapped to one of these
+    /// Interface style id: `graphite` (Ferrous), `glass` (Nebula) or `broadcast` (Midnight). Old ids are mapped to one of these
     /// on load and written back, so a stale `thunderhead` can never linger in a profile.
     pub theme: String,
-    /// Glass panels on Studio Glass: 0 solid, 1 light, 2 full.
+    /// Not used any more: the see-through panels of the old Studio Glass style.
     pub glass: u8,
     /// Not used any more: it was 0 for everybody, with no control. See `animations`.
     pub motion: u8,
