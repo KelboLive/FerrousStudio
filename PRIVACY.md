@@ -17,7 +17,8 @@ This is everything the app connects to:
 - **Before you go live.** Eric checks that your streaming server answers.
 - **Streaming.** Only to the servers you set, and only while you are live.
 - **TikTok LIVE**, if you use it. You sign in through Streamlabs in your browser. The app then talks to Streamlabs to
-  open and close your room, and to TikTok for chat, gifts and gift pictures. Your sign-in is kept in Windows Credential
+  open and close your room, and to TikTok for chat, gifts, pictures of gifts and
+  viewers, and your own profile picture. Your sign-in is kept in Windows Credential
   Manager on your PC.
 - **Web page sources and panels** load the page you add, which sees the same as it would in a browser.
 - **Media sources** open the address you type in.

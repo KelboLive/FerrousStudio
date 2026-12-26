@@ -127,6 +127,7 @@ impl FerrousApp {
                             stream_connected: streaming,
                             chat_connected: t.chat.is_live(),
                             live_since: t.live_since(streaming),
+                            mic_muted: self.engine.mixer().channel("mic").map(|c| c.muted()),
                         };
                         let mut action = ferrous_tiktok::PanelAction::None;
                         theme::card().show(ui, |ui| {
@@ -154,6 +155,11 @@ impl FerrousApp {
                                 }
                             }
                             ferrous_tiktok::PanelAction::Cancel => t.cancel_start(),
+                            ferrous_tiktok::PanelAction::Unmute => {
+                                if let Some(mic) = self.engine.mixer().channel("mic") {
+                                    mic.set_muted(false);
+                                }
+                            }
                             ferrous_tiktok::PanelAction::None => {}
                         }
                     }

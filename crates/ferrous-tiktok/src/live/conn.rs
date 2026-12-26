@@ -218,6 +218,32 @@ async fn backoff(sink: &Sink, attempt: u32) -> bool {
 
 /// The account's current room, or None if it isn't live.
 async fn room_id(http: &reqwest::Client, user: &str) -> Result<Option<String>, String> {
+    room_from_json(&account(http, user).await?, user)
+}
+
+/// Where `user`'s profile picture is, for anyone to see. `None` when TikTok doesn't say.
+#[cfg(feature = "egui")]
+pub(super) async fn profile_picture(user: &str) -> Result<Option<String>, String> {
+    let http = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("network setup failed: {e}"))?;
+    Ok(picture_from_json(&account(&http, user).await?))
+}
+
+#[cfg_attr(not(feature = "egui"), allow(dead_code))]
+fn picture_from_json(json: &serde_json::Value) -> Option<String> {
+    ["avatarMedium", "avatarLarger", "avatarThumb"]
+        .iter()
+        .filter_map(|size| json.pointer(&format!("/data/user/{size}"))?.as_str())
+        .find(|url| url.starts_with("https://"))
+        .map(str::to_owned)
+}
+
+/// What TikTok's site says about an account and its room.
+async fn account(http: &reqwest::Client, user: &str) -> Result<serde_json::Value, String> {
     let url = format!(
         "{WEB}api-live/user/room?aid=1988&app_name=tiktok_web&device_platform=web_pc&app_language=en&browser_language=en-US&region=US&user_is_login=false&sourceType=54&staleTime=600000&uniqueId={}",
         urlencode(user)
@@ -232,11 +258,9 @@ async fn room_id(http: &reqwest::Client, user: &str) -> Result<Option<String>, S
     if status == 403 || status == 429 {
         return Err(format!("TikTok is limiting requests (HTTP {status})"));
     }
-    let json: serde_json::Value = resp
-        .json()
+    resp.json()
         .await
-        .map_err(|e| format!("unexpected answer from TikTok: {e}"))?;
-    room_from_json(&json, user)
+        .map_err(|e| format!("unexpected answer from TikTok: {e}"))
 }
 
 fn room_from_json(json: &serde_json::Value, user: &str) -> Result<Option<String>, String> {
@@ -487,6 +511,19 @@ mod tests {
         assert!(room_from_json(&missing, "nobody")
             .unwrap_err()
             .contains("@nobody"));
+    }
+
+    #[test]
+    fn the_profile_picture_is_found_and_nothing_else_is_taken_for_one() {
+        let some = serde_json::json!({"data": {"user": {"avatarThumb": "https://p16.tiktokcdn.com/s.webp", "avatarMedium": "https://p16.tiktokcdn.com/m.webp"}}});
+        assert_eq!(
+            picture_from_json(&some).as_deref(),
+            Some("https://p16.tiktokcdn.com/m.webp")
+        );
+        let odd =
+            serde_json::json!({"data": {"user": {"avatarMedium": "", "avatarThumb": "file:///c"}}});
+        assert_eq!(picture_from_json(&odd), None);
+        assert_eq!(picture_from_json(&serde_json::json!({})), None);
     }
 
     #[test]

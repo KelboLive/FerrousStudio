@@ -176,12 +176,16 @@ impl LiveChat {
         if self.live_since.is_none() {
             // Not in a LIVE: how to get to one.
             let mut card = ui.new_child(egui::UiBuilder::new().max_rect(inner(y)));
-            if self.feed.len() < 2 {
+            if self.feed.len() < 2 && self.state == State::Off {
+                self.before(&mut card, inner(y), account, &mut act);
+            } else if self.feed.len() < 2 {
                 card.add_space((room.height() * 0.5 - 150.0).max(20.0));
             } else {
                 card.add_space(14.0);
             }
-            self.joining(&mut card, account, &mut act);
+            if self.feed.len() >= 2 || self.state != State::Off {
+                self.joining(&mut card, account, &mut act);
+            }
             y = card.min_rect().bottom() + 10.0;
             view.grew = 0.0;
         } else {
@@ -1382,52 +1386,186 @@ impl LiveChat {
                 }
                 return;
             }
-            let w = button_width(ui.painter(), &look, "Connect", false, 14.0);
-            let field = Rect::from_min_max(row.min, pos2(row.right() - w - 8.0, row.bottom()));
-            ui.painter().rect_filled(field, 12.0, PILL);
-            line(
-                ui.painter(),
-                pos2(field.left() + 12.0, field.center().y),
-                Align2::LEFT_CENTER,
-                "@",
-                look.strong(15.0),
-                SUB,
-                20.0,
-            );
-            let edit = egui::TextEdit::singleline(&mut self.settings.username)
-                .hint_text(account.unwrap_or("account name"))
-                .font(look.text(15.0))
-                .text_color(WHITE)
-                .frame(egui::Frame::NONE)
-                .margin(egui::Margin::ZERO);
-            let r = crate::look::text_in(
-                ui,
-                field
-                    .with_min_x(field.left() + 30.0)
-                    .shrink2(vec2(4.0, 0.0)),
-                edit,
-            );
-            let user = match self.settings.username.trim() {
-                "" => account.unwrap_or_default().to_owned(),
-                name => name.to_owned(),
-            };
-            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let ready = !user.is_empty();
+            self.watch_row(ui, row, account, act);
+        });
+    }
+
+    /// Nobody is live and nothing was: what will be here, drawn faintly, and a way to somebody else's.
+    fn before(
+        &mut self,
+        ui: &mut egui::Ui,
+        room: Rect,
+        account: Option<&str>,
+        act: &mut Option<Act>,
+    ) {
+        let look = self.look.clone();
+        let foot = 44.0;
+        let row = Rect::from_min_max(pos2(room.left(), room.bottom() - foot - 10.0), room.max)
+            .with_max_y(room.bottom() - 10.0);
+        let feed = Rect::from_min_max(room.min, pos2(room.right(), row.top() - 8.0));
+        let p = ui.painter_at(feed);
+        let title = "Chat, gifts and viewers show up here";
+        let text = match account {
+            Some(_) => "It starts by itself when you go live",
+            None => "Sign in on the TikTok LIVE panel to start",
+        };
+        let wide = (feed.width() - 40.0).clamp(120.0, 340.0);
+        let lay = |t: &str, font, ink| {
+            let mut job = egui::text::LayoutJob::simple(t.to_owned(), font, ink, wide);
+            job.halign = egui::Align::Center;
+            p.layout_job(job)
+        };
+        let title = lay(title, look.strong(17.0), WHITE);
+        let text = lay(text, look.text(14.0), SUB);
+        let tall = title.size().y + 5.0 + text.size().y;
+        let c = pos2(
+            feed.center().x,
+            feed.center().y.max(feed.top() + tall / 2.0 + 8.0),
+        );
+        let y = c.y - tall / 2.0;
+        let below = y + title.size().y + 5.0;
+        p.galley(pos2(c.x, y), title, WHITE);
+        p.galley(pos2(c.x, below), text, SUB);
+
+        let above = c.y - tall / 2.0 - 6.0;
+        let every = 44.0;
+        // Name and words of each line, as parts of the width; the colours are TikTok's.
+        const LINES: [(f32, f32, Color32); 6] = [
+            (0.21, 0.58, CYAN),
+            (0.16, 0.37, PINK),
+            (0.26, 0.51, CYAN),
+            (0.18, 0.44, PINK),
+            (0.23, 0.32, CYAN),
+            (0.17, 0.47, PINK),
+        ];
+        for (i, (name, words, ink)) in LINES.into_iter().enumerate() {
+            let y = feed.top() + 22.0 + every * i as f32;
+            // They fade out on their way to the words, and end before them.
+            let seen = (above - y) / (above - feed.top()).max(1.0);
+            if y + 26.0 > above {
+                break;
+            }
+            let faint = |c: Color32, t: f32| c.gamma_multiply(t * seen);
+            p.circle_filled(pos2(feed.left() + 17.0, y), 15.0, faint(ink, 0.3));
+            for (dy, part, t) in [(-7.0, name, 0.22), (8.0, words, 0.12)] {
+                let at = pos2(feed.left() + 43.0, y + dy - 4.0);
+                let wide = (feed.width() - 43.0).clamp(0.0, 460.0) * part;
+                let bar = Rect::from_min_size(at, vec2(wide, 8.0));
+                p.rect_filled(bar, 4.0, faint(WHITE, t));
+            }
+        }
+
+        self.watch_row(ui, row, account, act);
+        ui.allocate_rect(room, egui::Sense::hover());
+    }
+
+    /// Somebody else's LIVE: a button that opens into a field for the account's name.
+    fn watch_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        row: Rect,
+        account: Option<&str>,
+        act: &mut Option<Act>,
+    ) {
+        let look = self.look.clone();
+        let id = ui.scope_id();
+        let y = row.center().y;
+        if !self.watch_open {
             let b = Button {
-                text: "Connect",
+                text: "",
                 icon: None,
                 size: 14.0,
-                fill: if ready { PINK } else { PILL },
-                ink: if ready { ON_PINK } else { SUB },
+                fill: PILL,
+                ink: WHITE,
                 radius: 12.0,
             };
-            let at = Rect::from_min_max(pos2(row.right() - w, row.top()), row.max);
-            if (button(ui, ui.painter(), &look, id.with("connect"), at, b).clicked() || enter)
-                && ready
-            {
-                *act = Some(Act::Connect(user));
+            let hit = button(ui, ui.painter(), &look, id.with("watch"), row, b);
+            let text = "Watch a LIVE that is on now";
+            hit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text));
+            let p = ui.painter();
+            let blue = Color32::from_rgb(51, 203, 232);
+            crate::look::tile(
+                p,
+                &look,
+                pos2(row.left() + 23.0, y),
+                27.0,
+                Icon::Watch,
+                blue,
+            );
+            let at = pos2(row.left() + 47.0, y);
+            let font = look.text(14.5);
+            line(
+                p,
+                at,
+                Align2::LEFT_CENTER,
+                text,
+                font,
+                WHITE,
+                row.width() - 80.0,
+            );
+            look.icon(p, pos2(row.right() - 20.0, y), 14.0, Icon::Next, SUB);
+            if hit.clicked() {
+                self.watch_open = true;
+                self.watch_opened = true;
             }
-        });
+            return;
+        }
+        let close = Rect::from_min_max(pos2(row.right() - row.height(), row.top()), row.max);
+        if crate::look::icon_button(ui, &look, close, Icon::Close, (PILL, WHITE), "Close").clicked()
+        {
+            self.watch_open = false;
+            return;
+        }
+        let w = button_width(ui.painter(), &look, "Watch", false, 14.0);
+        let at = Rect::from_min_max(
+            pos2(close.left() - 8.0 - w, row.top()),
+            pos2(close.left() - 8.0, row.bottom()),
+        );
+        let field = Rect::from_min_max(row.min, pos2(at.left() - 8.0, row.bottom()));
+        let edge = egui::Stroke::new(1.0, mix(look.card, WHITE, 0.09));
+        ui.painter()
+            .rect(field, 12.0, look.field, edge, egui::StrokeKind::Inside);
+        line(
+            ui.painter(),
+            pos2(field.left() + 12.0, y),
+            Align2::LEFT_CENTER,
+            "@",
+            look.strong(15.0),
+            SUB,
+            20.0,
+        );
+        let edit = egui::TextEdit::singleline(&mut self.settings.username)
+            .hint_text(account.unwrap_or("account name"))
+            .font(look.text(15.0))
+            .text_color(WHITE)
+            .frame(egui::Frame::NONE)
+            .margin(egui::Margin::ZERO);
+        let inside = field
+            .with_min_x(field.left() + 30.0)
+            .shrink2(vec2(4.0, 0.0));
+        let r = crate::look::text_in(ui, inside, edit);
+        if std::mem::take(&mut self.watch_opened) {
+            crate::look::start_typing(ui, &r, &self.settings.username);
+        }
+        let user = match self.settings.username.trim() {
+            "" => account.unwrap_or_default().to_owned(),
+            name => name.to_owned(),
+        };
+        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let ready = !user.is_empty();
+        let b = Button {
+            text: "Watch",
+            icon: None,
+            size: 14.0,
+            fill: if ready { look.accent } else { PILL },
+            ink: if ready { look.on_accent } else { SUB },
+            radius: 12.0,
+        };
+        let pressed = button(ui, ui.painter(), &look, id.with("connect"), at, b).clicked();
+        if (pressed || enter) && ready {
+            self.watch_open = false;
+            *act = Some(Act::Connect(user));
+        }
     }
 
     /// The reminder to Repost: the only thing that sends followers a notification, and TikTok only

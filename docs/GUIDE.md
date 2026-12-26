@@ -160,11 +160,11 @@ You need a Streamlabs account linked to your TikTok, and LIVE access from TikTok
 
 1. Open **TikTok LIVE** in the Docks menu, and choose **Sign in with Streamlabs**. Your browser opens; come back when it's
    done.
-2. Turn on **Use TikTok for the next stream**, and set a title and category.
-3. Press **Go LIVE on TikTok**. The app opens the room and fills in the key.
+2. Turn on **Stream to TikTok next time**, and set a title and category. The clock button has titles you used before.
+3. If it says your microphone is muted, press **Unmute**. Then press **Go LIVE on TikTok**. The app opens the room and fills in the key.
 4. **End LIVE** stops the stream and closes the room.
 
-**TikTok LIVE Chat** shows chat, gifts and follows.
+**TikTok LIVE Chat** shows chat, gifts and follows. Before you are live, **Watch a LIVE that is on now** opens somebody else's.
 
 ## 10. Two PCs with Ferrous Link
 

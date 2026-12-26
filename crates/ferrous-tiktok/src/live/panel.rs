@@ -464,6 +464,60 @@ impl Pictures {
     }
 }
 
+/// The signed-in account's own profile picture.
+pub(crate) struct Portrait {
+    user: String,
+    /// Where it is, once TikTok has said.
+    url: Arc<std::sync::OnceLock<String>>,
+    pictures: Pictures,
+}
+
+impl Portrait {
+    pub(crate) fn new() -> Self {
+        Self {
+            user: String::new(),
+            url: Arc::default(),
+            pictures: Pictures::new(),
+        }
+    }
+
+    /// `user`'s picture if it is here. The first call for an account asks TikTok for it.
+    pub(crate) fn of(
+        &mut self,
+        ctx: &egui::Context,
+        rt: &tokio::runtime::Handle,
+        user: &str,
+    ) -> Option<egui::TextureHandle> {
+        if self.user != user {
+            self.user = user.to_owned();
+            self.url = Arc::default();
+            self.pictures.clear();
+            let (user, url, ctx) = (user.to_owned(), self.url.clone(), ctx.clone());
+            rt.spawn(async move {
+                // The letter stands in meanwhile, so there is no hurry and no harm in giving up.
+                for wait in [0, 5, 60] {
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    match super::conn::profile_picture(&user).await {
+                        Ok(Some(at)) => {
+                            let _ = url.set(at);
+                            ctx.request_repaint();
+                            return;
+                        }
+                        Ok(None) => {
+                            log::info!("TikTok: no profile picture in TikTok's answer");
+                            return;
+                        }
+                        Err(e) => log::debug!("TikTok: profile picture: {e}"),
+                    }
+                }
+            });
+        }
+        self.pictures.receive(ctx);
+        let url = self.url.get()?.clone();
+        self.pictures.get(ctx, rt, &url)
+    }
+}
+
 /// Marks the sharper copy of a picture. A fragment: it names the texture and never leaves the PC.
 const LARGE: &str = "#large";
 
@@ -532,6 +586,10 @@ pub struct LiveChat {
     /// Whether Ferrous Studio's Animations setting allows motion.
     pub animate: bool,
     repost: Repost,
+    /// The field for another account's name is open.
+    watch_open: bool,
+    /// It has just been opened.
+    watch_opened: bool,
 }
 
 impl LiveChat {
@@ -573,11 +631,21 @@ impl LiveChat {
             unseen: 0,
             animate: true,
             repost: Repost::default(),
+            watch_open: false,
+            watch_opened: false,
         }
     }
 
     pub fn is_connected(&self) -> bool {
         self.room.is_some()
+    }
+
+    /// Watching `user`'s room, or waiting for it.
+    pub fn is_watching(&self, user: &str) -> bool {
+        self.room.is_some()
+            && self
+                .watching
+                .eq_ignore_ascii_case(user.trim_start_matches('@'))
     }
 
     /// Joined the room and receiving its events.

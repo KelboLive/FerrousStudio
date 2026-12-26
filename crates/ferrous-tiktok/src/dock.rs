@@ -34,7 +34,10 @@ use egui::{pos2, vec2, Align2, Color32, Rect, Sense, Vec2};
 use crate::{
     api::Category,
     error::Result,
-    look::{button, button_width, line, mix, text_in, Button, Icon, Look, SOFT, SUB, WHITE},
+    look::{
+        button, icon_button, line, mix, raise, start_typing, text_in, tile, Button, Icon, Look,
+        CYAN, PINK, SOFT, SUB, WHITE,
+    },
     service::{AccountState, LiveStatus, ServiceEvent, TikTokService},
 };
 
@@ -50,6 +53,16 @@ pub struct TikTokDock {
     show_suggestions: bool,
     search_edited: Option<Instant>,
     last_searched: String,
+    /// The category is being looked for (otherwise the one that is picked is shown).
+    picking: bool,
+    /// The box for it has just been opened.
+    pick_opened: bool,
+    /// The one that was picked then: closing the box without a new one keeps it.
+    pick_before: (String, String),
+    #[cfg(feature = "live")]
+    rt: tokio::runtime::Handle,
+    #[cfg(feature = "live")]
+    portrait: crate::live::Portrait,
     /// The app's fonts, icons and colours.
     pub look: Look,
 }
@@ -63,6 +76,8 @@ impl TikTokDock {
         cfg: DockConfig,
     ) -> Self {
         let repaint = ctx.clone();
+        #[cfg(feature = "live")]
+        let handle = rt.clone();
         let service = Arc::new(TikTokService::new_with_notify(
             rt,
             store,
@@ -77,6 +92,13 @@ impl TikTokDock {
             show_suggestions: false,
             search_edited: None,
             last_searched: String::new(),
+            picking: false,
+            pick_opened: false,
+            pick_before: Default::default(),
+            #[cfg(feature = "live")]
+            rt: handle,
+            #[cfg(feature = "live")]
+            portrait: crate::live::Portrait::new(),
             look: Look::default(),
         }
     }
@@ -114,6 +136,7 @@ impl TikTokDock {
     /// Begin creating the LIVE room. Hold the output back until `poll_start` yields.
     pub fn request_start(&mut self) {
         self.pump();
+        self.service.update_settings(DockSettings::used_title);
         self.service.go_live();
     }
 
@@ -228,7 +251,10 @@ impl TikTokDock {
             self.trouble_ui(ui, &snapshot.status);
             return action;
         };
-        self.account_card(ui, info, host, live);
+        // Before a LIVE the switch is on the account's card: it is about this account.
+        let idle = matches!(snapshot.status, LiveStatus::Idle | LiveStatus::Error(_)) && !live;
+        let on = idle.then_some(&mut settings.enabled);
+        self.account_card(ui, info, host, live, on);
         match &snapshot.status {
             _ if live => {
                 self.live_ui(ui, &settings, host);
@@ -248,17 +274,17 @@ impl TikTokDock {
             }
             LiveStatus::Ending => working(ui, &look, "Closing your room", "Almost done"),
             _ => {
-                ui.add_enabled_ui(!host.streaming, |ui| {
-                    self.switch_card(ui, &mut settings);
-                    self.details_ui(ui, &mut settings);
-                });
+                ui.add_enabled_ui(!host.streaming, |ui| self.details_ui(ui, &mut settings));
                 self.trouble_ui(ui, &snapshot.status);
+                if settings.enabled && microphone(ui, &look, host.mic_muted) {
+                    action = PanelAction::Unmute;
+                }
                 let ready = !host.streaming && settings.enabled && info.can_be_live;
                 let red = Color32::from_rgb(255, 83, 71);
                 let r = ui
                     .add_enabled_ui(ready, |ui| {
                         let ink = Color32::from_rgb(43, 4, 1);
-                        wide_button(ui, &look, "Go LIVE on TikTok", Icon::Stream, red, ink, 48.0)
+                        wide_button(ui, &look, "Go LIVE on TikTok", Icon::Stream, red, ink, 52.0)
                     })
                     .inner;
                 if r.clicked() {
@@ -268,9 +294,11 @@ impl TikTokDock {
                     (true, ..) => "You're streaming without TikTok. Stop the stream first.",
                     (_, false, _) => "TikTok has to give this account LIVE access first.",
                     (.., false) => "Turn on the switch above first.",
-                    _ => "Same as Start Streaming. The room closes when you stop.",
+                    _ => "",
                 };
-                note(ui, &look, why);
+                if !why.is_empty() {
+                    note(ui, &look, why);
+                }
             }
         }
         self.apply_settings(settings, &snapshot.settings);
@@ -366,58 +394,53 @@ impl TikTokDock {
         });
     }
 
+    /// Who is signed in; with `enabled`, also the switch for the next stream.
     fn account_card(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         info: &crate::api::AccountInfo,
         host: &PanelHost,
         live: bool,
+        enabled: Option<&mut bool>,
     ) {
-        let look = &self.look;
-        let name = info
-            .user
-            .as_ref()
-            .and_then(|u| u.username.as_deref())
-            .unwrap_or("your account");
-        let r = card(ui, look, 66.0);
-        let p = ui.painter();
-        let c = pos2(r.left() + 36.0, r.center().y);
-        p.circle_filled(c, 21.0, Color32::from_rgb(158, 198, 255));
-        if live {
-            p.circle_stroke(c, 24.0, egui::Stroke::new(2.4, PINK));
-        }
-        let letter: String = name
-            .chars()
-            .next()
-            .map(|c| c.to_uppercase().collect())
-            .unwrap_or_default();
-        let ink = Color32::from_rgb(14, 22, 44);
-        p.text(c, Align2::CENTER_CENTER, letter, look.strong(18.0), ink);
-        let mut right = r.right() - 14.0;
+        let look = self.look.clone();
+        let look = &look;
+        let user = info.user.as_ref().and_then(|u| u.username.as_deref());
+        let name = user.unwrap_or("your account");
+        #[cfg(feature = "live")]
+        let photo = user.and_then(|u| self.portrait.of(&self.ctx, &self.rt, u));
+        #[cfg(not(feature = "live"))]
+        let photo = None;
+        let head = 70.0;
+        let r = card(ui, look, head + if enabled.is_some() { 44.0 } else { 0.0 });
+        let p = ui.painter().clone();
+        let c = pos2(r.left() + 37.0, r.top() + head / 2.0);
+        face(&p, look, c, name, photo.as_ref());
+
+        let mut right = r.right() - 12.0;
         if !host.streaming {
-            let w = button_width(p, look, "Sign out", false, 13.5);
-            let b = Rect::from_center_size(pos2(right - w / 2.0, c.y), vec2(w, 34.0));
-            let quiet = Button {
-                text: "Sign out",
-                icon: None,
-                size: 13.5,
-                fill: mix(look.card, WHITE, 0.07),
-                ink: WHITE,
-                radius: 10.0,
-            };
-            if button(ui, p, look, ui.scope_id().with("sign-out"), b, quiet).clicked() {
-                self.service.sign_out();
-            }
+            let b = Rect::from_center_size(pos2(right - 17.0, c.y), Vec2::splat(34.0));
+            let violet = Color32::from_rgb(181, 146, 255);
+            let fill = mix(look.card, violet, 0.2);
+            let menu = icon_button(ui, look, b, Icon::Menu, (fill, violet), "Account options");
+            egui::Popup::menu(&menu)
+                .align(egui::RectAlign::BOTTOM_END)
+                .show(|ui| {
+                    ui.set_min_width(150.0);
+                    if ui.button("Sign out").clicked() {
+                        self.service.sign_out();
+                    }
+                });
             right = b.left() - 10.0;
         }
-        let x = r.left() + 68.0;
+        let x = r.left() + 73.0;
         let left = Align2::LEFT_CENTER;
         line(
-            p,
-            pos2(x, c.y - 10.0),
+            &p,
+            pos2(x, c.y - 10.5),
             left,
             &format!("@{name}"),
-            look.strong(15.0),
+            look.strong(16.0),
             WHITE,
             right - x,
         );
@@ -434,14 +457,29 @@ impl TikTokDock {
             ("No LIVE access yet".into(), AMBER)
         };
         line(
-            p,
-            pos2(x, c.y + 10.0),
+            &p,
+            pos2(x, c.y + 10.5),
             left,
             &text,
             look.text(13.5),
             ink,
             right - x,
         );
+        if let Some(on) = enabled {
+            let y = r.top() + head;
+            rule(&p, look, r.x_range().shrink(14.0), y);
+            let row = Rect::from_min_max(pos2(r.left() + 14.0, y), r.max - vec2(14.0, 0.0));
+            // Drawn on the card, which has its room already.
+            let mut on_card = ui.new_child(egui::UiBuilder::new().max_rect(row));
+            if host.streaming {
+                on_card.disable();
+            }
+            let what = match r.width() < NARROW {
+                true => ("Stream to TikTok", ""),
+                false => ("Stream to TikTok next time", ""),
+            };
+            switch(&mut on_card, look, row, what, on);
+        }
         if !info.can_be_live {
             note(
                 ui,
@@ -464,47 +502,112 @@ impl TikTokDock {
         }
     }
 
-    fn switch_card(&self, ui: &mut egui::Ui, settings: &mut DockSettings) {
-        let look = &self.look;
-        let r = card(ui, look, 60.0);
-        let what = (
-            "Use TikTok for the next stream",
-            "Creates the room and fills in the key",
-        );
-        switch(
-            ui,
-            look,
-            r.shrink2(vec2(14.0, 0.0)),
-            what,
-            &mut settings.enabled,
-        );
-    }
-
+    /// What the LIVE is called and what it is about, on one card.
     fn details_ui(&mut self, ui: &mut egui::Ui, settings: &mut DockSettings) {
         let look = self.look.clone();
+        let r = egui::Frame::new()
+            .fill(look.card)
+            .corner_radius(14)
+            .inner_margin(egui::Margin {
+                left: 14,
+                right: 14,
+                top: 11,
+                bottom: 2,
+            })
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                self.details(ui, &look, settings);
+            })
+            .response
+            .rect;
+        raise(ui.painter(), r, 14.0);
+    }
+
+    fn details(&mut self, ui: &mut egui::Ui, look: &Look, settings: &mut DockSettings) {
         let n = settings.title.chars().count();
         let count = match n {
             0 => String::new(),
             1 => "1 character".into(),
             _ => format!("{n} characters"),
         };
-        label(ui, &look, "Title", &count);
-        field(
+        label(ui, look, "Title", &count);
+        let other = |t: &&String| **t != settings.title;
+        let before: Vec<String> = settings
+            .recent_titles
+            .iter()
+            .filter(other)
+            .cloned()
+            .collect();
+        let any = !before.is_empty();
+        let title = field(
             ui,
-            &look,
+            look,
             &mut settings.title,
             "What's your LIVE about?",
             None,
-        );
+            if any { 32.0 } else { 0.0 },
+        )
+        .rect;
+        if any {
+            let at = pos2(title.right() - 21.0, title.center().y);
+            let b = Rect::from_center_size(at, Vec2::splat(32.0));
+            let recent = icon_button(
+                ui,
+                look,
+                b,
+                Icon::Recent,
+                (look.field, SUB),
+                "Titles you used before",
+            );
+            egui::Popup::menu(&recent)
+                .align(egui::RectAlign::BOTTOM_END)
+                .show(|ui| {
+                    ui.set_max_width((title.width() - 20.0).max(180.0));
+                    for t in &before {
+                        if ui.add(egui::Button::new(t.as_str()).truncate()).clicked() {
+                            settings.title.clone_from(t);
+                        }
+                    }
+                });
+        }
 
-        label(ui, &look, "Category", "");
+        ui.add_space(3.0);
+        label(ui, look, "Category", "");
+        if !self.picking {
+            let name = match settings.category_id.is_empty() {
+                true => "Pick a game or topic",
+                false => settings.category_name.as_str(),
+            };
+            if picked_button(ui, look, name, !settings.category_id.is_empty()).clicked() {
+                self.picking = true;
+                self.show_suggestions = false;
+                self.last_searched.clear();
+                self.pick_opened = true;
+                self.pick_before = (settings.category_name.clone(), settings.category_id.clone());
+            }
+            self.mature_row(ui, look, settings);
+            return;
+        }
         let r = field(
             ui,
-            &look,
+            look,
             &mut settings.category_name,
             "Search games and topics",
             Some(Icon::Search),
+            32.0,
         );
+        if std::mem::take(&mut self.pick_opened) {
+            start_typing(ui, &r, &settings.category_name);
+        }
+        let at = pos2(r.rect.right() - 21.0, r.rect.center().y);
+        let b = Rect::from_center_size(at, Vec2::splat(32.0));
+        let quiet = (look.field, SUB);
+        if icon_button(ui, look, b, Icon::Close, quiet, "Keep the one you had").clicked() {
+            self.picking = false;
+            self.search_edited = None;
+            (settings.category_name, settings.category_id) = std::mem::take(&mut self.pick_before);
+            return;
+        }
         if r.changed() {
             settings.category_id.clear(); // typed text invalidates the earlier pick
             self.search_edited = Some(Instant::now());
@@ -515,7 +618,7 @@ impl TikTokDock {
             let row = 34.0;
             let shown = (self.suggestions.len() as f32).min(5.5);
             egui::Frame::new()
-                .fill(look.card)
+                .fill(look.field)
                 .corner_radius(12)
                 .inner_margin(egui::Margin::same(5))
                 .show(ui, |ui| {
@@ -541,7 +644,7 @@ impl TikTokDock {
                                     ui.painter().rect_filled(
                                         r,
                                         9.0,
-                                        mix(look.card, look.accent, 0.28),
+                                        mix(look.field, look.accent, 0.28),
                                     );
                                 }
                                 let at = pos2(r.left() + 10.0, r.center().y);
@@ -567,24 +670,22 @@ impl TikTokDock {
             settings.category_id = c.game_mask_id;
             self.last_searched = settings.category_name.clone();
             self.show_suggestions = false;
+            self.picking = false;
         }
         if settings.category_id.is_empty() {
-            label(
-                ui,
-                &look,
-                "Nothing picked yet, so TikTok will use \"Other\".",
-                "",
-            );
+            let text = "Without one, TikTok lists it under \"Other\".";
+            paragraph(ui, text, look.text(13.0), SUB);
         }
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
-        let what = ("Mature content", "Only viewers over 18 can watch");
-        switch(
-            ui,
-            &look,
-            r.shrink2(vec2(2.0, 0.0)),
-            what,
-            &mut settings.mature,
-        );
+        self.mature_row(ui, look, settings);
+    }
+
+    fn mature_row(&self, ui: &mut egui::Ui, look: &Look, settings: &mut DockSettings) {
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
+        let what = match r.width() < NARROW - 28.0 {
+            true => ("Over 18 only", ""),
+            false => ("Only for viewers over 18", ""),
+        };
+        switch(ui, look, r, what, &mut settings.mature);
     }
 
     fn live_ui(&self, ui: &mut egui::Ui, settings: &DockSettings, host: &PanelHost) {
@@ -689,6 +790,8 @@ pub struct PanelHost {
     pub chat_connected: bool,
     /// When the LIVE started.
     pub live_since: Option<Instant>,
+    /// Whether the microphone is muted; `None` without one.
+    pub mic_muted: Option<bool>,
 }
 
 /// What the person pressed in the panel.
@@ -701,11 +804,12 @@ pub enum PanelAction {
     EndLive,
     /// Give up on the room that is being created.
     Cancel,
+    /// Turn the microphone on.
+    Unmute,
 }
 
 // ───────────────────────── look ─────────────────────────
 
-const PINK: Color32 = Color32::from_rgb(255, 122, 150);
 const GREEN: Color32 = Color32::from_rgb(70, 217, 146);
 const AMBER: Color32 = Color32::from_rgb(247, 201, 90);
 
@@ -713,7 +817,136 @@ const AMBER: Color32 = Color32::from_rgb(247, 201, 90);
 fn card(ui: &mut egui::Ui, look: &Look, height: f32) -> Rect {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     ui.painter().rect_filled(r, 14.0, look.card);
+    raise(ui.painter(), r, 14.0);
     r
+}
+
+/// Below this width the longer words are said shorter.
+const NARROW: f32 = 300.0;
+
+/// A thin line between two parts of a card.
+fn rule(p: &egui::Painter, look: &Look, x: egui::Rangef, y: f32) {
+    p.hline(x, y, egui::Stroke::new(1.0, mix(look.card, WHITE, 0.07)));
+}
+
+/// The account's picture in TikTok's two colours, or its first letter until the picture is here.
+fn face(
+    p: &egui::Painter,
+    look: &Look,
+    c: egui::Pos2,
+    name: &str,
+    photo: Option<&egui::TextureHandle>,
+) {
+    p.circle_filled(c - vec2(2.0, 0.0), 21.0, CYAN);
+    p.circle_filled(c + vec2(2.0, 0.0), 21.0, PINK);
+    p.circle_filled(c, 19.5, look.card);
+    if let Some(t) = photo {
+        let r = Rect::from_center_size(c, Vec2::splat(37.0));
+        let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        p.add(egui::epaint::RectShape::filled(r, 18.5, WHITE).with_texture(t.id(), whole));
+        return;
+    }
+    p.circle_filled(c, 18.5, mix(look.card, WHITE, 0.07));
+    let letter: String = name
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().collect())
+        .unwrap_or_default();
+    p.text(c, Align2::CENTER_CENTER, letter, look.strong(18.0), WHITE);
+}
+
+/// The category that is picked, as a button to pick another.
+fn picked_button(ui: &mut egui::Ui, look: &Look, name: &str, picked: bool) -> egui::Response {
+    let (r, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
+    let hit = hit.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let enabled = ui.is_enabled();
+    hit.widget_info(|| {
+        let text = format!("Category: {name}");
+        egui::WidgetInfo::labeled(egui::Role::Button, enabled, text)
+    });
+    let p = ui.painter();
+    let lit = hit.hovered() || hit.has_focus();
+    let edge = mix(look.card, WHITE, if lit { 0.3 } else { 0.09 });
+    let edge = egui::Stroke::new(1.0, edge);
+    p.rect(r, 12.0, look.field, edge, egui::StrokeKind::Inside);
+    let y = r.center().y;
+    let (icon, ink) = match picked {
+        true => (Icon::Game, Color32::from_rgb(181, 146, 255)),
+        false => (Icon::Search, SUB),
+    };
+    tile(p, look, pos2(r.left() + 23.0, y), 29.0, icon, ink);
+    line(
+        p,
+        pos2(r.left() + 50.0, y),
+        Align2::LEFT_CENTER,
+        name,
+        look.text(15.0),
+        if picked { WHITE } else { SUB },
+        r.width() - 86.0,
+    );
+    look.icon(p, pos2(r.right() - 21.0, y), 15.0, Icon::Open, SUB);
+    hit
+}
+
+/// Whether people will hear you. True when Unmute was pressed.
+fn microphone(ui: &mut egui::Ui, look: &Look, muted: Option<bool>) -> bool {
+    let Some(muted) = muted else { return false };
+    let wide = ui.available_width();
+    let left = Align2::LEFT_CENTER;
+    if !muted {
+        let (r, _) = ui.allocate_exact_size(vec2(wide, 22.0), Sense::hover());
+        let y = r.center().y;
+        look.icon(
+            ui.painter(),
+            pos2(r.left() + 22.0, y),
+            18.0,
+            Icon::Ok,
+            GREEN,
+        );
+        let at = pos2(r.left() + 40.0, y);
+        let text = "Your microphone is on";
+        line(
+            ui.painter(),
+            at,
+            left,
+            text,
+            look.text(14.0),
+            SOFT,
+            wide - 44.0,
+        );
+        return false;
+    }
+    let (r, _) = ui.allocate_exact_size(vec2(wide, 58.0), Sense::hover());
+    let (p, y) = (ui.painter(), r.center().y);
+    p.rect_filled(r, 14.0, mix(look.card, AMBER, 0.14));
+    look.icon(p, pos2(r.left() + 25.0, y), 21.0, Icon::Muted, AMBER);
+    let b = Rect::from_center_size(pos2(r.right() - 53.0, y), vec2(84.0, 36.0));
+    let x = r.left() + 47.0;
+    let room = b.left() - 10.0 - x;
+    let soft = mix(SOFT, AMBER, 0.2);
+    let (title, text) = match r.width() < NARROW + 30.0 {
+        true => ("Mic muted", "You're silent"),
+        false => ("Your microphone is muted", "Viewers won't hear you"),
+    };
+    line(
+        p,
+        pos2(x, y - 9.5),
+        left,
+        title,
+        look.strong(14.5),
+        WHITE,
+        room,
+    );
+    line(p, pos2(x, y + 9.5), left, text, look.text(13.0), soft, room);
+    let unmute = Button {
+        text: "Unmute",
+        icon: None,
+        size: 14.0,
+        fill: AMBER,
+        ink: Color32::from_rgb(43, 33, 6),
+        radius: 10.0,
+    };
+    button(ui, p, look, ui.scope_id().with("unmute"), b, unmute).clicked()
 }
 
 /// A line of small print under a button.
@@ -746,22 +979,25 @@ fn label(ui: &mut egui::Ui, look: &Look, text: &str, more: &str) {
         pos2(r.left() + 2.0, y),
         Align2::LEFT_CENTER,
         text,
-        look.text(13.0),
-        SUB,
+        look.strong(14.0),
+        WHITE,
         wide,
     );
 }
 
+/// A text box, with an icon in it. `keep` is left free at its right end.
 fn field(
     ui: &mut egui::Ui,
     look: &Look,
     text: &mut String,
     hint: &str,
     icon: Option<Icon>,
+    keep: f32,
 ) -> egui::Response {
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
     let slot = ui.painter().add(egui::Shape::Noop);
     let mut inner = r.shrink2(vec2(13.0, 0.0));
+    inner.max.x -= keep;
     if let Some(icon) = icon {
         look.icon(
             ui.painter(),
@@ -778,7 +1014,7 @@ fn field(
         .text_color(WHITE)
         .frame(egui::Frame::NONE)
         .margin(egui::Margin::ZERO);
-    let out = text_in(ui, inner, edit);
+    let mut out = text_in(ui, inner, edit);
     let edge = if out.has_focus() {
         egui::Stroke::new(1.6, look.accent)
     } else {
@@ -786,6 +1022,7 @@ fn field(
     };
     let back = egui::epaint::RectShape::new(r, 12.0, look.field, edge, egui::StrokeKind::Inside);
     ui.painter().set(slot, back);
+    out.rect = r;
     out
 }
 
@@ -843,6 +1080,11 @@ fn switch(ui: &mut egui::Ui, look: &Look, r: Rect, (name, what): (&str, &str), o
         r.center().y,
         track.left() - r.left() - 10.0,
     );
+    if what.is_empty() {
+        let at = pos2(r.left(), y);
+        line(p, at, left, name, look.text(14.5), WHITE, wide);
+        return;
+    }
     line(
         p,
         pos2(r.left(), y - 9.0),

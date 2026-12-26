@@ -13,4 +13,6 @@ pub use event::{Event, GiftInfo, Viewer};
 #[cfg(feature = "egui")]
 mod panel;
 #[cfg(feature = "egui")]
+pub(crate) use panel::Portrait;
+#[cfg(feature = "egui")]
 pub use panel::{ChatSettings, LiveChat};

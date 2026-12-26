@@ -86,6 +86,24 @@ pub struct DockSettings {
     /// Empty = "Other".
     pub category_id: String,
     pub mature: bool,
+    /// Titles of earlier LIVEs, the newest first.
+    pub recent_titles: Vec<String>,
+}
+
+/// How many earlier titles are kept.
+const RECENT_TITLES: usize = 8;
+
+impl DockSettings {
+    /// Remembers the title a LIVE was started with.
+    pub(crate) fn used_title(&mut self) {
+        let title = self.title.trim().to_owned();
+        if title.is_empty() {
+            return;
+        }
+        self.recent_titles.retain(|t| *t != title);
+        self.recent_titles.insert(0, title);
+        self.recent_titles.truncate(RECENT_TITLES);
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1203,6 +1221,26 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("timed out waiting for {what}");
+    }
+
+    #[test]
+    fn earlier_titles_are_kept_once_and_the_newest_first() {
+        let mut s = DockSettings::default();
+        s.used_title();
+        assert!(s.recent_titles.is_empty(), "an empty title is none");
+        for t in ["one", "two", " one ", "three"] {
+            s.title = t.into();
+            s.used_title();
+        }
+        assert_eq!(s.recent_titles, ["three", "one", "two"]);
+        for n in 0..20 {
+            s.title = n.to_string();
+            s.used_title();
+        }
+        assert_eq!(s.recent_titles.len(), RECENT_TITLES);
+        // Settings from before there were any still open.
+        let old: DockSettings = serde_json::from_str(r#"{"enabled":true,"title":"x"}"#).unwrap();
+        assert!(old.enabled && old.recent_titles.is_empty());
     }
 
     #[tokio::test]

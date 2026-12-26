@@ -29,7 +29,17 @@ pub enum Icon {
     Search,
     Ok,
     Retry,
+    Game,
+    Recent,
+    Muted,
+    Mic,
+    Watch,
+    Open,
+    Next,
 }
+
+pub(crate) const CYAN: Color32 = Color32::from_rgb(37, 199, 209);
+pub(crate) const PINK: Color32 = Color32::from_rgb(255, 91, 131);
 
 /// The app's fonts and icons, so the docks look like the rest of it.
 #[derive(Clone)]
@@ -122,6 +132,47 @@ pub(crate) struct Button<'a> {
     pub radius: f32,
 }
 
+/// The light edge along the top of a card, as on the app's own.
+pub(crate) fn raise(p: &Painter, r: Rect, radius: f32) {
+    let edge = egui::Stroke::new(1.0, Color32::from_white_alpha(18));
+    p.hline(
+        (r.left() + radius)..=(r.right() - radius),
+        r.top() + 0.5,
+        edge,
+    );
+}
+
+/// An icon on a square of its own colour, as in the app's lists.
+pub(crate) fn tile(p: &Painter, look: &Look, at: Pos2, side: f32, icon: Icon, ink: Color32) {
+    let r = Rect::from_center_size(at, vec2(side, side));
+    p.rect_filled(r, side * 0.27, mix(look.card, ink, 0.24));
+    look.icon(p, at, side * 0.58, icon, ink);
+}
+
+/// A button that is only an icon.
+pub(crate) fn icon_button(
+    ui: &egui::Ui,
+    look: &Look,
+    r: Rect,
+    icon: Icon,
+    (fill, ink): (Color32, Color32),
+    name: &str,
+) -> egui::Response {
+    let hit = ui
+        .interact(r, ui.scope_id().with(name), egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    hit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    let p = ui.painter();
+    let lit = if hit.hovered() { 0.14 } else { 0.0 };
+    p.rect_filled(r, 9.0, mix(fill, WHITE, lit));
+    if hit.has_focus() {
+        let ring = egui::Stroke::new(2.0, WHITE);
+        p.rect_stroke(r, 9.0, ring, egui::StrokeKind::Inside);
+    }
+    look.icon(p, r.center(), r.height() * 0.5, icon, ink);
+    hit.on_hover_text(name)
+}
+
 /// A filled button at `rect`; brighter under the pointer, with a ring when it has the keyboard.
 pub(crate) fn button(
     ui: &egui::Ui,
@@ -184,6 +235,17 @@ pub(crate) fn text_in(ui: &mut egui::Ui, r: Rect, edit: egui::TextEdit<'_>) -> e
         .min_size(r.size())
         .align(Align2::LEFT_CENTER);
     ui.put(r, edit)
+}
+
+/// Gives a text box that has just appeared the keyboard, with everything in it selected, so that typing
+/// replaces it.
+pub(crate) fn start_typing(ui: &egui::Ui, text_box: &egui::Response, text: &str) {
+    use egui::text::{CCursor, CCursorRange};
+    text_box.request_focus();
+    let mut state = egui::text_edit::TextEditState::load(ui.ctx(), text_box.id).unwrap_or_default();
+    let all = CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()));
+    state.cursor.set_char_range(Some(all));
+    state.store(ui.ctx(), text_box.id);
 }
 
 #[cfg(test)]

@@ -68,6 +68,13 @@ fn look() -> ferrous_tiktok::Look {
                 Icon::Search => App::Search,
                 Icon::Ok => App::Check,
                 Icon::Retry => App::Redo,
+                Icon::Game => App::Game,
+                Icon::Recent => App::Clock,
+                Icon::Muted => App::Muted,
+                Icon::Mic => App::Mic,
+                Icon::Watch => App::Eye,
+                Icon::Open => App::CaretDown,
+                Icon::Next => App::CaretRight,
             }
             .glyph()
         },
@@ -162,14 +169,12 @@ impl TikTok {
         self.pending = false;
         self.live_stream = r.is_ok();
         // Going live on TikTok: open the room's chat and numbers (it waits until the LIVE starts).
-        if r.is_ok() && !self.chat.is_connected() {
-            let user = if self.chat.settings.username.trim().is_empty() {
-                self.dock.username()
-            } else {
-                Some(self.chat.settings.username.clone())
-            };
-            if let Some(u) = user {
-                self.chat.connect(&u);
+        // Always this account's, even when somebody else's was being watched.
+        if r.is_ok() {
+            if let Some(u) = self.dock.username() {
+                if !self.chat.is_watching(&u) {
+                    self.chat.connect(&u);
+                }
             }
         }
         Some(r)
