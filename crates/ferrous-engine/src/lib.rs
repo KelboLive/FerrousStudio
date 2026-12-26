@@ -2515,6 +2515,8 @@ struct Shared {
     /// `links_again` records a second rebuild that arrived meanwhile.
     links_busy: AtomicBool,
     links_again: AtomicBool,
+    /// In-process encoders that died under a Link (see [`LinkEncoderFailures`]).
+    link_encoder_failures: Mutex<LinkEncoderFailures>,
     /// Set once the rebuilt Link encoders are attached: the render loop then forces a keyframe on
     /// every Link session that holds static frames, as it does when a receiver first connects.
     link_keyframe_due: AtomicBool,
@@ -3500,6 +3502,7 @@ impl Engine {
             links: Mutex::new(Vec::new()),
             links_busy: AtomicBool::new(false),
             links_again: AtomicBool::new(false),
+            link_encoder_failures: Mutex::default(),
             link_keyframe_due: AtomicBool::new(false),
             perf: Mutex::new(HashMap::new()),
             // Active by default for engine consumers; the app pauses it while no stats dock is shown
@@ -7184,6 +7187,7 @@ fn render_loop(
     let mut last_supervise = Instant::now();
     // C8/L9: consumers that poll Link pictures as pixels, and the re-asserts that follow.
     let mut link_gpu_watch = LinkGpuWatch::default();
+    let mut starved = StarvedWatch::default();
     let mut fps_window = (Instant::now(), 0u32);
     let mut gpu_busy = GpuBusy::default();
     let mut lagged = 0u64;
@@ -9714,6 +9718,14 @@ fn render_loop(
 
         if last_supervise.elapsed() >= Duration::from_millis(500) {
             last_supervise = Instant::now();
+            if note_dead_link_encoders(&shared, last_supervise) {
+                spawn_link_restart(&shared, &audio, &video, &ffmpeg_path);
+            }
+            if starved.step(compositor.encoder_skipped(), video.fps, last_supervise) {
+                let message = starved_message(video.gpu_priority);
+                log::warn!("{message}");
+                let _ = shared.events.try_send(EngineEvent::Error(message));
+            }
             // A capture on another GPU is only found out when its first frame can't be opened.
             if gpu_capture && !compositor.takes_gpu_frames() {
                 gpu_capture = false;
@@ -10644,6 +10656,126 @@ fn spawn_link_restart(
     }
 }
 
+/// Which encoders ended on their own while a Link was using them.
+///
+/// The first time may be the graphics card being reset, so the Link simply starts again. Twice in
+/// a minute means this encoder does not work here: Links then use FFmpeg until the app restarts.
+#[derive(Default)]
+struct LinkEncoderFailures(HashMap<String, (Instant, bool)>);
+
+impl LinkEncoderFailures {
+    const SOON: Duration = Duration::from_secs(60);
+
+    /// Notes a failure; `true` when the encoder is now given up on.
+    fn note(&mut self, encoder: &str, now: Instant) -> bool {
+        let entry = self.0.get_mut(encoder);
+        let off = entry.is_some_and(|(at, off)| {
+            *off |= now.duration_since(*at) < Self::SOON;
+            *at = now;
+            *off
+        });
+        self.0.insert(encoder.to_owned(), (now, off));
+        off
+    }
+
+    fn given_up(&self, encoder: &str) -> bool {
+        self.0.get(encoder).is_some_and(|(_, off)| *off)
+    }
+}
+
+/// Finds Links whose in-process encoder ended although nobody stopped it, and notes it. `true` when
+/// there was one, so the Links on such encoders have to be started again.
+fn note_dead_link_encoders(shared: &Shared, now: Instant) -> bool {
+    let dead: Vec<(String, String)> = shared
+        .links
+        .lock()
+        .iter()
+        .filter(|l| {
+            l._encoder_lease.as_ref().is_some_and(|lease| {
+                let ended =
+                    lease.done.load(Ordering::Acquire) && !lease.stop.load(Ordering::Relaxed);
+                // Marked as stopped, so it is noted once however long the restart takes.
+                lease.stop.store(
+                    ended || lease.stop.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
+                ended
+            })
+        })
+        .filter_map(|l| match &l.cfg.codec {
+            ferrous_core::LinkCodec::Hardware { encoder, .. } => {
+                Some((l.cfg.name.trim().to_owned(), encoder.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    for (name, encoder) in &dead {
+        let off = shared.link_encoder_failures.lock().note(encoder, now);
+        log::warn!(
+            "Ferrous Link \"{name}\": the built-in {encoder} encoder stopped; starting it again{}",
+            if off { " with FFmpeg" } else { "" }
+        );
+        if off {
+            let _ = shared.events.try_send(EngineEvent::Info(format!(
+                "Ferrous Link \"{name}\" now encodes with FFmpeg: the built-in encoder stopped twice"
+            )));
+        }
+    }
+    !dead.is_empty()
+}
+
+/// Notices when a game leaves the encoders so little of the graphics card that pictures go missing.
+#[derive(Default)]
+struct StarvedWatch {
+    skipped: u64,
+    since: Option<Instant>,
+    /// Checks in a row that were bad.
+    bad: u32,
+    said: Option<Instant>,
+}
+
+impl StarvedWatch {
+    const EVERY: Duration = Duration::from_secs(5);
+    const AGAIN: Duration = Duration::from_secs(15 * 60);
+
+    /// `skipped` is the running total. `true` when it is time to tell the user: more than one
+    /// picture in twenty missing for ten seconds, and not told within the last quarter of an hour.
+    fn step(&mut self, skipped: u64, fps: u32, now: Instant) -> bool {
+        let Some(since) = self.since else {
+            (self.since, self.skipped) = (Some(now), skipped);
+            return false;
+        };
+        let secs = now.duration_since(since);
+        if secs < Self::EVERY {
+            return false;
+        }
+        // A session that ended takes its count with it.
+        let missing = skipped.saturating_sub(self.skipped) as f32 / secs.as_secs_f32();
+        (self.since, self.skipped) = (Some(now), skipped);
+        self.bad = if missing > fps as f32 / 20.0 {
+            self.bad + 1
+        } else {
+            0
+        };
+        let tell = self.bad >= 2 && self.said.is_none_or(|at| now - at >= Self::AGAIN);
+        if tell {
+            self.said = Some(now);
+        }
+        tell
+    }
+}
+
+/// What to say then. The setting is only worth naming while it is off.
+fn starved_message(goes_first: bool) -> String {
+    let fix = if goes_first {
+        "Limit your game's frame rate to leave some room."
+    } else {
+        "In Settings, Video, turn on \"Let Ferrous Studio go first on the graphics card\", or limit \
+         your game's frame rate."
+    };
+    format!("Your video is skipping pictures: a game is using the whole graphics card. {fix}")
+}
+
 /// Starts a link's sender. A Hardware link of the program picture with an NVIDIA encoder is fed by an
 /// in-process GPU encoder straight from the canvas (no read-back, no FFmpeg on this PC), the way
 /// recording is; anything else, or any failure starting that, uses the FFmpeg encoder.
@@ -10662,7 +10794,8 @@ fn start_link_sender(
         } if v.zero_copy_encoding
             && v.renderer != ferrous_core::RendererMode::Cpu
             && matches!(cfg.target, ferrous_core::LinkSourceTarget::Program)
-            && sc.fps == v.fps =>
+            && sc.fps == v.fps
+            && !shared.link_encoder_failures.lock().given_up(encoder) =>
         {
             let codec = match encoder.as_str() {
                 "h264_nvenc" => Some(Codec::H264),
@@ -19495,5 +19628,54 @@ mod source_copy_tests {
             compose(&wanted, size),
             "the composed canvas must be identical"
         );
+    }
+}
+
+#[cfg(test)]
+mod link_encoder_trouble_tests {
+    use super::*;
+
+    #[test]
+    fn an_encoder_is_given_up_on_when_it_stops_twice_in_a_minute() {
+        let t = Instant::now();
+        let mut f = LinkEncoderFailures::default();
+        assert!(!f.note("h264_nvenc", t), "once may be the card being reset");
+        assert!(!f.given_up("h264_nvenc"));
+        assert!(f.note("h264_nvenc", t + Duration::from_secs(3)));
+        assert!(f.given_up("h264_nvenc"));
+        assert!(!f.given_up("hevc_nvenc"), "the others still work");
+        // It stays that way.
+        assert!(f.note("h264_nvenc", t + Duration::from_secs(900)));
+
+        let mut f = LinkEncoderFailures::default();
+        f.note("h264_nvenc", t);
+        assert!(!f.note("h264_nvenc", t + Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn a_starved_encoder_is_told_about_once() {
+        let t = Instant::now();
+        let at = |s: u64| t + Duration::from_secs(s);
+        let mut w = StarvedWatch::default();
+        assert!(!w.step(100, 60, at(0)), "what came before does not count");
+        assert!(
+            !w.step(170, 60, at(5)),
+            "14 a second, but only for five seconds"
+        );
+        assert!(w.step(240, 60, at(10)));
+        assert!(!w.step(310, 60, at(15)), "said already");
+        // A session that ended lowers the total; a few missing pictures are not worth a word.
+        assert!(!w.step(0, 60, at(1000)));
+        assert!(!w.step(10, 60, at(1005)));
+        assert!(!w.step(20, 60, at(1010)));
+        // And again later.
+        assert!(!w.step(90, 60, at(1015)));
+        assert!(w.step(160, 60, at(1020)));
+    }
+
+    #[test]
+    fn the_message_names_the_setting_only_while_it_is_off() {
+        assert!(starved_message(false).contains("go first on the graphics card"));
+        assert!(!starved_message(true).contains("go first"));
     }
 }

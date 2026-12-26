@@ -2439,6 +2439,20 @@ impl GpuCompositor {
         }
     }
 
+    /// Pictures the in-process encoders had to leave out so far, because the graphics card did not
+    /// get to them in time. Falls when a session ends.
+    pub fn encoder_skipped(&self) -> u64 {
+        #[cfg(windows)]
+        return self
+            .encoders
+            .iter()
+            .flat_map(|g| &g.sessions)
+            .map(|s| s.stats.skipped.load(std::sync::atomic::Ordering::Relaxed))
+            .sum();
+        #[cfg(not(windows))]
+        0
+    }
+
     /// Conversion groups currently encoding: at least one live session with an output attached.
     ///
     /// A group whose last output detached is on its way out; it must not keep the canvas composing.

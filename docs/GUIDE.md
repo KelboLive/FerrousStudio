@@ -216,6 +216,7 @@ The same answers are in the app under **Help → Troubleshooting**.
 | The picture is black | For a game, use Game Capture and pick the game while it runs. If that doesn't work, use Display Capture. On a laptop with two graphics chips, set Ferrous Studio to the same chip as the game in Windows' Graphics settings |
 | Nobody hears me, or there's no game sound | Look at the mixer. A crossed-out speaker is muted. If the bar doesn't move, choose the right device in Settings → Audio |
 | It stutters or drops frames | Choose **Lighter** under Quality, or 30 fps in Settings → Video. Use an encoder on your graphics card. On a Ryzen X3D, leave **Keep off your gaming cores** on **While gaming** |
+| It stutters only while I play | The game is using the whole graphics card. Turn on **Let Ferrous Studio go first on the graphics card** in Settings → Video, or limit the game's frame rate a little |
 | Recordings are huge | Choose **Balanced** or **Small files** under Quality |
 | A recording won't open | Try VLC. Some players don't know every format |
 | The stream key is refused | Copy it again: they are long and easy to cut short. Check that the service is the right one |

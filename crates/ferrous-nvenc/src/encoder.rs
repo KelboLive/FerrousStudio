@@ -621,6 +621,20 @@ impl Session {
             rc.set_enableLookahead(1);
             rc.lookaheadDepth = applied.lookahead;
             rc.set_enableTemporalAQ(1);
+        } else {
+            // A preset can bring look-ahead of its own. The pool is sized for what was asked, so a
+            // driver that holds pictures back for it would leave none to collect.
+            if rc.enableLookahead() != 0 {
+                log::info!(
+                    "GPU encoder: this preset looks {} picture(s) ahead by itself; turned off",
+                    rc.lookaheadDepth
+                );
+            }
+            rc.set_enableLookahead(0);
+            rc.lookaheadDepth = 0;
+            if applied.bframes == 0 {
+                rc.set_zeroReorderDelay(1);
+            }
         }
         rc.multiPass = if !applied.multipass {
             _NV_ENC_MULTI_PASS_NV_ENC_MULTI_PASS_DISABLED
@@ -871,6 +885,9 @@ enum Plan {
     ReEncode { input: usize, bitstream: usize },
 }
 
+/// The most pictures a session keeps on their way: NVENC's deepest look-ahead and then some.
+const MAX_SLOTS: usize = 40;
+
 /// The input and bitstream rings, with the lifetime rules that keep them safe.
 ///
 /// This is deliberately hardware-free so the rules can be tested without an NVIDIA GPU.
@@ -883,6 +900,9 @@ struct Submissions {
     /// Submissions made and packets collected. These are also the counts `pts`/`dts` use.
     submitted: u64,
     collected: u64,
+    /// Submissions the driver has everything it needs for: only the packets before this one may be
+    /// asked for. Asking for one it still holds back is an error that ends the session.
+    ready: u64,
     /// Slot holding the most recent picture; repeats re-submit this one unchanged.
     last_input: Option<usize>,
 }
@@ -902,6 +922,7 @@ impl Submissions {
             in_flight_inputs: vec![usize::MAX; slots],
             submitted: 0,
             collected: 0,
+            ready: 0,
             last_input: None,
         }
     }
@@ -921,6 +942,35 @@ impl Submissions {
     /// Pictures submitted but not yet collected: exactly the work an end-of-stream flush has left.
     fn pending(&self) -> u64 {
         self.submitted - self.collected
+    }
+
+    /// The driver took the newest picture and needs no more: everything submitted can be collected.
+    fn all_ready(&mut self) {
+        self.ready = self.submitted;
+    }
+
+    /// The oldest packet may be asked for.
+    fn can_collect(&self) -> bool {
+        self.collected < self.ready
+    }
+
+    /// More bitstream slots while packets are outstanding. Slots are used in turn, so the
+    /// outstanding ones move; returns `(from, to)` for each.
+    fn grow(&mut self, slots: usize) -> Vec<(usize, usize)> {
+        let old = self.in_flight_inputs.len();
+        if slots <= old {
+            return Vec::new();
+        }
+        let mut inputs = vec![usize::MAX; slots];
+        let mut moves = Vec::new();
+        for n in self.collected..self.submitted {
+            let (from, to) = ((n % old as u64) as usize, (n % slots as u64) as usize);
+            inputs[to] = self.in_flight_inputs[from];
+            moves.push((from, to));
+        }
+        self.in_flight_inputs = inputs;
+        self.ensure_inputs(slots);
+        moves
     }
 
     fn has_pending(&self) -> bool {
@@ -1253,7 +1303,7 @@ impl Worker {
                 return Ok(None);
             }
             if !self.submissions.has_room() {
-                self.collect_one()?;
+                self.free_one()?;
                 continue;
             }
             // Bounded wait, so the loop can re-check the pool and the deadline.
@@ -1285,8 +1335,53 @@ impl Worker {
     /// Keep one bitstream slot free so the next submission never overwrites an uncollected packet.
     fn make_room(&mut self) -> anyhow::Result<()> {
         while !self.submissions.has_room() {
-            self.collect_one()?;
+            self.free_one()?;
         }
+        Ok(())
+    }
+
+    /// Frees a bitstream slot: by collecting the oldest packet, or by adding slots when the driver
+    /// holds back more pictures than the settings said it would.
+    fn free_one(&mut self) -> anyhow::Result<()> {
+        if self.submissions.can_collect() {
+            return self.collect_one();
+        }
+        let old = self.bitstreams.len();
+        anyhow::ensure!(
+            old < MAX_SLOTS,
+            "the encoder kept {old} pictures and gave none back"
+        );
+        let slots = (old + 4).min(MAX_SLOTS);
+        log::warn!(
+            "GPU encoder: the driver holds back more than {} picture(s); keeping {slots}",
+            old - 1
+        );
+        // The new claim first, so the ring never shrinks in between.
+        let claim = self.ring.claim_depth(slots)?;
+        if let Some(previous) = self.depth_claim.replace(claim) {
+            self.ring.release_depth(previous);
+        }
+        for _ in old..slots {
+            // SAFETY: the session is open and owns the buffer.
+            self.bitstreams
+                .push(unsafe { self.enc.bitstream_buffer() }?);
+        }
+        let mut order = vec![None; slots];
+        let mut spare: Vec<bool> = vec![true; slots];
+        for (from, to) in self.submissions.grow(slots) {
+            order[to] = Some(self.bitstreams[from]);
+            spare[from] = false;
+        }
+        let mut spares = self
+            .bitstreams
+            .iter()
+            .zip(spare)
+            .filter_map(|(buffer, spare)| spare.then_some(*buffer));
+        let order: Vec<_> = order
+            .into_iter()
+            .filter_map(|buffer| buffer.or_else(|| spares.next()))
+            .collect();
+        self.bitstreams = order;
         Ok(())
     }
 
@@ -1405,17 +1500,16 @@ impl Worker {
                 self.first = false;
             }
             let s = encode(self.enc.enc, &mut p);
-            if s != _NVENCSTATUS_NV_ENC_SUCCESS && s != _NVENCSTATUS_NV_ENC_ERR_NEED_MORE_INPUT {
+            if s == _NVENCSTATUS_NV_ENC_SUCCESS {
+                self.submissions.all_ready();
+            } else if s != _NVENCSTATUS_NV_ENC_ERR_NEED_MORE_INPUT {
                 check("encode", s)
                     .map_err(|e| anyhow::anyhow!("{e}: {}", self.enc.last_error()))?;
             }
         }
         // With look-ahead NVENC holds pictures back; collect only what can no longer be pending
         // (one bitstream slot stays free for the next picture).
-        while !self.submissions.has_room() {
-            self.collect_one()?;
-        }
-        Ok(())
+        self.make_room()
     }
 
     /// Waits for the oldest submitted picture's output, hands it to the sink and frees its
@@ -1444,7 +1538,14 @@ impl Worker {
             let mut l: NV_ENC_LOCK_BITSTREAM = std::mem::zeroed();
             l.version = struct_ver(2) | (1 << 31);
             l.outputBitstream = self.bitstreams[step.bitstream];
-            check("lock bitstream", lock(self.enc.enc, &mut l))?;
+            check("lock bitstream", lock(self.enc.enc, &mut l)).map_err(|e| {
+                anyhow::anyhow!(
+                    "{e}: {} ({} pictures in, {} back)",
+                    self.enc.last_error(),
+                    self.submissions.submitted,
+                    self.submissions.collected
+                )
+            })?;
             let data = std::slice::from_raw_parts(
                 l.bitstreamBufferPtr as *const u8,
                 l.bitstreamSizeInBytes as usize,
@@ -1512,6 +1613,8 @@ impl Worker {
                 let _ = encode(self.enc.enc, &mut p);
             }
         }
+        // Whatever it held back has to come out now.
+        self.submissions.all_ready();
         // Collect everything, **including when the sink already refused a packet** (`ended`). The
         // old loop stopped on `ended`, so a stop that closed the output first left up to `pool - 1`
         // pictures (look-ahead plus B-frame reorder) in the bitstreams, which `Worker::drop` then
@@ -1827,6 +1930,47 @@ mod submissions_tests {
         });
         assert_eq!(remaining, 2, "the two pictures the collector never reached");
         assert!(error.is_some());
+    }
+
+    /// H.264 on an RTX 4070 Ti SUPER ended after two pictures: the driver wanted more before giving
+    /// one back, and the packet was asked for all the same.
+    #[test]
+    fn a_packet_the_driver_holds_back_is_not_asked_for() {
+        let mut s = Submissions::new(3);
+        for slot in 0..3 {
+            s.plan_frame_on(slot).expect("room");
+        }
+        assert!(!s.has_room());
+        assert!(!s.can_collect(), "nothing was promised yet");
+        s.all_ready();
+        assert!(s.can_collect());
+    }
+
+    #[test]
+    fn growing_keeps_every_outstanding_packet_in_order() {
+        let mut s = Submissions::new(3);
+        // Two collected first, so the outstanding ones wrap around the end.
+        for slot in 0..3 {
+            s.plan_frame_on(slot).expect("room");
+        }
+        collect_oldest(&mut s);
+        collect_oldest(&mut s);
+        s.plan_frame_on(0).expect("room");
+        s.plan_frame_on(1).expect("room");
+        assert!(!s.has_room());
+        let before: Vec<usize> = (s.collected..s.submitted)
+            .map(|n| s.in_flight_inputs[(n % 3) as usize])
+            .collect();
+        let moves = s.grow(7);
+        assert_eq!(moves, [(2, 2), (0, 3), (1, 4)]);
+        assert!(s.has_room());
+        let mut after = Vec::new();
+        while let Some(step) = s.collect_start() {
+            after.push(step.input);
+            s.collect_finish(step);
+        }
+        assert_eq!(after, before);
+        assert!(s.grow(5).is_empty(), "never fewer");
     }
 
     #[test]

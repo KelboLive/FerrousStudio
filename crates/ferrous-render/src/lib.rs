@@ -764,6 +764,14 @@ impl Renderer {
         }
     }
 
+    /// Pictures the in-process encoders had to leave out so far (see `GpuCompositor::encoder_skipped`).
+    pub fn encoder_skipped(&self) -> u64 {
+        match &self.backend {
+            Backend::Gpu(g) => g.encoder_skipped(),
+            Backend::Cpu(_) => 0,
+        }
+    }
+
     /// The adapter the GPU compositor draws on (a LUID), for things that must share textures with it.
     pub fn adapter_luid(&self) -> Option<i64> {
         match &self.backend {
