@@ -120,6 +120,7 @@
     "high_contrast": false,
     "meter_patterns": false,
     "tour_done": false,
+    "one_bar": true,
     "onboarding_done": false,
     "preflight": true,
     "eric_dismissed": false,
