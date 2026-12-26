@@ -63,6 +63,10 @@ impl FerrousApp {
                 } else {
                     self.settings.audio.mic_name.trim().to_string()
                 }),
+                "soundboard" => Some(match self.settings.soundboard.channel.name.trim() {
+                    "" => "Soundboard".to_string(),
+                    name => name.to_string(),
+                }),
                 id => self
                     .settings
                     .audio
@@ -554,6 +558,7 @@ impl FerrousApp {
             match id.as_str() {
                 "desktop" => self.settings.audio.desktop_volume = g,
                 "mic" => self.settings.audio.mic_volume = g,
+                "soundboard" => self.settings.soundboard.channel.volume = g,
                 _ => {
                     if let Some(e) = self
                         .settings

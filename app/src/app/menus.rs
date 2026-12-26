@@ -81,7 +81,7 @@ impl FerrousApp {
             });
             ui.menu_button(menu("Edit"), |ui| self.edit_menu(ui));
             crate::kit::form_menu(ui, menu("View"), |ui| {
-                ui.set_width(330.0);
+                ui.set_width(344.0);
                 // Simple / Advanced: which app this is, so it leads the menu.
                 if let Some(simple_now) = mode_switch(ui, simple) {
                     if simple_now != simple {
@@ -110,12 +110,10 @@ impl FerrousApp {
                     ui.close();
                 }
                 ui.separator();
-                crate::kit::menu_group(ui, |ui| {
-                    crate::kit::switch(ui, &mut self.projector_open, "Program projector")
-                        .on_hover_text("A window with the live program. Drag it to another monitor and double-click it for full screen.");
-                    crate::kit::switch(ui, &mut self.multiview_open, "Multiview (all scenes)")
-                        .on_hover_text("Every scene at once; click one to switch. Starts the sources of scenes that aren't live while it's open.");
-                });
+                crate::kit::menu_switch(ui, Icon::Display, &mut self.projector_open, "Program projector")
+                    .on_hover_text("A window with the live program. Drag it to another monitor and double-click it for full screen.");
+                crate::kit::menu_switch(ui, Icon::Grid, &mut self.multiview_open, "Multiview (all scenes)")
+                    .on_hover_text("Every scene at once; click one to switch. Starts the sources of scenes that aren't live while it's open.");
             });
             if !simple {
                 // It stays open, so several can be switched in one go.

@@ -3537,8 +3537,9 @@ impl Engine {
             events: tx,
         });
         let audio = Arc::new(AudioEngine::start(&settings.audio));
-        apply_device_audio(&audio, &settings);
+        // It makes its mixer channel, which has to be there for the saved settings to land on.
         let soundboard = Arc::new(SoundboardEngine::start(audio.mixer.clone()));
+        apply_device_audio(&audio, &settings);
         soundboard.set_ducking(
             settings.soundboard.duck_db,
             settings.soundboard.duck_channels.clone(),
@@ -5856,6 +5857,15 @@ fn apply_device_audio(audio: &AudioEngine, settings: &Settings) {
             c.set_delay_ms(e.delay_ms);
         }
     }
+    if let Some(c) = audio.mixer.channel("soundboard") {
+        let s = &settings.soundboard.channel;
+        c.set_volume(s.volume);
+        c.set_muted(s.muted);
+        c.filters.lock().set(&s.filters);
+        c.set_tracks(s.tracks);
+        c.set_monitor(monitor_mode(s.monitor));
+        c.set_delay_ms(s.delay_ms);
+    }
 }
 
 fn monitor_mode(v: u8) -> ferrous_audio::MonitorMode {
@@ -5882,6 +5892,28 @@ fn audio_devices_changed(a: &Settings, b: &Settings) -> bool {
         || a.audio.desktop_enabled != b.audio.desktop_enabled
         || a.audio.mic_enabled != b.audio.mic_enabled
         || extra_shape(a) != extra_shape(b)
+}
+
+#[cfg(test)]
+#[test]
+fn the_soundboard_channel_takes_its_saved_settings() {
+    let mut s = Settings::default();
+    (s.audio.desktop_enabled, s.audio.mic_enabled) = (false, false);
+    let audio = AudioEngine::start(&s.audio);
+    let _board = SoundboardEngine::start(audio.mixer.clone());
+    s.soundboard.channel = ferrous_core::ChannelSettings {
+        volume: 0.5,
+        muted: true,
+        tracks: 0b10,
+        monitor: 2,
+        delay_ms: 40,
+        ..Default::default()
+    };
+    apply_device_audio(&audio, &s);
+    let c = audio.mixer.channel("soundboard").expect("its channel");
+    assert_eq!(c.monitor(), ferrous_audio::MonitorMode::MonitorAndOutput);
+    assert_eq!((c.volume(), c.muted()), (0.5, true));
+    assert_eq!((c.tracks(), c.delay_ms()), (0b10, 40));
 }
 
 #[cfg(test)]

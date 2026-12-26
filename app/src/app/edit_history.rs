@@ -32,7 +32,8 @@ impl FerrousApp {
             .iter()
             .filter(|c| {
                 let extra = &self.settings.audio.extra_inputs;
-                c.id == "desktop" || c.id == "mic" || extra.iter().any(|e| e.id == c.id)
+                ["desktop", "mic", "soundboard"].contains(&c.id.as_str())
+                    || extra.iter().any(|e| e.id == c.id)
             })
             .map(|c| (c.id.clone(), c.name.lock().clone(), c.volume()))
             .collect()
@@ -51,6 +52,9 @@ impl FerrousApp {
         for (id, _, volume) in self.history.faders() {
             if let Some(ch) = mixer.channel(id) {
                 ch.set_volume(*volume);
+            }
+            if id == "soundboard" {
+                self.settings.soundboard.channel.volume = *volume;
             }
             let extra = &mut self.settings.audio.extra_inputs;
             if let Some(e) = extra.iter_mut().find(|e| e.id == *id) {

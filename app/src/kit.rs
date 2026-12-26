@@ -193,6 +193,163 @@ pub fn menu_group<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
         .inner
 }
 
+/// The height of a [`menu_switch`] or [`menu_choice`].
+const MENU_ROW: f32 = 36.0;
+
+/// The left part of a menu row that holds a setting: its icon and its name, where the rows that do
+/// something have theirs. Returns the row and where a control may start.
+fn menu_name(ui: &mut Ui, icon: Icon, name: &str, sense: Sense) -> (Rect, egui::Response) {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), MENU_ROW), sense);
+    let on = ui.is_enabled();
+    let p = ui.painter();
+    if on && resp.hovered() && sense.senses_click() {
+        p.rect_filled(r, theme::radius_control(), theme::hover_fill());
+    }
+    let tile = Rect::from_center_size(pos2(r.left() + 20.0, r.center().y), Vec2::splat(24.0));
+    let hue = if on {
+        icons::hue_of(icon)
+    } else {
+        theme::faint()
+    };
+    icons::wash_tile(p, tile, icon, hue);
+    let ink = if on { theme::text() } else { theme::faint() };
+    let from = pos2(tile.right() + 8.0, r.center().y);
+    let font = theme::font_ui(theme::TYPE_BODY);
+    one_line(p, from, name, font, ink, r.right() - from.x);
+    (r, resp)
+}
+
+/// Something that is on or off, as a menu row. The whole row turns it.
+pub fn menu_switch(ui: &mut Ui, icon: Icon, on: &mut bool, name: &str) -> egui::Response {
+    let (r, mut resp) = menu_name(ui, icon, name, Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let at = pos2(r.right() - 8.0 - 19.0, r.center().y);
+    paint_switch(
+        ui,
+        Rect::from_center_size(at, vec2(38.0, 22.0)),
+        &resp,
+        *on,
+        name,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A few choices as a menu row, the one in use lit.
+pub fn menu_choice<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    icon: Icon,
+    name: &str,
+    value: &mut T,
+    choices: &[(T, &str)],
+) -> egui::Response {
+    let (r, resp) = menu_name(ui, icon, name, Sense::hover());
+    let font = theme::font_ui(theme::TYPE_MICRO);
+    let width = |ui: &Ui, text: &str| {
+        let g = ui
+            .painter()
+            .layout_no_wrap(text.to_owned(), font.clone(), theme::text());
+        g.size().x + 22.0
+    };
+    let widths: Vec<f32> = choices.iter().map(|(_, t)| width(ui, t)).collect();
+    let total: f32 = widths.iter().sum();
+    let well = Rect::from_min_size(
+        pos2(r.right() - 8.0 - total, r.center().y - 13.0),
+        vec2(total, 26.0),
+    );
+    let radius = 7.0;
+    ui.painter().rect_filled(well, radius, theme::well());
+    let enabled = ui.is_enabled();
+    let mut x = well.left();
+    for ((v, text), w) in choices.iter().zip(widths) {
+        let seg = Rect::from_min_size(pos2(x, well.top()), vec2(w, well.height()));
+        x += w;
+        let on = *value == *v;
+        let hit = ui.interact(seg, resp.id.with(text), Sense::click());
+        let fill = match (enabled, on, hit.hovered()) {
+            (true, true, _) => Some(theme::accent().gamma_multiply(0.30)),
+            (true, _, true) => Some(theme::hover_fill()),
+            _ => None,
+        };
+        if let Some(fill) = fill {
+            ui.painter()
+                .rect_filled(seg.shrink(2.0), radius - 2.0, fill);
+        }
+        if hit.has_focus() {
+            let ring = theme::focus_ring();
+            ui.painter()
+                .rect_stroke(seg, radius, ring, egui::StrokeKind::Inside);
+        }
+        let ink = match (enabled, on) {
+            (true, true) => theme::text(),
+            (true, _) => theme::muted(),
+            _ => theme::faint(),
+        };
+        let at = seg.center();
+        ui.painter()
+            .text(at, egui::Align2::CENTER_CENTER, text, font.clone(), ink);
+        hit.widget_info(|| {
+            let said = format!("{name}: {text}");
+            egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, on, said)
+        });
+        if hit
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            *value = *v;
+        }
+    }
+    resp
+}
+
+/// Two things to choose between, side by side over the whole width: an icon, a name and what it
+/// means. Returns the one that was clicked.
+pub fn menu_cards(ui: &mut Ui, cards: [(Icon, &str, &str); 2], chosen: usize) -> Option<usize> {
+    let gap = 6.0;
+    let w = (ui.available_width() - gap) / 2.0;
+    let mut hit = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for (i, (icon, name, what)) in cards.into_iter().enumerate() {
+            let on = i == chosen;
+            let (r, resp) = ui.allocate_exact_size(vec2(w, 52.0), Sense::click());
+            let radius = theme::radius_control();
+            let p = ui.painter();
+            let fill = match (on, resp.hovered()) {
+                (true, _) => theme::selected_fill(),
+                (_, true) => theme::hover_fill(),
+                _ => theme::control_fill(),
+            };
+            p.rect_filled(r, radius, fill);
+            if on || resp.has_focus() {
+                let line = egui::Stroke::new(1.5, theme::accent());
+                p.rect_stroke(r, radius, line, egui::StrokeKind::Inside);
+            }
+            let tile =
+                Rect::from_center_size(pos2(r.left() + 25.0, r.center().y), Vec2::splat(28.0));
+            icons::wash_tile(p, tile, icon, icons::hue_of(icon));
+            let x = tile.right() + 9.0;
+            let room = r.right() - x - 6.0;
+            let y = r.center().y;
+            let bold = theme::font_display(theme::TYPE_BODY);
+            one_line(p, pos2(x, y - 9.0), name, bold, theme::text(), room);
+            let small = theme::font_ui(theme::TYPE_MICRO);
+            one_line(p, pos2(x, y + 9.0), what, small, theme::muted(), room);
+            let said = format!("{name}: {what}");
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &said));
+            if resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                hit = Some(i);
+            }
+        }
+    });
+    hit
+}
+
 /// A name to type and the button that uses it, in one row. True when it should be used: the button,
 /// or Enter in the field. An empty name can't be.
 pub fn name_row(ui: &mut Ui, name: &mut String, hint: &str, button: &str) -> bool {

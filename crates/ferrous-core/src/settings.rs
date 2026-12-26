@@ -1147,6 +1147,35 @@ impl Default for SoundPad {
     }
 }
 
+/// What the mixer keeps about a channel that has no device and no scene item of its own.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChannelSettings {
+    /// A name the person gave it; empty = the built-in one.
+    pub name: String,
+    pub volume: f32,
+    pub muted: bool,
+    pub tracks: u32,
+    /// 0 off, 1 monitor only, 2 monitor and output.
+    pub monitor: u8,
+    pub delay_ms: u32,
+    pub filters: crate::filters::AudioFilters,
+}
+
+impl Default for ChannelSettings {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            volume: 1.0,
+            muted: false,
+            tracks: 1,
+            monitor: 0,
+            delay_ms: 0,
+            filters: Default::default(),
+        }
+    }
+}
+
 /// The Soundboard: a grid of pads that play through their own mixer channel.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1158,6 +1187,8 @@ pub struct SoundboardSettings {
     pub duck_channels: Vec<String>,
     /// The built-in starter sounds have been added once; never re-added, so deleting them sticks.
     pub starters_added: bool,
+    /// Its channel in the Audio Mixer.
+    pub channel: ChannelSettings,
 }
 
 impl Default for SoundboardSettings {
@@ -1167,6 +1198,7 @@ impl Default for SoundboardSettings {
             duck_db: 0.0,
             duck_channels: vec!["mic".into()],
             starters_added: false,
+            channel: ChannelSettings::default(),
         }
     }
 }

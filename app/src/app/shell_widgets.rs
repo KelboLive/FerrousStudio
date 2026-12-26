@@ -383,24 +383,11 @@ pub(super) fn disclosure_row(
 /// same equal segments, selected fill + 2 pt rail, hover lift, focus ring and arrow-key handling as
 /// the canvas header's mode switch. Returns the mode the user picked.
 pub(super) fn mode_switch(ui: &mut egui::Ui, simple: bool) -> Option<bool> {
-    let labels = ["Simple", "Advanced"];
-    let tips = [
-        Some("Just scenes, sources, the preview, the mixer and the big buttons."),
-        Some("Every panel and menu: studio mode, transitions, filters, stats, more."),
+    let cards = [
+        (Icon::Lightning, "Simple", "The essentials"),
+        (Icon::Sliders, "Advanced", "Everything"),
     ];
-    crate::settings_ui::segmented(
-        ui,
-        "title_mode",
-        "Mode",
-        None,
-        &labels,
-        usize::from(!simple),
-        &[true, true],
-        &tips,
-        theme::font_ui(theme::TYPE_BODY),
-        theme::control_height(),
-    )
-    .map(|index| index == 0)
+    crate::kit::menu_cards(ui, cards, usize::from(!simple)).map(|i| i == 0)
 }
 
 /// "Fit to screen" that respects rotation: the rotated box's bounds are

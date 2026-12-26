@@ -61,6 +61,8 @@ impl FerrousApp {
         for e in &self.settings.audio.extra_inputs {
             m.insert(e.id.clone(), e.monitor);
         }
+        let board = self.settings.soundboard.channel.monitor;
+        m.insert("soundboard".to_string(), board);
         for it in self.scenes.scenes.iter().flat_map(|s| &s.items) {
             m.entry(format!("source-{}", it.id))
                 .or_insert(it.audio_monitor);
@@ -83,6 +85,12 @@ impl FerrousApp {
                 } else {
                     self.settings.audio.mic_monitor = mode;
                 }
+                if let Err(e) = self.engine.apply_settings(self.settings.clone()) {
+                    self.toast(e.to_string(), true);
+                }
+            }
+            "soundboard" => {
+                self.settings.soundboard.channel.monitor = mode;
                 if let Err(e) = self.engine.apply_settings(self.settings.clone()) {
                     self.toast(e.to_string(), true);
                 }

@@ -814,7 +814,22 @@ impl FerrousApp {
                         a.mic_muted = m;
                     }
                 }
+                "soundboard" => {
+                    let c = &mut self.settings.soundboard.channel;
+                    if differs(c.volume, v) || c.muted != m {
+                        c.volume = v;
+                        c.muted = m;
+                    }
+                }
                 other => {
+                    let extra = &mut self.settings.audio.extra_inputs;
+                    if let Some(e) = extra.iter_mut().find(|e| e.id == other) {
+                        if differs(e.volume, v) || e.muted != m {
+                            e.volume = v;
+                            e.muted = m;
+                        }
+                        continue;
+                    }
                     let Some(id) = other
                         .strip_prefix("source-")
                         .and_then(|n| n.parse::<u64>().ok())
@@ -1615,6 +1630,12 @@ impl FerrousApp {
             (a.desktop_volume, a.mic_volume, a.desktop_muted, a.mic_muted);
         b.desktop_filters = a.desktop_filters.clone();
         b.mic_filters = a.mic_filters.clone();
+        for e in &mut b.extra_inputs {
+            if let Some(now) = a.extra_inputs.iter().find(|n| n.id == e.id) {
+                (e.volume, e.muted) = (now.volume, now.muted);
+            }
+        }
+        new.soundboard.channel = self.settings.soundboard.channel.clone();
         new
     }
 

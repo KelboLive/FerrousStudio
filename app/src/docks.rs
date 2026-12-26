@@ -38,46 +38,23 @@ fn menu_rhythm(ui: &mut egui::Ui) {
 /// "Enable preview" and its frame-rate cap (View menu and the preview's
 /// right-click menu).
 pub fn preview_menu(ui: &mut egui::Ui, settings: &mut UiSettings) {
+    use crate::icons::Icon;
     menu_rhythm(ui);
-    kit::menu_group(ui, |ui| preview_choices(ui, settings));
-}
-
-fn preview_choices(ui: &mut egui::Ui, settings: &mut UiSettings) {
-    ui.set_width(314.0);
-    kit::switch(ui, &mut settings.preview_enabled, "Preview").on_hover_text(
+    ui.set_width(ui.available_width().clamp(330.0, 344.0));
+    kit::menu_switch(ui, Icon::Eye, &mut settings.preview_enabled, "Preview").on_hover_text(
         "Turn off to save the CPU and GPU used to draw it. Streaming and recording are unaffected.",
     );
     ui.add_enabled_ui(settings.preview_enabled, |ui| {
-        let choice = |ui: &mut egui::Ui, name: &str, add: &mut dyn FnMut(&mut egui::Ui)| {
-            ui.horizontal(|ui| {
-                ui.add_space(2.0);
-                ui.label(name);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    add(ui);
-                });
-            })
-            .response
-        };
-        // Right to left, so the lists are written backwards.
-        choice(ui, "Frame rate", &mut |ui| {
-            for (fps, label) in [(15, "15"), (30, "30"), (0, "Full")] {
-                ui.selectable_value(&mut settings.preview_max_fps, fps, label);
-            }
-        })
-        .on_hover_text("How often the preview is drawn. Full is as often as your video.");
-        choice(ui, "Vertical detail", &mut |ui| {
-            for (level, label) in [(2u8, "Quarter"), (1, "Half"), (0, "Full")] {
-                ui.selectable_value(&mut settings.vertical_preview_detail, level, label);
-            }
-        })
-        .on_hover_text("How sharp the vertical preview is drawn. Half or Quarter costs less and looks softer. Your stream and recordings stay full quality.");
-        kit::switch(
-            ui,
-            &mut settings.preview_slow_when_inactive,
-            "Slow down behind other windows",
-        )
-        .on_hover_text("Draws the preview at 30 fps while another window is in front, which leaves more for your game. Streaming and recordings are unaffected.");
+        let rates = [(0, "Full"), (30, "30"), (15, "15")];
+        kit::menu_choice(ui, Icon::Gauge, "Frame rate", &mut settings.preview_max_fps, &rates)
+            .on_hover_text("How often the preview is drawn. Full is as often as your video.");
+        let detail = [(0u8, "Full"), (1, "Half"), (2, "Quarter")];
+        let level = &mut settings.vertical_preview_detail;
+        kit::menu_choice(ui, Icon::Phone, "Vertical detail", level, &detail)
+            .on_hover_text("How sharp the vertical preview is drawn. Half or Quarter costs less and looks softer. Your stream and recordings stay full quality.");
+        let slow = &mut settings.preview_slow_when_inactive;
+        kit::menu_switch(ui, Icon::Layers, slow, "Slow down behind other windows")
+            .on_hover_text("Draws the preview at 30 fps while another window is in front, which leaves more for your game. Streaming and recordings are unaffected.");
     });
 }
 

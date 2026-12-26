@@ -597,6 +597,7 @@ impl FerrousApp {
         match id.as_str() {
             "desktop" => self.settings.audio.desktop_name = name,
             "mic" => self.settings.audio.mic_name = name,
+            "soundboard" => self.settings.soundboard.channel.name = name,
             _ => {
                 if !name.is_empty() {
                     if let Some(e) = self
@@ -796,6 +797,10 @@ impl FerrousApp {
                     self.settings.audio.mic_tracks,
                     self.settings.audio.mic_monitor,
                 ),
+                ("soundboard", _) => {
+                    let c = &self.settings.soundboard.channel;
+                    (c.tracks, c.monitor)
+                }
                 (_, Some(e)) => (e.tracks, e.monitor),
                 _ => item_id
                     .and_then(|i| self.item_mut(i))
@@ -805,6 +810,7 @@ impl FerrousApp {
             let mut delay = match (id.as_str(), &extra) {
                 ("desktop", _) => self.settings.audio.desktop_delay_ms,
                 ("mic", _) => self.settings.audio.mic_delay_ms,
+                ("soundboard", _) => self.settings.soundboard.channel.delay_ms,
                 (_, Some(e)) => e.delay_ms,
                 _ => item_id
                     .and_then(|i| self.item_mut(i))
@@ -886,6 +892,11 @@ impl FerrousApp {
                         self.settings.audio.mic_monitor = monitor;
                         settings_changed = true;
                     }
+                    "soundboard" => {
+                        self.settings.soundboard.channel.tracks = tracks;
+                        self.settings.soundboard.channel.monitor = monitor;
+                        settings_changed = true;
+                    }
                     _ if extra.is_some() => {
                         if let Some(e) = self
                             .settings
@@ -917,6 +928,10 @@ impl FerrousApp {
                         self.settings.audio.mic_delay_ms = delay;
                         settings_changed = true;
                     }
+                    "soundboard" => {
+                        self.settings.soundboard.channel.delay_ms = delay;
+                        settings_changed = true;
+                    }
                     _ if extra.is_some() => {
                         if let Some(e) = self
                             .settings
@@ -937,11 +952,11 @@ impl FerrousApp {
                 }
             }
             match id.as_str() {
-                "desktop" | "mic" => {
-                    let list = if id == "desktop" {
-                        &mut self.settings.audio.desktop_filters
-                    } else {
-                        &mut self.settings.audio.mic_filters
+                "desktop" | "mic" | "soundboard" => {
+                    let list = match id.as_str() {
+                        "desktop" => &mut self.settings.audio.desktop_filters,
+                        "mic" => &mut self.settings.audio.mic_filters,
+                        _ => &mut self.settings.soundboard.channel.filters,
                     };
                     let before = list.clone();
                     crate::filters_ui::audio_filters(ui, &id, list, Some(&ch.filters));

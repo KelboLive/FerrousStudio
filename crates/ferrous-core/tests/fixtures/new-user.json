@@ -137,6 +137,15 @@
     "duck_channels": [
       "mic"
     ],
-    "starters_added": false
+    "starters_added": false,
+    "channel": {
+      "name": "",
+      "volume": 1.0,
+      "muted": false,
+      "tracks": 1,
+      "monitor": 0,
+      "delay_ms": 0,
+      "filters": []
+    }
   }
 }
