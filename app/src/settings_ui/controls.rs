@@ -21,6 +21,16 @@ pub(crate) fn segmented_width(
     (widest + 2.0 * padding) * labels.len() as f32
 }
 
+/// How many bytes of `label` are an icon at its start, and that icon's colour.
+fn lead_icon(label: &str) -> (usize, Option<egui::Color32>) {
+    use crate::icons::{hue_of, Icon};
+    let first = label.chars().next();
+    [Icon::Faders, Icon::Sliders]
+        .into_iter()
+        .find(|i| Some(i.glyph()) == first)
+        .map_or((0, None), |i| (i.glyph().len_utf8(), Some(hue_of(i))))
+}
+
 /// The one segmented control: equal-width segments (fixed width), 28 pt row height where the caller
 /// asks for it, a 6 pt container with 4 pt inner segment corners, the selected segment in
 /// `selected_fill()` plus the 2 pt rail, hover filling an inactive segment and lifting its label to
@@ -114,13 +124,23 @@ pub(crate) fn segmented(
             theme::disabled(theme::muted())
         };
         let baseline = theme::ink_baseline_in(ui, seg, &font);
-        p.text(
-            egui::pos2(seg.center().x, baseline),
-            egui::Align2::CENTER_BOTTOM,
-            *label,
-            font.clone(),
-            ink,
-        );
+        // An icon a label starts with has its own colour, as it does on buttons and in menus: full
+        // on the choice in use, quieter on the others.
+        let (lead, hue) = lead_icon(label);
+        let hue = hue.map(|c| match () {
+            _ if !enabled[index] => ink,
+            _ if on || hovered_here => c,
+            _ => c.gamma_multiply(0.75),
+        });
+        let mut job = egui::text::LayoutJob::default();
+        for (text, colour) in [(&label[..lead], hue.unwrap_or(ink)), (&label[lead..], ink)] {
+            let format = egui::TextFormat::simple(font.clone(), colour);
+            job.append(text, 0.0, format);
+        }
+        let words = p.layout_job(job);
+        let at = egui::Align2::CENTER_BOTTOM
+            .anchor_size(egui::pos2(seg.center().x, baseline), words.size());
+        p.galley(at.min, words, ink);
     }
     if resp.has_focus() {
         ui.painter()
