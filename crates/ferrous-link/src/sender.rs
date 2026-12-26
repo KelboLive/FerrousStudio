@@ -862,7 +862,8 @@ struct Client {
     /// to notice its closed socket (a static Hardware link can now go a whole second without a
     /// stream message).
     alive: Arc<AtomicBool>,
-    /// Lossless: this receiver missed a delta and needs a keyframe first.
+    /// This receiver has nothing a delta or a "same as before" could refer to: it just joined, or
+    /// missed a delta. It gets nothing until the next picture that stands on its own.
     needs_key: bool,
     /// Hardware stream: hasn't been given a join yet. It is served the retained join
     /// ([`JOIN_DVR`]: tables + the newest keyframe and everything since it) on the next
@@ -1356,31 +1357,46 @@ fn broadcast_video(clients: &Clients, stats: &SenderStats, body: Vec<u8>, kind: 
         if !c.alive.load(Ordering::Relaxed) {
             return false;
         }
-        if kind == Video::Delta && c.needs_key {
+        if matches!(kind, Video::Delta | Video::Repeat) && c.needs_key {
+            // A delta is useless until it has a keyframe, and "the same as before" is not true for a
+            // receiver that missed what came before.
             want_key = true;
-            return true; // a delta is useless until it has a keyframe
+            return true;
         }
-        let replaced = {
+        let dropped = {
             let mut q = c.video.lock();
             if kind == Video::Repeat && !q.is_empty() {
                 return true; // the pending frame already carries the picture
             }
-            q.push_back(body.clone());
-            if q.len() > VIDEO_QUEUE {
-                q.pop_front()
+            if q.len() < VIDEO_QUEUE {
+                q.push_back(body.clone());
+                0
+            } else if matches!(kind, Video::Key | Video::Delta) {
+                // One picture less breaks the chain for all that wait behind it: a receiver would add
+                // their differences to the wrong picture and show the result. So they all go, and it
+                // goes on from this picture if that stands on its own, else from the next that does.
+                let n = q.len();
+                q.clear();
+                if kind == Video::Key {
+                    q.push_back(body.clone());
+                } else {
+                    c.needs_key = true;
+                    want_key = true;
+                }
+                n
             } else {
-                None
+                q.pop_front();
+                q.push_back(body.clone());
+                1
             }
         };
-        if replaced.is_some() {
-            stats.frames_dropped.fetch_add(1, Ordering::Relaxed);
-            if matches!(kind, Video::Key | Video::Delta) {
-                // The replaced frame was part of the delta chain.
-                c.needs_key = kind == Video::Delta;
-                want_key |= c.needs_key;
-            }
+        stats
+            .frames_dropped
+            .fetch_add(dropped as u64, Ordering::Relaxed);
+        if c.needs_key && kind == Video::Delta {
+            return true; // nothing was queued
         }
-        if kind == Video::Key {
+        if matches!(kind, Video::Key | Video::Independent) {
             c.needs_key = false;
         }
         stats.bytes_sent.fetch_add(len, Ordering::Relaxed);
@@ -2776,6 +2792,12 @@ fn add_client(
                 // the same lever a joining receiver pulls — a peer that does not know this kind
                 // simply never sends it, and one that sends it to an old build is ignored there.
                 force_key.store(true, Ordering::Relaxed);
+                // An encoded stream has its newest keyframe at hand (see `broadcast_stream`).
+                for c in reader_clients.lock().iter_mut() {
+                    if Arc::ptr_eq(&c.alive, &reader_alive) {
+                        c.stream_wait = true;
+                    }
+                }
                 log::debug!("Ferrous Link: {addr} asked for a keyframe after idling");
                 continue;
             }
@@ -2826,7 +2848,7 @@ fn add_client(
         video,
         wake,
         alive,
-        needs_key: false,
+        needs_key: true,
         stream_wait: true,
         stream,
     });
@@ -2865,6 +2887,51 @@ mod tests {
             rx,
             woken,
         )
+    }
+
+    /// A receiver that falls behind on a lossless link loses pictures, never the truth of one: what
+    /// waits for it is always a run of deltas on top of what it has, or starts with a keyframe.
+    #[test]
+    fn a_receiver_that_falls_behind_is_never_sent_a_delta_on_the_wrong_picture() {
+        let (mut client, _rx, _woken) = test_client();
+        client.needs_key = true;
+        let waiting = client.video.clone();
+        let clients: Clients = Arc::new(Mutex::new(vec![client]));
+        let stats = SenderStats::default();
+        // A picture is its number; what the receiver has is the last one it took.
+        let (mut has, mut want_key, mut shown) = (None, true, 0);
+        for n in 0u8..200 {
+            // Every so often it takes a while for anything to leave.
+            if n % 16 < 9 {
+                while let Some(m) = waiting.lock().pop_front() {
+                    let (key, n) = (m[0] == 1, m[1]);
+                    assert!(key || has == Some(n - 1), "delta {n} on top of {has:?}");
+                    has = Some(n);
+                    shown += 1;
+                }
+            }
+            let kind = if want_key { Video::Key } else { Video::Delta };
+            let body = vec![u8::from(want_key), n];
+            want_key = broadcast_video(&clients, &stats, body, kind);
+        }
+        assert!(shown > 80, "{shown} pictures got through");
+        assert!(stats.frames_dropped.load(Ordering::Relaxed) > 0);
+    }
+
+    /// "The same as before" is no answer to a receiver that never had what came before.
+    #[test]
+    fn a_new_receiver_gets_a_picture_before_it_is_told_nothing_changed() {
+        let (mut client, _rx, _woken) = test_client();
+        client.needs_key = true;
+        let waiting = client.video.clone();
+        let clients: Clients = Arc::new(Mutex::new(vec![client]));
+        let stats = SenderStats::default();
+        assert!(broadcast_video(&clients, &stats, vec![0], Video::Repeat));
+        assert!(waiting.lock().is_empty());
+        broadcast_video(&clients, &stats, vec![1], Video::Independent);
+        waiting.lock().clear();
+        assert!(!broadcast_video(&clients, &stats, vec![2], Video::Repeat));
+        assert_eq!(waiting.lock().len(), 1);
     }
 
     /// The published codec facts and queue budget: the dock can name the codec and compare the live

@@ -643,7 +643,17 @@ impl LosslessDecoder {
         (buffers, bytes)
     }
 
+    /// The picture, or `None` when it could not be read. After that every delta is refused as well,
+    /// until a keyframe: it describes the change from a picture this side does not have.
     pub fn decode(&mut self, data: &[u8], w: u32, h: u32) -> Option<VideoFrame> {
+        let picture = self.decode_onto_last(data, w, h);
+        if picture.is_none() {
+            self.prev = None;
+        }
+        picture
+    }
+
+    fn decode_onto_last(&mut self, data: &[u8], w: u32, h: u32) -> Option<VideoFrame> {
         let total = frame_bytes(w, h)?;
         let n = chunk_len(total);
         let expected = total.div_ceil(n);
@@ -741,6 +751,30 @@ mod tests {
         let f = dec.decode(&payload[16..], w, h).unwrap();
         let px = &f.data[(16 * w as usize + 30) * 4..][..4];
         assert!(px[0] > 240 && px[1] < 15 && px[2] < 15, "BGRA {px:?}");
+    }
+
+    /// A picture that cannot be read ends the chain: the next delta is refused instead of being shown
+    /// on top of the wrong picture.
+    #[test]
+    fn a_damaged_lossless_picture_is_not_built_upon() {
+        let mut enc = LosslessEncoder::default();
+        let mut dec = LosslessDecoder::default();
+        let mut sent = (0..5).map(|i| {
+            let f = pattern(64, 32, i);
+            (enc.encode(&f, 1, i == 0 || i == 4).0, f)
+        });
+        let mut next = || sent.next().unwrap();
+        let (first, f) = next();
+        assert_eq!(dec.decode(&first[16..], 64, 32).unwrap().data, f.data);
+        let (mut damaged, _) = next();
+        let n = damaged.len();
+        damaged.truncate(n - 3);
+        assert!(dec.decode(&damaged[16..], 64, 32).is_none());
+        for _ in 0..2 {
+            assert!(dec.decode(&next().0[16..], 64, 32).is_none());
+        }
+        let (key, f) = next();
+        assert_eq!(dec.decode(&key[16..], 64, 32).unwrap().data, f.data);
     }
 
     fn pattern(w: u32, h: u32, shift: u32) -> VideoFrame {

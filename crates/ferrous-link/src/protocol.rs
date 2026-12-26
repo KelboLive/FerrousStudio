@@ -33,9 +33,9 @@ pub mod kind {
     pub const REPEAT: u8 = 7;
     /// Receiver → sender, no payload: "the next picture must start a new chain".
     ///
-    /// Sent when a lossless receiver resumes from an idle period (C5(b)): it stopped handing
-    /// pictures to its decoder, so its delta chain's reference is stale and only a keyframe can
-    /// resume it. Additive to protocol 4 — a peer that does not know it falls into its
+    /// Sent when a receiver resumes from an idle period (C5(b)) or could not read a picture: it has
+    /// not decoded the last one, so neither a delta nor "unchanged" means anything to it. An encoded
+    /// stream is answered with its tables, its newest keyframe and all that followed. Additive to protocol 4 — a peer that does not know it falls into its
     /// "unknown kind" arm and ignores the message (the receiver's `_` match arm, the sender's
     /// `body.first() == Some(&kind::PING)` test), so no version bump is needed. A sender that
     /// ignores it still sends a keyframe every 120 pictures, and the receiver's key-wait deadline

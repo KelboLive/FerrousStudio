@@ -1116,9 +1116,65 @@ struct IdleGate {
     asked: Option<Instant>,
     /// When the wait for that keyframe started (the resume), for [`KEY_WAIT_MAX`].
     waiting_since: Option<Instant>,
+    /// A picture was dropped since the last one that was decoded: "the same as before" then means a
+    /// picture this side never had.
+    missed: bool,
 }
 
 impl IdleGate {
+    /// Whether to ask the sender for a whole picture now; at most every [`WANT_KEY_EVERY`].
+    fn ask(&mut self, now: Instant) -> bool {
+        let due = self
+            .asked
+            .is_none_or(|t| now.saturating_duration_since(t) >= WANT_KEY_EVERY);
+        if due {
+            self.asked = Some(now);
+        }
+        due
+    }
+
+    /// Leaves the pause: a chain cannot continue from a picture that was never decoded.
+    fn resume(&mut self, chained: bool, now: Instant) {
+        if self.idle {
+            self.idle = false;
+            self.awaiting_key = chained;
+            self.waiting_since = chained.then_some(now);
+            self.asked = None; // the first message after a resume asks at once
+        }
+    }
+
+    /// The sender says its picture has not changed. True when it has to send it all the same: the
+    /// scene changed and came to rest while nobody was looking here.
+    fn repeat(&mut self, idle: bool, chained: bool, now: Instant) -> bool {
+        if idle || !self.missed {
+            return false;
+        }
+        self.resume(chained, now);
+        self.ask(now)
+    }
+
+    /// A picture could not be read, and the ones after it build on it.
+    fn chain_broke(&mut self, now: Instant) {
+        if !self.awaiting_key {
+            self.awaiting_key = true;
+            self.waiting_since = Some(now);
+            self.asked = None;
+            self.missed = true;
+        }
+    }
+
+    /// The bytes of a video stream arrive. A decoder cannot go on after a gap: it would smear the next
+    /// pictures over the last one it had, until the next keyframe (a minute away when the scene is
+    /// still). So it starts again from one, and the sender is asked for it. `joins` says that these
+    /// bytes begin with one.
+    fn stream(&mut self, idle: bool, joins: impl FnOnce() -> bool, now: Instant) -> Step {
+        if !idle && self.idle {
+            self.resume(true, now);
+        }
+        let key = !idle && self.awaiting_key && joins();
+        self.step(idle, true, key, now)
+    }
+
     /// One picture arrives. `idle` is [`Timeline::trim_idle`]'s answer, `chained` says the codec's
     /// pictures form a delta chain (lossless), and `key` says this picture starts a new one.
     fn step(&mut self, idle: bool, chained: bool, key: bool, now: Instant) -> Step {
@@ -1127,30 +1183,25 @@ impl IdleGate {
             self.idle = true;
             self.awaiting_key = false;
             self.waiting_since = None;
+            self.missed = true;
             return Step::Skip;
         }
-        if self.idle {
-            self.idle = false;
-            // A chain cannot continue from a picture that was never decoded.
-            self.awaiting_key = chained;
-            self.waiting_since = chained.then_some(now);
-            self.asked = None; // the first picture after a resume asks at once
-        }
+        self.resume(chained, now);
         if self.awaiting_key {
             if key {
                 self.awaiting_key = false;
                 self.waiting_since = None;
+                self.missed = false;
                 return Step::Decode;
             }
-            let ask = self
-                .asked
-                .is_none_or(|t| now.saturating_duration_since(t) >= WANT_KEY_EVERY);
-            if ask {
-                self.asked = Some(now);
-                return Step::SkipAndAsk;
-            }
-            return Step::Skip;
+            self.missed = true;
+            return if self.ask(now) {
+                Step::SkipAndAsk
+            } else {
+                Step::Skip
+            };
         }
+        self.missed = false;
         Step::Decode
     }
 
@@ -3584,6 +3635,16 @@ fn decode_record(
     (ts, frame)
 }
 
+/// Whether a decoder can start on these bytes of a video stream: its tables, then a keyframe. That is
+/// what the sender's answer to [`kind::WANT_KEY`] begins with.
+fn begins_with_a_keyframe(ts: &[u8]) -> bool {
+    let packets = crate::ts::Scanner::default().feed(&ts[..ts.len().min(4 * crate::ts::PACKET)]);
+    packets
+        .first()
+        .is_some_and(|p| p.1 == crate::ts::Packet::Pat)
+        && packets.iter().any(|p| p.1 == crate::ts::Packet::Keyframe)
+}
+
 /// Asks the sender for a keyframe: `kind::WANT_KEY`, no payload (C5(b)).
 ///
 /// The reply is not a message of its own — the sender simply makes its next picture a keyframe, which
@@ -3814,6 +3875,8 @@ fn session(
             stats.clone(),
         )
     });
+    // Set by the lossless worker when a picture could not be read (see `IdleGate::chain_broke`).
+    let chain_broke = Arc::new(AtomicBool::new(false));
     let mut decoders = Vec::new();
     if hello.codec != CodecKind::Stream {
         for i in 0..workers {
@@ -3828,6 +3891,7 @@ fn session(
             );
             let recycle = body_pool.worker();
             let nv12_wanted = nv12_decode.clone();
+            let chain_broke = chain_broke.clone();
             decoders.push(
                 thread::Builder::new()
                     .name(format!("link-decode-{i}"))
@@ -3899,6 +3963,9 @@ fn session(
                             let nv12 = nv12_wanted.load(Ordering::Relaxed);
                             let (ts, frame) =
                                 decode_record(&body, codec_kind, &mut jpeg, &mut lossless, nv12);
+                            if frame.is_none() && codec_kind == CodecKind::Lossless {
+                                chain_broke.store(true, Ordering::Relaxed);
+                            }
                             // Publish the pool gauge (and, after a release, how many pictures the
                             // resume had to allocate fresh).
                             if let Some(d) = jpeg.as_ref() {
@@ -4201,6 +4268,9 @@ fn session(
                 let chained = hello.codec == CodecKind::Lossless;
                 let key =
                     chained && parsed.is_some_and(|(_, _, _, data)| codec::lossless_is_key(data));
+                if chained && chain_broke.swap(false, Ordering::Relaxed) {
+                    gate.chain_broke(Instant::now());
+                }
                 let step = gate.step(idle, chained, key, Instant::now());
                 if step != Step::Decode {
                     if idle {
@@ -4278,6 +4348,10 @@ fn session(
                         release_bgra_cache(&bgra, stats);
                     }
                 }
+                let chained = hello.codec == CodecKind::Lossless;
+                if gate.repeat(idle, chained, Instant::now()) {
+                    let _ = ask_for_key(&tx, &mut ctl);
+                }
                 if done_tx
                     .send(Decoded {
                         seq,
@@ -4303,21 +4377,33 @@ fn session(
                     framed.recycle(body);
                     continue;
                 }
-                // C5(b): nothing has drawn this source for a second, so stop feeding the decoder.
-                // No keyframe request is needed: the hardware encoder starts a new GOP every second
-                // and the sink resynchronises on it. The sink's own "no picture for 3 s" watchdog is
-                // reset here, or the pause would read as a dead decoder and switch it to FFmpeg.
+                // C5(b): nothing has drawn this source for a second, so stop decoding, and let the
+                // decoder (its pictures, or a whole FFmpeg) go: it could not continue after the gap.
+                // The "no picture for 3 s" watchdog is reset here, or the pause would read as a dead
+                // decoder and switch it to FFmpeg.
                 let idle = !stats.awaiting_picture() && timeline.lock().trim_idle();
                 if idle != was_idle {
                     was_idle = idle;
                     idle_now.store(idle, Ordering::Relaxed);
                     if idle {
                         release_bgra_cache(&bgra, stats);
+                        stream_sink = None;
                     }
                 }
-                if idle {
+                let step = gate.stream(idle, || begins_with_a_keyframe(&p[8..]), Instant::now());
+                if step != Step::Decode {
                     stream_watch = (Instant::now(), stats.frames.load(Ordering::Relaxed));
-                    stats.record_idle_skip();
+                    if idle {
+                        stats.record_idle_skip();
+                    }
+                    if step == Step::SkipAndAsk {
+                        let _ = ask_for_key(&tx, &mut ctl);
+                    }
+                    if gate.key_wait_expired(Instant::now()) {
+                        let e = anyhow::Error::new(KeyframeStalled);
+                        stats.error.lock().replace(format!("link lost: {e}"));
+                        break Err(e);
+                    }
                     framed.recycle(body);
                     continue;
                 }
@@ -6803,6 +6889,52 @@ mod idle_gate_tests {
             "the chain is intact again"
         );
         assert!(!gate.key_wait_expired(t0 + KEY_WAIT_MAX));
+    }
+
+    /// The scene changed while nobody looked here, and came to rest: the sender only says "unchanged",
+    /// about a picture this side never had. It is asked for that picture, whatever the codec.
+    #[test]
+    fn unchanged_is_not_enough_after_a_missed_picture() {
+        for chained in [false, true] {
+            let mut gate = IdleGate::default();
+            let t0 = Instant::now();
+            assert!(!gate.repeat(false, chained, t0), "nothing was missed");
+            assert_eq!(gate.step(true, chained, false, t0), Step::Skip);
+            assert!(!gate.repeat(true, chained, t0), "still not drawn");
+            assert!(gate.repeat(false, chained, t0));
+            assert!(!gate.repeat(false, chained, t0 + WANT_KEY_EVERY / 2));
+            assert_eq!(gate.step(false, chained, true, t0), Step::Decode);
+            assert!(!gate.repeat(false, chained, t0 + WANT_KEY_EVERY * 2));
+        }
+    }
+
+    /// An encoded stream goes on from a keyframe after a pause, and one is asked for.
+    #[test]
+    fn a_video_stream_resumes_on_a_keyframe() {
+        let mut gate = IdleGate::default();
+        let t0 = Instant::now();
+        let no = || false;
+        assert_eq!(gate.stream(false, no, t0), Step::Decode);
+        assert_eq!(gate.stream(true, no, t0), Step::Skip);
+        assert_eq!(gate.stream(false, no, t0), Step::SkipAndAsk);
+        assert_eq!(gate.stream(false, no, t0), Step::Skip);
+        assert!(gate.key_wait_expired(t0 + KEY_WAIT_MAX * 2));
+        assert_eq!(gate.stream(false, || true, t0), Step::Decode);
+        assert_eq!(gate.stream(false, no, t0), Step::Decode);
+    }
+
+    /// One picture that could not be read stops the chain until the next keyframe.
+    #[test]
+    fn a_broken_chain_asks_for_a_keyframe() {
+        let mut gate = IdleGate::default();
+        let t0 = Instant::now();
+        assert_eq!(gate.step(false, true, false, t0), Step::Decode);
+        gate.chain_broke(t0);
+        assert_eq!(gate.step(false, true, false, t0), Step::SkipAndAsk);
+        gate.chain_broke(t0);
+        assert_eq!(gate.step(false, true, false, t0), Step::Skip, "asked once");
+        assert_eq!(gate.step(false, true, true, t0), Step::Decode);
+        assert_eq!(gate.step(false, true, false, t0), Step::Decode);
     }
 
     /// A keyframe can also arrive on its own (the encoder starts one every 120 pictures), and a
