@@ -6,9 +6,8 @@
 //!   `CopyResource`d into a private shared texture, then published. Media decode and the capture
 //!   fallbacks still use it.
 //! * [`HeldRing`] publishes the capture API's own surface instead. The API object that owns the
-//!   surface (`Direct3D11CaptureFrame`, or the acquired DXGI frame) is kept in the frame's guard, so
-//!   the compositor's last clone dropping is the release signal: only then is the surface closed or
-//!   `ReleaseFrame` called. There is deliberately no copy in this path.
+//!   surface (`Direct3D11CaptureFrame`) is kept in the frame's guard, so it is closed only once the
+//!   compositor has let go of it. There is deliberately no copy in this path.
 //!
 //! The pool is bounded at [`MAX_HELD`]. When every lane is still held by a consumer, a new frame is
 //! dropped (its API object is closed immediately) instead of blocking capture. That keeps the
@@ -16,12 +15,10 @@
 //! already on screen.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use ferrous_core::{SharedFence, SharedFrame, VideoFrame};
-use parking_lot::Mutex;
 use windows::core::Interface;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D11::{
@@ -35,11 +32,6 @@ pub(crate) use ferrous_link::gpu_ring::Ring;
 
 /// The most API surfaces a compositor may hold at once (the B2 ceiling).
 pub(crate) const MAX_HELD: usize = 3;
-
-/// How long a released DXGI frame may stay outstanding before the watchdog releases its duplication
-/// surface regardless. DXGI allows exactly one acquired frame at a time, so a consumer that never
-/// polls would otherwise stop acquisition for good.
-pub(crate) const DXGI_HOLD_LIMIT: Duration = Duration::from_millis(250);
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -127,72 +119,35 @@ impl std::fmt::Display for HeldError {
 
 type ReleaseAction = Box<dyn FnOnce() + Send>;
 
-/// A release action that runs at most once: either the consumer's last clone or the watchdog.
-struct ReleaseOnce(Arc<Mutex<Option<ReleaseAction>>>);
-
-impl ReleaseOnce {
-    fn new(release: impl FnOnce() + Send + 'static) -> Self {
-        Self(Arc::new(Mutex::new(Some(Box::new(release)))))
-    }
-
-    fn force(&self) {
-        if let Some(release) = self.0.lock().take() {
-            release();
-        }
-    }
-}
-
-impl Drop for ReleaseOnce {
-    fn drop(&mut self) {
-        self.force();
-    }
-}
-
 /// Keeps an API surface out of its producer's pool until the last consumer drops the frame.
-///
-/// `release` is a one-shot: a watchdog may run it early (DXGI), and the frame's eventual drop then
-/// finds nothing to do. `_texture` keeps the COM texture alive alongside the API object.
+/// `_texture` keeps the COM texture alive alongside the API object.
 pub(crate) struct SurfaceHold {
     _texture: ID3D11Texture2D,
-    release: ReleaseOnce,
+    release: Option<ReleaseAction>,
 }
 
 impl SurfaceHold {
     pub(crate) fn new(texture: ID3D11Texture2D, release: impl FnOnce() + Send + 'static) -> Self {
         Self {
             _texture: texture,
-            release: ReleaseOnce::new(release),
+            release: Some(Box::new(release)),
         }
-    }
-
-    /// Runs the release action now, if it has not run already.
-    pub(crate) fn force(&self) {
-        self.release.force();
     }
 }
 
 impl Drop for SurfaceHold {
     fn drop(&mut self) {
-        self.force();
+        if let Some(release) = self.release.take() {
+            release();
+        }
     }
 }
 
-/// One held surface. Its `Drop` closes the shared handle; `hold` then gives the surface back to
-/// the API (WGC `Close`, DXGI `ReleaseFrame`).
+/// One held surface. Its `Drop` closes the shared handle; `_hold` then gives the surface back to the
+/// API (WGC `Close`).
 struct HeldGuard {
     handle: HANDLE,
-    hold: SurfaceHold,
-    published_at: Instant,
-    /// True once the watchdog ran the release action. The consumer's clone may outlive it (a
-    /// stalled consumer), and the watchdog must not count or force the same lane twice.
-    released: AtomicBool,
-}
-
-impl HeldGuard {
-    /// Whether the surface is still held by the consumer, i.e. not yet released by the watchdog.
-    fn live(&self) -> bool {
-        !self.released.load(Ordering::Relaxed)
-    }
+    _hold: SurfaceHold,
 }
 
 impl Drop for HeldGuard {
@@ -223,10 +178,6 @@ pub(crate) struct HeldRing {
     ids: HashMap<usize, (u64, u64)>,
     high_water: usize,
     dropped: u64,
-    /// The longest a surface has stayed out of the producer since the last
-    /// [`take_max_hold`](Self::take_max_hold). For DXGI this is the exposure the desktop's own
-    /// present path sees, so it is reported next to the copy count.
-    max_hold: Duration,
 }
 
 impl HeldRing {
@@ -255,17 +206,11 @@ impl HeldRing {
             ids: HashMap::new(),
             high_water: 0,
             dropped: 0,
-            max_hold: Duration::ZERO,
         })
     }
 
     pub(crate) fn size(&self) -> (u32, u32) {
         self.size
-    }
-
-    /// The longest a surface stayed held since the last call.
-    pub(crate) fn take_max_hold(&mut self) -> Duration {
-        std::mem::take(&mut self.max_hold)
     }
 
     /// The most lanes seen held at once since the last [`take_high_water`](Self::take_high_water).
@@ -281,58 +226,6 @@ impl HeldRing {
     /// Number of lanes a consumer still holds.
     pub(crate) fn outstanding(&self) -> usize {
         outstanding_of(&self.lanes)
-    }
-
-    /// Lanes a consumer holds beyond the producer's own latest-frame reference. Used by DXGI after
-    /// the producer drops its reference: `0` means every surface is free to release.
-    pub(crate) fn consumer_outstanding(&self) -> usize {
-        consumer_outstanding_of(&self.lanes)
-    }
-
-    /// Drops lanes whose only owner is the ring, running their release action. Used by DXGI before
-    /// acquiring again: a held frame whose consumer has let go is `ReleaseFrame`d here.
-    pub(crate) fn release_unheld(&mut self) -> usize {
-        let mut released = 0;
-        for lane in &mut self.lanes {
-            if lane.as_ref().is_some_and(|g| Arc::strong_count(g) == 1) {
-                if let Some(g) = lane.take() {
-                    if g.live() {
-                        self.max_hold = self.max_hold.max(g.published_at.elapsed());
-                    }
-                }
-                released += 1;
-            }
-        }
-        released
-    }
-
-    /// The age of the oldest outstanding held frame nobody has forced yet.
-    pub(crate) fn oldest_age(&self) -> Option<Duration> {
-        self.lanes
-            .iter()
-            .flatten()
-            .filter(|g| g.live() && Arc::strong_count(g) > 1)
-            .map(|g| g.published_at.elapsed())
-            .max()
-    }
-
-    /// Watchdog: release surfaces a consumer has held longer than `limit`. Returns how many were
-    /// forced. The lanes become reusable; the consumer's next sample is stale but capture continues.
-    pub(crate) fn force_release_older_than(&mut self, limit: Duration) -> usize {
-        let mut forced = 0;
-        for lane in self.lanes.iter().flatten() {
-            if Arc::strong_count(lane) <= 1 || !lane.live() {
-                continue;
-            }
-            let age = lane.published_at.elapsed();
-            if age > limit {
-                lane.hold.force();
-                lane.released.store(true, Ordering::Relaxed);
-                self.max_hold = self.max_hold.max(age);
-                forced += 1;
-            }
-        }
-        forced
     }
 
     fn free_lane(&mut self) -> Option<usize> {
@@ -415,9 +308,7 @@ impl HeldRing {
         }
         let guard = Arc::new(HeldGuard {
             handle,
-            hold,
-            published_at: Instant::now(),
-            released: AtomicBool::new(false),
+            _hold: hold,
         });
         self.lanes[lane] = Some(guard.clone());
         let shared = SharedFrame {
@@ -457,14 +348,6 @@ fn outstanding_of<T>(lanes: &[Option<Arc<T>>]) -> usize {
         .count()
 }
 
-/// `> 2` because one reference is the ring's lane and one is the producer's latest frame.
-fn consumer_outstanding_of<T>(lanes: &[Option<Arc<T>>]) -> usize {
-    lanes
-        .iter()
-        .filter(|l| l.as_ref().is_some_and(|g| Arc::strong_count(g) > 2))
-        .count()
-}
-
 /// True when `frame` was published by [`HeldRing`] (the API surface itself), not copied into a
 /// private ring. Used by the hardware tests to prove the zero-copy path was actually taken.
 #[cfg(test)]
@@ -478,7 +361,6 @@ pub(crate) fn is_held_frame(frame: &VideoFrame) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn the_pool_ceiling_is_three_frames() {
@@ -525,63 +407,5 @@ mod tests {
         assert_eq!(free_lane_of(&lanes, &mut next), Some(1));
         assert_eq!(free_lane_of(&lanes, &mut next), Some(2));
         assert_eq!(free_lane_of(&lanes, &mut next), Some(0));
-    }
-
-    /// DXGI distinguishes the producer's latest-frame reference from a real consumer: only the
-    /// latter keeps `ReleaseFrame` from running.
-    #[test]
-    fn the_producers_reference_is_not_a_consumer() {
-        let lanes = vec![Some(Arc::new(0u32))];
-        // Ring only.
-        assert_eq!(consumer_outstanding_of(&lanes), 0);
-        // Ring + the producer's latest-frame reference.
-        let pending = lanes[0].as_ref().unwrap().clone();
-        assert_eq!(consumer_outstanding_of(&lanes), 0);
-        // Ring + producer + a consumer.
-        let consumer = pending.clone();
-        assert_eq!(consumer_outstanding_of(&lanes), 1);
-        drop(consumer);
-        assert_eq!(consumer_outstanding_of(&lanes), 0);
-        drop(pending);
-    }
-
-    /// A release action runs once, whether the consumer or the watchdog gets there first.
-    #[test]
-    fn a_held_surface_is_released_exactly_once() {
-        let releases = Arc::new(AtomicUsize::new(0));
-        let count = releases.clone();
-        let once = ReleaseOnce::new(move || {
-            count.fetch_add(1, Ordering::Relaxed);
-        });
-        once.force();
-        once.force();
-        assert_eq!(releases.load(Ordering::Relaxed), 1, "force is idempotent");
-
-        let releases = Arc::new(AtomicUsize::new(0));
-        let count = releases.clone();
-        let once = ReleaseOnce::new(move || {
-            count.fetch_add(1, Ordering::Relaxed);
-        });
-        let guard = Arc::new(once);
-        let clone = guard.clone();
-        drop(guard);
-        assert_eq!(
-            releases.load(Ordering::Relaxed),
-            0,
-            "a clone still holds it"
-        );
-        drop(clone);
-        assert_eq!(
-            releases.load(Ordering::Relaxed),
-            1,
-            "last clone releases it"
-        );
-    }
-
-    /// The DXGI watchdog must only fire on a held frame older than its limit.
-    #[test]
-    fn the_dxgi_watchdog_has_a_bounded_lifetime() {
-        assert!(DXGI_HOLD_LIMIT >= Duration::from_millis(100));
-        assert!(DXGI_HOLD_LIMIT <= Duration::from_secs(1));
     }
 }

@@ -106,9 +106,6 @@ struct Publish {
     /// What the engine needs (AUDIT-CAPTURE finding 5). Hidden + audio-monitored deselects the video
     /// stream; hidden + unmonitored pauses the reader.
     activity: Arc<crate::ActivityGate>,
-    /// Set when a non-looping file has reached its end: the last picture is the correct picture and
-    /// must survive a hide (a live source's pre-hide picture is cleared on resume instead).
-    finished: Arc<AtomicBool>,
     epoch: Instant,
 }
 
@@ -123,22 +120,13 @@ impl Publish {
             serial: Arc::new(AtomicU64::new(0)),
             last_sample_time: Arc::new(AtomicI64::new(i64::MIN)),
             activity: Arc::new(crate::ActivityGate::new()),
-            finished: Arc::new(AtomicBool::new(false)),
             epoch: Instant::now(),
         }
-    }
-
-    /// Drops the published pictures. Called when video stops so a re-show cannot draw the last frame
-    /// from before the hide; the first resumed sample republishes.
-    fn clear_frames(&self) {
-        *self.latest.lock() = None;
-        *self.latest_gpu.lock() = None;
     }
 
     /// A picture reached the shared slot. The presentation time is the identity MF gives a decoded
     /// sample: the same time again is a duplicate publish of the same picture, not a new one.
     fn note_picture(&self, sample: &IMFSample) {
-        self.finished.store(false, Ordering::Relaxed);
         let time = unsafe { sample.GetSampleTime() }.ok();
         let new = match time {
             Some(time) => self.last_sample_time.swap(time, Ordering::Relaxed) != time,
@@ -337,13 +325,8 @@ impl Source for MfMediaSource {
         // Under the wake lock so a playback thread that is pausing/looping sees the change and is
         // notified (the same rule as `Drop`).
         let _held = self.wake.0.lock();
-        if activity.video && !self.publish.finished.load(Ordering::Relaxed) {
-            // A live source must not show the frame from before the hide; the first resumed sample
-            // replaces this (one blank compose at most). An ended file keeps its final picture.
-            // Clear before opening the gate so a sample published after the resume is not discarded.
-            self.publish.clear_frames();
-            self.bgra = None;
-        }
+        // The last picture stays up until the next one: a paused file goes on from exactly there, and
+        // one that was only listened to has nothing newer until its decoder has caught up.
         self.publish.activity.set(activity);
         self.wake.1.notify_all();
     }
@@ -406,9 +389,10 @@ struct Player {
     gpu: Option<GpuOut>,
     /// Set when the GPU path failed once: CPU planes from then on (the reason is logged once).
     gpu_failed: bool,
-    /// Decoder samples the GPU may still be reading (see [`Held`]).
     /// Decoder samples the GPU may still be reading (see [`HeldQueue`]).
     held: HeldQueue,
+    /// The picture before the one on show, for its memory.
+    spare: Option<Arc<Vec<u8>>>,
     stats: Stats,
     stats_on: bool,
 }
@@ -546,6 +530,7 @@ impl Player {
                 gpu: None,
                 gpu_failed: false,
                 held: HeldQueue::default(),
+                spare: None,
                 stats: Stats {
                     last_log: stats_on.then(Instant::now),
                     ..Stats::default()
@@ -649,9 +634,7 @@ impl Player {
                 }
                 if audio_done && (video_done || !self.video_selected) {
                     if !looping {
-                        // Finished: keep the last picture on screen (the hidden gate must not clear
-                        // it), and sleep until the source is dropped.
-                        publish.finished.store(true, Ordering::Relaxed);
+                        // Finished: the last picture stays on screen until the source is dropped.
                         wait_for_stop(stop, wake);
                         return Ok(());
                     }
@@ -660,7 +643,6 @@ impl Player {
                             windows::Win32::System::Com::StructuredStorage::PROPVARIANT::from(0i64);
                         self.reader.SetCurrentPosition(&GUID::zeroed(), &pos)?;
                     }
-                    publish.finished.store(false, Ordering::Relaxed);
                     base += pass_end.max(1);
                     pass_end = 0;
                     video_done = false;
@@ -740,17 +722,21 @@ impl Player {
 
     /// Reads the sample's planes back to the CPU and publishes them as NV12 (the original path).
     fn publish_cpu(&mut self, sample: &IMFSample, publish: &Publish) -> anyhow::Result<()> {
-        let spare = publish
-            .latest
-            .lock()
+        // Not the memory of the picture on show: it stays until this one is complete (a source with no
+        // picture is not drawn at all).
+        let spare = self
+            .spare
             .take()
-            .and_then(|f| f.src_nv12)
             .and_then(|a| Arc::try_unwrap(a).ok())
             .unwrap_or_default();
         match unsafe { self.picture(sample, spare) } {
             Ok(Some(buf)) => {
                 let (w, h) = self.size;
-                *publish.latest.lock() = Some(VideoFrame::from_nv12(w, h, Arc::new(buf)));
+                let old = publish
+                    .latest
+                    .lock()
+                    .replace(VideoFrame::from_nv12(w, h, Arc::new(buf)));
+                self.spare = old.and_then(|f| f.src_nv12);
                 publish.note_picture(sample);
                 Ok(())
             }

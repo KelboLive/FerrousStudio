@@ -95,6 +95,9 @@ impl Shared {
     }
 }
 
+/// How often a hidden camera's picture is renewed, so what it shows first when it comes back is recent.
+const HIDDEN_FPS: u32 = 1;
+
 pub struct MfCamSource {
     shared: Shared,
     alive: Arc<AtomicBool>,
@@ -236,12 +239,9 @@ impl Source for MfCamSource {
             return;
         }
         self.activity.set(activity);
-        if !activity.video {
-            // No pre-hide picture may be served when video resumes; the next sample republishes.
-            *self.shared.latest.lock() = None;
-            *self.shared.latest_gpu.lock() = None;
-            self.bgra = None;
-        }
+        // The pictures stay: a camera shows its next one up to a fifteenth of a second after it is
+        // back on screen, and until then there would be a hole in the scene. The capture thread keeps
+        // them no older than a second (see `HIDDEN_FPS`).
     }
 
     fn is_alive(&self) -> bool {
@@ -417,7 +417,7 @@ pub fn friendly_name_of_path(path: &str) -> anyhow::Result<Option<String>> {
     if want.is_empty() {
         return Ok(None);
     }
-    MfSession::start()
+    let _mf = MfSession::start()
         .context("Media Foundation didn't start, so the saved camera can't be resolved")?;
     // SAFETY: `enumerate` owns everything it allocates.
     let devices = unsafe { enumerate() };
@@ -668,11 +668,14 @@ fn run(
     let mut failures = 0;
     let mut dims = cam.size;
     let mut pacer = FramePacer::new(canvas_fps);
+    let mut hidden_pacer = FramePacer::new(HIDDEN_FPS);
     let mut gpu = cam.gpu.take();
     let mut gpu_failed = false;
     let mut cpu_primed = false;
     // The read-back fallback's staging texture, reused across pictures.
     let mut staging = None;
+    // The memory of the picture before the one on show.
+    let mut spare: Option<Arc<Vec<u8>>> = None;
     // Source surfaces the GPU may still be reading (the camera reader reuses its pool).
     let mut held = HeldQueue::default();
     while !stop.load(Ordering::Relaxed) {
@@ -699,10 +702,14 @@ fn run(
         // Hidden source (AUDIT-CAPTURE finding 5): the device keeps its own rate, but no NV12 copy
         // and no publish. The reset makes the first sample after the re-show publish at once, and
         // the priming CPU picture is made again (the hide dropped the published ones).
-        if !activity.video() {
+        let hidden = !activity.video();
+        if hidden {
             pacer.reset();
-            cpu_primed = false;
-            continue;
+            if !hidden_pacer.due(Instant::now()) {
+                continue;
+            }
+        } else {
+            hidden_pacer.reset();
         }
         // The size only changes with a type change, which the reader flags; ask for it just then.
         if dims == (0, 0) || flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
@@ -723,14 +730,13 @@ fn run(
         let (w, h) = dims;
         // Decoded at the device's rate, but the canvas can't use more than its own: drop the rest before
         // converting or copying them.
-        if !pacer.due(Instant::now()) {
+        if !hidden && !pacer.due(Instant::now()) {
             continue;
         }
         // Keep the picture on the GPU when the compositor can take a shared texture: the same video
         // processor conversion the media source uses goes straight into a shared ring slot.
         let mut gpu_now = cam.gpu_capable && !gpu_failed && crate::gpu_capture();
         let mut published = false;
-        let mut ring_busy = false;
         if gpu_now {
             match unsafe {
                 publish_gpu_sample(
@@ -768,9 +774,10 @@ fn run(
                         }
                     }
                 }
-                // Every shared slot is still held by the consumer: this picture keeps the CPU path
-                // current instead of turning the GPU path off.
-                GpuPublish::Busy => ring_busy = true,
+                // Every shared slot is still held by the consumer, which therefore has pictures enough:
+                // this one is dropped. Reading it into memory would cost the GPU more, right when it
+                // is behind.
+                GpuPublish::Busy => {}
                 GpuPublish::NoGpu => {
                     log::warn!(
                         "camera: keeping pictures on the GPU failed; reading them into memory instead"
@@ -786,17 +793,16 @@ fn run(
         }
         // One CPU picture is always made (a fallback for a consumer the GPU path can't serve), and
         // more only while somebody asks for them.
-        let cpu_needed =
-            (!published && !gpu_now) || ring_busy || !cpu_primed || shared.cpu_wanted_recently();
+        let cpu_needed = (!published && !gpu_now) || !cpu_primed || shared.cpu_wanted_recently();
         if !cpu_needed {
             held.reap(cam.ctx.as_ref());
             continue;
         }
         // Reuse the previous picture's buffer once nothing else holds it (no allocation, page faults
         // or clearing per frame at 3 MB a picture).
-        let mut buf = shared
-            .latest
-            .lock()
+        // The picture on show stays where it is until the next one is complete: taking its memory for
+        // the copy would leave whoever looks meanwhile with no picture at all.
+        let mut buf = spare
             .take()
             .and_then(|a| Arc::try_unwrap(a).ok())
             .unwrap_or_default();
@@ -812,7 +818,7 @@ fn run(
             )
         } {
             *shared.size.lock() = (w, h);
-            *shared.latest.lock() = Some(Arc::new(buf));
+            spare = shared.latest.lock().replace(Arc::new(buf));
             // Beside a GPU picture this is its CPU copy, not a new one.
             if !published {
                 shared.published();

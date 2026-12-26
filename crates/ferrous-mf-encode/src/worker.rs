@@ -17,7 +17,8 @@ const WAITING: usize = 4;
 const STOP: Duration = Duration::from_secs(5);
 
 enum Message {
-    Picture(Picture, u64),
+    /// A picture, when it is shown, and whether it has to start a new group.
+    Picture(Picture, u64, bool),
     Stop,
 }
 
@@ -26,7 +27,7 @@ pub struct Encoder {
     to: Sender<Message>,
     done: Receiver<()>,
     thread: Option<JoinHandle<()>>,
-    idr: Arc<AtomicBool>,
+    idr: AtomicBool,
     failure: Arc<Mutex<Option<String>>>,
     name: String,
     device: Option<Device>,
@@ -47,13 +48,10 @@ impl Encoder {
         let (to, from) = crossbeam_channel::bounded(WAITING);
         let (opened, open) = crossbeam_channel::bounded(1);
         let (finished, done) = crossbeam_channel::bounded::<()>(1);
-        let (idr, failure) = (
-            Arc::<AtomicBool>::default(),
-            Arc::<Mutex<Option<String>>>::default(),
-        );
+        let failure = Arc::<Mutex<Option<String>>>::default();
         let device = device.map(Device);
         let thread = {
-            let (idr, failure) = (idr.clone(), failure.clone());
+            let failure = failure.clone();
             std::thread::Builder::new()
                 .name("mf-encode".into())
                 .spawn(move || {
@@ -75,7 +73,7 @@ impl Encoder {
                     if opened.send(Ok(about)).is_err() {
                         return;
                     }
-                    if let Err(e) = run(&mut session, &from, &idr, sink) {
+                    if let Err(e) = run(&mut session, &from, sink) {
                         log::warn!("encoder {}: {e}", session.name());
                         *failure.lock().unwrap_or_else(PoisonError::into_inner) =
                             Some(e.to_string());
@@ -90,7 +88,7 @@ impl Encoder {
             to,
             done,
             thread: Some(thread),
-            idr,
+            idr: AtomicBool::new(false),
             failure,
             name,
             device,
@@ -110,14 +108,21 @@ impl Encoder {
     /// Hands over the picture shown at `pts`, without waiting. False when the encoder is behind and
     /// the picture was not taken.
     pub fn submit(&self, picture: Picture, pts: u64) -> Result<bool> {
-        match self.to.try_send(Message::Picture(picture, pts)) {
+        // The request goes with its picture: older ones may still be waiting in front of it.
+        let idr = self.idr.swap(false, Ordering::Relaxed);
+        match self.to.try_send(Message::Picture(picture, pts, idr)) {
             Ok(()) => Ok(true),
-            Err(TrySendError::Full(_)) => Ok(false),
+            Err(TrySendError::Full(_)) => {
+                if idr {
+                    self.request_idr();
+                }
+                Ok(false)
+            }
             Err(TrySendError::Disconnected(_)) => Err(self.why()),
         }
     }
 
-    /// The next picture starts a new group.
+    /// The next picture handed over starts a new group.
     pub fn request_idr(&self) {
         self.idr.store(true, Ordering::Relaxed);
     }
@@ -161,13 +166,8 @@ impl Drop for Encoder {
     }
 }
 
-fn run(
-    session: &mut MftSession,
-    from: &Receiver<Message>,
-    idr: &AtomicBool,
-    mut sink: Sink,
-) -> Result<()> {
-    let mut waiting: VecDeque<(Picture, u64)> = VecDeque::new();
+fn run(session: &mut MftSession, from: &Receiver<Message>, mut sink: Sink) -> Result<()> {
+    let mut waiting: VecDeque<(Picture, u64, bool)> = VecDeque::new();
     let mut stopping: Option<Instant> = None;
     loop {
         while let Some(p) = session.poll()? {
@@ -176,8 +176,8 @@ fn run(
             }
         }
         if !waiting.is_empty() && session.accepts()? {
-            let (picture, pts) = waiting.pop_front().expect("checked above");
-            if idr.swap(false, Ordering::Relaxed) {
+            let (picture, pts, idr) = waiting.pop_front().expect("checked above");
+            if idr {
                 session.request_idr();
             }
             session.submit(&picture, pts)?;
@@ -202,7 +202,7 @@ fn run(
         }
         let nap = Duration::from_millis(if busy { 1 } else { 100 });
         match from.recv_timeout(nap) {
-            Ok(Message::Picture(p, pts)) => waiting.push_back((p, pts)),
+            Ok(Message::Picture(p, pts, idr)) => waiting.push_back((p, pts, idr)),
             Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => {
                 stopping = Some(Instant::now() + Duration::from_secs(2));
             }

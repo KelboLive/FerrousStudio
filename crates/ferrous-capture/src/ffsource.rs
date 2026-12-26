@@ -108,10 +108,11 @@ fn probe_timeout_args(input: &str) -> Vec<String> {
         .collect();
     match scheme.as_str() {
         // These protocols take a socket timeout of their own, in microseconds.
-        "http" | "https" | "hls" | "tcp" | "udp" | "srt" => {
+        // (RTSP's was called `-stimeout` once; FFmpeg 5 dropped that name, and refuses to start at all
+        // with an option it does not know.)
+        "http" | "https" | "hls" | "tcp" | "udp" | "srt" | "rtsp" | "rtsps" => {
             a.extend(["-timeout".into(), PROBE_TIMEOUT_US.into()]);
         }
-        "rtsp" | "rtsps" => a.extend(["-stimeout".into(), PROBE_TIMEOUT_US.into()]),
         // RTMP's own timeout unit differs; `-rw_timeout` still bounds the generic I/O.
         _ => {}
     }
@@ -741,6 +742,30 @@ pub fn parse_dshow_devices(text: &str) -> (Vec<String>, Vec<String>) {
 
 #[cfg(test)]
 mod tests {
+
+    /// An option FFmpeg does not know makes it stop before it looks at the address, and the source
+    /// then plays without sound. Nothing listens at these addresses; only the refusal matters.
+    #[test]
+    fn ffmpeg_knows_every_option_an_address_is_probed_with() {
+        for scheme in ["http", "tcp", "udp", "srt", "rtsp", "rtmp"] {
+            let mut args = probe_timeout_args(&format!("{scheme}://127.0.0.1:1/x"));
+            for t in args.iter_mut().filter(|a| *a == PROBE_TIMEOUT_US) {
+                *t = "100000".into();
+            }
+            let out = ffmpeg::command(Path::new("ffmpeg"))
+                .args(["-hide_banner", "-nostdin"])
+                .args(&args)
+                .args(["-i", &format!("{scheme}://127.0.0.1:1/x")])
+                .stdin(Stdio::null())
+                .output();
+            let Ok(out) = out else {
+                eprintln!("SKIP: ffmpeg not found");
+                return;
+            };
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(!said.contains("Unrecognized option"), "{scheme}: {said}");
+        }
+    }
     #[test]
     fn frame_pool_reuses_buffers_once_released() {
         let mut pool = FramePool::default();
@@ -948,11 +973,9 @@ mod tests {
             http.windows(2).any(|w| w == ["-timeout", PROBE_TIMEOUT_US]),
             "{http:?}"
         );
-        // RTSP names its socket timeout `-stimeout`; RTMP has none of its own.
+        // RTMP has none of its own (there `-timeout` means "wait for somebody to connect").
         let rtsp = probe_timeout_args("rtsp://cam.local/stream1");
-        assert!(rtsp
-            .windows(2)
-            .any(|w| w == ["-stimeout", PROBE_TIMEOUT_US]));
+        assert!(rtsp.windows(2).any(|w| w == ["-timeout", PROBE_TIMEOUT_US]));
         let rtmp = probe_timeout_args("rtmp://ingest/live/key");
         assert_eq!(rtmp, ["-rw_timeout", PROBE_TIMEOUT_US]);
         // Local files, and a path that merely contains a URL, get nothing: their probe is unchanged.

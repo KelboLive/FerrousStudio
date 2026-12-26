@@ -9,7 +9,9 @@ use ferrous_core::VideoFrame;
 use wasapi::{AudioClient, Direction, SampleType, StreamMode, WaveFormat};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
-use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE};
+use windows::Win32::System::Threading::{
+    CreateEventW, OpenProcess, SetEvent, WaitForMultipleObjects, INFINITE, PROCESS_SYNCHRONIZE,
+};
 use windows_capture::window::Window;
 
 use crate::{AudioSink, Source};
@@ -119,7 +121,14 @@ fn capture(
     let buffer_frames = client.get_buffer_size()? as usize;
     let mut bytes = Vec::with_capacity(buffer_frames * 8);
     let mut samples = Vec::with_capacity(buffer_frames * 2);
-    let handles = [event.as_handle(), HANDLE(stop_handle as *mut _)];
+    // A program that closes just stops making sound: nothing signals the capture, which would wait for
+    // it for ever and miss the program when it is started again. So its end is waited for as well.
+    // SAFETY: plain call; the guard closes the handle.
+    let program = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
+        .ok()
+        .map(StopEvent);
+    let mut handles = vec![event.as_handle(), HANDLE(stop_handle as *mut _)];
+    handles.extend(program.as_ref().map(StopEvent::handle));
     client.start_stream()?;
     loop {
         if stop.load(Ordering::Relaxed) {

@@ -14,7 +14,9 @@ use ferrous_core::{DisplayId, VideoFrame, WindowId};
 use parking_lot::Mutex;
 use windows::core::{Interface, BOOL, HRESULT, PCWSTR};
 use windows::Foundation::TypedEventHandler;
-use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureSession};
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureSession,
+};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::System::DispatcherQueueController;
@@ -306,7 +308,9 @@ struct Shared {
     /// capture also use it to idle the CPU copy while nobody polls them.
     cpu_wanted: Arc<AtomicU64>,
     epoch: std::time::Instant,
-    /// Set when the display is in HDR: capture scRGB and tone-map it, with this SDR white (nits).
+    /// Set when the captured monitor is in HDR: capture scRGB and tone-map it, with this SDR white
+    /// (nits). One HDR monitor says nothing about the next one: a standard one tone-mapped with its
+    /// neighbour's white came out too dark, and cost a shader pass it had no use for.
     hdr_white: Option<f32>,
     /// The shortest gap between processed frames (canvas/source cap). Enforced in `on_frame_arrived`
     /// (see [`accept_frame`]) rather than through the capture API's minimum update interval, which
@@ -477,9 +481,74 @@ impl Readback {
     }
 }
 
+/// How often the captured monitor's HDR state is looked at.
+const HDR_CHECK: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// What is captured, as far as its monitor's HDR state goes.
+#[derive(Clone)]
+enum HdrTarget {
+    /// A monitor, by GDI device name.
+    Monitor(String),
+    /// A window (its handle), on whichever monitor it is at the time.
+    Window(usize),
+}
+
+impl HdrTarget {
+    fn of(source: &CaptureSource) -> Option<Self> {
+        match source {
+            CaptureSource::Monitor(m) => m.device_name().ok().map(Self::Monitor),
+            CaptureSource::Window(w) => Some(Self::Window(w.as_raw_hwnd() as usize)),
+        }
+    }
+
+    /// The SDR white of the monitor when it is in HDR.
+    fn white(&self) -> Option<f32> {
+        match self {
+            Self::Monitor(name) => crate::hdr::hdr_white_of(name),
+            Self::Window(hwnd) => {
+                let window = Window::from_raw_hwnd(*hwnd as *mut core::ffi::c_void);
+                crate::hdr::hdr_white_of(&window.monitor()?.device_name().ok()?)
+            }
+        }
+    }
+}
+
+/// Notices when the HDR state of what is captured changes.
+struct HdrWatch {
+    target: HdrTarget,
+    seen: Option<f32>,
+    next: std::time::Instant,
+}
+
+impl HdrWatch {
+    /// The new state, once, when it is not the last one seen. Looks every [`HDR_CHECK`] at most.
+    fn changed(&mut self) -> Option<Option<f32>> {
+        let now = std::time::Instant::now();
+        if now < self.next {
+            return None;
+        }
+        self.next = now + HDR_CHECK;
+        let white = self.target.white();
+        let same = match (self.seen, white) {
+            (Some(a), Some(b)) => (a - b).abs() < 1.0,
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        self.seen = white;
+        (!same).then_some(white)
+    }
+}
+
 /// Everything the capture callback owns. One lock per frame keeps the raw WinRT callback (which may
 /// run on a pool thread) serialized with nothing else.
 struct HandlerState {
+    /// Follows the captured monitor's HDR state; `None` when HDR capture is switched off.
+    hdr_watch: Option<HdrWatch>,
+    /// The newest frame of a hidden source whose pictures cost work to publish (HDR, or a read-back
+    /// with GPU capture off). The work is done if and when the source is shown again.
+    parked: Option<(Direct3D11CaptureFrame, (u32, u32))>,
+    /// The texture behind `latest_gpu`, which keeps it alive: a still window sends no new frame to a
+    /// CPU consumer that turns up late.
+    last: Option<(ID3D11Texture2D, (u32, u32))>,
     shared: Shared,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -510,8 +579,12 @@ impl HandlerState {
         context: ID3D11DeviceContext,
         pool_size: (i32, i32),
         stats_on: bool,
+        hdr_watch: Option<HdrWatch>,
     ) -> Self {
         Self {
+            hdr_watch,
+            parked: None,
+            last: None,
             shared,
             device,
             context,
@@ -527,6 +600,51 @@ impl HandlerState {
                 last_log: stats_on.then(std::time::Instant::now),
                 ..Stats::default()
             },
+        }
+    }
+
+    /// The capture thread's half-second tick, for what must not wait for a frame: a still window or
+    /// desktop sends none.
+    fn tick(&mut self) {
+        self.trim_idle();
+        self.follow_hdr();
+        self.catch_up();
+    }
+
+    /// The window moved to another monitor, or HDR was switched: the frame pool's format is fixed, so
+    /// the source ends and the engine starts it again in the right one.
+    fn follow_hdr(&mut self) {
+        let Some(white) = self.hdr_watch.as_mut().and_then(HdrWatch::changed) else {
+            return;
+        };
+        if white.is_some() == self.shared.hdr_white.is_some() {
+            // Only the SDR brightness slider moved.
+            self.shared.hdr_white = white;
+            self.tonemap = None;
+        } else {
+            log::info!("capture: the monitor's HDR state changed; restarting the capture");
+            self.shared.alive.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Gives a source that is on screen the picture it would otherwise only get with the next frame.
+    fn catch_up(&mut self) {
+        if !self.shared.activity.video() {
+            return;
+        }
+        let result = if let Some((frame, size)) = self.parked.take() {
+            self.process(frame, size)
+        } else if self.shared.cpu_needed() && self.shared.latest.lock().is_none() {
+            match self.last.clone() {
+                Some((texture, size)) => self.read_cpu(&texture, size),
+                None => Ok(()),
+            }
+        } else {
+            Ok(())
+        };
+        if let Err(e) = result {
+            log::warn!("capture: {e:#}");
+            self.shared.alive.store(false, Ordering::Relaxed);
         }
     }
 
@@ -628,7 +746,12 @@ impl HandlerState {
         // only when it is built).
         let context = self.context.clone();
         let ring = self.ensure_copy_ring(size)?;
-        if let Some(f) = ring.publish(&context, src)? {
+        if let Some(i) = ring.acquire() {
+            let slot = ring.slot_texture(i);
+            // SAFETY: both are BGRA8 textures of the same size on the same device and context.
+            unsafe { context.CopyResource(&slot, src) };
+            let f = ring.publish_current(i, &context)?;
+            self.last = Some((slot, size));
             if self.shared.stats_on {
                 self.stats.gpu_path.fetch_add(1, Ordering::Relaxed);
                 self.stats.copies.fetch_add(1, Ordering::Relaxed);
@@ -700,6 +823,7 @@ impl HandlerState {
             self.stats.gpu_path.fetch_add(1, Ordering::Relaxed);
         }
         *self.shared.latest_gpu.lock() = Some(frame);
+        self.last = Some((out.clone(), size));
         self.shared.note_picture();
         Ok(Some(out))
     }
@@ -776,6 +900,7 @@ impl HandlerState {
                         .fetch_max(ring.outstanding() as u64, Ordering::Relaxed);
                 }
                 *self.shared.latest_gpu.lock() = Some(frame);
+                self.last = Some((texture.clone(), size));
                 self.shared.note_picture();
                 Ok(None)
             }
@@ -817,8 +942,14 @@ impl HandlerState {
         // An idle read-back gives its spare CPU pictures back (AUDIT-SUMMARY #25b). A still window
         // delivers no frames at all, so the capture thread's own timer covers that case.
         self.trim_idle();
+        self.follow_hdr();
         let frame = pool.TryGetNextFrame()?;
         let content = frame.ContentSize()?;
+        // Some windows report no size at all while they are minimized; a pool cannot be that small.
+        if content.Width <= 0 || content.Height <= 0 {
+            let _ = frame.Close();
+            return Ok(());
+        }
         let size = (content.Width as u32, content.Height as u32);
         if content.Width != self.pool_size.0 || content.Height != self.pool_size.1 {
             // A live window resize: the old surfaces are the wrong size. Recreate the pool with the
@@ -828,6 +959,8 @@ impl HandlerState {
             self.pool_size = (content.Width, content.Height);
             self.held_ring = None;
             self.copy_ring = None;
+            self.last = None;
+            self.park(None);
             self.readback = Readback::new();
             return Ok(());
         }
@@ -865,6 +998,27 @@ impl HandlerState {
             .counters
             .accepted
             .fetch_add(1, Ordering::Relaxed);
+        self.park(None);
+        self.process(frame, size)
+    }
+
+    /// Replaces the parked frame, giving the old one back to Windows.
+    fn park(&mut self, frame: Option<(Direct3D11CaptureFrame, (u32, u32))>) {
+        if let Some((old, _)) = std::mem::replace(&mut self.parked, frame) {
+            let _ = old.Close();
+        }
+    }
+
+    /// Publishes a frame, or parks it while the source is hidden.
+    fn process(&mut self, frame: Direct3D11CaptureFrame, size: (u32, u32)) -> Result<(), BoxError> {
+        // Hidden source (AUDIT-CAPTURE finding 5): the newest picture has to be there when it is shown
+        // again, but nothing may be spent on it until then. Publishing a held surface is free; anything
+        // else waits, parked.
+        let hidden = !self.shared.activity.video();
+        if hidden && (self.shared.hdr_white.is_some() || !self.shared.gpu_on()) {
+            self.park(Some((frame, size)));
+            return Ok(());
+        }
         let texture: ID3D11Texture2D = {
             let surface = frame.Surface()?;
             let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
@@ -872,25 +1026,12 @@ impl HandlerState {
             unsafe { access.GetInterface()? }
         };
 
-        // Hidden source (AUDIT-CAPTURE finding 5): keep the newest held GPU picture current so a
-        // re-show never shows a pre-hide frame, but do no CPU readback and no copy. The held path is
-        // 0 copies; on the fallback (a surface that cannot be shared) the frame is simply dropped.
-        if !self.shared.activity.video() {
-            if self.shared.gpu_on() {
-                if self.shared.hdr_white.is_some() {
-                    self.publish_tonemapped(&texture, size, false)?;
-                    let _ = frame.Close();
-                } else {
-                    let hold = SurfaceHold::new(texture.clone(), move || {
-                        let _ = frame.Close();
-                    });
-                    if let Some(hold) = self.publish_held(&texture, size, hold)? {
-                        drop(hold);
-                    }
-                }
-            } else {
+        if hidden {
+            let hold = SurfaceHold::new(texture.clone(), move || {
                 let _ = frame.Close();
-            }
+            });
+            // A surface that cannot be shared is simply dropped.
+            drop(self.publish_held(&texture, size, hold)?);
             return Ok(());
         }
 
@@ -1004,6 +1145,9 @@ impl Drop for Session {
         }
     }
 }
+
+/// Tells the capture thread that its source is on screen again.
+const WM_SHOWN: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 
 /// How long the capture thread waits between idle checks. Only fires when the message queue is
 /// otherwise empty (Windows gives WM_TIMER its lowest priority), so a delivering source pays nothing;
@@ -1221,6 +1365,7 @@ impl ThreadSession {
 /// Builds the raw WGC session on the calling (dispatcher) thread.
 fn setup_session(
     source: CaptureSource,
+    hdr_target: Option<HdrTarget>,
     shared: &Shared,
     refresh_hz: u32,
     capture_cursor: bool,
@@ -1295,6 +1440,11 @@ fn setup_session(
         context,
         (size.Width, size.Height),
         shared.stats_on,
+        hdr_target.map(|target| HdrWatch {
+            target,
+            seen: shared.hdr_white,
+            next: std::time::Instant::now() + HDR_CHECK,
+        }),
     )));
     let callback_handler = handler.clone();
     let callback_pool = pool.clone();
@@ -1388,6 +1538,7 @@ fn keep_mta_alive() {
 
 fn capture_thread(
     item: CaptureSource,
+    hdr_target: Option<HdrTarget>,
     shared: Shared,
     refresh_hz: u32,
     capture_cursor: bool,
@@ -1412,15 +1563,16 @@ fn capture_thread(
     if let (Some(a), Some(b)) = (at_thread_start, process_handles()) {
         THREAD_ROINIT_HANDLES.fetch_add(b - a, Ordering::Relaxed);
     }
-    let (thread_id, session) = match setup_session(item, &shared, refresh_hz, capture_cursor) {
-        Ok(s) => (s.thread_id, s),
-        Err(e) => {
-            let _ = ready.send(Err(format!("{e:#}")));
-            // SAFETY: balances the successful RoInitialize above.
-            unsafe { RoUninitialize() };
-            return;
-        }
-    };
+    let (thread_id, session) =
+        match setup_session(item, hdr_target, &shared, refresh_hz, capture_cursor) {
+            Ok(s) => (s.thread_id, s),
+            Err(e) => {
+                let _ = ready.send(Err(format!("{e:#}")));
+                // SAFETY: balances the successful RoInitialize above.
+                unsafe { RoUninitialize() };
+                return;
+            }
+        };
     // Force the thread's message queue to exist before the caller can post WM_QUIT.
     // SAFETY: a plain peek; the queue is created for this thread as a side effect.
     unsafe {
@@ -1457,8 +1609,11 @@ fn capture_thread(
             // Best effort: never block the message loop on a frame the callback is already
             // processing (it runs the same check first thing, so a skipped tick costs nothing).
             if let Some(mut state) = session.handler.try_lock() {
-                state.trim_idle();
+                state.tick();
             }
+        }
+        if message.message == WM_SHOWN {
+            session.handler.lock().catch_up();
         }
         if stop.load(Ordering::Relaxed) {
             break;
@@ -1608,6 +1763,13 @@ impl WgcSource {
         max_fps: u32,
         idle_cpu: bool,
     ) -> anyhow::Result<Self> {
+        // An explicit SDR request (testing, or a driver that over-reports HDR) keeps the capture in
+        // B8G8R8A8.
+        let hdr_target = if std::env::var("FERROUS_CAPTURE_SDR").is_ok_and(|v| v == "1") {
+            None
+        } else {
+            HdrTarget::of(&source)
+        };
         let shared = Shared {
             latest: Arc::new(Mutex::new(None)),
             latest_gpu: Arc::new(Mutex::new(None)),
@@ -1617,13 +1779,7 @@ impl WgcSource {
             gpu: Arc::new(AtomicBool::new(true)),
             cpu_wanted: Arc::new(AtomicU64::new(0)),
             epoch: std::time::Instant::now(),
-            // An explicit SDR request (testing, or a driver that over-reports HDR) keeps the capture
-            // in B8G8R8A8. Normal behaviour is unchanged: an HDR display is tone-mapped.
-            hdr_white: if std::env::var("FERROUS_CAPTURE_SDR").is_ok_and(|v| v == "1") {
-                None
-            } else {
-                crate::hdr::hdr_display()
-            },
+            hdr_white: hdr_target.as_ref().and_then(HdrTarget::white),
             frame_gap: frame_gap(canvas_fps, max_fps),
             idle_cpu,
             stats_on: std::env::var("FERROUS_CAPTURE_STATS").is_ok_and(|v| v == "1"),
@@ -1646,6 +1802,7 @@ impl WgcSource {
             .spawn(move || {
                 capture_thread(
                     thread_item,
+                    hdr_target,
                     thread_shared,
                     refresh_hz,
                     capture_cursor,
@@ -1820,9 +1977,25 @@ impl Source for WgcSource {
         let was_video = self.shared.activity.video();
         self.shared.activity.set(activity);
         if was_video && !activity.video {
-            // The hidden path keeps `latest_gpu` current (0 copies); the CPU picture would be stale
-            // and must not be served when the video resumes.
-            *self.shared.latest.lock() = None;
+            // The CPU picture would be stale by the time the source is shown again, and is made anew
+            // from the GPU's then. Without that one there is nothing to make it from: an old picture
+            // for a moment beats none.
+            if self.shared.gpu_on() {
+                *self.shared.latest.lock() = None;
+            }
+        } else if !was_video && activity.video {
+            if let Some(session) = &self.session {
+                // SAFETY: a plain post to the capture thread's own queue; it fails harmlessly once
+                // that thread has ended.
+                unsafe {
+                    let _ = PostThreadMessageW(
+                        session.thread_id,
+                        WM_SHOWN,
+                        WPARAM::default(),
+                        LPARAM::default(),
+                    );
+                }
+            }
         }
     }
 
@@ -1975,6 +2148,8 @@ pub struct GameSource {
     window_changes: u64,
     last_check: std::time::Instant,
     last_report: Option<std::time::Instant>,
+    /// What the engine needs, for a capture that starts while the source is hidden.
+    activity: crate::SourceActivity,
     /// When `follow`/`sync_audio` last ran (to not run them twice in one frame pass).
     last_poll: Option<std::time::Instant>,
     /// The search in flight, if any: its answer arrives here.
@@ -2014,12 +2189,22 @@ impl GameSource {
             window_changes: 0,
             last_check: std::time::Instant::now() - std::time::Duration::from_secs(10),
             last_report: None,
+            activity: crate::SourceActivity::default(),
             last_poll: None,
             search: None,
             audio_sink,
             audio: None,
             audio_retry: None,
         }
+    }
+
+    /// Lets go of the captured window. Closing a capture waits for its thread (twenty milliseconds at
+    /// best, two seconds with a hung driver), which the render thread must not.
+    fn release(&mut self) {
+        if let Some(old) = self.inner.take() {
+            std::thread::spawn(move || drop(old));
+        }
+        self.window_changes += 1;
     }
 
     /// Keeps the audio capture on the game being followed: started when one is found, replaced when
@@ -2089,8 +2274,7 @@ impl GameSource {
             }
         }
         if self.inner.as_ref().is_some_and(|(s, ..)| !s.is_alive()) {
-            self.inner = None;
-            self.window_changes += 1;
+            self.release();
         }
         // A named program is only re-searched when nothing is captured; the
         // automatic mode also switches to a different game that comes up.
@@ -2176,9 +2360,10 @@ impl GameSource {
                 }
             }
             Found::Same => {}
-            Found::Started(Ok(s), pid, title) => {
+            Found::Started(Ok(mut s), pid, title) => {
+                self.release();
+                s.set_activity(self.activity);
                 self.inner = Some((s, pid, title));
-                self.window_changes += 1;
                 // Losing the game later is reported straight away.
                 self.last_report = None;
             }
@@ -2237,6 +2422,17 @@ impl Source for GameSource {
         true // it waits for a game to appear instead of failing
     }
 
+    fn set_activity(&mut self, activity: crate::SourceActivity) {
+        self.activity = activity;
+        if let Some((s, ..)) = self.inner.as_mut() {
+            s.set_activity(activity);
+        }
+        // Nobody samples a hidden source, so one that is only listened to follows its game here.
+        if activity.audio && !activity.video && self.audio_sink.is_some() {
+            GameSource::poll(self);
+        }
+    }
+
     fn update(&mut self, config: &ferrous_core::SourceConfig) -> bool {
         if let ferrous_core::SourceConfig::GameCapture {
             program,
@@ -2256,8 +2452,7 @@ impl Source for GameSource {
                 self.program = program.clone();
                 self.cursor = *capture_cursor;
                 self.max_fps = *max_fps;
-                self.inner = None;
-                self.window_changes += 1;
+                self.release();
                 // A search for the old settings is forgotten (its capture, if any, is dropped).
                 self.search = None;
                 self.last_check = std::time::Instant::now() - std::time::Duration::from_secs(10);

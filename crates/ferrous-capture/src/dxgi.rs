@@ -4,30 +4,16 @@
 //! monitor: it hands over the already-composed desktop image. The catch is that the surface is only
 //! valid until `ReleaseFrame`, and `AcquireNextFrame` is exclusive: exactly one frame can be out.
 //!
-//! The default path processes the frame straight into the shared ring slot:
-//!   * HDR: tone-map the FP16 duplication texture into the slot's render target;
-//!   * SDR: `CopyResource` into the slot;
-//!   * then draw the cursor, publish (fence + flush), and optionally read back for CPU consumers.
+//! So every new picture goes straight into a slot of the shared ring and the surface is given back in
+//! the same tick:
+//!   * SDR: one `CopyResource`;
+//!   * HDR and/or a monitor turned on its side: one shader pass, which tone-maps and turns it.
 //!
-//! The SDR, non-rotated default publishes the acquired surface itself (no copy) once a GPU consumer
-//! has proved it polls: `AcquireNextFrame` is exclusive, so a held frame must be given back before
-//! the next acquire, and the compositor's clone is that signal. Three rules make it safe:
-//!
-//!   * **Warm start** — the first frames of a source are copied. A held surface is only published
-//!     after the engine has polled one within [`GPU_LEASE`], so a source nothing composes (an idle
-//!     engine, a Link that stops) can never pin a duplication frame.
-//!   * **Watchdog** — a held frame that a consumer has not let go of (or has not polled at all)
-//!     within [`DXGI_HOLD_LIMIT`] is released anyway, and the source copies until the consumer asks
-//!     again. This is what keeps a stalled render thread from stopping acquisition for good.
-//!   * **Case gate** — HDR (tone-map) and rotated outputs stay on the shader/copy path, and a
-//!     surface that cannot be shared falls back to copying for the rest of the run. Both are
-//!     re-evaluated after `ACCESS_LOST`, so a mode change re-arms the held path.
-//!
-//! Holding is still not free for the *source*: a duplication surface outlives `ReleaseFrame` only
-//! until DWM recycles it, so a held frame is held for the compose (one or two capture intervals —
-//! the stats line reports `hold max`). Past that, the desktop's own present path can lose DirectFlip
-//! until it is released; the watchdog bounds that too, at [`DXGI_HOLD_LIMIT`]. Set
-//! `FERROUS_CAPTURE_HOLD_DXGI=0` to force the always-immediate-release copy path.
+//! The ring's newest slot stays published until the next picture replaces it. A desktop that does not
+//! change sends nothing, so that slot is the only copy of the picture there is: it survives a hidden
+//! source, a lost duplication and a consumer that comes back late. (Handing out the duplication's own
+//! surface saves the copy but leaves nothing to draw between giving it back and the next present: the
+//! source blinked, went blank on a still desktop, and dragged the CPU read-back along.)
 //!
 //! Acquisition is a short bounded wait (`AcquireNextFrame(3 ms)`) on a 60 Hz schedule: the wait
 //! catches a present that lands just after the tick, but is far below the frame slot, so a late frame
@@ -94,8 +80,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
 use crate::cursor::{CursorOverlay, CursorSource};
-use crate::gpu_ring::{HeldError, HeldRing, Rejected, Ring, SurfaceHold, DXGI_HOLD_LIMIT};
-use crate::hdr::ToneMapper;
+use crate::gpu_ring::Ring;
+use crate::hdr::{ToneMapper, Turn};
 use crate::pool::{mb, CpuPool};
 
 /// The acquisition rate. 60 is the capture standard; a higher canvas keeps 60 unique desktop images
@@ -110,13 +96,9 @@ const ACQUIRE_WAIT_MS: u32 = 3;
 /// A frame that lands a hair before its slot still counts (same slack as the WGC source).
 const SCHEDULE_SLACK: Duration = Duration::from_millis(1);
 const CPU_GRACE: Duration = Duration::from_secs(2);
-/// How recently a GPU consumer must have polled for the next frame to be published as a held
-/// surface. The lease is what makes the default self-limiting: a source nothing composes (an idle
-/// engine, a Link that stopped, a transition that ended) falls back to copying instead of pinning a
-/// duplication surface nobody will release. It is longer than a slow canvas frame (a 30 fps preview
-/// leaves 33 ms between polls) and far shorter than the 10 s idle grace, so a render thread that
-/// stalls for a moment drops the zero-copy path only for that moment.
-const GPU_LEASE: Duration = Duration::from_millis(500);
+/// How often a refused reopen is tried again while the secure desktop (a UAC prompt, the lock screen)
+/// owns the screen, and for how long before the engine is asked for a new source.
+const SECURE_DESKTOP_PATIENCE: Duration = Duration::from_secs(60);
 
 // ---------------------------------------------------------------------------
 // Pointer-only updates
@@ -260,22 +242,11 @@ struct Shared {
     alive: Arc<AtomicBool>,
     gpu: Arc<AtomicBool>,
     cpu_wanted: Arc<AtomicU64>,
-    /// Set when a consumer has taken the latest held frame. Its own clone keeps the surface alive;
-    /// only then may the source drop its reference and release the duplication frame.
-    gpu_polled: Arc<AtomicBool>,
-    /// When the last GPU poll happened, in milliseconds since `epoch` (`0` = never). The lease that
-    /// gates held publishing reads this: one poll is not proof a consumer still exists, a recent one
-    /// is.
-    gpu_polled_at: Arc<AtomicU64>,
     /// Advances only when a frame carrying a new desktop image is published. Pointer-only frames
     /// do not touch it, so the engine can skip a static desktop's compose.
     serial: AtomicU64,
-    /// Lifetime publication counters: published frames, frames published as the held surface, and
-    /// `CopyResource` publications. The per-interval stats line is logged, but a hardware test (or a
-    /// status consumer) needs numbers it can assert on.
+    /// Pictures published over the source's life, for the hardware tests.
     published: AtomicU64,
-    held_published: AtomicU64,
-    copies: AtomicU64,
     /// What the engine needs from this source; a hidden source stops acquiring and copying.
     activity: crate::ActivityGate,
     epoch: Instant,
@@ -300,12 +271,8 @@ impl Shared {
             alive: Arc::new(AtomicBool::new(true)),
             gpu: Arc::new(AtomicBool::new(true)),
             cpu_wanted: Arc::new(AtomicU64::new(0)),
-            gpu_polled: Arc::new(AtomicBool::new(false)),
-            gpu_polled_at: Arc::new(AtomicU64::new(0)),
             serial: AtomicU64::new(0),
             published: AtomicU64::new(0),
-            held_published: AtomicU64::new(0),
-            copies: AtomicU64::new(0),
             activity: crate::ActivityGate::new(),
             epoch: Instant::now(),
             stats_on,
@@ -324,35 +291,7 @@ impl Shared {
     /// Records that a new picture was published (not a pointer-only tick).
     fn note_picture(&self) {
         self.serial.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Records one publication: `held` when the duplication surface itself was published (no copy),
-    /// `copied` when it was `CopyResource`d into a ring slot.
-    fn note_publish(&self, held: bool, copied: bool) {
         self.published.fetch_add(1, Ordering::Relaxed);
-        if held {
-            self.held_published.fetch_add(1, Ordering::Relaxed);
-        }
-        if copied {
-            self.copies.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    #[cfg(test)]
-    fn counters(&self) -> (u64, u64, u64) {
-        (
-            self.published.load(Ordering::Relaxed),
-            self.held_published.load(Ordering::Relaxed),
-            self.copies.load(Ordering::Relaxed),
-        )
-    }
-
-    /// Whether a GPU consumer polled a frame within `lease`. `gpu_polled_at` is stamped by
-    /// [`latest_gpu_frame`](DxgiDisplaySource::latest_gpu_frame), so this is the only proof the
-    /// source has that somebody is still going to release the next held surface.
-    fn gpu_consumer_warm(&self, lease: Duration) -> bool {
-        let last = self.gpu_polled_at.load(Ordering::Relaxed);
-        warm(last, self.epoch.elapsed().as_millis() as u64, lease)
     }
 
     /// CPU pixels were wanted in the last couple of seconds. Sticky, so a source that is polled once
@@ -362,7 +301,9 @@ impl Shared {
             return true;
         }
         let last = self.cpu_wanted.load(Ordering::Relaxed);
-        last != 0 && self.epoch.elapsed().as_millis() as u64 - last < CPU_GRACE.as_millis() as u64
+        last != 0
+            && (self.epoch.elapsed().as_millis() as u64).saturating_sub(last)
+                < CPU_GRACE.as_millis() as u64
     }
 }
 
@@ -382,24 +323,10 @@ struct Stats {
     /// Frames `AcquireNextFrame` returned that carried no new desktop image: the pointer moved, the
     /// picture did not. Released without any copy or compose (target: all mouse-only ticks).
     pointer_only: u64,
-    gpu_path: u64,
-    held_path: u64,
+    /// Pictures also read back for a consumer on the CPU (target 0 with GPU compositing).
     cpu_path: u64,
-    /// `CopyResource` calls made to publish accepted frames (target 0; DXGI cannot hold safely).
-    copies: u64,
-    /// Ticks that could not acquire because a held frame was still out.
-    held_stalls: u64,
-    /// Held frames released by the watchdog before the consumer let go.
-    held_forced: u64,
-    /// One per source if the held experiment gave up and returned to the copy path.
-    fallbacks: u64,
-    held_max: u64,
-    /// The longest a held surface stayed out of the duplication this interval: the compose hold for a
-    /// healthy consumer, the watchdog limit for a stalled one. This is the desktop-side exposure the
-    /// copy path does not have, so it is reported rather than hidden.
-    hold_max_us: u64,
-    tone_mapped: u64,
-    tonemap_us: u64,
+    /// Pictures that needed the shader (HDR, a turned monitor) instead of a plain copy.
+    converted: u64,
     /// Idle hand-backs of the CPU read-back pool (AUDIT-SUMMARY #25b): episodes that released, the
     /// pictures and the bytes they gave back.
     idle_trims: u64,
@@ -415,19 +342,8 @@ struct Stats {
 
 fn stats_line(size: (u32, u32), s: &Stats, elapsed: Duration, hdr: bool) -> String {
     let per = |n: u64| n as f64 / elapsed.as_secs_f64().max(0.001);
-    let copies_per_frame = if s.published == 0 {
-        0.0
-    } else {
-        s.copies as f64 / s.published as f64
-    };
-    let path = match (s.held_path, s.gpu_path, s.cpu_path) {
-        (0, 0, 0) => "none",
-        (h, g, c) if h >= g && h >= c => "held",
-        (_, g, c) if g >= c => "gpu",
-        _ => "cpu",
-    };
     let mut line = format!(
-        "dxgi capture: {}x{} acquired {:.0}/s, published {:.0}/s, dropped {:.0}/s, timeouts {:.0}/s, lost {:.0}/s, pointer-only {:.0}/s, copies {copies_per_frame:.1}/frame, held max {}, stalls {:.0}/s, forced {}, fallbacks {}",
+        "dxgi capture: {}x{} acquired {:.0}/s, published {:.0}/s, dropped {:.0}/s, timeouts {:.0}/s, lost {:.0}/s, pointer-only {:.0}/s, converted {:.0}/s, cpu reads {:.0}/s",
         size.0,
         size.1,
         per(s.acquired),
@@ -436,26 +352,11 @@ fn stats_line(size: (u32, u32), s: &Stats, elapsed: Duration, hdr: bool) -> Stri
         per(s.timeouts),
         per(s.lost),
         per(s.pointer_only),
-        s.held_max,
-        per(s.held_stalls),
-        s.held_forced,
-        s.fallbacks
+        per(s.converted),
+        per(s.cpu_path),
     );
-    if s.tone_mapped > 0 {
-        line.push_str(&format!(
-            ", tone-mapped {:.0}/s avg {:.2} ms",
-            per(s.tone_mapped),
-            s.tonemap_us as f64 / s.tone_mapped as f64 / 1000.0
-        ));
-    }
     if hdr {
         line.push_str(", HDR");
-    }
-    if s.hold_max_us > 0 {
-        line.push_str(&format!(
-            ", hold max {:.1} ms",
-            s.hold_max_us as f64 / 1000.0
-        ));
     }
     if s.max_gap_us > 0 {
         line.push_str(&format!(", max gap {:.1} ms", s.max_gap_us as f64 / 1000.0));
@@ -474,7 +375,6 @@ fn stats_line(size: (u32, u32), s: &Stats, elapsed: Duration, hdr: bool) -> Stri
             s.idle_trims
         ));
     }
-    line.push_str(&format!(", path {path}"));
     line
 }
 
@@ -512,35 +412,6 @@ fn next_after_timeout(scheduled: Instant, now: Instant, gap: Duration) -> Instan
         next += gap;
     }
     next
-}
-
-// ---------------------------------------------------------------------------
-// Which path a frame takes
-// ---------------------------------------------------------------------------
-
-/// Whether a consumer polled a frame within `lease`. Millisecond timestamps since a shared epoch;
-/// `0` means "never", which is not warm (a source that has not been polled yet copies its first
-/// frames, so no held surface is ever published to a consumer that has not proved it polls).
-fn warm(last_poll_ms: u64, now_ms: u64, lease: Duration) -> bool {
-    last_poll_ms != 0 && now_ms.saturating_sub(last_poll_ms) <= lease.as_millis() as u64
-}
-
-/// Whether a frame acquired now may be published as the duplication surface itself.
-///
-/// Every term is a case that must stay on the copy path: HDR is tone-mapped, a rotated output's
-/// image is not in canvas orientation, a surface that failed to share will not share later, and a
-/// cold consumer would leave the frame unreleased. `ring_ready` is the held ring existing at the
-/// current size.
-fn held_allowed(
-    wanted: bool,
-    broken: bool,
-    gpu_on: bool,
-    hdr: bool,
-    rotation_ok: bool,
-    ring_ready: bool,
-    warm: bool,
-) -> bool {
-    wanted && !broken && gpu_on && !hdr && rotation_ok && ring_ready && warm
 }
 
 // ---------------------------------------------------------------------------
@@ -661,11 +532,10 @@ struct Session {
     dpi: u32,
     refresh_hz: f64,
     hdr_white: Option<f32>,
-    /// False for a 90/180/270° output: the image and cursor would need rotating, which is not done.
-    rotation_ok: bool,
+    /// How the duplicated image has to be turned to look like the monitor does: the duplication
+    /// hands over a turned monitor's picture as the panel scans it out.
+    turn: Turn,
     holding: bool,
-    /// The surface acquired by `AcquireNextFrame`, when a frame is held.
-    acquired: Option<ID3D11Texture2D>,
     /// The pointer reports seen since the last read, and the count of frames that carried only
     /// those. See `frame_has_new_image`.
     pointer: PointerTrack,
@@ -759,22 +629,17 @@ impl Session {
                 / f64::from(ddesc.ModeDesc.RefreshRate.Denominator)
         };
         let hdr = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
-        if desc.Rotation.0 != 1 {
-            log::warn!(
-                "DXGI capture: output rotation {} is not applied; the picture and cursor will be unrotated",
-                desc.Rotation.0
-            );
-        }
+        let turn = Turn::of(desc.Rotation);
         log::info!(
             "DXGI display capture: {}x{} @ {refresh_hz:.0} Hz, {:?}{}{}",
             ddesc.ModeDesc.Width,
             ddesc.ModeDesc.Height,
             format,
             if hdr { ", tone-mapping HDR" } else { "" },
-            if desc.Rotation.0 != 1 {
-                format!(", rotation {}", desc.Rotation.0)
-            } else {
+            if turn == Turn::None {
                 String::new()
+            } else {
+                format!(", turned ({turn:?})")
             },
         );
         Ok(Self {
@@ -782,17 +647,16 @@ impl Session {
             context,
             output: output.clone(),
             duplication: Some(duplication),
-            width: ddesc.ModeDesc.Width,
-            height: ddesc.ModeDesc.Height,
+            width: (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left) as u32,
+            height: (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top) as u32,
             format,
             origin: (desc.DesktopCoordinates.left, desc.DesktopCoordinates.top),
             monitor,
             dpi,
             refresh_hz,
             hdr_white,
-            rotation_ok: desc.Rotation.0 == 1,
+            turn,
             holding: false,
-            acquired: None,
             pointer: PointerTrack::default(),
             have_picture: false,
         })
@@ -810,6 +674,11 @@ impl Session {
 
     fn hdr(&self) -> bool {
         self.format == DXGI_FORMAT_R16G16B16A16_FLOAT
+    }
+
+    /// Whether a picture needs the shader; otherwise it is copied as it is.
+    fn converts(&self) -> bool {
+        self.hdr() || self.turn != Turn::None
     }
 
     /// Acquire with a short bounded wait. `None` means no new desktop image in this tick: either
@@ -845,7 +714,12 @@ impl Session {
                 let resource = resource.ok_or_else(|| anyhow!("no DXGI frame resource"))?;
                 // SAFETY: the resource is the desktop image for this frame.
                 let texture: ID3D11Texture2D = resource.cast()?;
-                self.acquired = Some(texture.clone());
+                // The picture's own size is the truth; the monitor's was a first guess.
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                // SAFETY: plain descriptor read on a live texture.
+                unsafe { texture.GetDesc(&mut desc) };
+                (self.width, self.height) = self.turn.size(desc.Width, desc.Height);
+                self.format = desc.Format;
                 self.have_picture = true;
                 Ok(Some(texture))
             }
@@ -870,7 +744,6 @@ impl Session {
             return Ok(());
         }
         self.holding = false;
-        self.acquired = None;
         let Some(duplication) = self.duplication.as_ref() else {
             return Ok(());
         };
@@ -882,51 +755,28 @@ impl Session {
         }
     }
 
-    /// Forgets that a picture has been seen, so the next acquire takes the first frame even when the
-    /// desktop has not presented since (the rule that gives a new session its initial picture). A
-    /// hidden source calls this when it stops acquiring; the first frame after a re-show is then a
-    /// fresh desktop image rather than a pointer-only tick or nothing.
-    fn reset_picture(&mut self) {
-        self.have_picture = false;
-    }
-
-    /// Hands the acquired surface to the held-frame path: the returned `SurfaceHold` owns
-    /// `ReleaseFrame`, so it runs only when the consumer drops the frame (or the watchdog fires).
-    fn take_held(&mut self) -> Option<(ID3D11Texture2D, SurfaceHold)> {
-        let texture = self.acquired.take()?;
-        let duplication = self.duplication.clone()?;
-        // The session no longer owns the release: the hold does.
-        self.holding = false;
-        let hold = SurfaceHold::new(texture.clone(), move || {
-            // SAFETY: this releases the frame acquired for this surface, exactly once (the hold is
-            // one-shot); the duplication is kept alive by this clone.
-            let _ = unsafe { duplication.ReleaseFrame() };
-        });
-        Some((texture, hold))
-    }
-
     /// Rebuild the duplication on the same device/output. The old duplication must be released
     /// first: DXGI allows one per output per process, and opening a second one while the old is
     /// alive makes the new one fail with `ACCESS_LOST` immediately.
     fn reopen(&mut self) -> anyhow::Result<()> {
         self.duplication = None;
         self.holding = false;
-        self.acquired = None;
         // A fresh duplication restarts the picture: its first frame must be taken whatever it
         // reports, exactly like the first frame of a new session.
         self.have_picture = false;
+        // A mode change can move or turn the monitor, and switching HDR on or off is one too.
+        // SAFETY: plain descriptor read on a live output.
+        let odesc = unsafe { self.output.GetDesc() }.context("output GetDesc")?;
+        let name = String::from_utf16_lossy(&odesc.DeviceName);
+        self.hdr_white = crate::hdr::hdr_display_for(name.trim_end_matches('\0'));
+        self.origin = (odesc.DesktopCoordinates.left, odesc.DesktopCoordinates.top);
+        self.turn = Turn::of(odesc.Rotation);
         let hdr_white = self.hdr_white;
         // SAFETY: `self.device` owns the output's adapter and `self.output` is live.
         let duplication = unsafe { open_duplication(&self.output, &self.device, hdr_white) }
             .context("DuplicateOutput")?;
         // SAFETY: plain descriptor read on a live duplication.
         let ddesc: DXGI_OUTDUPL_DESC = unsafe { duplication.GetDesc() };
-        // A desktop reconfiguration can move the output: refresh the cursor origin too.
-        let odesc = unsafe { self.output.GetDesc() }.context("output GetDesc")?;
-        self.origin = (odesc.DesktopCoordinates.left, odesc.DesktopCoordinates.top);
-        self.rotation_ok = odesc.Rotation.0 == 1;
-        self.width = ddesc.ModeDesc.Width;
-        self.height = ddesc.ModeDesc.Height;
         self.format = ddesc.ModeDesc.Format;
         self.refresh_hz = if ddesc.ModeDesc.RefreshRate.Denominator == 0 {
             0.0
@@ -941,7 +791,6 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.acquired = None;
         if self.holding {
             self.holding = false;
             if let Some(duplication) = &self.duplication {
@@ -1123,43 +972,69 @@ impl Readback {
 // Capture thread
 // ---------------------------------------------------------------------------
 
-fn prepare(
+/// Puts an acquired picture into a free slot of the ring and publishes it. `None` when every slot is
+/// still in use (the consumer is far behind) and the picture was dropped without any GPU work.
+fn publish(
     session: &Session,
-    capture_cursor: bool,
-) -> (Option<Ring>, Option<ToneMapper>, Option<CursorSource>) {
-    let ring = Ring::new(
-        &session.device,
-        &session.context,
-        session.width,
-        session.height,
-    )
-    .map_err(|e| log::warn!("DXGI ring: {e:#}"))
-    .ok();
-    let tonemap = if session.hdr() {
-        ToneMapper::new(&session.device, session.hdr_white.unwrap_or(203.0))
-            .map_err(|e| log::warn!("DXGI tone-map: {e:#}"))
-            .ok()
-    } else {
-        None
-    };
-    // Reading the cursor is a `GetCursorInfo` per tick; nothing is compiled or allocated here until
-    // the shape changes, so it is safe to set up before the first frame.
-    let cursor = capture_cursor.then(|| CursorSource::new(session.dpi, session.monitor));
-    (ring, tonemap, cursor)
-}
-
-/// Copy an already-acquired surface straight into the copy ring (the DXGI fallback).
-fn copy_to_ring(
     ring: &mut Ring,
-    context: &ID3D11DeviceContext,
-    src: &ID3D11Texture2D,
-) -> anyhow::Result<Option<VideoFrame>> {
-    let Some(i) = ring.acquire() else {
+    converter: &mut Option<ToneMapper>,
+    texture: &ID3D11Texture2D,
+) -> anyhow::Result<Option<(usize, VideoFrame)>> {
+    let Some(slot) = ring.acquire() else {
         return Ok(None);
     };
-    // SAFETY: both BGRA8 textures are the same size on the same device.
-    unsafe { context.CopyResource(&ring.slot_texture(i), src) };
-    Ok(Some(ring.publish_current(i, context)?))
+    if session.converts() {
+        if converter.is_none() {
+            let white = session.hdr().then(|| session.hdr_white.unwrap_or(203.0));
+            *converter = Some(
+                ToneMapper::with_turn(&session.device, white, session.turn)
+                    .map_err(|e| anyhow!("shader: {e:#}"))?,
+            );
+        }
+        converter
+            .as_mut()
+            .expect("made above")
+            .run_into(
+                &session.device,
+                &session.context,
+                texture,
+                session.width,
+                session.height,
+                &ring.slot_rtv(slot),
+            )
+            .map_err(|e| anyhow!("convert: {e:#}"))?;
+    } else {
+        // SAFETY: both BGRA8 textures are the same size on the same device.
+        unsafe {
+            session
+                .context
+                .CopyResource(&ring.slot_texture(slot), texture)
+        };
+    }
+    // The fence signal and the flush submit the work that reads the desktop's surface, so the caller
+    // may give that surface back as soon as this returns.
+    let frame = ring.publish_current(slot, &session.context)?;
+    Ok(Some((slot, frame)))
+}
+
+/// Whether a refused reopen is Windows showing its secure desktop, which ends by itself.
+fn secure_desktop(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<windows::core::Error>().is_some_and(|e| {
+        e.code() == windows::Win32::Foundation::E_ACCESSDENIED
+            || e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_SESSION_DISCONNECTED
+    })
+}
+
+/// Sleeps, but not through a stop: closing a source must not wait for a long back-off.
+fn rest(stop: &AtomicBool, time: Duration) {
+    let until = Instant::now() + time;
+    while !stop.load(Ordering::Relaxed) {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(50)));
+    }
 }
 
 /// Record the publish time and the largest gap between publishes (a diagnostic).
@@ -1197,33 +1072,25 @@ fn run(
             return;
         }
     };
-    // Build the ring and tone mapper before the first frame: compiling shaders or allocating four
-    // shared textures on the first captured frame would show up as a stutter at source start.
-    let (mut ring, mut tonemap, mut cursor) =
-        prepare(&session, capture_cursor && session.rotation_ok);
-    // Held is the default for SDR, non-rotated outputs; `=0` forces the always-immediate-release
-    // copy path. `AcquireNextFrame` is exclusive, so unlike WGC there is no pool of 2–3 surfaces:
-    // the frame is given back as soon as the compositor's clone drops, and the watchdog bounds a
-    // consumer that never drops it. The ring is built lazily, once a GPU consumer has polled (see
-    // `GPU_LEASE`), so a source nothing composes never holds a surface at all.
-    let hold_wanted = !matches!(
-        std::env::var("FERROUS_CAPTURE_HOLD_DXGI").as_deref(),
-        Ok("0")
-    );
-    let mut held_broken = false;
-    let mut next_held_try = Instant::now();
-    let mut held: Option<HeldRing> = None;
-    if !hold_wanted {
-        log::info!(
-            "DXGI capture: FERROUS_CAPTURE_HOLD_DXGI=0; copying every frame (AcquireNextFrame is \
-             exclusive, so the surface is released in the same tick)"
-        );
-    }
-    let mut next_ring_try = Instant::now();
-    let mut next_tonemap_try = Instant::now();
+    // Four shared textures are made before the first picture, not on it.
+    let mut ring = Ring::new(
+        &session.device,
+        &session.context,
+        session.width,
+        session.height,
+    )
+    .map_err(|e| log::warn!("DXGI ring: {e:#}"))
+    .ok();
+    let mut converter: Option<ToneMapper> = None;
+    let mut cursor = capture_cursor.then(|| CursorSource::new(session.dpi, session.monitor));
     if start.send(Ok(session.info())).is_err() {
         return;
     }
+    // The slot of the newest picture, and whether a CPU consumer has not had it yet. The slot cannot
+    // be reused while `latest_gpu` holds its frame.
+    let mut newest: Option<usize> = None;
+    let mut cpu_owed = false;
+    let mut secure_since: Option<Instant> = None;
 
     let mut readback = Readback::new();
     let mut stats = Stats {
@@ -1272,11 +1139,6 @@ fn run(
             let elapsed = last.elapsed();
             if elapsed >= STATS_INTERVAL {
                 stats.last_log = Some(Instant::now());
-                // The held surface's longest wait belongs to this interval, so it is taken here,
-                // where the line is built, and not in the acquire loop below.
-                if let Some(h) = held.as_mut() {
-                    stats.hold_max_us = stats.hold_max_us.max(h.take_max_hold().as_micros() as u64);
-                }
                 stats.cpu_pool_pictures = readback.retained_pictures() as u64;
                 stats.cpu_pool_bytes = readback.retained_bytes() as u64;
                 stats.idle_trims = shared.idle_trims.load(Ordering::Relaxed);
@@ -1291,41 +1153,20 @@ fn run(
                         session.hdr()
                     )
                 );
-                stats.acquired = 0;
-                stats.published = 0;
-                stats.dropped = 0;
-                stats.timeouts = 0;
-                stats.lost = 0;
-                stats.pointer_only = 0;
-                stats.gpu_path = 0;
-                stats.held_path = 0;
-                stats.cpu_path = 0;
-                stats.copies = 0;
-                stats.held_stalls = 0;
-                stats.held_forced = 0;
-                stats.fallbacks = 0;
-                stats.held_max = 0;
-                stats.tone_mapped = 0;
-                stats.tonemap_us = 0;
-                stats.max_gap_us = 0;
-                stats.hold_max_us = 0;
+                stats = Stats {
+                    last_log: stats.last_log,
+                    last_publish: stats.last_publish,
+                    ..Stats::default()
+                };
             }
         }
-        // Video work follows visibility (AUDIT-CAPTURE finding 5). A hidden source does not acquire,
-        // does not copy and holds no picture: the duplication stays open so a re-show needs no
-        // device rebuild, but the next acquire after the resume takes a fresh desktop image
-        // (`reset_picture`). `wait_for_video` is woken by `set_activity`, so the resume costs one
-        // acquire interval, not a poll tick.
+        // Video work follows visibility (AUDIT-CAPTURE finding 5): a hidden source does not acquire or
+        // copy. Its last picture stays published, because a desktop that never changes would have
+        // nothing else to show when it comes back; one that did change hands over the newest picture
+        // on the first acquire. `set_activity` wakes the wait, so a resume costs one interval.
         if !shared.activity.video() {
-            if session.holding {
-                let _ = session.release();
-            }
-            session.reset_picture();
-            *shared.latest_gpu.lock() = None;
             *shared.latest.lock() = None;
-            if let Some(h) = held.as_mut() {
-                let _ = h.release_unheld();
-            }
+            cpu_owed = newest.is_some();
             shared.activity.wait_for_video(Duration::from_millis(100));
             next = Instant::now();
             continue;
@@ -1341,8 +1182,6 @@ fn run(
             break;
         }
         let scheduled = next;
-        let (w, h) = (session.width, session.height);
-
         // The pointer is a separate plane and can move without a new desktop image, so its position
         // is read on every tick, including the pointer-only ones released below. This is what keeps
         // the compositor's cursor overlay live on a static desktop; it never copies or republishes
@@ -1351,368 +1190,128 @@ fn run(
             *shared.cursor.lock() = c.poll(session.origin);
         }
 
-        let now = Instant::now();
-        if ring.as_ref().is_none_or(|r| r.size() != (w, h)) && now >= next_ring_try {
-            match Ring::new(&session.device, &session.context, w, h) {
-                Ok(r) => ring = Some(r),
-                Err(e) => {
-                    log::warn!("DXGI ring: {e:#}");
-                    next_ring_try = now + Duration::from_secs(1);
+        let acquired = session.acquire(ACQUIRE_WAIT_MS);
+        // Pointer reports arrive on real frames too, not just on the ones released below, so the
+        // handoff is unconditional and cheap (one uncontended lock only when the pointer moved).
+        if let Some(pointer) = session.take_pointer_report() {
+            *shared.last_pointer.lock() = Some(pointer);
+        }
+        let recover = match acquired {
+            Ok(Some(texture)) => {
+                failures = 0;
+                stats.acquired += 1;
+                let size = (session.width, session.height);
+                // A resize or a mode change: the size is only known from the picture itself, and a
+                // still desktop will not send that picture twice.
+                if ring.as_ref().is_none_or(|r| r.size() != size) {
+                    converter = None;
+                    newest = None;
+                    ring = Ring::new(&session.device, &session.context, size.0, size.1)
+                        .map_err(|e| warn_rate!("DXGI ring: {e:#}"))
+                        .ok();
+                }
+                let published = ring
+                    .as_mut()
+                    .map(|ring| publish(&session, ring, &mut converter, &texture));
+                drop(texture);
+                let released = session.release();
+                match published {
+                    Some(Ok(Some((slot, frame)))) => {
+                        *shared.latest_gpu.lock() = Some(frame);
+                        newest = Some(slot);
+                        cpu_owed = true;
+                        shared.note_picture();
+                        stats.published += 1;
+                        if session.converts() {
+                            stats.converted += 1;
+                        }
+                        record_publish(&mut stats);
+                    }
+                    Some(Ok(None)) => stats.dropped += 1,
+                    Some(Err(e)) => {
+                        warn_rate!("DXGI capture: {e:#}");
+                        stats.dropped += 1;
+                        converter = None;
+                    }
+                    None => stats.dropped += 1,
+                }
+                next = next_after_success(scheduled, Instant::now(), interval);
+                released.err()
+            }
+            Ok(None) => {
+                let pointer_only = session.take_pointer_only();
+                if pointer_only > 0 {
+                    // No picture, so nothing is copied or composed. The pointer itself was read above
+                    // (`CursorSource::poll`), so the compositor's overlay moved all the same.
+                    stats.pointer_only += pointer_only;
+                } else {
+                    stats.timeouts += 1;
+                }
+                next = next_after_timeout(scheduled, Instant::now(), interval);
+                None
+            }
+            Err(e) => Some(e),
+        };
+        // Only when somebody reads pixels, and from the slot rather than the desktop: a consumer that
+        // turns up on a still desktop gets the picture that is already there.
+        if cpu_owed && shared.cpu_needed() {
+            if let (Some(slot), Some(ring)) = (newest, ring.as_ref()) {
+                let (w, h) = ring.size();
+                match readback.frame(
+                    &session.device,
+                    &session.context,
+                    &ring.slot_texture(slot),
+                    w,
+                    h,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                ) {
+                    Ok(frame) => {
+                        *shared.latest.lock() = Some(frame);
+                        shared.serial.fetch_add(1, Ordering::Relaxed);
+                        cpu_owed = false;
+                        stats.cpu_path += 1;
+                    }
+                    Err(e) => warn_rate!("DXGI CPU read-back failed: {e:#}"),
                 }
             }
         }
-        // The held ring is built once a consumer is warm and rebuilt after a resize / mode change;
-        // a failed build is retried once a second instead of dropping zero-copy for the run.
-        let ring_ready = held.as_ref().is_some_and(|r| r.size() == (w, h));
-        if hold_wanted
-            && !held_broken
-            && shared.gpu_on()
-            && !session.hdr()
-            && session.rotation_ok
-            && !ring_ready
-            && now >= next_held_try
-        {
-            match HeldRing::new(&session.device, &session.context, w, h) {
-                Ok(r) => held = Some(r),
-                Err(e) => {
-                    log::warn!("DXGI held ring: {e:#}; copying frames");
-                    next_held_try = now + Duration::from_secs(1);
-                }
-            }
-        }
-        if session.hdr() && tonemap.is_none() && now >= next_tonemap_try {
-            match ToneMapper::new(&session.device, session.hdr_white.unwrap_or(203.0)) {
-                Ok(t) => tonemap = Some(t),
-                Err(e) => {
-                    log::warn!("DXGI tone-map: {e:#}");
-                    next_tonemap_try = now + Duration::from_secs(1);
-                }
-            }
-        }
-        if capture_cursor && session.rotation_ok && cursor.is_none() {
-            cursor = Some(CursorSource::new(session.dpi, session.monitor));
-        }
-
-        // DXGI allows one acquired frame at a time. Before acquiring, let go of a held frame whose
-        // consumer has already taken its own clone, and skip ticks while a consumer still holds it:
-        // `AcquireNextFrame` would fail otherwise. The watchdog is the escape hatch: a frame nobody
-        // polls (or a consumer that never lets go) is released after `DXGI_HOLD_LIMIT`, and the
-        // source copies frames until a poll proves a consumer is back — so no duplication surface
-        // can stay pinned by a source whose picture nothing composes.
-        let warm = shared.gpu_consumer_warm(GPU_LEASE);
-        let ring_ready = held.as_ref().is_some_and(|r| r.size() == (w, h));
-        let can_hold = held_allowed(
-            hold_wanted,
-            held_broken,
-            shared.gpu_on(),
-            session.hdr(),
-            session.rotation_ok,
-            ring_ready,
-            warm,
+        let Some(e) = recover else { continue };
+        // The desktop took the duplication away: a mode change, a full-screen switch, a UAC prompt.
+        // The last picture stays up meanwhile; it belongs to the ring, not to the duplication.
+        stats.lost += 1;
+        failures += 1;
+        log::info!("DXGI capture: {e:#}; recreating ({failures})");
+        rest(
+            &stop,
+            match failures {
+                1 => Duration::from_millis(100),
+                2 => Duration::from_millis(250),
+                3 => Duration::from_millis(500),
+                4..=6 => Duration::from_secs(1),
+                _ => Duration::from_secs(3),
+            },
         );
-        let limit = DXGI_HOLD_LIMIT.max(interval * 2);
-        let mut skip_acquire = false;
-        if let Some(held_ring) = held.as_mut() {
-            if shared.gpu_polled.load(Ordering::Relaxed) {
-                // The consumer has its own clone; the source's reference is no longer needed.
-                let pending = shared.latest_gpu.lock().take();
-                if held_ring.consumer_outstanding() == 0 {
-                    // Nobody but us: let go and release the duplication frame.
-                    drop(pending);
-                    held_ring.release_unheld();
-                } else {
-                    // Still out: put the frame back so polls keep seeing it while we wait.
-                    if pending.is_some() {
-                        *shared.latest_gpu.lock() = pending;
-                    }
-                    if held_ring.oldest_age().is_some_and(|age| age >= limit) {
-                        stats.held_forced += held_ring.force_release_older_than(limit) as u64;
-                        stats.fallbacks += 1;
-                        // Do not hand a released surface out again.
-                        *shared.latest_gpu.lock() = None;
-                        held_ring.release_unheld();
-                        warn_rate!(
-                            "DXGI capture: held frame outlived the watchdog; copying until the \
-                             consumer catches up"
-                        );
-                    } else {
-                        stats.held_stalls += 1;
-                        skip_acquire = true;
-                    }
-                }
-            } else {
-                // Published, not polled: keep it available for the next poll, but only for as long
-                // as the watchdog allows. Without this a source whose consumer never polls would
-                // hold a duplication frame for its whole lifetime.
-                if held_ring.oldest_age().is_some_and(|age| age >= limit) {
-                    stats.held_forced += held_ring.force_release_older_than(limit) as u64;
-                    stats.fallbacks += 1;
-                    *shared.latest_gpu.lock() = None;
-                    held_ring.release_unheld();
-                    warn_rate!(
-                        "DXGI capture: held frame was never polled; copying until a consumer asks"
-                    );
-                } else {
-                    stats.held_stalls += 1;
-                    skip_acquire = true;
-                }
+        converter = None;
+        match session.reopen() {
+            Ok(()) => {
+                secure_since = None;
+                cursor = capture_cursor.then(|| CursorSource::new(session.dpi, session.monitor));
+            }
+            Err(e)
+                if secure_desktop(&e)
+                    && secure_since.get_or_insert_with(Instant::now).elapsed()
+                        < SECURE_DESKTOP_PATIENCE =>
+            {
+                log::info!("DXGI capture: Windows has the screen to itself; waiting");
+            }
+            Err(e) => {
+                // A lost device or a monitor that is gone: the engine makes a new source instead of
+                // this one retrying a dead device forever.
+                log::warn!("DXGI capture: reopen failed: {e:#}; restarting the source");
+                break;
             }
         }
-
-        if skip_acquire {
-            next = next_after_timeout(scheduled, Instant::now(), interval);
-        } else {
-            let acquired = session.acquire(ACQUIRE_WAIT_MS);
-            // Pointer reports arrive on real frames too, not just on the ones released below, so the
-            // handoff is unconditional and cheap (one uncontended lock only when the pointer moved).
-            if let Some(pointer) = session.take_pointer_report() {
-                *shared.last_pointer.lock() = Some(pointer);
-            }
-            match acquired {
-                Ok(Some(texture)) => {
-                    failures = 0;
-                    stats.acquired += 1;
-                    if can_hold {
-                        if let Some(held_ring) = held.as_mut() {
-                            // CPU consumers read the held surface before it is handed off.
-                            if shared.cpu_needed() {
-                                match readback.frame(
-                                    &session.device,
-                                    &session.context,
-                                    &texture,
-                                    w,
-                                    h,
-                                    DXGI_FORMAT_B8G8R8A8_UNORM,
-                                ) {
-                                    Ok(frame) => {
-                                        *shared.latest.lock() = Some(frame);
-                                        shared.note_picture();
-                                        stats.cpu_path += 1;
-                                    }
-                                    Err(e) => warn_rate!("DXGI CPU read-back failed: {e:#}"),
-                                }
-                            }
-                            let Some((texture, hold)) = session.take_held() else {
-                                stats.dropped += 1;
-                                next = next_after_timeout(scheduled, Instant::now(), interval);
-                                continue;
-                            };
-                            match held_ring.publish(&texture, hold) {
-                                Ok(Some(frame)) => {
-                                    *shared.latest_gpu.lock() = Some(frame);
-                                    shared.note_picture();
-                                    shared.gpu_polled.store(false, Ordering::Relaxed);
-                                    stats.published += 1;
-                                    stats.held_path += 1;
-                                    stats.held_max = stats.held_max.max(1);
-                                    shared.note_publish(true, false);
-                                    record_publish(&mut stats);
-                                }
-                                Ok(None) => {
-                                    stats.dropped += 1;
-                                }
-                                Err(Rejected {
-                                    error: HeldError::Full,
-                                    hold,
-                                }) => {
-                                    drop(hold);
-                                    stats.dropped += 1;
-                                }
-                                Err(Rejected { error, hold }) => {
-                                    // Not shareable / device error: this surface will not share
-                                    // later either, so the rest of the run copies. The frame is
-                                    // still usable for a copy right now.
-                                    log::warn!(
-                                        "DXGI capture: holding the desktop surface failed ({error}); copying from now on"
-                                    );
-                                    held_broken = true;
-                                    stats.fallbacks += 1;
-                                    if let Some(ring_ref) = ring.as_mut() {
-                                        match copy_to_ring(ring_ref, &session.context, &texture) {
-                                            Ok(Some(frame)) => {
-                                                *shared.latest_gpu.lock() = Some(frame);
-                                                shared.note_picture();
-                                                shared.gpu_polled.store(false, Ordering::Relaxed);
-                                                stats.published += 1;
-                                                stats.gpu_path += 1;
-                                                stats.copies += 1;
-                                                shared.note_publish(false, true);
-                                                record_publish(&mut stats);
-                                            }
-                                            Ok(None) => stats.dropped += 1,
-                                            Err(e) => warn_rate!("DXGI copy failed: {e:#}"),
-                                        }
-                                    }
-                                    // ReleaseFrame after the copy is submitted.
-                                    drop(hold);
-                                }
-                            }
-                            next = next_after_success(scheduled, Instant::now(), interval);
-                        } else {
-                            next = next_after_timeout(scheduled, Instant::now(), interval);
-                        }
-                    } else {
-                        // Take the ring so the borrow ends before any recovery path replaces it.
-                        let mut ring_now = ring.take();
-                        let slot = ring_now.as_mut().and_then(Ring::acquire);
-                        let mut keep_ring = ring_now.is_some();
-                        let mut copied = false;
-                        if let (Some(i), Some(ring_ref)) = (slot, ring_now.as_mut()) {
-                            let rtv = ring_ref.slot_rtv(i);
-                            let mut ok = true;
-                            if let Some(tm) = tonemap.as_mut() {
-                                let started = shared.stats_on.then(Instant::now);
-                                match tm.run_into(
-                                    &session.device,
-                                    &session.context,
-                                    &texture,
-                                    w,
-                                    h,
-                                    &rtv,
-                                ) {
-                                    Ok(()) => {
-                                        if let Some(started) = started {
-                                            stats.tone_mapped += 1;
-                                            stats.tonemap_us +=
-                                                started.elapsed().as_micros() as u64;
-                                        }
-                                    }
-                                    Err(e) => {
-                                        warn_rate!("DXGI tone-map failed: {e:#}");
-                                        ok = false;
-                                    }
-                                }
-                            } else if session.hdr() {
-                                // HDR but the tone mapper is not ready yet: copying FP16 into a BGRA
-                                // ring would be invalid, so drop this frame and retry next tick.
-                                ok = false;
-                            } else {
-                                // SAFETY: both BGRA8 textures are the same size on the same device.
-                                unsafe {
-                                    session
-                                        .context
-                                        .CopyResource(&ring_ref.slot_texture(i), &texture);
-                                }
-                                copied = true;
-                            }
-                            if ok {
-                                // Publish (fence signal + flush) first, then release: the flush
-                                // submits the tone-map/copy that samples the duplication surface,
-                                // so DWM cannot recycle it under a draw that is only recorded, not
-                                // submitted.
-                                let published = ring_ref.publish_current(i, &session.context);
-                                if let Err(e) = session.release() {
-                                    log::info!("DXGI capture: {e:#}; recreating");
-                                    stats.lost += 1;
-                                    keep_ring = false;
-                                }
-                                match published {
-                                    Ok(frame) => {
-                                        *shared.latest_gpu.lock() = Some(frame);
-                                        shared.note_picture();
-                                        shared.gpu_polled.store(false, Ordering::Relaxed);
-                                        stats.published += 1;
-                                        stats.gpu_path += 1;
-                                        if copied {
-                                            stats.copies += 1;
-                                        }
-                                        shared.note_publish(false, copied);
-                                        record_publish(&mut stats);
-                                        if shared.cpu_needed() {
-                                            match readback.frame(
-                                                &session.device,
-                                                &session.context,
-                                                &ring_ref.slot_texture(i),
-                                                w,
-                                                h,
-                                                DXGI_FORMAT_B8G8R8A8_UNORM,
-                                            ) {
-                                                Ok(frame) => {
-                                                    *shared.latest.lock() = Some(frame);
-                                                    shared.note_picture();
-                                                    stats.cpu_path += 1;
-                                                }
-                                                Err(e) => {
-                                                    warn_rate!("DXGI CPU read-back failed: {e:#}")
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        warn_rate!("DXGI publish failed: {e:#}");
-                                        shared.gpu.store(false, Ordering::Relaxed);
-                                        *shared.latest_gpu.lock() = None;
-                                        keep_ring = false;
-                                    }
-                                }
-                                // A failed release still leaves a usable published frame, and the
-                                // next acquire reports ACCESS_LOST; the loop above recovers.
-                            } else {
-                                let _ = session.release();
-                            }
-                        } else {
-                            // No free slot: drop the frame without any GPU work.
-                            let _ = session.release();
-                            stats.dropped += 1;
-                        }
-                        ring = if keep_ring { ring_now } else { None };
-                        if !keep_ring {
-                            tonemap = None;
-                            // Do not rebuild four shared textures every tick while publish fails.
-                            next_ring_try = Instant::now() + Duration::from_secs(1);
-                        }
-                        next = next_after_success(scheduled, Instant::now(), interval);
-                    }
-                }
-                Ok(None) => {
-                    let pointer_only = session.take_pointer_only();
-                    if pointer_only > 0 {
-                        // A pointer-only frame carries no picture, so nothing is copied or
-                        // composed: that is the whole point of the filter. The pointer itself was
-                        // read above (`CursorSource::poll`), so the compositor overlay moved even
-                        // though the picture did not.
-                        stats.pointer_only += pointer_only;
-                    } else {
-                        stats.timeouts += 1;
-                    }
-                    next = next_after_timeout(scheduled, Instant::now(), interval);
-                }
-                Err(e) => {
-                    stats.lost += 1;
-                    failures += 1;
-                    log::info!("DXGI capture: {e:#}; recreating ({failures})");
-                    ring = None;
-                    tonemap = None;
-                    // Drop the held ring (its lanes' surfaces belong to the old duplication; their
-                    // one-shot `ReleaseFrame` runs when the consumer lets go) but keep the mode:
-                    // `reopen` re-reads the format and rotation, so a mode change back to
-                    // SDR/unrotated re-arms the held path instead of losing it for the run.
-                    held = None;
-                    *shared.latest_gpu.lock() = None;
-                    shared.gpu_polled.store(false, Ordering::Relaxed);
-                    let backoff = match failures {
-                        1 => Duration::from_millis(100),
-                        2 => Duration::from_millis(250),
-                        3 => Duration::from_millis(500),
-                        4..=6 => Duration::from_secs(1),
-                        _ => Duration::from_secs(3),
-                    };
-                    std::thread::sleep(backoff);
-                    // The new duplication is created on the same device/output. If that fails (a
-                    // lost device), let the engine retire and recreate the source instead of
-                    // retrying a dead device forever.
-                    readback = Readback::new();
-                    next_ring_try = Instant::now();
-                    next_tonemap_try = Instant::now();
-                    if let Err(e) = session.reopen() {
-                        log::warn!("DXGI capture: reopen failed: {e:#}; restarting the source");
-                        shared.alive.store(false, Ordering::Relaxed);
-                        break;
-                    }
-                    next = Instant::now();
-                }
-            }
-        }
+        next = Instant::now();
     }
     let _ = session.release();
     shared.alive.store(false, Ordering::Relaxed);
@@ -1764,10 +1363,10 @@ impl DxgiDisplaySource {
         self.shared.cursor.lock().clone()
     }
 
-    /// Lifetime (published, held, copies). The hardware test reads this; nothing in the app does.
+    /// Pictures published so far. The hardware test reads this; nothing in the app does.
     #[cfg(test)]
-    pub fn counters(&self) -> (u64, u64, u64) {
-        self.shared.counters()
+    fn published(&self) -> u64 {
+        self.shared.published.load(Ordering::Relaxed)
     }
 
     pub fn monitor(
@@ -1848,15 +1447,10 @@ impl crate::Source for DxgiDisplaySource {
     }
 
     fn latest_gpu_frame(&mut self) -> Option<VideoFrame> {
-        let frame = self.shared.latest_gpu.lock().clone();
-        if frame.is_some() {
-            self.shared.gpu_polled.store(true, Ordering::Relaxed);
-            self.shared.gpu_polled_at.store(
-                self.shared.epoch.elapsed().as_millis() as u64,
-                Ordering::Relaxed,
-            );
+        if !self.shared.gpu_on() {
+            return None;
         }
-        frame
+        self.shared.latest_gpu.lock().clone()
     }
 
     fn is_alive(&self) -> bool {
@@ -1868,9 +1462,8 @@ impl crate::Source for DxgiDisplaySource {
         let was_video = self.shared.activity.video();
         self.shared.activity.set(activity);
         if was_video && !activity.video {
-            // No stale picture may survive the hide; the capture thread and this clear are both
-            // idempotent, and the next acquire after the resume publishes a fresh desktop image.
-            *self.shared.latest_gpu.lock() = None;
+            // The CPU copy goes (it is the big one, and it is made again from the slot on the resume).
+            // The GPU picture stays: a still desktop would have nothing else to show.
             *self.shared.latest.lock() = None;
         }
     }
@@ -1897,60 +1490,6 @@ impl Drop for DxgiDisplaySource {
 mod tests {
     use super::*;
     use crate::Source as _;
-
-    /// A held surface is published only to a consumer that polled recently. The lease spans several
-    /// slow canvas frames (a 30 fps preview polls every 33 ms) and is far shorter than a stall.
-    #[test]
-    fn a_held_frame_needs_a_warm_consumer() {
-        let now = 10_000;
-        assert!(!warm(0, now, GPU_LEASE), "never polled is not warm");
-        assert!(warm(now - 30, now, GPU_LEASE), "a 30 fps preview is warm");
-        assert!(
-            warm(now - 400, now, GPU_LEASE),
-            "a short stall keeps the path"
-        );
-        assert!(
-            !warm(now - 5_000, now, GPU_LEASE),
-            "a stopped consumer is not"
-        );
-        assert!(GPU_LEASE > Duration::from_millis(33));
-        assert!(GPU_LEASE < Duration::from_secs(2));
-    }
-
-    /// Every term of the case gate keeps its case on the copy path: this is what makes the default
-    /// safe rather than a bet.
-    #[test]
-    fn the_held_path_is_gated_per_case() {
-        assert!(held_allowed(true, false, true, false, true, true, true));
-        assert!(
-            !held_allowed(false, false, true, false, true, true, true),
-            "FERROUS_CAPTURE_HOLD_DXGI=0"
-        );
-        assert!(
-            !held_allowed(true, true, true, false, true, true, true),
-            "the surface could not be shared"
-        );
-        assert!(
-            !held_allowed(true, false, false, false, true, true, true),
-            "GPU capture off"
-        );
-        assert!(
-            !held_allowed(true, false, true, true, true, true, true),
-            "HDR is tone-mapped"
-        );
-        assert!(
-            !held_allowed(true, false, true, false, false, true, true),
-            "a rotated output is not in canvas orientation"
-        );
-        assert!(
-            !held_allowed(true, false, true, false, true, false, true),
-            "no held ring at this size"
-        );
-        assert!(
-            !held_allowed(true, false, true, false, true, true, false),
-            "nobody polled recently"
-        );
-    }
 
     #[test]
     fn acquisition_is_paced_but_never_above_60_hz() {
@@ -1990,35 +1529,32 @@ mod tests {
     }
 
     #[test]
-    fn stats_report_copies_per_published_frame_and_the_held_path() {
+    fn stats_say_what_a_picture_cost() {
         let copied = Stats {
             acquired: 60,
             published: 60,
-            copies: 60,
-            gpu_path: 60,
             ..Stats::default()
         };
         let line = stats_line((3840, 2160), &copied, Duration::from_secs(1), false);
-        assert!(line.contains("copies 1.0/frame"), "{line}");
-        assert!(line.ends_with("path gpu"), "{line}");
-
-        let held = Stats {
-            acquired: 60,
-            published: 60,
-            held_path: 60,
-            held_max: 1,
-            hold_max_us: 33_400,
-            ..Stats::default()
-        };
-        let line = stats_line((3840, 2160), &held, Duration::from_secs(1), false);
-        assert!(line.contains("copies 0.0/frame"), "{line}");
-        assert!(line.contains("held max 1"), "{line}");
-        // The hold is reported, not hidden: it is the desktop-side cost the copy path does not have.
-        assert!(line.contains("hold max 33.4 ms"), "{line}");
-        assert!(line.ends_with("path held"), "{line}");
+        assert!(line.contains("published 60/s"), "{line}");
+        assert!(line.contains("converted 0/s, cpu reads 0/s"), "{line}");
     }
 
-    /// What the copy path's `CopyResource` costs on this GPU, so "the held path saves one copy" is a
+    /// Closing a source must not wait out a long back-off.
+    #[test]
+    fn a_stop_cuts_the_back_off_short() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (flag, at) = (stop.clone(), Instant::now());
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            flag.store(true, Ordering::Relaxed);
+        });
+        rest(&stop, Duration::from_secs(5));
+        assert!(at.elapsed() < Duration::from_secs(1));
+        t.join().unwrap();
+    }
+
+    /// What the copy path's `CopyResource` costs on this GPU, so its price is a
     /// number instead of an assumption. Publishes through the real [`Ring`] (copy + fence signal +
     /// flush, exactly the capture path) and forces completion with one staging map.
     #[test]
@@ -2111,12 +1647,12 @@ mod tests {
         }
     }
 
-    /// The default is a contract, not a flag: a real desktop, a real compositor poll, zero copies.
-    /// One test for both phases because DXGI allows one duplication per output per process and the
-    /// test harness runs tests in parallel.
+    /// Once there is a picture there always is one: while the desktop moves, after nobody asked for a
+    /// while, and across a hide. One test for all of it because DXGI allows one duplication per output
+    /// per process and the test harness runs tests in parallel.
     #[test]
     #[ignore = "needs a Windows desktop and a GPU; run with --ignored --nocapture"]
-    fn dxgi_display_holds_the_surface_and_survives_a_consumer_that_stops_polling() {
+    fn a_dxgi_source_always_has_its_last_picture() {
         use windows::Win32::Foundation::{COLORREF, RECT};
         use windows::Win32::Graphics::Gdi::{
             CreateSolidBrush, DeleteObject, FillRect, GetDC, ReleaseDC,
@@ -2156,80 +1692,43 @@ mod tests {
             }
         });
 
-        // Phase 1: a compositor-shaped consumer polls once per frame. After the warm-up copy the
-        // source must publish the duplication surface itself — zero copies.
-        let poll = |source: &mut DxgiDisplaySource, ms: u64| {
-            let started = Instant::now();
-            let mut held = 0u64;
-            let mut frames = 0u64;
-            while started.elapsed() < Duration::from_millis(ms) {
-                if let Some(frame) = source.latest_gpu_frame() {
-                    frames += 1;
-                    if crate::gpu_ring::is_held_frame(&frame) {
-                        held += 1;
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(16));
-            }
-            (frames, held)
-        };
-        let (_, _) = poll(&mut source, 300); // warm-up: copies until the first poll
-        let (frames, held) = poll(&mut source, 1_500);
-        let (published, held_published, copies) = source.counters();
-        println!(
-            "phase 1: {frames} polls, {held} held, counters (published {published}, held {held_published}, copies {copies})"
-        );
-        assert!(frames > 40, "60 fps should deliver ~90 frames in 1.5 s");
-        assert_eq!(held, frames, "every polled frame after warm-up is held");
-        assert!(
-            copies <= 2,
-            "only the warm-up frames copy ({copies} copies for {published} published)"
-        );
-        assert!(
-            held_published + 2 >= published,
-            "the path is held, not copy"
-        );
-        assert!(source.is_alive(), "capture stays alive while polled");
-
-        // Phase 2: the consumer stops for longer than the watchdog. Capture must keep acquiring
-        // (the held surface is released) and must serve a fresh frame when polling resumes, instead
-        // of pinning a duplication surface for the source's lifetime.
-        let serial_before = source.frame_serial().unwrap_or(0);
-        std::thread::sleep(Duration::from_millis(1_500));
-        assert!(source.is_alive(), "a silent consumer must not kill capture");
-        let resumed = Instant::now();
-        let mut fresh = None;
-        while resumed.elapsed() < Duration::from_millis(600) {
-            if source.frame_serial().unwrap_or(0) > serial_before {
-                fresh = source.latest_gpu_frame();
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
+        let started = Instant::now();
+        while source.latest_gpu_frame().is_none() {
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "no first picture"
+            );
+            std::thread::sleep(Duration::from_millis(5));
         }
-        let frame = fresh.expect("capture resumed publishing after the watchdog released the hold");
-        assert!(resumed.elapsed() < Duration::from_millis(600));
-        // Cold lease: this publication is a copy, which is the whole point.
-        println!(
-            "phase 2: resumed in {:?}, frame {}held",
-            resumed.elapsed(),
-            if crate::gpu_ring::is_held_frame(&frame) {
-                ""
-            } else {
-                "not "
-            }
-        );
-
-        // Phase 3: polling again re-arms the held path without restarting the source.
-        let (_, _) = poll(&mut source, 200);
-        let (_, re_armed) = poll(&mut source, 1_000);
-        println!("phase 3: {re_armed} held frames after the consumer came back");
+        // Asked far more often than the desktop presents, so a gap between two pictures would show.
+        let before = source.published();
+        let polled = Instant::now();
+        while polled.elapsed() < Duration::from_millis(1_500) {
+            assert!(
+                source.latest_gpu_frame().is_some(),
+                "the source had nothing to draw"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let published = source.published() - before;
+        println!("{published} pictures in 1.5 s, none missing");
         assert!(
-            re_armed > 20,
-            "the held path re-arms after the consumer returns ({re_armed} in 1 s)"
+            published > 40,
+            "60 fps should deliver ~90 pictures in 1.5 s"
         );
 
+        // Nobody asks for a while: it keeps capturing.
+        let before = source.published();
+        std::thread::sleep(Duration::from_millis(1_000));
+        assert!(source.published() > before, "it stopped when nobody asked");
+
+        // Hidden and shown again on a desktop that no longer changes.
         stop_motion.store(true, Ordering::Relaxed);
         let _ = motion.join();
+        source.set_activity(crate::SourceActivity::HIDDEN);
+        std::thread::sleep(Duration::from_millis(300));
+        source.set_activity(crate::SourceActivity::VISIBLE);
+        assert!(source.latest_gpu_frame().is_some(), "blank after the hide");
         drop(source);
     }
 
@@ -2565,8 +2064,8 @@ mod tests {
             (after_private as f64 - before_private as f64) / 1e6
         );
 
-        // Resume: the desktop presents again and `reset_picture` makes the first acquire
-        // unconditional, so the picture is a fresh desktop image, not the pre-hide one.
+        // Resume: the change made while hidden is waiting in the duplication, so the picture is the
+        // current desktop, not the pre-hide one.
         let resumed_at = Instant::now();
         source.set_activity(crate::SourceActivity::VISIBLE);
         let mut resumed = None;
