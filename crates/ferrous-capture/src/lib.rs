@@ -259,17 +259,20 @@ pub fn create_source(
             // `auto_size` only changes how many pixels are captured; a plain source (no engine
             // capture handle) always captures its full viewport.
             ..
-        } => Box::new(browser::BrowserSource::start(
-            url,
-            *width,
-            *height,
-            if ctx.fps > 0 {
-                (*fps).min(ctx.fps)
-            } else {
-                *fps
-            },
-            css,
-        )?),
+        } => Box::new(
+            browser::BrowserSource::start(
+                url,
+                *width,
+                *height,
+                if ctx.fps > 0 {
+                    (*fps).min(ctx.fps)
+                } else {
+                    *fps
+                },
+                css,
+            )?
+            .on_canvas(ctx.fps),
+        ),
         SourceConfig::LinkReceiver { sender, pin } => {
             let sink: Option<ferrous_link::receiver::AudioSink> = ctx.audio.clone().map(|a| {
                 let f: ferrous_link::receiver::AudioSink = a;

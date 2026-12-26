@@ -29,6 +29,7 @@ If you use one of these, a note on how it went really helps. [HARDWARE.md](HARDW
 | HDR | HDR screens are converted to normal colors as they are captured. You can't record or stream in HDR. |
 | Virtual camera | Windows 11 only. Install it once from **Tools → Install Virtual Camera…**. Older apps that only look for DirectShow cameras won't see it. |
 | OBS plugins | Plugin **sources** can run if OBS 30, 31 or 32 is installed. Plugin filters and panels don't work. |
+| Browser sources | All pages together may use half of your PC's memory, 8 GB at most. A page that needs more crashes and is started again, so it can't take the PC down with it. |
 | Other encoders than NVIDIA's | They work through FFmpeg, so each picture is copied through memory. That costs more than on NVIDIA. |
 | AV1 | Recording in AV1 needs MKV, MP4 or fragmented MP4. Replay clips use HEVC or H.264 instead. |
 | Twitch | Only takes H.264. Ferrous Studio warns you before you go live with something else. |

@@ -12629,7 +12629,7 @@ fn start_config_source(
             css,
         )?;
         return Ok(LaunchedSource {
-            source: Box::new(source),
+            source: Box::new(source.on_canvas(ctx.fps)),
             capture: Some(size),
         });
     }
@@ -12826,7 +12826,7 @@ fn sync_sources_with_video(
             continue;
         }
         if entry.config != *config {
-            // Some sources (OBS plugins) take new settings without a restart.
+            // Some sources (OBS plugins, browser pages) take new settings without a restart.
             let updated = entry.source.as_mut().is_some_and(|s| s.update(config));
             entry.config = config.clone();
             if !updated {

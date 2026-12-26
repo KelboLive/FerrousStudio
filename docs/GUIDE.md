@@ -69,6 +69,9 @@ A source is anything in your picture. Press **+** in the Sources panel:
 Plugins, and OBS plugins if you have OBS, have groups of their own. **Use one I already have** adds a copy of a source from
 another scene without capturing it twice.
 
+**Browser pages** share one browser, and a page keeps running while you change its settings. One that crashes is started
+again by itself, less often each time it fails.
+
 **On the preview:** drag to move, drag the corners to resize, and hold **Alt** while dragging an edge to crop. The round
 handle turns it. Sources snap to edges and to each other.
 

@@ -63,7 +63,13 @@ These symbols are checked by `tools/check-doc-claims.ps1` because older notes we
 - `target/` is disposable and may have been cleaned; a full Rust rebuild takes several minutes.
 - Shared preview: ring texture needs `COPY_DST`; fence `free_value = signal + 1`; check the LUID
   before opening.
-- WGC is the zero-copy capture path; DXGI held frames are not poolable (opt-in, watchdog).
+- Every capture path copies each picture into its own ring once, on the GPU. DXGI pictures are never
+  held: a held one can stop the desktop's duplication for good.
+- Browser sources share **one** browser and never two. Each source's page is closed on every way out,
+  pages nobody owns are closed, and on Windows the browser runs in a job with a process and memory
+  limit, started suspended so nothing escapes it. After a change there run
+  `cargo run --release -p ferrous-capture --example browser_stress` (all scenarios); for the Link,
+  `-p ferrous-link --example link_stress`.
 - Native child HWNDs (WebView2, preview fallback) always composite above an egui window that
   hosts them; design around airspace.
 - Use `FERROUS_PERF_LOG=1`, `FERROUS_GPU_STATS=1`, `FERROUS_CAPTURE_STATS=1`,

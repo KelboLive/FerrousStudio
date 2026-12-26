@@ -12,6 +12,7 @@
 //! alpha. Identical encoded frames are dropped before base64/image decoding,
 //! so a static page costs (almost) nothing after its first frame.
 
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Cursor};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -25,7 +26,7 @@ use base64::Engine as _;
 use ferrous_core::{FramePool, VideoFrame};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use tungstenite::stream::MaybeTlsStream;
+use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Message, WebSocket};
 
 use crate::Source;
@@ -53,14 +54,36 @@ pub fn find_browser() -> Option<PathBuf> {
     candidates.iter().map(PathBuf::from).find(|p| p.is_file())
 }
 
-type Ws = WebSocket<MaybeTlsStream<TcpStream>>;
+type Ws = WebSocket<TcpStream>;
 
 struct Cdp {
     ws: Ws,
     next_id: u64,
 }
 
+/// How long a command may take. A PC that needs longer is in no state to be asked for more.
+const ANSWER: Duration = Duration::from_secs(15);
+
 impl Cdp {
+    /// Connects to a browser. Every wait has an end: a browser that is stuck accepts a connection and
+    /// then says nothing.
+    fn connect(ws_url: &str) -> anyhow::Result<Self> {
+        let addr = address(ws_url).ok_or_else(|| anyhow::anyhow!("bad address {ws_url}"))?;
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        // A picture is one message, and a detailed 4K one is larger than the 16 MB allowed by default.
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(128 << 20))
+            .max_frame_size(Some(128 << 20));
+        let (ws, _) = tungstenite::client::client_with_config(ws_url, stream, Some(config))
+            .map_err(|e| anyhow::anyhow!("the browser didn't answer: {e}"))?;
+        ws.get_ref()
+            .set_read_timeout(Some(Duration::from_millis(200)))?;
+        Ok(Self { ws, next_id: 0 })
+    }
+
     fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> anyhow::Result<u64> {
         self.next_id += 1;
         let mut msg = json!({ "id": self.next_id, "method": method, "params": params });
@@ -79,7 +102,7 @@ impl Cdp {
         params: Value,
     ) -> anyhow::Result<Value> {
         let id = self.send(session, method, params)?;
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + ANSWER;
         while Instant::now() < deadline {
             let msg = match self.ws.read() {
                 Ok(m) => m,
@@ -747,6 +770,37 @@ struct SharedBrowser {
     pid: u32,
     ws_url: String,
     profile: PathBuf,
+    /// Holds every process of this browser, whoever started it, and ends them all with it.
+    job: Job,
+    /// One connection for opening and closing pages, one at a time: a PC that is behind is not helped by
+    /// a dozen new pages at once.
+    control: Mutex<Option<Cdp>>,
+    /// The pages that belong to a source. Anything else in the browser is a stray (see [`Self::tidy`]).
+    pages: Mutex<HashSet<String>>,
+    /// Set when the browser is given up or no longer needed.
+    ended: Arc<AtomicBool>,
+}
+
+/// How often strays are looked for.
+const TIDY_EVERY: Duration = Duration::from_secs(5);
+
+/// A source's page. It is closed when this goes, however that comes about.
+struct Page<'a> {
+    browser: &'a SharedBrowser,
+    id: String,
+}
+
+impl Drop for Page<'_> {
+    fn drop(&mut self) {
+        self.browser.pages.lock().remove(&self.id);
+        if self.browser.ended.load(Ordering::Relaxed) {
+            return;
+        }
+        // If this fails the page is a stray from here on, and is closed as one.
+        let _ = self
+            .browser
+            .command("Target.closeTarget", json!({ "targetId": self.id }));
+    }
 }
 
 impl SharedBrowser {
@@ -770,6 +824,18 @@ impl SharedBrowser {
             "--disable-background-timer-throttling",
             "--disable-renderer-backgrounding",
             "--disable-backgrounding-occluded-windows",
+            // Only what a page needs: no extensions (each a process of its own), nothing that updates,
+            // syncs or reports by itself, and pages share a handful of processes.
+            "--disable-extensions",
+            "--disable-component-extensions-with-background-pages",
+            "--disable-component-update",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--disable-default-apps",
+            "--disable-breakpad",
+            "--metrics-recording-only",
+            "--disable-features=Translate,MediaRouter,OptimizationHints",
+            "--renderer-process-limit=6",
         ])
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg("about:blank")
@@ -783,15 +849,22 @@ impl SharedBrowser {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
+            // No window, and not running yet: it is held to its limits before it can start anything.
+            cmd.creation_flags(0x0800_0000 | 0x0000_0004);
         }
         sweep_orphans();
         let mut child = cmd
             .spawn()
             .map_err(|e| anyhow::anyhow!("couldn't start {}: {e}", exe.display()))?;
-        // Every helper process the browser starts belongs to this program: if Ferrous closes or crashes,
-        // Windows ends them too (see `bind_to_program`).
-        bind_to_program(&child);
+        let job = match Job::hold(&child) {
+            Ok(job) => job,
+            Err(e) => {
+                // Never without its limits.
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("couldn't limit the browser's processes, so it was not started: {e}");
+            }
+        };
 
         // Ready when the browser writes its DevTools address: to the `DevToolsActivePort` file in its profile
         // (always, and the only way on some Windows setups) or as a "DevTools listening on ws://…" line.
@@ -824,11 +897,7 @@ impl SharedBrowser {
             // carries on, so only a failed exit, or running out of time, is a failure.
             let failed = child.try_wait().ok().flatten().filter(|st| !st.success());
             if failed.is_some() || Instant::now() >= deadline {
-                kill_tree(child.id());
-                kill_profile(&profile);
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = std::fs::remove_dir_all(&profile);
+                end(&mut child, &job, &profile);
                 anyhow::bail!(
                     "browser didn't start{}",
                     failed
@@ -844,17 +913,125 @@ impl SharedBrowser {
             pid,
             ws_url,
             profile,
+            job,
+            control: Mutex::new(None),
+            pages: Mutex::default(),
+            ended: Arc::default(),
         })
+    }
+
+    /// One command on the control connection, which is made again when it broke.
+    fn command(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        let mut control = self
+            .control
+            .try_lock_for(ANSWER)
+            .ok_or_else(|| anyhow::anyhow!("the browser is busy"))?;
+        if control.is_none() {
+            *control = Some(Cdp::connect(&self.ws_url)?);
+        }
+        let cdp = control.as_mut().expect("made above");
+        let answer = cdp.call(None, method, params);
+        if answer.is_err() {
+            // An answer that comes later must not be taken for the next command's.
+            *control = None;
+        }
+        answer
+    }
+
+    /// Opens an empty page for a source.
+    fn open_page(&self, width: u32, height: u32) -> anyhow::Result<Page<'_>> {
+        // Held until the page is on the list, so that it is never taken for a stray.
+        let mut pages = self
+            .pages
+            .try_lock_for(ANSWER)
+            .ok_or_else(|| anyhow::anyhow!("the browser is busy"))?;
+        let target = self.command(
+            "Target.createTarget",
+            json!({ "url": "about:blank", "width": width, "height": height, "newWindow": true }),
+        )?;
+        let id = target["targetId"].as_str().unwrap_or_default().to_string();
+        anyhow::ensure!(!id.is_empty(), "the browser opened no page");
+        pages.insert(id.clone());
+        Ok(Page { browser: self, id })
+    }
+
+    /// Closes every page that belongs to no source: one that was asked for but came too late, and
+    /// windows that a page opened by itself. `home` is the browser's own first page, without which it
+    /// would close.
+    fn tidy(&self, home: &str) -> anyhow::Result<usize> {
+        let Some(pages) = self.pages.try_lock() else {
+            return Ok(0); // one is being opened; there is a next time
+        };
+        let all = self.command("Target.getTargets", json!({}))?;
+        let strays: Vec<String> = all["targetInfos"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| t["type"] == "page")
+            .filter_map(|t| t["targetId"].as_str())
+            .filter(|id| *id != home && !pages.contains(*id))
+            .map(str::to_string)
+            .collect();
+        for id in &strays {
+            self.command("Target.closeTarget", json!({ "targetId": id }))?;
+        }
+        Ok(strays.len())
+    }
+
+    /// Keeps the browser tidy for as long as it is in use.
+    fn keep_tidy(this: &Arc<Self>) -> anyhow::Result<()> {
+        let (weak, ended) = (Arc::downgrade(this), this.ended.clone());
+        // It opens its first page as it starts, which can take a moment.
+        let mut home = None;
+        for _ in 0..40 {
+            let all = this.command("Target.getTargets", json!({}))?;
+            home = all["targetInfos"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|t| t["type"] == "page")
+                .and_then(|t| Some(t["targetId"].as_str()?.to_string()));
+            if home.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let home = home.ok_or_else(|| anyhow::anyhow!("the browser opened no page"))?;
+        std::thread::Builder::new()
+            .name("browser-tidy".into())
+            .spawn(move || {
+                let mut last = Instant::now();
+                while !ended.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if last.elapsed() < TIDY_EVERY {
+                        continue;
+                    }
+                    last = Instant::now();
+                    let Some(browser) = weak.upgrade() else { break };
+                    match browser.tidy(&home) {
+                        Ok(0) => {}
+                        Ok(n) => log::info!("browser sources: closed {n} page(s) nobody was using"),
+                        Err(e) => log::debug!("browser sources: {e}"),
+                    }
+                }
+            })?;
+        Ok(())
+    }
+
+    /// Ends the browser with everything it started. Its sources notice and are started again.
+    fn end(&self) {
+        if !self.ended.swap(true, Ordering::Relaxed) {
+            log::debug!("browser sources: ending browser {}", self.pid);
+            end(&mut self.child.lock(), &self.job, &self.profile);
+        }
     }
 
     /// Whether the browser still answers (its launcher process may have exited while it carries on).
     fn running(&self) -> bool {
-        let Some(addr) = self
-            .ws_url
-            .strip_prefix("ws://")
-            .and_then(|r| r.split('/').next())
-            .and_then(|a| a.parse::<std::net::SocketAddr>().ok())
-        else {
+        if self.ended.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Some(addr) = address(&self.ws_url) else {
             return false;
         };
         std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok()
@@ -869,8 +1046,12 @@ impl SharedBrowser {
         static FAILED: Mutex<Option<(Instant, String)>> = Mutex::new(None);
         const RETRY_AFTER: Duration = Duration::from_secs(30);
         let mut cur = CURRENT.lock();
-        if let Some(b) = cur.upgrade().filter(|b| b.running()) {
-            return Ok(b);
+        if let Some(b) = cur.upgrade() {
+            if b.running() {
+                return Ok(b);
+            }
+            // Sources may still hold on to it. There are never two.
+            b.end();
         }
         if let Some((at, why)) = FAILED
             .lock()
@@ -880,10 +1061,13 @@ impl SharedBrowser {
             let _ = at;
             anyhow::bail!("{why} (will try again shortly)");
         }
-        match Self::start() {
+        let started = Self::start().map(Arc::new).and_then(|b| {
+            Self::keep_tidy(&b)?;
+            Ok(b)
+        });
+        match started {
             Ok(b) => {
                 *FAILED.lock() = None;
-                let b = Arc::new(b);
                 *cur = Arc::downgrade(&b);
                 Ok(b)
             }
@@ -897,14 +1081,112 @@ impl SharedBrowser {
 
 impl Drop for SharedBrowser {
     fn drop(&mut self) {
-        kill_tree(self.pid);
-        kill_profile(&self.profile);
-        let mut child = self.child.lock();
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = std::fs::remove_dir_all(&self.profile);
+        self.end();
     }
 }
+
+/// Where a browser listens.
+fn address(ws_url: &str) -> Option<std::net::SocketAddr> {
+    ws_url
+        .strip_prefix("ws://")?
+        .split('/')
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// Ends a browser's processes and deletes its folder.
+fn end(child: &mut Child, job: &Job, profile: &std::path::Path) {
+    job.end();
+    let _ = child.kill();
+    let _ = child.wait();
+    #[cfg(not(windows))]
+    kill_profile(profile);
+    if std::fs::remove_dir_all(profile).is_ok() {
+        return;
+    }
+    // Windows lets go of the files a moment after the processes are gone.
+    let profile = profile.to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("browser-folder".into())
+        .spawn(move || {
+            for _ in 0..50 {
+                if std::fs::remove_dir_all(&profile).is_ok() || !profile.exists() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            log::warn!(
+                "browser sources: {} could not be deleted",
+                profile.display()
+            );
+        });
+}
+
+/// Pages that keep failing are tried less and less often: every attempt costs a page, and a page that
+/// brought the browser down once will do it again.
+mod patience {
+    use super::*;
+
+    /// A page that ran this long was all right.
+    const WELL: Duration = Duration::from_secs(60);
+    const LONGEST: Duration = Duration::from_secs(60);
+
+    static FAILED: Mutex<Vec<(String, u32, Instant)>> = Mutex::new(Vec::new());
+
+    /// How long to leave a page alone after it failed `times` times in a row.
+    pub(super) fn wait_after(times: u32) -> Duration {
+        Duration::from_secs(1 << times.min(6)).min(LONGEST)
+    }
+
+    /// How much longer to leave `url` alone.
+    pub(super) fn wait(url: &str) -> Option<Duration> {
+        FAILED
+            .lock()
+            .iter()
+            .find(|f| f.0 == url)
+            .and_then(|f| f.2.checked_duration_since(Instant::now()))
+            .filter(|d| !d.is_zero())
+    }
+
+    /// A page ended by itself after `ran`.
+    pub(super) fn failed(url: &str, ran: Duration) {
+        let mut all = FAILED.lock();
+        let at = all.iter().position(|f| f.0 == url);
+        let times = match at.map(|i| all.swap_remove(i)) {
+            Some(f) if ran < WELL => f.1 + 1,
+            _ => 1,
+        };
+        // Pages nobody has tried for a while need no memory.
+        all.retain(|f| f.2 + LONGEST * 2 > Instant::now());
+        all.push((url.to_string(), times, Instant::now() + wait_after(times)));
+    }
+}
+
+/// What a source shows. It can change while the page runs.
+#[derive(Clone, Debug, PartialEq)]
+struct Wanted {
+    url: String,
+    width: u32,
+    height: u32,
+    fps: u32,
+    css: String,
+}
+
+impl Wanted {
+    fn new(url: &str, width: u32, height: u32, fps: u32, css: &str) -> Self {
+        Self {
+            url: url.to_string(),
+            width: width.clamp(16, 3840),
+            height: height.clamp(16, 2160),
+            fps,
+            css: css.to_string(),
+        }
+    }
+}
+
+/// How long a changed setting has to rest before the page follows: an address is typed letter by letter.
+const SETTLE: Duration = Duration::from_millis(600);
 
 pub struct BrowserSource {
     latest: Arc<Mutex<Option<VideoFrame>>>,
@@ -918,6 +1200,13 @@ pub struct BrowserSource {
     stop: Arc<AtomicBool>,
     /// Keeps the shared browser running while this source exists.
     browser: Arc<SharedBrowser>,
+    /// What to show, and since when.
+    wanted: Arc<Mutex<(Wanted, Instant)>>,
+    capture: CaptureSize,
+    /// Whether the engine decides how many pixels are captured.
+    auto: bool,
+    /// The canvas rate, above which pictures are wasted; 0 = unknown.
+    canvas_fps: u32,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -962,7 +1251,12 @@ fn every_nth_frame(fps: u32) -> u32 {
 
 impl BrowserSource {
     pub fn start(url: &str, width: u32, height: u32, fps: u32, css: &str) -> anyhow::Result<Self> {
-        Self::start_sized(url, width, height, (width, height), fps, css).map(|(s, _)| s)
+        Self::start_sized(
+            Wanted::new(url, width, height, fps, css),
+            (width, height),
+            false,
+        )
+        .map(|(s, _)| s)
     }
 
     /// A source whose page lays out at `viewport` but only captures `capture` pixels. Used by the
@@ -974,21 +1268,28 @@ impl BrowserSource {
         fps: u32,
         css: &str,
     ) -> anyhow::Result<(Self, CaptureSize)> {
-        Self::start_sized(url, viewport.0, viewport.1, capture, fps, css)
+        let wanted = Wanted::new(url, viewport.0, viewport.1, fps, css);
+        Self::start_sized(wanted, capture, true)
+    }
+
+    /// Tells the source the canvas rate, for settings that change while it runs.
+    pub fn on_canvas(mut self, fps: u32) -> Self {
+        self.canvas_fps = fps;
+        self
     }
 
     fn start_sized(
-        url: &str,
-        width: u32,
-        height: u32,
+        wanted: Wanted,
         capture: (u32, u32),
-        fps: u32,
-        css: &str,
+        auto: bool,
     ) -> anyhow::Result<(Self, CaptureSize)> {
-        let (width, height) = (width.clamp(16, 3840), height.clamp(16, 2160));
+        if patience::wait(&wanted.url).is_some() {
+            // The same words every time: a new text would be a new message to the user.
+            anyhow::bail!("The page stopped working. It is tried again, less and less often.");
+        }
         let capture = CaptureSize::new(capture.0, capture.1);
         let browser = SharedBrowser::acquire()?;
-        let ws_url = browser.ws_url.clone();
+        let wanted = Arc::new(Mutex::new((wanted, Instant::now())));
         let latest: Arc<Mutex<Option<VideoFrame>>> = Arc::default();
         let serial = Arc::new(AtomicU64::new(0));
         let last_poll = Arc::new(Mutex::new(Instant::now()));
@@ -1000,16 +1301,18 @@ impl BrowserSource {
             alive.clone(),
             stop.clone(),
             serial.clone(),
-            capture.0.clone(),
+            capture.clone(),
         );
-        let (url, css) = (url.to_string(), css.to_string());
+        let (b2, w2) = (browser.clone(), wanted.clone());
         let thread = std::thread::Builder::new()
             .name("browser-source".into())
             .spawn(move || {
-                if let Err(e) = run(
-                    &ws_url, &url, width, height, fps, &css, &c2, &l2, &p2, &s2, &n2,
-                ) {
+                let started = Instant::now();
+                if let Err(e) = run(&b2, &w2, &c2, &l2, &p2, &s2, &n2) {
                     log::warn!("browser source: {e}");
+                    if !s2.load(Ordering::Relaxed) {
+                        patience::failed(&w2.lock().0.url, started.elapsed());
+                    }
                     #[cfg(test)]
                     eprintln!("browser source error: {e}");
                 }
@@ -1023,6 +1326,10 @@ impl BrowserSource {
                 alive,
                 stop,
                 browser,
+                wanted,
+                capture: capture.clone(),
+                auto,
+                canvas_fps: 0,
                 thread: Some(thread),
             },
             capture,
@@ -1036,71 +1343,100 @@ extern "C" {
     fn libc_geteuid() -> u32;
 }
 
-/// Ends a browser and every helper process it started (renderer, GPU, utility…). Killing only the main
-/// process can leave those behind.
-fn kill_tree(pid: u32) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .creation_flags(0x0800_0000)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(not(windows))]
-    let _ = pid;
+/// Everything a browser starts, held together by Windows: ended all at once when the browser is, or when
+/// Ferrous goes, however it goes (closed, crashed, killed from Task Manager). And however wrong things
+/// go inside, it cannot take the PC with it: there is a most that all of it together may use.
+#[cfg(windows)]
+struct Job(windows::Win32::Foundation::HANDLE);
+
+// SAFETY: a job handle may be used from any thread.
+#[cfg(windows)]
+unsafe impl Send for Job {}
+#[cfg(windows)]
+unsafe impl Sync for Job {}
+
+/// The most processes one browser may have. Pages share six; the rest is the browser's own and frames
+/// from other sites.
+#[cfg(windows)]
+const MOST_PROCESSES: u32 = 48;
+
+/// The most memory one browser may use with all its processes: half of what the PC has, within reason.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn most_memory(total: u64) -> u64 {
+    const GB: u64 = 1 << 30;
+    (total / 2).clamp(2 * GB, 8 * GB)
 }
 
-/// Puts the browser in a job object that ends all of its processes when Ferrous exits, however it exits
-/// (closed, crashed, killed from Task Manager). Without this, a browser source left Edge processes behind
-/// every time the program closed, and they piled up run after run.
 #[cfg(windows)]
-fn bind_to_program(child: &Child) {
-    use std::os::windows::io::AsRawHandle;
-    use std::sync::OnceLock;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    };
-    static JOB: OnceLock<isize> = OnceLock::new();
-    let job = *JOB.get_or_init(|| unsafe {
-        let Ok(job) = CreateJobObjectW(None, windows::core::PCWSTR::null()) else {
-            return 0;
+#[link(name = "ntdll", kind = "raw-dylib")]
+extern "system" {
+    fn NtResumeProcess(process: windows::Win32::Foundation::HANDLE) -> i32;
+}
+
+#[cfg(windows)]
+impl Job {
+    /// Puts a process that has not run yet in a job of its own, and lets it go.
+    fn hold(child: &Child) -> anyhow::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         };
-        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let set = SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            &info as *const _ as *const std::ffi::c_void,
-            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        );
-        if set.is_err() {
-            return 0;
+        let total = sysinfo::System::new().map_or(0, |mut s| {
+            s.refresh_memory();
+            s.total_memory()
+        });
+        let process = HANDLE(child.as_raw_handle());
+        // SAFETY: plain calls on handles that are live here; the limits outlive their call.
+        unsafe {
+            let job = Self(CreateJobObjectW(None, windows::core::PCWSTR::null())?);
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+                | JOB_OBJECT_LIMIT_JOB_MEMORY;
+            info.BasicLimitInformation.ActiveProcessLimit = MOST_PROCESSES;
+            info.JobMemoryLimit = most_memory(total) as usize;
+            SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )?;
+            AssignProcessToJobObject(job.0, process)?;
+            let status = NtResumeProcess(process);
+            anyhow::ensure!(status >= 0, "it could not be let go ({status:#x})");
+            Ok(job)
         }
-        job.0 as isize
-    });
-    if job == 0 {
-        log::warn!("browser source: couldn't create the job that cleans up its processes");
-        return;
     }
-    let ok = unsafe {
-        AssignProcessToJobObject(
-            HANDLE(job as *mut std::ffi::c_void),
-            HANDLE(child.as_raw_handle()),
-        )
-    };
-    if let Err(e) = ok {
-        log::warn!("browser source: couldn't add the browser to the cleanup job: {e}");
+
+    fn end(&self) {
+        // SAFETY: the handle is live; ending an empty job does nothing.
+        let _ = unsafe { windows::Win32::System::JobObjects::TerminateJobObject(self.0, 1) };
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Job {
+    fn drop(&mut self) {
+        // SAFETY: closed only here. Closing the last handle ends whatever is still inside.
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
     }
 }
 
 #[cfg(not(windows))]
-fn bind_to_program(_child: &Child) {}
+struct Job;
+
+#[cfg(not(windows))]
+impl Job {
+    fn hold(_: &Child) -> anyhow::Result<Self> {
+        Ok(Self)
+    }
+
+    fn end(&self) {}
+}
 
 /// Browsers left running by an earlier Ferrous that didn't get to clean up (an older version, or a crash
 /// before the job existed): each one's profile folder is named `ferrous-browser-<owner pid>-…`. Ends the
@@ -1162,7 +1498,8 @@ fn sweep_orphans() {
 }
 
 /// Ends every process started with this profile folder (the browser may have handed over to a child that
-/// is no longer under the launched process).
+/// is no longer under the launched process). Windows' job does this without looking.
+#[cfg(not(windows))]
 fn kill_profile(profile: &std::path::Path) {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let Ok(mut sys) = System::new() else { return };
@@ -1186,36 +1523,58 @@ fn rand_suffix() -> u64 {
         .unwrap_or(0)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Makes the page look the way `wanted` says, but for its address. Returns the id of the script that adds
+/// the custom CSS, if there is one, to be handed in again with the next change.
+fn dress(
+    cdp: &mut Cdp,
+    s: Option<&str>,
+    wanted: &Wanted,
+    script: Option<String>,
+) -> anyhow::Result<Option<String>> {
+    cdp.call(
+        s,
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": wanted.width, "height": wanted.height, "deviceScaleFactor": 1, "mobile": false }),
+    )?;
+    if let Some(id) = script {
+        cdp.call(
+            s,
+            "Page.removeScriptToEvaluateOnNewDocument",
+            json!({ "identifier": id }),
+        )?;
+    }
+    if wanted.css.trim().is_empty() {
+        return Ok(None);
+    }
+    let js = format!(
+        "(()=>{{const add=()=>{{const s=document.createElement('style');s.textContent={};(document.head||document.documentElement).appendChild(s)}};if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',add);else add();}})()",
+        serde_json::to_string(&wanted.css)?
+    );
+    let added = cdp.call(
+        s,
+        "Page.addScriptToEvaluateOnNewDocument",
+        json!({ "source": js }),
+    )?;
+    Ok(added["identifier"].as_str().map(str::to_string))
+}
+
 fn run(
-    ws_url: &str,
-    url: &str,
-    width: u32,
-    height: u32,
-    fps: u32,
-    css: &str,
-    capture: &Mutex<(u32, u32)>,
+    browser: &SharedBrowser,
+    wanted: &Mutex<(Wanted, Instant)>,
+    capture: &CaptureSize,
     latest: &Mutex<Option<VideoFrame>>,
     last_poll: &Mutex<Instant>,
     stop: &AtomicBool,
     serial: &AtomicU64,
 ) -> anyhow::Result<()> {
-    let (ws, _) = tungstenite::connect(ws_url)?;
-    if let MaybeTlsStream::Plain(s) = ws.get_ref() {
-        s.set_read_timeout(Some(Duration::from_millis(200)))?;
-    }
-    let mut cdp = Cdp { ws, next_id: 0 };
-    // A window of its own, sized for this source: a background tab of a shared window would stop painting.
-    let target = cdp.call(
-        None,
-        "Target.createTarget",
-        json!({ "url": "about:blank", "width": width, "height": height, "newWindow": true }),
-    )?;
-    let target_id = target["targetId"].as_str().unwrap_or_default().to_string();
+    let mut now = wanted.lock().0.clone();
+    // Closed at the end of this function, whichever way that is reached.
+    let page = browser.open_page(now.width, now.height)?;
+    let mut cdp = Cdp::connect(&browser.ws_url)?;
     let attached = cdp.call(
         None,
         "Target.attachToTarget",
-        json!({ "targetId": target_id, "flatten": true }),
+        json!({ "targetId": page.id, "flatten": true }),
     )?;
     let session = attached["sessionId"]
         .as_str()
@@ -1223,6 +1582,8 @@ fn run(
         .to_string();
     let s = Some(session.as_str());
     cdp.call(s, "Page.enable", json!({}))?;
+    // Says when the page crashes, which nothing else would.
+    cdp.call(s, "Inspector.enable", json!({}))?;
     // With several windows open only the newest counts as visible and focused; the others stop painting.
     // These make every source's page behave as the one in front.
     cdp.call(
@@ -1230,30 +1591,14 @@ fn run(
         "Emulation.setFocusEmulationEnabled",
         json!({ "enabled": true }),
     )?;
-    cdp.call(
-        s,
-        "Emulation.setDeviceMetricsOverride",
-        json!({ "width": width, "height": height, "deviceScaleFactor": 1, "mobile": false }),
-    )?;
     // Transparent page background, like OBS's browser source.
     cdp.call(
         s,
         "Emulation.setDefaultBackgroundColorOverride",
         json!({ "color": { "r": 0, "g": 0, "b": 0, "a": 0 } }),
     )?;
-    if !css.trim().is_empty() {
-        let js = format!(
-            "(()=>{{const add=()=>{{const s=document.createElement('style');s.textContent={};(document.head||document.documentElement).appendChild(s)}};if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',add);else add();}})()",
-            serde_json::to_string(css)?
-        );
-        cdp.call(
-            s,
-            "Page.addScriptToEvaluateOnNewDocument",
-            json!({ "source": js }),
-        )?;
-    }
-    // Chromium sends a frame per paint; skip frames to honour the fps cap.
-    let every_nth = every_nth_frame(fps);
+    let mut script = dress(&mut cdp, s, &now, None)?;
+    let mut every_nth = every_nth_frame(now.fps);
     // PNG while the page may be see-through. WebP carries the same pixels in fewer bytes, but the
     // bytes only cross a local socket; what counts is the work per picture, and Chromium's lossless
     // WebP encoder takes several times longer than its PNG one (measured on an animated,
@@ -1278,9 +1623,9 @@ fn run(
         lossless_format
     };
     let mut jpeg_allowed = !force_lossless;
-    let mut capture_now = *capture.lock();
+    let mut capture_now = capture.get();
     // Never ask for more pixels than the page has (Chromium wouldn't upscale them anyway).
-    capture_now = (capture_now.0.min(width), capture_now.1.min(height));
+    capture_now = (capture_now.0.min(now.width), capture_now.1.min(now.height));
     cdp.call(
         s,
         "Page.startScreencast",
@@ -1288,7 +1633,7 @@ fn run(
     )?;
     let mut bad_frames = 0;
     // Navigate last: the screencast must already be running on the page.
-    cdp.send(s, "Page.navigate", json!({ "url": url }))?;
+    cdp.send(s, "Page.navigate", json!({ "url": now.url }))?;
 
     let stats_on = std::env::var("FERROUS_CAPTURE_STATS").is_ok_and(|v| v == "1");
     let mut stats = BrowserStats::new(stats_on);
@@ -1300,7 +1645,7 @@ fn run(
     let mut pool = FramePool::default();
     let mut repeats = RepeatFilter::default();
     let mut geometry: Option<FrameGeometry> = None;
-    let mut hint = (width, height);
+    let mut hint = (now.width, now.height);
     let mut opaque_frames = 0u32;
 
     // The screencast only sends a frame when the page repaints, so a page that sits still (or a window
@@ -1312,11 +1657,13 @@ fn run(
     // is stopped until a frame is asked for again.
     const IDLE: Duration = Duration::from_secs(1);
     let mut last_frame = Instant::now();
-    let mut snapshot: Option<u64> = None;
+    let mut snapshot: Option<(u64, Instant)> = None;
+    // A page that owes a picture this long is stuck (a script that never ends).
+    const STUCK: Duration = Duration::from_secs(30);
     let mut screencasting = true;
     // The page's own viewport, used to take a still of it at the capture size below. A full-size
     // still keeps the old request exactly (a clip could composite a transparent page differently).
-    let shot = |capture: (u32, u32)| {
+    let shot = |capture: (u32, u32), (width, height): (u32, u32)| {
         if capture == (width, height) {
             return json!({ "format": "png", "fromSurface": true });
         }
@@ -1335,10 +1682,34 @@ fn run(
     };
     while !stop.load(Ordering::Relaxed) {
         let idle = last_poll.lock().elapsed() >= IDLE;
+        // A setting changed, and has rested since: the page follows without being opened again.
+        let next = {
+            let w = wanted.lock();
+            (w.0 != now && w.1.elapsed() >= SETTLE).then(|| w.0.clone())
+        };
+        if let Some(next) = next {
+            // Nothing may arrive while the commands wait for their answers: a picture that is dropped
+            // there is never acknowledged, and the next one never sent.
+            cdp.send(s, "Page.stopScreencast", json!({}))?;
+            script = dress(&mut cdp, s, &next, script)?;
+            every_nth = every_nth_frame(next.fps);
+            let load = next.url != now.url || next.css != now.css;
+            now = next;
+            format = if forced_jpeg { JPEG } else { lossless_format };
+            opaque_frames = 0;
+            repeats.reset();
+            snapshot = None;
+            capture_now = capture.get();
+            capture_now = (capture_now.0.min(now.width), capture_now.1.min(now.height));
+            screencasting = false;
+            if load {
+                cdp.send(s, "Page.navigate", json!({ "url": now.url }))?;
+            }
+        }
         // The item was resized: change how many pixels are captured, never the page's layout or
         // state. Stopping and starting the screencast keeps the page loaded (no navigation).
-        let want = *capture.lock();
-        let want = (want.0.min(width), want.1.min(height));
+        let want = capture.get();
+        let want = (want.0.min(now.width), want.1.min(now.height));
         if want != capture_now {
             capture_now = want;
             if !idle && screencasting {
@@ -1367,7 +1738,14 @@ fn run(
             )?;
             last_frame = Instant::now();
             if snapshot.is_none() {
-                snapshot = Some(cdp.send(s, "Page.captureScreenshot", shot(capture_now))?);
+                snapshot = Some((
+                    cdp.send(
+                        s,
+                        "Page.captureScreenshot",
+                        shot(capture_now, (now.width, now.height)),
+                    )?,
+                    Instant::now(),
+                ));
             }
         }
         let msg = match cdp.ws.read() {
@@ -1380,14 +1758,30 @@ fn run(
             }
             Err(e) => return Err(e.into()),
         };
+        if !idle && snapshot.is_some_and(|(_, at)| at.elapsed() >= STUCK) {
+            anyhow::bail!("the page stopped answering");
+        }
         if !idle && snapshot.is_none() && last_frame.elapsed() >= QUIET {
             last_frame = Instant::now();
-            snapshot = Some(cdp.send(s, "Page.captureScreenshot", shot(capture_now))?);
+            snapshot = Some((
+                cdp.send(
+                    s,
+                    "Page.captureScreenshot",
+                    shot(capture_now, (now.width, now.height)),
+                )?,
+                Instant::now(),
+            ));
         }
         let Some(Message::Text(t)) = msg else {
             continue;
         };
         let v: Value = serde_json::from_str(&t)?;
+        if matches!(
+            v["method"].as_str(),
+            Some("Inspector.targetCrashed" | "Target.detachedFromTarget")
+        ) {
+            anyhow::bail!("the page crashed");
+        }
         // A page can become transparent on navigation. Switching back to lossless before the new
         // page paints keeps its alpha correct; without this, an opaque -> transparent navigation
         // would composite the page on black.
@@ -1407,7 +1801,7 @@ fn run(
                 screencast_params(format, capture_now.0, capture_now.1, every_nth),
             )?;
         }
-        if snapshot.is_some() && v["id"].as_u64() == snapshot {
+        if snapshot.is_some_and(|(id, _)| v["id"].as_u64() == Some(id)) {
             snapshot = None;
             if stats.on {
                 stats.snapshots += 1;
@@ -1566,7 +1960,6 @@ fn run(
         }
     }
     // Close this source's window; the browser itself stays for the other sources.
-    let _ = cdp.send(None, "Target.closeTarget", json!({ "targetId": target_id }));
     Ok(())
 }
 
@@ -1595,6 +1988,37 @@ impl Source for BrowserSource {
 
     fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
+    }
+
+    /// The page follows a changed setting by itself (see [`SETTLE`]).
+    fn update(&mut self, config: &ferrous_core::SourceConfig) -> bool {
+        let ferrous_core::SourceConfig::Browser {
+            url,
+            width,
+            height,
+            fps,
+            css,
+            auto_size,
+        } = config
+        else {
+            return false;
+        };
+        if *auto_size != self.auto || !self.is_alive() {
+            return false;
+        }
+        let fps = match self.canvas_fps {
+            0 => *fps,
+            most => (*fps).min(most),
+        };
+        let next = Wanted::new(url, *width, *height, fps, css);
+        let mut wanted = self.wanted.lock();
+        if wanted.0 != next {
+            if !self.auto {
+                self.capture.set(next.width, next.height);
+            }
+            *wanted = (next, Instant::now());
+        }
+        true
     }
 
     fn pids(&self) -> Vec<u32> {
@@ -2226,6 +2650,133 @@ mod tests {
     }
 
     #[test]
+    fn a_page_that_keeps_failing_is_tried_less_and_less_often() {
+        let waits: Vec<u64> = (1..=8).map(|n| patience::wait_after(n).as_secs()).collect();
+        assert_eq!(waits, [2, 4, 8, 16, 32, 60, 60, 60]);
+        let url = "test://keeps-failing";
+        assert!(patience::wait(url).is_none());
+        patience::failed(url, Duration::from_secs(1));
+        patience::failed(url, Duration::from_secs(1));
+        let left = patience::wait(url).expect("left alone for now");
+        assert!(left > Duration::from_secs(2) && left <= Duration::from_secs(4));
+        // It ran well for a while before it failed: that counts as the first time.
+        patience::failed(url, Duration::from_secs(600));
+        assert!(patience::wait(url).expect("left alone") <= Duration::from_secs(2));
+    }
+
+    #[test]
+    fn the_browser_never_gets_all_the_memory() {
+        const GB: u64 = 1 << 30;
+        assert_eq!(most_memory(64 * GB), 8 * GB);
+        assert_eq!(most_memory(8 * GB), 4 * GB);
+        assert_eq!(most_memory(0), 2 * GB, "an unknown PC is a small one");
+    }
+
+    /// Waits for a picture whose first pixel is `bgr`.
+    fn shows(src: &mut BrowserSource, size: (u32, u32), bgr: [u8; 3]) -> bool {
+        (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            src.latest_frame()
+                .is_some_and(|f| (f.width, f.height) == size && f.data[..3] == bgr)
+        })
+    }
+
+    fn how_many_pages(browser: &SharedBrowser) -> usize {
+        let all = browser.command("Target.getTargets", json!({})).unwrap();
+        let all = all["targetInfos"].as_array().unwrap();
+        all.iter().filter(|t| t["type"] == "page").count()
+    }
+
+    #[test]
+    fn a_changed_setting_changes_the_page_that_is_there() {
+        let _one = SERIAL.lock();
+        if find_browser().is_none() {
+            eprintln!("no browser; skipping");
+            return;
+        }
+        let page = |c: &str| format!("data:text/html,<body style='margin:0;background:{c}'>");
+        let mut src = BrowserSource::start(&page("%23ff0000"), 200, 100, 30, "").expect("start");
+        assert!(shows(&mut src, (200, 100), [0, 0, 255]), "red");
+        let config = |url: String, width, css: &str| ferrous_core::SourceConfig::Browser {
+            url,
+            width,
+            height: 100,
+            fps: 30,
+            css: css.into(),
+            auto_size: false,
+        };
+        // Typed letter by letter: every step is a change, and only the last is opened.
+        let last = page("%2300ff00");
+        for end in 1..=last.len() {
+            assert!(src.update(&config(last[..end].into(), 200, "")));
+        }
+        assert!(shows(&mut src, (200, 100), [0, 255, 0]), "green");
+        assert!(src.update(&config(last.clone(), 300, "")));
+        assert!(shows(&mut src, (300, 100), [0, 255, 0]), "wider");
+        assert!(src.update(&config(
+            last.clone(),
+            300,
+            "body{background:#0000ff !important}"
+        )));
+        assert!(shows(&mut src, (300, 100), [255, 0, 0]), "its CSS");
+        assert!(src.update(&config(last, 300, "")));
+        assert!(shows(&mut src, (300, 100), [0, 255, 0]), "without it again");
+        assert_eq!(how_many_pages(&src.browser), 2, "its own and the first");
+    }
+
+    #[test]
+    fn a_page_that_crashes_is_noticed_and_leaves_nothing_behind() {
+        let _one = SERIAL.lock();
+        if find_browser().is_none() {
+            eprintln!("no browser; skipping");
+            return;
+        }
+        let red = "data:text/html,<body style='margin:0;background:%23ff0000'>";
+        let mut stays = BrowserSource::start(red, 200, 100, 30, "").expect("start");
+        assert!(shows(&mut stays, (200, 100), [0, 0, 255]));
+        let crash = "chrome://crash";
+        let mut src = BrowserSource::start(crash, 200, 100, 30, "").expect("start");
+        for _ in 0..100 {
+            let _ = src.latest_frame();
+            if !src.is_alive() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!src.is_alive(), "nobody noticed");
+        drop(src);
+        assert!(
+            BrowserSource::start(crash, 200, 100, 30, "").is_err(),
+            "not at once again"
+        );
+        assert_eq!(how_many_pages(&stays.browser), 2);
+        assert!(stays.is_alive(), "the others go on");
+    }
+
+    #[test]
+    fn a_page_that_belongs_to_no_source_is_closed() {
+        let _one = SERIAL.lock();
+        if find_browser().is_none() {
+            eprintln!("no browser; skipping");
+            return;
+        }
+        let red = "data:text/html,<body style='margin:0;background:%23ff0000'>";
+        let mut src = BrowserSource::start(red, 200, 100, 30, "").expect("start");
+        assert!(shows(&mut src, (200, 100), [0, 0, 255]));
+        for _ in 0..3 {
+            src.browser
+                .command("Target.createTarget", json!({ "url": "about:blank" }))
+                .unwrap();
+        }
+        let until = Instant::now() + TIDY_EVERY * 3;
+        while how_many_pages(&src.browser) > 2 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert_eq!(how_many_pages(&src.browser), 2);
+        assert!(src.is_alive());
+    }
+
+    #[test]
     #[ignore]
     fn stress_many_sources() {
         let page = "data:text/html,<html><body style='margin:0'><div style='width:50px;height:50px;background:red;animation:a 1s infinite alternate'></div><style>@keyframes a{to{transform:translateX(300px)}}</style></body></html>";
@@ -2249,12 +2800,7 @@ mod tests {
         let b = SharedBrowser::acquire().unwrap();
         let page = "data:text/html,<body style='margin:0'><div style='width:300px;height:120px;background:linear-gradient(90deg,%23ff0040,%2300a0ff,%23ffee00)'></div><div style='margin:10px;width:200px;height:80px;background:rgba(10,200,90,0.37);border-radius:30px;box-shadow:0 0 25px rgba(0,0,0,0.6)'></div><p style='font:20px serif;color:%23123456'>Sharp text 12345</p>";
         for f in ["png", "webp"] {
-            let (ws, _) = tungstenite::connect(b.ws_url.as_str()).unwrap();
-            if let MaybeTlsStream::Plain(s) = ws.get_ref() {
-                s.set_read_timeout(Some(Duration::from_millis(200)))
-                    .unwrap();
-            }
-            let mut cdp = Cdp { ws, next_id: 0 };
+            let mut cdp = Cdp::connect(&b.ws_url).unwrap();
             let t = cdp
                 .call(
                     None,
@@ -2329,12 +2875,7 @@ mod tests {
         // the content most likely to show JPEG artifacts.
         let page = "data:text/html,<body style='margin:0;background:%23101828;color:%23e8eef7'><div style='font:24px sans-serif;padding:32px'>Sharp text 0123456789 - Ferrous browser source</div><div style='margin:8px 32px;width:760px;height:160px;background:linear-gradient(90deg,%23ff0040,%2300a0ff,%23ffee00)'></div><div style='margin:16px 32px;width:420px;height:140px;border-radius:24px;background:rgba(255,255,255,0.18);border:2px solid white'></div></body>";
         let capture = |format: &str, quality: u32| -> VideoFrame {
-            let (ws, _) = tungstenite::connect(browser.ws_url.as_str()).unwrap();
-            if let MaybeTlsStream::Plain(s) = ws.get_ref() {
-                s.set_read_timeout(Some(Duration::from_millis(200)))
-                    .unwrap();
-            }
-            let mut cdp = Cdp { ws, next_id: 0 };
+            let mut cdp = Cdp::connect(&browser.ws_url).unwrap();
             let t = cdp
                 .call(
                     None,
