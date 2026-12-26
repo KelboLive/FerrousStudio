@@ -446,6 +446,7 @@ fn fade_transition_and_studio_preview() {
     );
     scenes.current = 0;
     scenes.transition = ferrous_core::Transition {
+        volume: 1.0,
         kind: ferrous_core::TransitionKind::Fade,
         duration_ms: 1200,
     };
@@ -525,6 +526,7 @@ fn stinger_transition_overlays_video() {
     );
     scenes.add_scene("Other");
     scenes.transition = ferrous_core::Transition {
+        volume: 1.0,
         kind: ferrous_core::TransitionKind::Stinger {
             path: clip,
             cut_point_ms: 2000,

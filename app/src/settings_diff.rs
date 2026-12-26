@@ -1767,7 +1767,7 @@ fn number_value(path: &[String], number: &serde_json::Number) -> FieldValue {
     if last.ends_with("_fps") || last == "fps" {
         if last == "max_fps" {
             return if value == 0.0 {
-                plain("Unlimited")
+                plain("Automatic (60 fps)")
             } else {
                 with_unit(format!("{whole} fps"), "fps")
             };
@@ -2789,7 +2789,7 @@ mod tests {
         );
 
         assert_eq!(format_value("video.fps", &json!(60)), "60 fps");
-        assert_eq!(format_value("ui.max_fps", &json!(0)), "Unlimited");
+        assert_eq!(format_value("ui.max_fps", &json!(0)), "Automatic (60 fps)");
         assert_eq!(format_value("ui.max_fps", &json!(144)), "144 fps");
         assert_eq!(format_value("audio.mic_delay_ms", &json!(160)), "160 ms");
         assert_eq!(format_value("audio.mic_delay_ms", &json!(0)), "0 ms");

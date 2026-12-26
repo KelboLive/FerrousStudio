@@ -7,6 +7,7 @@
 **Record your screen and go live on Windows. Free and open source.**
 
 Familiar if you know OBS, with vertical video, TikTok LIVE, a soundboard and two-PC streaming built in.
+No account needed. No ads. No tracking.
 
 [**Download**](https://github.com/KelboLive/FerrousStudio/releases/latest) &nbsp;|&nbsp; [User guide](docs/GUIDE.md) &nbsp;|&nbsp; [All features](docs/FEATURES.md) &nbsp;|&nbsp; [Report a problem](https://github.com/KelboLive/FerrousStudio/issues)
 
@@ -25,6 +26,18 @@ Familiar if you know OBS, with vertical video, TikTok LIVE, a soundboard and two
 - **Capture games safely.** Nothing is injected into the game.
 - **Use two PCs.** Ferrous Link sends picture and sound from your gaming PC to your streaming PC over your home network.
 - **Arrange it your way.** Drag, resize or float the panels, and save your layouts.
+
+## Your privacy
+
+**What you capture stays on your PC until you choose to send it somewhere.**
+
+- **Nothing is collected.** No account, no ads, no usage tracking, and crash reports are never sent for you.
+- **Your files are yours.** Recordings, scenes and settings are saved on your PC and never uploaded.
+- **Your camera, mic and screen are only shared when you share them:** by going live, or by sending them to your other PC.
+- **It does go online for a few things.** It asks GitHub whether there is a new version, which you can turn off, and it
+  connects to the services you use, such as Twitch or TikTok.
+
+The [privacy page](PRIVACY.md) lists every connection the app makes, and the code is here for anyone to check.
 
 ## Coming from OBS
 

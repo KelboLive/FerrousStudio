@@ -1883,6 +1883,7 @@ dependencies = [
  "ferrous-encode",
  "ferrous-engine",
  "ferrous-link",
+ "ferrous-mf-encode",
  "ferrous-obs",
  "ferrous-plugins",
  "ferrous-remote",
@@ -2021,14 +2022,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ferrous-ffgpu"
-version = "1.1.6"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "ferrous-link"
 version = "1.1.6"
 dependencies = [
@@ -2079,6 +2072,7 @@ dependencies = [
 name = "ferrous-mf-encode"
 version = "0.1.0"
 dependencies = [
+ "crossbeam-channel",
  "log",
  "thiserror 2.0.21",
  "windows",

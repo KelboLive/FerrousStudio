@@ -118,8 +118,37 @@ fn probe_timeout_args(input: &str) -> Vec<String> {
     a
 }
 
-/// Whether a media input has an audio stream and its video frame rate, from one `ffmpeg -i` listing.
-fn probe_media(ffmpeg_path: &Path, input: &str) -> (bool, Option<u32>) {
+/// What one `ffmpeg -i` listing says about a media input.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MediaInfo {
+    audio: bool,
+    /// The video's frame rate.
+    fps: Option<u32>,
+    alpha: Alpha,
+}
+
+/// Whether a video has see-through parts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Alpha {
+    #[default]
+    None,
+    /// In the picture itself: FFmpeg hands it over as it is.
+    Plain,
+    /// WebM keeps it beside the picture, and only this decoder reads it. The others, and Windows'
+    /// own, show the picture as if nothing in it were see-through.
+    Beside(&'static str),
+}
+
+/// Whether `input` is a video with see-through parts that only FFmpeg can show. Asks FFmpeg about the
+/// kinds of file that can be one, and about no others.
+pub(crate) fn needs_ffmpeg_for_alpha(ffmpeg_path: &Path, input: &str) -> bool {
+    let kind = Path::new(input).extension().and_then(|e| e.to_str());
+    kind.is_some_and(|e| e.eq_ignore_ascii_case("webm") || e.eq_ignore_ascii_case("mkv"))
+        && url_scheme(input).is_none()
+        && probe_media(ffmpeg_path, input).alpha != Alpha::None
+}
+
+fn probe_media(ffmpeg_path: &Path, input: &str) -> MediaInfo {
     let mut args: Vec<String> = ["-hide_banner", "-nostdin"]
         .iter()
         .map(|s| s.to_string())
@@ -134,16 +163,52 @@ fn probe_media(ffmpeg_path: &Path, input: &str) -> (bool, Option<u32>) {
         .output();
     match out {
         Ok(o) => parse_stream_info(&String::from_utf8_lossy(&o.stderr)),
-        Err(_) => (false, None),
+        Err(_) => MediaInfo::default(),
     }
 }
 
-/// An input's audio presence and video rate, from FFmpeg's stream listing.
-fn parse_stream_info(text: &str) -> (bool, Option<u32>) {
+/// How the first video stream keeps its transparency, if it has any.
+fn parse_alpha(text: &str) -> Alpha {
+    let mut lines = text.lines();
+    let Some(video) = lines.find(|l| l.contains("Stream #") && l.contains("Video:")) else {
+        return Alpha::None;
+    };
+    let about = video.split("Video:").nth(1).unwrap_or_default();
+    // The tags of this stream only.
+    let beside = lines
+        .take_while(|l| !l.contains("Stream #"))
+        .any(|l| match l.split_once(':') {
+            Some((k, v)) => k.trim().eq_ignore_ascii_case("alpha_mode") && v.trim() == "1",
+            None => false,
+        });
+    match about.split_whitespace().next().map(|c| c.trim_matches(',')) {
+        Some("vp9") if beside => return Alpha::Beside("libvpx-vp9"),
+        Some("vp8") if beside => return Alpha::Beside("libvpx"),
+        _ => {}
+    }
+    let formats = [
+        "yuva", "gbrap", "rgba", "bgra", "argb", "abgr", "ya8", "ya16",
+    ];
+    let plain = about
+        .split(|c: char| c == ',' || c == '(' || c.is_whitespace())
+        .any(|w| formats.iter().any(|f| w.starts_with(f)));
+    if plain {
+        Alpha::Plain
+    } else {
+        Alpha::None
+    }
+}
+
+/// An input's streams, from FFmpeg's listing.
+fn parse_stream_info(text: &str) -> MediaInfo {
     let audio = text
         .lines()
         .any(|l| l.contains("Stream #") && l.contains("Audio:"));
-    (audio, parse_video_fps(text))
+    MediaInfo {
+        audio,
+        fps: parse_video_fps(text),
+        alpha: parse_alpha(text),
+    }
 }
 
 /// The frame rate on the first video stream line (`"..., 1920x1080, 120 fps, 120 tbr, ..."`).
@@ -356,14 +421,17 @@ impl FfmpegSource {
         mut input: Input<'_>,
         audio: Option<AudioSink>,
     ) -> anyhow::Result<Self> {
-        let (has_audio, source_fps) = match &input {
+        let info = match &input {
             Input::Media { input, .. } => probe_media(ffmpeg_path, input),
-            Input::Device { audio_device, .. } => (audio_device.is_some(), None),
+            Input::Device { audio_device, .. } => MediaInfo {
+                audio: audio_device.is_some(),
+                ..Default::default()
+            },
         };
         if let Input::Media { source_fps: sf, .. } = &mut input {
-            *sf = source_fps;
+            *sf = info.fps;
         }
-        let want_audio = audio.is_some() && has_audio;
+        let want_audio = audio.is_some() && info.audio;
         let restart_on_exit = matches!(
             input,
             Input::Device { .. } | Input::Media { looping: true, .. }
@@ -378,7 +446,15 @@ impl FfmpegSource {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        args.extend(input_args(&input));
+        let mut from = input_args(&input);
+        if let Alpha::Beside(decoder) = info.alpha {
+            // Decoding on the graphics card would take the decoder's place.
+            if let Some(i) = from.iter().position(|a| a == "-hwaccel") {
+                from.drain(i..i + 2);
+            }
+            args.extend(["-c:v".to_string(), decoder.to_string()]);
+        }
+        args.extend(from);
         args.extend(
             [
                 "-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "bgra", "pipe:1",
@@ -786,13 +862,77 @@ mod tests {
         let text = r#"Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':
   Stream #0:0[0x1](und): Video: h264 (High), yuv420p(tv, bt709), 1920x1080, 29.97 fps, 29.97 tbr, 15360 tbn
   Stream #0:1[0x2](und): Audio: aac (LC), 48000 Hz, stereo, fltp, 128 kb/s"#;
-        assert_eq!(parse_stream_info(text), (true, Some(30)));
+        let info = |audio, fps| MediaInfo {
+            audio,
+            fps,
+            ..Default::default()
+        };
+        assert_eq!(parse_stream_info(text), info(true, Some(30)));
         let silent = "  Stream #0:0: Video: h264, yuv420p, 1280x720, 120 fps, 120 tbr";
-        assert_eq!(parse_stream_info(silent), (false, Some(120)));
+        assert_eq!(parse_stream_info(silent), info(false, Some(120)));
         assert_eq!(
             parse_stream_info("  Stream #0:1: Audio: aac, 48000 Hz, stereo"),
-            (true, None)
+            info(true, None)
         );
+    }
+
+    #[test]
+    fn a_see_through_video_is_recognised() {
+        let vp9 = "  Stream #0:0: Video: vp9 (Profile 0), yuv420p(tv), 128x128, 30 fps\n    Metadata:\n      alpha_mode      : 1\n  Stream #0:1: Audio: opus";
+        assert_eq!(parse_alpha(vp9), Alpha::Beside("libvpx-vp9"));
+        let mkv = "  Stream #0:0: Video: vp8, yuv420p, 128x128\n      ALPHA_MODE      : 1";
+        assert_eq!(parse_alpha(mkv), Alpha::Beside("libvpx"));
+        let mov =
+            "  Stream #0:0: Video: prores (4444) (ap4h / 0x68), yuva444p12le(tv, bt709), 1920x1080";
+        assert_eq!(parse_alpha(mov), Alpha::Plain);
+        let plain = "  Stream #0:0: Video: vp9 (Profile 0), yuv420p(tv), 128x128, 30 fps";
+        assert_eq!(parse_alpha(plain), Alpha::None);
+        assert_eq!(parse_alpha("nothing"), Alpha::None);
+    }
+
+    /// The whole way: a WebM that is see-through on the right arrives see-through on the right.
+    #[test]
+    fn a_see_through_webm_stays_see_through() {
+        let ffmpeg = ferrous_encode::ffmpeg::locate("");
+        let clip = std::env::temp_dir().join(format!("ferrous-alpha-{}.webm", std::process::id()));
+        let made = ffmpeg::command(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("color=red:s=64x64:r=30:d=2,format=yuva420p,geq=lum='p(X,Y)':cb='p(X,Y)':cr='p(X,Y)':a='if(lt(X,32),255,0)'")
+            .args(["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p"])
+            .arg(&clip)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            eprintln!("no FFmpeg with VP9 here: skipped");
+            return;
+        }
+        let path = clip.to_string_lossy();
+        assert!(needs_ffmpeg_for_alpha(&ffmpeg, &path));
+        let input = Input::Media {
+            input: &path,
+            looping: false,
+            hw_decode: true,
+            fps: 60,
+            source_fps: None,
+        };
+        let mut source = FfmpegSource::start(&ffmpeg, input, None).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let frame = loop {
+            if let Some(f) = source.latest_frame() {
+                break f;
+            }
+            assert!(std::time::Instant::now() < until, "no picture");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let alpha = |x: usize| frame.data[(32 * frame.width as usize + x) * 4 + 3];
+        assert!(
+            alpha(8) > 240 && alpha(56) < 15,
+            "{} {}",
+            alpha(8),
+            alpha(56)
+        );
+        drop(source);
+        let _ = std::fs::remove_file(&clip);
     }
 
     #[test]

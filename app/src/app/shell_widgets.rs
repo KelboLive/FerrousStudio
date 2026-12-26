@@ -78,30 +78,6 @@ pub(super) fn transition_options(ui: &mut egui::Ui, kind: &mut TransitionKind) {
             ui.add(egui::Slider::new(softness, 0.0..=1.0).max_decimals(2));
             ui.checkbox(invert, "Invert");
         }
-        TransitionKind::Stinger { path, cut_point_ms } => {
-            if ui.small_button("Choose video…").clicked() {
-                if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("Video", &["webm", "mov", "mp4", "mkv"])
-                    .pick_file()
-                {
-                    *path = p;
-                }
-            }
-            ui.label(
-                RichText::new(
-                    path.file_name()
-                        .map(|f| f.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                )
-                .small(),
-            );
-            ui.add(
-                egui::DragValue::new(cut_point_ms)
-                    .range(0..=10_000)
-                    .prefix("cut at ")
-                    .suffix(" ms"),
-            );
-        }
         TransitionKind::Matte {
             path,
             layout,

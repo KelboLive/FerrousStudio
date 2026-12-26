@@ -72,9 +72,9 @@ Each part owns one job. Knowing what it must *not* do is usually the quickest wa
 Also in the repository: `plugins/example` (start your own plugin from this), `plugins/vst3-test-gain` (for tests),
 `fuzz` (robustness tests) and `vendor` (copies of egui with small changes, each described in its `FERROUS-PATCH.md`).
 
-Two crates are unfinished experiments, built and tested but **not part of the app**: `ferrous-ffgpu` (FFmpeg decoding
-straight to the graphics card) and `ferrous-mf-encode` (Windows' own hardware encoders). Don't build on them without
-asking.
+`ferrous-mf-encode` compresses video with Windows' own hardware encoders, for AMD and Intel cards. Streams and
+recordings **don't use it yet**: they use FFmpeg on those cards. It has to pass on real ones first. Start the app with
+`--check-encoders` to try every card in a PC; it writes `encoder-check/report.txt` in the settings folder and opens it.
 
 ## Finding your way in the code
 

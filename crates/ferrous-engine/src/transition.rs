@@ -84,7 +84,11 @@ mod tests {
     use super::*;
 
     fn t(kind: TransitionKind, duration_ms: u32) -> Transition {
-        Transition { kind, duration_ms }
+        Transition {
+            kind,
+            duration_ms,
+            volume: 1.0,
+        }
     }
 
     #[test]

@@ -18,7 +18,7 @@ impl FerrousApp {
                         .extra_inputs
                         .iter()
                         .any(|e| e.id == ch.id)
-                    || ch.active()
+                    || (ch.active() && ch.id != ferrous_audio::STINGER_CHANNEL)
             })
             .collect();
         // Which group (if any) a channel belongs to, and whether that group is collapsed into one

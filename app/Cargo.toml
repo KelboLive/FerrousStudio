@@ -50,6 +50,7 @@ ferrous-tiktok = { workspace = true, features = ["egui", "keyring-store", "live"
 tokio = { version = "1", features = ["rt"] }
 
 [target.'cfg(windows)'.dependencies]
+ferrous-mf-encode.workspace = true
 # Custom browser docks: a WebView2 child window laid over the dock's rect.
 wry = { version = "0.58", default-features = false }
 # The notification-area icon takes the main window's HWND (see app/src/tray.rs).

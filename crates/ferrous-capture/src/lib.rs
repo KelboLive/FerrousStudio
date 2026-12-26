@@ -309,7 +309,9 @@ pub fn create_source(
             // Played in this process when Windows can (no helper process, hardware decoding straight to the
             // compositor's NV12 path); FFmpeg when it can't, or when FERROUS_FFMPEG_MEDIA is set.
             #[cfg(windows)]
-            if std::env::var_os("FERROUS_FFMPEG_MEDIA").is_none() {
+            if std::env::var_os("FERROUS_FFMPEG_MEDIA").is_none()
+                && !ffsource::needs_ffmpeg_for_alpha(&ctx.ffmpeg, input)
+            {
                 match mfmedia::MfMediaSource::start(
                     input,
                     *looping,

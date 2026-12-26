@@ -41,6 +41,7 @@ mod settings_ui;
 mod setup;
 mod sheet;
 mod starter_sounds;
+mod starter_stingers;
 mod startup;
 mod theme;
 mod tiktok;
@@ -69,6 +70,18 @@ fn main() -> eframe::Result {
                 std::process::exit(2);
             }
         }
+        std::process::exit(0);
+    }
+    // Tries every graphics card's own encoder and opens the report. For people helping to test AMD and
+    // Intel cards; the app itself doesn't start.
+    #[cfg(windows)]
+    if args.get(1).is_some_and(|a| a == "--check-encoders") {
+        let folder = ferrous_core::paths::config_dir().join("encoder-check");
+        let _ = std::fs::create_dir_all(&folder);
+        let report = folder.join("report.txt");
+        let text = ferrous_mf_encode::check::run(&folder);
+        let _ = std::fs::write(&report, text.replace('\n', "\r\n"));
+        let _ = std::process::Command::new("notepad").arg(&report).spawn();
         std::process::exit(0);
     }
     {

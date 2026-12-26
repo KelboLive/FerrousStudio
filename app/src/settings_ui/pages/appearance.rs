@@ -90,7 +90,7 @@ impl SettingsWindow {
             row(ui, "ui.max_fps", "Window frame rate", what, focus, |ui| {
                 let label = |v: u32| {
                     if v == 0 {
-                        "Unlimited".to_string()
+                        "Automatic (60 fps)".to_string()
                     } else {
                         format!("{v} fps")
                     }

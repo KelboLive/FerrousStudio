@@ -22,7 +22,6 @@ members = [
     "crates/ferrous-vcam-source",
     "crates/ferrous-obs",
     "crates/ferrous-tiktok",
-    "crates/ferrous-ffgpu",
     "tools/obs-host",
     "plugins/vst3-test-gain",
     "crates/ferrous-plugin-api",
@@ -55,6 +54,7 @@ ferrous-vst3 = { path = "crates/ferrous-vst3" }
 ferrous-vcam = { path = "crates/ferrous-vcam" }
 ferrous-obs = { path = "crates/ferrous-obs" }
 ferrous-tiktok = { path = "crates/ferrous-tiktok" }
+ferrous-mf-encode = { path = "crates/ferrous-mf-encode" }
 
 anyhow = "1"
 thiserror = "2"

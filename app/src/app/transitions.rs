@@ -79,8 +79,10 @@ impl FerrousApp {
 /// The kind of transition, how long it takes and what else it can be set to. Returns the size of its
 /// rows, for one that follows.
 fn transition_controls(ui: &mut egui::Ui, transition: &mut ferrous_core::Transition) -> Vec2 {
+    let before = transition.kind.clone();
     transition_tiles(ui, &mut transition.kind);
     ui.add_space(theme::SPACE_XS);
+    stinger_options(ui, transition);
     if !matches!(transition.kind, TransitionKind::Cut) {
         let r = kit::slider_to(
             ui,
@@ -97,12 +99,185 @@ fn transition_controls(ui: &mut egui::Ui, transition: &mut ferrous_core::Transit
         }
     }
     transition_options(ui, &mut transition.kind);
+    if matches!(
+        transition.kind,
+        TransitionKind::Stinger { .. } | TransitionKind::Matte { .. }
+    ) {
+        let mut percent = (transition.volume * 100.0).round() as u32;
+        let r = kit::slider_to(
+            ui,
+            "Sound",
+            &mut percent,
+            0..=200,
+            0..=100,
+            kit::Unit::of(" %"),
+            Some(100),
+        );
+        if r.changed() {
+            transition.volume = percent as f32 / 100.0;
+        }
+        r.on_hover_text("How loud the video's own sound is. Your viewers and recordings hear it.");
+    }
     let size = Vec2::new(
         ui.available_width(),
         theme::control_height() + theme::SPACE_XS,
     );
     more_transitions(ui, &mut transition.kind, size);
+    settle_new_kind(&before, transition);
     size
+}
+
+/// A stinger just chosen starts with one of ours, so there is something to play; leaving one of ours
+/// gives back the usual length, which would be far too long for a fade.
+fn settle_new_kind(before: &TransitionKind, now: &mut ferrous_core::Transition) {
+    if std::mem::discriminant(before) == std::mem::discriminant(&now.kind) {
+        return;
+    }
+    let ours = crate::starter_stingers::STINGERS;
+    if matches!(&now.kind, TransitionKind::Stinger { path, .. } if path.as_os_str().is_empty()) {
+        if let Err(e) = ours[0].use_in(now) {
+            log::warn!("could not save the {} stinger: {e}", ours[0].name);
+        }
+    } else if matches!(before, TransitionKind::Stinger { path, .. } if ours.iter().any(|s| s.is_playing_from(path)))
+    {
+        now.duration_ms = ferrous_core::Transition::default().duration_ms;
+    }
+}
+
+/// Which stinger plays: one of ours, or a video of the user's own.
+fn stinger_options(ui: &mut egui::Ui, transition: &mut ferrous_core::Transition) {
+    let TransitionKind::Stinger { path, .. } = &transition.kind else {
+        return;
+    };
+    let ours = crate::starter_stingers::STINGERS;
+    let playing = ours.iter().position(|s| s.is_playing_from(path));
+    let own = (playing.is_none() && !path.as_os_str().is_empty()).then(|| path.clone());
+    let mut pick = None;
+    let gap = ui.spacing().item_spacing.x;
+    let w =
+        ((ui.available_width() - gap * (ours.len() as f32 - 1.0)) / ours.len() as f32).min(150.0);
+    ui.horizontal(|ui| {
+        for (i, s) in ours.iter().enumerate() {
+            if stinger_tile(ui, s, playing == Some(i), w).clicked() {
+                pick = Some(s);
+            }
+        }
+    });
+    if let Some(s) = pick {
+        if let Err(e) = s.use_in(transition) {
+            log::warn!("could not save the {} stinger: {e}", s.name);
+        }
+        return;
+    }
+    let name = own.as_deref().and_then(|p| p.file_name());
+    let label = name.map_or("Use my own video".into(), |n| {
+        n.to_string_lossy().into_owned()
+    });
+    let size = Vec2::new(
+        ui.available_width(),
+        theme::control_height() + theme::SPACE_XS,
+    );
+    let row = secondary_action(
+        ui,
+        Lead::Icon(Icon::Folder, theme::hue::blue()),
+        &label,
+        own.is_some(),
+        true,
+        size,
+    )
+    .on_hover_text(
+        "A video with a see-through background works best, such as a WebM or MOV stinger.",
+    );
+    if row.clicked() {
+        if let Some(p) = rfd::FileDialog::new()
+            .add_filter("Video", &["webm", "mov", "mp4", "mkv"])
+            .pick_file()
+        {
+            if let TransitionKind::Stinger { path, .. } = &mut transition.kind {
+                *path = p;
+            }
+        }
+    }
+    let longest = transition.duration_ms.max(1);
+    if let TransitionKind::Stinger { path, cut_point_ms } = &mut transition.kind {
+        if !path.as_os_str().is_empty() {
+            kit::slider_to(
+                ui,
+                "Change scene at",
+                cut_point_ms,
+                0..=10_000,
+                0..=longest,
+                kit::Unit::of(" ms"),
+                playing.map(|i| ours[i].cut_point_ms),
+            )
+            .on_hover_text(
+                "The moment the video covers the whole picture, so the change is not seen.",
+            );
+        }
+    }
+}
+
+/// One of our stingers as a small picture with its name under it.
+fn stinger_tile(
+    ui: &mut egui::Ui,
+    s: &crate::starter_stingers::StarterStinger,
+    on: bool,
+    w: f32,
+) -> egui::Response {
+    let picture = w * 9.0 / 16.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, picture + 20.0), Sense::click());
+    let image = Rect::from_min_size(rect.min, Vec2::new(w, picture));
+    let (p, radius) = (ui.painter(), theme::radius_control());
+    let lit = kit::lit(ui, &resp);
+    if let Some(tex) = stinger_thumb(ui.ctx(), s) {
+        let dim = 0.82 + 0.18 * if on { 1.0 } else { lit };
+        egui::Image::new(egui::load::SizedTexture::new(tex.id(), image.size()))
+            .corner_radius(radius)
+            .tint(Color32::from_gray((255.0 * dim) as u8))
+            .paint_at(ui, image);
+    }
+    if on {
+        p.rect_stroke(
+            image,
+            radius,
+            Stroke::new(2.0, theme::accent()),
+            StrokeKind::Inside,
+        );
+    }
+    if resp.has_focus() {
+        p.rect_stroke(image, radius, theme::focus_ring(), StrokeKind::Outside);
+    }
+    let font = if on {
+        theme::font_display(theme::TYPE_MICRO)
+    } else {
+        theme::font_ui(theme::TYPE_MICRO)
+    };
+    p.text(
+        Pos2::new(rect.center().x, rect.bottom() - 8.0),
+        Align2::CENTER_CENTER,
+        s.name,
+        font,
+        theme::text(),
+    );
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, s.name));
+    resp
+}
+
+/// The picture of one of our stingers, decoded once.
+fn stinger_thumb(
+    ctx: &egui::Context,
+    s: &crate::starter_stingers::StarterStinger,
+) -> Option<egui::TextureHandle> {
+    let id = egui::Id::new(("stinger_thumb", s.id));
+    if let Some(t) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return Some(t);
+    }
+    let img = image::load_from_memory(s.thumb).ok()?.to_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    let img = egui::ColorImage::from_rgba_unmultiplied(size, &img);
+    let tex = ctx.load_texture(s.id, img, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    Some(tex)
 }
 
 /// The icon and colour a transition has wherever it is shown.

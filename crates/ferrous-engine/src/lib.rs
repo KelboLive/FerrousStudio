@@ -565,7 +565,7 @@ impl MultiviewStatus {
     /// measured or nothing was drawn.
     pub fn per_tile_gpu_ms(&self) -> Option<f32> {
         let ms = self.gpu_ms?;
-        (self.drawn_tiles > 0).then(|| ms / self.drawn_tiles as f32)
+        (self.drawn_tiles > 0).then_some(ms / self.drawn_tiles as f32)
     }
 }
 
@@ -6617,7 +6617,7 @@ impl GpuBusy {
             self.seen = false;
             return None;
         }
-        (self.seen && secs > 0.0).then(|| ms / secs)
+        (self.seen && secs > 0.0).then_some(ms / secs)
     }
 }
 
@@ -7733,7 +7733,16 @@ fn render_loop(
                 let stinger = match &cfg.kind {
                     ferrous_core::TransitionKind::Stinger { path, .. }
                     | ferrous_core::TransitionKind::Matte { path, .. } => {
-                        Some(StingerClip::open(path, &env.ffmpeg, video.fps))
+                        // Its strip is not in the mixer: it is there for a second, and its volume is
+                        // set with the transition.
+                        let channel = (cfg.volume > 0.0).then(|| {
+                            let ch = env
+                                .mixer
+                                .source_channel(ferrous_audio::STINGER_CHANNEL, "Stinger");
+                            ch.set_volume(cfg.volume);
+                            ch
+                        });
+                        Some(StingerClip::open(path, &env.ffmpeg, video.fps, channel))
                     }
                     _ => None,
                 };
@@ -10805,6 +10814,7 @@ impl WipeMaps {
 struct StingerClip {
     source: Option<Box<dyn Source>>,
     opening: Option<Receiver<Box<dyn Source>>>,
+    channel: Option<Arc<ferrous_audio::AudioChannel>>,
     since: Instant,
 }
 
@@ -10812,7 +10822,16 @@ impl StingerClip {
     /// How long the outgoing scene waits for the first picture before the transition runs without it.
     const PATIENCE: Duration = Duration::from_millis(1500);
 
-    fn open(path: &Path, ffmpeg: &Path, fps: u32) -> Self {
+    fn open(
+        path: &Path,
+        ffmpeg: &Path,
+        fps: u32,
+        channel: Option<Arc<ferrous_audio::AudioChannel>>,
+    ) -> Self {
+        let audio: Option<ferrous_capture::AudioSink> = channel.clone().map(|c| {
+            let sink: ferrous_capture::AudioSink = Arc::new(move |samples: &[f32]| c.push(samples));
+            sink
+        });
         let (tx, rx) = crossbeam_channel::bounded(1);
         let config = SourceConfig::Media {
             input: path.display().to_string(),
@@ -10821,7 +10840,7 @@ impl StingerClip {
         };
         let ctx = ferrous_capture::SourceContext {
             ffmpeg: ffmpeg.to_path_buf(),
-            audio: None,
+            audio,
             item_id: 0,
             fps,
             notice: None,
@@ -10841,6 +10860,7 @@ impl StingerClip {
         Self {
             source: None,
             opening: spawned.is_ok().then_some(rx),
+            channel,
             since: Instant::now(),
         }
     }
@@ -10870,10 +10890,21 @@ impl StingerClip {
 impl Drop for StingerClip {
     fn drop(&mut self) {
         if let Some(source) = self.source.take() {
+            let channel = self.channel.take();
+            let from = channel.as_ref().map_or(0.0, |c| c.volume());
             // If no thread can be had the closure is dropped here, and the source with it.
             let _ = thread::Builder::new()
                 .name("stinger-stop".into())
-                .spawn(move || drop(source));
+                .spawn(move || {
+                    // A sound longer than the transition fades instead of being cut off.
+                    if let Some(ch) = channel {
+                        for step in (0..10).rev() {
+                            ch.set_volume(from * step as f32 / 10.0);
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                    }
+                    drop(source);
+                });
         }
     }
 }
@@ -14027,7 +14058,7 @@ mod stinger_clip_tests {
             return;
         };
         let asked = Instant::now();
-        let mut c = StingerClip::open(&path, &ffmpeg, 60);
+        let mut c = StingerClip::open(&path, &ffmpeg, 60, None);
         let open = asked.elapsed();
         assert!(c.waiting(), "nothing can have been decoded yet");
         let mut frames = 0;
@@ -14050,7 +14081,7 @@ mod stinger_clip_tests {
     #[test]
     fn a_missing_clip_is_given_up_on() {
         let ffmpeg = ferrous_encode::ffmpeg::locate("");
-        let mut c = StingerClip::open(Path::new("/no/such/clip.webm"), &ffmpeg, 60);
+        let mut c = StingerClip::open(Path::new("/no/such/clip.webm"), &ffmpeg, 60, None);
         let asked = Instant::now();
         while c.waiting() {
             thread::sleep(Duration::from_millis(5));

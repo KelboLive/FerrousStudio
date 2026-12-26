@@ -277,6 +277,9 @@ impl LevelTap {
     }
 }
 
+/// The channel a stinger's own sound plays through.
+pub const STINGER_CHANNEL: &str = "stinger";
+
 /// One mixer channel: a device, or a source that carries audio (media file,
 /// capture card). Controls and meters are lock-free for the UI.
 pub struct AudioChannel {
@@ -2214,7 +2217,7 @@ impl MixPass {
             } else {
                 let step = (gain - from) / (n / CHANNELS) as f32;
                 let mut g = from;
-                for frame in self.scratch.chunks_exact_mut(CHANNELS) {
+                for frame in self.scratch.as_chunks_mut::<CHANNELS>().0 {
                     g += step;
                     for s in frame {
                         *s *= g;
@@ -3737,7 +3740,7 @@ mod mix_tests {
         let mut run = |level: f32| {
             ch.push(&[0.5f32; N]);
             pass.tick(&mixer, &channels, 1, false);
-            for frame in pass.chunks[0].chunks_exact(CHANNELS) {
+            for frame in pass.chunks[0].as_chunks::<CHANNELS>().0 {
                 assert!((frame[0] - last).abs() < 0.005, "{last} to {}", frame[0]);
                 last = frame[0];
             }

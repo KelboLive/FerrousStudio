@@ -1222,6 +1222,13 @@ impl TransitionKind {
 pub struct Transition {
     pub kind: TransitionKind,
     pub duration_ms: u32,
+    /// How loud a stinger's own sound is: 0 is silent, 1 is as recorded.
+    #[serde(default = "full_volume")]
+    pub volume: f32,
+}
+
+fn full_volume() -> f32 {
+    1.0
 }
 
 impl Transition {
@@ -1247,6 +1254,7 @@ impl Default for Transition {
         Self {
             kind: TransitionKind::Fade,
             duration_ms: 300,
+            volume: 1.0,
         }
     }
 }
@@ -2607,6 +2615,7 @@ mod snapshot_support_tests {
                 invert: false,
             },
             duration_ms: 450,
+            volume: 0.5,
         };
         let next_id = c.alloc_id();
         let s = c.skeleton();

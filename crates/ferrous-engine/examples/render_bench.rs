@@ -1561,6 +1561,7 @@ fn main() {
         scenes.scenes.push(incoming);
         scenes.current = 0;
         scenes.transition = Transition {
+            volume: 1.0,
             kind: TransitionKind::Luma {
                 wipe: "linear-h".into(),
                 image: None,

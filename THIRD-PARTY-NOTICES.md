@@ -136,3 +136,7 @@ The GPL-3.0-only text is **required** in the payload and ships as `licenses/ffmp
 third-party licence. `app/src/starter_sounds.rs:1` states "Original starter sounds for the Soundboard,
 synthesized for Ferrous Studio (no third-party audio)", and `docs/GUIDE.md:130` repeats that they are
 synthesised. They are embedded in the app.
+
+`assets/stingers/` — `molten`, `burn`, `forge` (videos with their sound, and a small picture of each) —
+were drawn and synthesised in code for Ferrous Studio and carry no third-party licence. They are
+embedded in the app.
