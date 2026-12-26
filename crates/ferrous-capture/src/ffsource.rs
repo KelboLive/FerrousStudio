@@ -156,16 +156,42 @@ fn probe_media(ffmpeg_path: &Path, input: &str) -> MediaInfo {
         .collect();
     args.extend(probe_timeout_args(input));
     args.extend(["-i".to_string(), input.to_string()]);
-    let out = ffmpeg::command(ffmpeg_path)
-        .args(args)
+    match said_within(ffmpeg::command(ffmpeg_path).args(args), PROBE_LIMIT) {
+        Ok(text) => parse_stream_info(&text),
+        Err(_) => MediaInfo::default(),
+    }
+}
+
+/// The longest a look at an input may take, whatever FFmpeg makes of its own time limits. Some of its
+/// protocols don't keep them, and a camera that is switched off must not leave it waiting for good.
+const PROBE_LIMIT: Duration = Duration::from_secs(20);
+
+/// Runs `command` and returns what it said on its error output, ending it after `limit`. What it had said
+/// by then still counts.
+fn said_within(command: &mut std::process::Command, limit: Duration) -> std::io::Result<String> {
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .output();
-    match out {
-        Ok(o) => parse_stream_info(&String::from_utf8_lossy(&o.stderr)),
-        Err(_) => MediaInfo::default(),
+        .spawn()?;
+    let mut said = child.stderr.take().expect("piped above");
+    // Read as it comes: a full pipe would stop it from ever finishing.
+    let reader = thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = said.read_to_end(&mut text);
+        text
+    });
+    let end = Instant::now() + limit;
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= end {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
     }
+    let text = reader.join().unwrap_or_default();
+    Ok(String::from_utf8_lossy(&text).into_owned())
 }
 
 /// How the first video stream keeps its transparency, if it has any.
@@ -752,20 +778,41 @@ mod tests {
             for t in args.iter_mut().filter(|a| *a == PROBE_TIMEOUT_US) {
                 *t = "100000".into();
             }
-            let out = ffmpeg::command(Path::new("ffmpeg"))
-                .args(["-hide_banner", "-nostdin"])
-                .args(&args)
-                .args(["-i", &format!("{scheme}://127.0.0.1:1/x")])
-                .stdin(Stdio::null())
-                .output();
-            let Ok(out) = out else {
+            let said = said_within(
+                ffmpeg::command(Path::new("ffmpeg"))
+                    .args(["-hide_banner", "-nostdin"])
+                    .args(&args)
+                    .args(["-i", &format!("{scheme}://127.0.0.1:1/x")]),
+                Duration::from_secs(5),
+            );
+            let Ok(said) = said else {
                 eprintln!("SKIP: ffmpeg not found");
                 return;
             };
-            let said = String::from_utf8_lossy(&out.stderr);
             assert!(!said.contains("Unrecognized option"), "{scheme}: {said}");
         }
     }
+
+    /// A UDP address nobody sends to: FFmpeg listens there for ever if it is let.
+    #[test]
+    fn a_look_at_an_input_ends_even_when_ffmpeg_does_not() {
+        let started = Instant::now();
+        let said = said_within(
+            ffmpeg::command(Path::new("ffmpeg")).args([
+                "-hide_banner",
+                "-nostdin",
+                "-i",
+                "udp://127.0.0.1:47999",
+            ]),
+            Duration::from_secs(1),
+        );
+        if said.is_err() {
+            eprintln!("SKIP: ffmpeg not found");
+            return;
+        }
+        assert!(started.elapsed() < Duration::from_secs(8));
+    }
+
     #[test]
     fn frame_pool_reuses_buffers_once_released() {
         let mut pool = FramePool::default();
