@@ -224,7 +224,10 @@ fn both_lists(
             ui,
             "Add a picture filter",
             video_defaults(),
-            video_label,
+            |f| {
+                let look = video_look(f);
+                icons::entry_in(look.0, look.1, video_label(f))
+            },
             |f| {
                 v.push(Filter::new(f));
                 *open = Some(("vf", v.len() - 1));
@@ -267,7 +270,10 @@ fn both_lists(
             ui,
             "Add a sound filter",
             audio_defaults(),
-            audio_label,
+            |f| {
+                let look = audio_look(f);
+                icons::entry_in(look.0, look.1, audio_label(f))
+            },
             |f| {
                 a.push(Filter::new(f));
                 *open = Some(("af", a.len() - 1));
@@ -359,10 +365,10 @@ fn add_menu<T>(
     ui: &mut egui::Ui,
     text: &str,
     kinds: Vec<T>,
-    label: impl Fn(&T) -> String,
+    label: impl Fn(&T) -> egui::Atoms<'static>,
     mut add: impl FnMut(T),
 ) {
-    let words = format!("{}  {text}", Icon::Plus.glyph());
+    let words = icons::entry(Icon::Plus, text);
     let button = egui::Button::new(words).min_size(egui::vec2(ui.available_width(), 38.0));
     egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
         for f in kinds {

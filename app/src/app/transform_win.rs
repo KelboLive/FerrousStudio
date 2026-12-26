@@ -165,7 +165,7 @@ impl FerrousApp {
                             SourceAction::ResetTransform,
                         ),
                     ] {
-                        let b = egui::Button::new(format!("{}  {text}", icon.glyph()));
+                        let b = egui::Button::new(icons::entry(icon, text));
                         if show && ui.add_enabled(on, b).clicked() {
                             action = Some(a);
                         }
@@ -247,14 +247,14 @@ impl FerrousApp {
                     }
                     return;
                 }
-                let b = ui.selectable_label(t.flip_x, format!("{}  Flip", Icon::FlipH.glyph()));
+                let b = ui.selectable_label(t.flip_x, icons::entry(Icon::FlipH, "Flip"));
                 if b.on_hover_text("Mirror left to right").clicked() {
                     out = Some(Transform {
                         flip_x: !t.flip_x,
                         ..t
                     });
                 }
-                let b = ui.selectable_label(t.flip_y, format!("{}  Flip", Icon::FlipV.glyph()));
+                let b = ui.selectable_label(t.flip_y, icons::entry(Icon::FlipV, "Flip"));
                 if b.on_hover_text("Mirror top to bottom").clicked() {
                     out = Some(Transform {
                         flip_y: !t.flip_y,

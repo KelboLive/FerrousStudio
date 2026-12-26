@@ -70,7 +70,8 @@ fn columns<T>(
 }
 
 pub(super) fn choose_stats(ui: &mut egui::Ui, cfg: &mut UiSettings) {
-    ui.menu_button(format!("{}  Choose stats", Icon::List.glyph()), |ui| {
+    // It stays open while several are ticked.
+    kit::form_menu(ui, icons::entry(Icon::List, "Choose stats"), |ui| {
         menu_rhythm(ui);
         egui::ScrollArea::vertical()
             .max_height(520.0)

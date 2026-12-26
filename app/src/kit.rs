@@ -325,10 +325,11 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, tip: &str) -> egui::Response {
             egui::StrokeKind::Inside,
         );
     }
-    let ink = if ui.is_enabled() {
-        theme::text()
-    } else {
-        theme::faint()
+    // In the colour the icon has everywhere, but for the ones that only close or open something.
+    let ink = match icon {
+        _ if !ui.is_enabled() => theme::faint(),
+        Icon::Close | Icon::Dots | Icon::CaretDown => theme::text(),
+        _ => icons::hue_of(icon),
     };
     icons::paint(p, r.shrink(9.5), icon, ink);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
@@ -338,8 +339,8 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, tip: &str) -> egui::Response {
 /// A button as wide as its words, on the control row's height.
 pub fn button(ui: &mut Ui, icon: Option<Icon>, text: &str) -> egui::Response {
     let words = match icon {
-        Some(i) => format!("{}  {text}", i.glyph()),
-        None => text.to_owned(),
+        Some(i) => icons::entry(i, text),
+        None => egui::IntoAtoms::into_atoms(text.to_owned()),
     };
     ui.add(egui::Button::new(words).min_size(vec2(0.0, FIELD_H)))
 }
@@ -367,6 +368,7 @@ fn wide(
     ink: Color32,
 ) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+    let quiet = fill == theme::control_fill();
     let fill = match (resp.is_pointer_button_down_on(), resp.hovered()) {
         (true, _) => fill.lerp_to_gamma(Color32::BLACK, 0.12),
         (_, true) => fill.lerp_to_gamma(Color32::WHITE, 0.10),
@@ -384,12 +386,23 @@ fn wide(
             egui::StrokeKind::Outside,
         );
     }
-    let words = icon.map_or_else(|| text.to_owned(), |i| format!("{}  {text}", i.glyph()));
-    let mut job =
-        egui::text::LayoutJob::simple_singleline(words, theme::font_display(theme::TYPE_BODY), ink);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(r.width() - 16.0);
+    let font = theme::font_display(theme::TYPE_BODY);
+    // On a quiet button the icon is on its tile; on a filled one it is part of the words.
+    let tile = icon.filter(|_| quiet);
+    let words = match icon {
+        Some(i) if tile.is_none() => format!("{}  {text}", i.glyph()),
+        _ => text.to_owned(),
+    };
+    let lead = if tile.is_some() { 24.0 + 8.0 } else { 0.0 };
+    let mut job = egui::text::LayoutJob::simple_singleline(words, font, ink);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(r.width() - 16.0 - lead);
     let g = p.layout_job(job);
-    p.galley(r.center() - g.size() / 2.0, g, ink);
+    let left = r.center().x - (g.size().x + lead) / 2.0;
+    if let Some(icon) = tile {
+        let at = Rect::from_center_size(pos2(left + 12.0, r.center().y), Vec2::splat(24.0));
+        icons::wash_tile(p, at, icon, icons::hue_of(icon));
+    }
+    p.galley(pos2(left + lead, r.center().y - g.size().y / 2.0), g, ink);
     let enabled = ui.is_enabled();
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, text));
     crate::widgets::tip(resp.on_hover_cursor(egui::CursorIcon::PointingHand), text)

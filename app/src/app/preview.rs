@@ -945,9 +945,8 @@ impl FerrousApp {
             ui.add(egui::Label::new(name).truncate());
         });
         ui.add_space(theme::SPACE_XS);
-        let button = |ui: &mut egui::Ui, icon: Icon, text: String| {
-            ui.button(format!("{}  {text}", icon.glyph()))
-        };
+        let button =
+            |ui: &mut egui::Ui, icon: Icon, text: String| ui.button(icons::entry(icon, text));
         let group = self.is_group(id);
         if many > 1 || group {
             let (icon, text, what) = if many > 1 {
@@ -979,7 +978,7 @@ impl FerrousApp {
             action = Some(SourceAction::Filters);
         }
         if room > 560.0 {
-            let title = format!("{}  Transform", Icon::Transform.glyph());
+            let title = icons::entry(Icon::Transform, "Transform");
             ui.menu_button(title, |ui| {
                 if let Some(a) = super::sources::transform_menu(ui) {
                     action = Some(a);
