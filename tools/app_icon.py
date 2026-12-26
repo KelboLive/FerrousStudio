@@ -3,9 +3,10 @@
 
     python tools/app_icon.py
 
-Needs rsvg-convert (librsvg). Two drawings, because fine detail turns to dust when it is small:
-`icon.svg` for 48 px and up, `icon-small.svg` for anything smaller. The running app only ever shows
-its icon small (title bar, taskbar, tray, top bar), so it embeds the small drawing.
+Needs rsvg-convert (librsvg). Three drawings, because fine detail turns to dust when it is small:
+`icon.svg` for 48 px and up, `icon-small.svg` with a few large embers below that, and
+`icon-tiny.svg` without any for 16 and 20 px. The running app only ever shows its icon small (title
+bar, taskbar, tray, top bar), so it embeds the small drawing.
 """
 
 import os
@@ -18,9 +19,9 @@ ART = os.path.join(ROOT, "docs", "design", "icon")
 ICO_SIZES = [16, 20, 24, 32, 40, 48, 64, 128, 256]
 
 
-def png(size, small=None):
-    small = size < 48 if small is None else small
-    art = os.path.join(ART, "icon-small.svg" if small else "icon.svg")
+def png(size, name=None):
+    name = name or ("icon-tiny" if size < 24 else "icon-small" if size < 48 else "icon")
+    art = os.path.join(ART, f"{name}.svg")
     return subprocess.run(
         ["rsvg-convert", "-w", str(size), "-h", str(size), art], check=True, capture_output=True
     ).stdout
@@ -31,7 +32,7 @@ def rgba(size):
 
     from PIL import Image
 
-    return Image.open(BytesIO(png(size, small=True))).convert("RGBA").tobytes()
+    return Image.open(BytesIO(png(size, "icon-small"))).convert("RGBA").tobytes()
 
 
 def ico():
