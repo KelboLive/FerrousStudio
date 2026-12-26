@@ -16,7 +16,16 @@ pub(super) fn canvas_switch_owner(
     }
 }
 
-const MODES: [&str; 3] = ["Landscape", "Vertical", "Both"];
+/// The modes with the icons their docks have in the Docks menu.
+const MODES: [(Icon, &str); 3] = [
+    (Icon::Display, "Landscape"),
+    (Icon::Phone, "Vertical"),
+    (Icon::Layers, "Both"),
+];
+
+fn mode_labels() -> [String; 3] {
+    MODES.map(|(icon, name)| format!("{}  {name}", icon.glyph()))
+}
 
 /// What a canvas dock's title keeps for itself beside the switch.
 const TITLE_ROOM: f32 = 128.0;
@@ -31,8 +40,10 @@ pub struct SwitchWidths {
 impl SwitchWidths {
     pub(super) fn of(ui: &egui::Ui) -> Self {
         let font = theme::font_ui(theme::TYPE_MICRO);
+        let labels = mode_labels();
+        let labels = [&*labels[0], &*labels[1], &*labels[2]];
         Self {
-            buttons: crate::settings_ui::segmented_width(ui, &MODES, &font, theme::SPACE_L),
+            buttons: crate::settings_ui::segmented_width(ui, &labels, &font, theme::SPACE_L),
             list: 112.0,
         }
     }
@@ -95,12 +106,13 @@ pub(super) fn canvas_output_switch_ui(
     let font = theme::font_ui(theme::TYPE_MICRO);
     let picked = if width >= widths.buttons {
         let detail = format!(", {}", crate::settings_ui::output_sessions_text(settings));
+        let labels = mode_labels();
         crate::settings_ui::segmented(
             &mut slot,
             "canvas_output",
             "Output mode",
             Some(&detail),
-            &MODES,
+            &[&labels[0], &labels[1], &labels[2]],
             selected,
             &enabled,
             &[Some(&tips[0]), Some(&tips[1]), Some(&tips[2])],
@@ -112,12 +124,12 @@ pub(super) fn canvas_output_switch_ui(
         slot.spacing_mut().interact_size.y = height;
         slot.spacing_mut().button_padding.y = 2.0;
         egui::ComboBox::from_id_salt("canvas_output_list")
-            .selected_text(RichText::new(MODES[selected]).font(font))
+            .selected_text(RichText::new(MODES[selected].1).font(font))
             .width(width)
             .show_ui(&mut slot, |ui| {
                 ui.spacing_mut().interact_size.y = theme::control_height();
-                for (i, mode) in MODES.iter().enumerate() {
-                    let item = egui::Button::selectable(i == selected, *mode);
+                for (i, (icon, mode)) in MODES.iter().enumerate() {
+                    let item = egui::Button::selectable(i == selected, icons::entry(*icon, *mode));
                     let resp = ui.add_enabled(enabled[i], item);
                     if resp.clicked() {
                         picked = Some(i);

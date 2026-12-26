@@ -2425,7 +2425,7 @@ mod switch_surface_tests {
             assert_eq!(filled.len(), 1, "one selected segment");
             let current = find(&text, label_of(settings.output));
             assert!(
-                (filled[0].center().x - current.center().x).abs() < 1.5,
+                filled[0].contains_rect(current),
                 "{} is not the selected segment",
                 label_of(settings.output)
             );
@@ -2446,7 +2446,7 @@ mod switch_surface_tests {
             let now = find(&text, label_of(target));
             assert_eq!(filled.len(), 1);
             assert!(
-                (filled[0].center().x - now.center().x).abs() < 1.5,
+                filled[0].contains_rect(now),
                 "the clicked segment became the selected one"
             );
         }
@@ -2502,7 +2502,10 @@ mod switch_surface_tests {
                 w if w > 100.0 => 1,
                 _ => 0,
             };
-            assert_eq!(text.len(), expected, "{width}: {text:?}");
+            // The buttons have an icon each beside their words.
+            let is_word = |t: &str| t.chars().any(char::is_alphabetic);
+            let words = text.iter().filter(|(t, _)| is_word(t)).count();
+            assert_eq!(words, expected, "{width}: {text:?}");
             for (label, rect) in &text {
                 assert!(room.contains_rect(*rect), "{width}: {label} is outside");
             }

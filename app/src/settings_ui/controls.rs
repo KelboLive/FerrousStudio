@@ -12,24 +12,36 @@ pub(crate) fn segmented_width(
     let widest = labels
         .iter()
         .map(|label| {
-            ui.painter()
-                .layout_no_wrap((*label).to_owned(), font.clone(), theme::text())
+            let (icon, words) = lead_icon(label);
+            let text = ui
+                .painter()
+                .layout_no_wrap(words.to_owned(), font.clone(), theme::text())
                 .size()
-                .x
+                .x;
+            match icon {
+                Some(_) if words.is_empty() => LEAD.0,
+                Some(_) => LEAD.0 + LEAD.1 + text,
+                None => text,
+            }
         })
         .fold(0.0_f32, f32::max);
     (widest + 2.0 * padding) * labels.len() as f32
 }
 
-/// How many bytes of `label` are an icon at its start, and that icon's colour.
-fn lead_icon(label: &str) -> (usize, Option<egui::Color32>) {
-    use crate::icons::{hue_of, Icon};
+/// The icon a segment's label starts with, if it does, and the words after it.
+fn lead_icon(label: &str) -> (Option<crate::icons::Icon>, &str) {
+    use crate::icons::Icon as I;
     let first = label.chars().next();
-    [Icon::Faders, Icon::Sliders]
+    [I::Faders, I::Sliders, I::Display, I::Phone, I::Layers]
         .into_iter()
         .find(|i| Some(i.glyph()) == first)
-        .map_or((0, None), |i| (i.glyph().len_utf8(), Some(hue_of(i))))
+        .map_or((None, label), |i| {
+            (Some(i), label[i.glyph().len_utf8()..].trim_start())
+        })
 }
+
+/// The side of a segment's icon tile, and the gap between it and the words.
+const LEAD: (f32, f32) = (20.0, 6.0);
 
 /// The one segmented control: equal-width segments (fixed width), 28 pt row height where the caller
 /// asks for it, a 6 pt container with 4 pt inner segment corners, the selected segment in
@@ -124,23 +136,28 @@ pub(crate) fn segmented(
             theme::disabled(theme::muted())
         };
         let baseline = theme::ink_baseline_in(ui, seg, &font);
-        // An icon a label starts with has its own colour, as it does on buttons and in menus: full
-        // on the choice in use, quieter on the others.
-        let (lead, hue) = lead_icon(label);
-        let hue = hue.map(|c| match () {
-            _ if !enabled[index] => ink,
-            _ if on || hovered_here => c,
-            _ => c.gamma_multiply(0.75),
-        });
-        let mut job = egui::text::LayoutJob::default();
-        for (text, colour) in [(&label[..lead], hue.unwrap_or(ink)), (&label[lead..], ink)] {
-            let format = egui::TextFormat::simple(font.clone(), colour);
-            job.append(text, 0.0, format);
+        // An icon is on a tile in its own colour, as on buttons and in menus: full on the choice in
+        // use, quieter on the others.
+        let (icon, words) = lead_icon(label);
+        let words = p.layout_no_wrap(words.to_owned(), font.clone(), ink);
+        let gap = if words.size().x > 0.0 { LEAD.1 } else { 0.0 };
+        let lead = if icon.is_some() { LEAD.0 + gap } else { 0.0 };
+        let left = seg.center().x - (lead + words.size().x) / 2.0;
+        if let Some(icon) = icon {
+            let at = egui::pos2(left + LEAD.0 / 2.0, seg.center().y);
+            let tile = egui::Rect::from_center_size(at, egui::Vec2::splat(LEAD.0));
+            let hue = crate::icons::hue_of(icon);
+            let hue = if !enabled[index] {
+                ink
+            } else if on || hovered_here {
+                hue
+            } else {
+                hue.gamma_multiply(0.75)
+            };
+            crate::icons::wash_tile(p, tile, icon, hue);
         }
-        let words = p.layout_job(job);
-        let at = egui::Align2::CENTER_BOTTOM
-            .anchor_size(egui::pos2(seg.center().x, baseline), words.size());
-        p.galley(at.min, words, ink);
+        let at = egui::pos2(left + lead, baseline - words.size().y);
+        p.galley(at, words, ink);
     }
     if resp.has_focus() {
         ui.painter()
@@ -162,7 +179,7 @@ pub(crate) fn segmented(
             true,
             format!(
                 "{name}: {}{}",
-                labels.get(selected).copied().unwrap_or_default(),
+                lead_icon(labels.get(selected).copied().unwrap_or_default()).1,
                 detail.unwrap_or_default()
             ),
         )
