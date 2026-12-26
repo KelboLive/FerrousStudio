@@ -260,6 +260,10 @@ struct SlotState {
     /// tail could disappear between `claim_slot` and `publish`, which is the one race the "no
     /// allocation per frame" argument would otherwise hide.
     claimed: bool,
+    /// Which texture this is: a slot dropped and made again at the same index gets a new number, and
+    /// one that merely saw the ring grow keeps its own. Whoever cached something about the texture
+    /// (a session's registration, the converter's view) compares this.
+    born: u64,
 }
 
 /// The NV12 ring's bookkeeping: slot states plus one cursor per live session.
@@ -278,20 +282,29 @@ struct SlotState {
 struct Roster {
     slots: Vec<SlotState>,
     cursors: Vec<Arc<Cursor>>,
+    /// The last [`SlotState::born`] given out.
+    births: u64,
 }
 
 impl Roster {
     fn new(depth: usize) -> Self {
-        Self {
-            slots: vec![SlotState::default(); depth],
-            cursors: Vec::new(),
-        }
+        let mut roster = Self::default();
+        roster.ensure(depth);
+        roster
     }
 
     fn ensure(&mut self, depth: usize) {
-        if self.slots.len() < depth {
-            self.slots.resize(depth, SlotState::default());
+        while self.slots.len() < depth {
+            self.births += 1;
+            self.slots.push(SlotState {
+                born: self.births,
+                ..SlotState::default()
+            });
         }
+    }
+
+    fn born(&self, slot: usize) -> Option<u64> {
+        self.slots.get(slot).map(|s| s.born)
     }
 
     fn join(&mut self, cursor: Arc<Cursor>) {
@@ -397,10 +410,6 @@ impl Roster {
 struct Ring {
     slots: Vec<Slot>,
     roster: Roster,
-    /// Bumped whenever the layout changes (a grow or a shrink). A session caches its per-slot NVENC
-    /// registration with the generation it was opened at, so a slot that was freed and later
-    /// re-created at the same index is re-registered instead of being encoded into (E9).
-    generation: u64,
 }
 
 /// The BGRA ring's render-thread state.
@@ -597,7 +606,6 @@ impl Conversions {
             slots: Mutex::new(Ring {
                 roster: Roster::new(slots.len()),
                 slots,
-                generation: 0,
             }),
             next_value: AtomicU64::new(0),
             depth_claims: Mutex::new(Vec::new()),
@@ -668,7 +676,7 @@ impl Conversions {
     ///
     /// Returns an id for [`Self::release_depth`]. Called on the control path (a session opening),
     /// never per frame. Existing sessions register the new textures lazily on their next frame,
-    /// before they acquire them (the ring's layout generation is part of the slot handle).
+    /// before they acquire them (which texture a slot is comes with its handle).
     pub fn claim_depth(&self, depth: usize) -> anyhow::Result<u64> {
         let id = self.next_claim.fetch_add(1, Ordering::Relaxed);
         {
@@ -708,7 +716,6 @@ impl Conversions {
         if dropped > 0 {
             let keep = ring.slots.len().saturating_sub(dropped);
             ring.slots.truncate(keep);
-            ring.generation = ring.generation.wrapping_add(1);
             log::info!(
                 "GPU conversion ring: released a depth claim; dropped {dropped} slot(s), {keep} left \
                  ({} MB) and kept the rest for the sessions still reading them",
@@ -729,7 +736,6 @@ impl Conversions {
             ring.slots.push(slot);
         }
         ring.roster.ensure(depth);
-        ring.generation = ring.generation.wrapping_add(1);
         self.slot_allocations.fetch_add(1, Ordering::Relaxed);
         log::debug!(
             "GPU conversion ring: grew to {} slot(s) (+{added}, {} MB)",
@@ -859,19 +865,25 @@ impl Conversions {
         cursor
     }
 
-    /// The NT handle a session opens slot `slot` with, and the ring's layout generation at that
-    /// moment. A session must re-open a slot when the generation it cached is older: a freed slot
-    /// re-created at the same index is a different texture (E9).
+    /// The NT handle a session opens slot `slot` with, and which texture that is. A
+    /// session must re-open a slot when the number it cached is another: a freed slot re-created at
+    /// the same index is a different texture (E9).
     pub fn slot_handle(&self, slot: usize) -> Option<(HANDLE, u64)> {
         let ring = self.slots.lock();
+        let born = ring.roster.born(slot)?;
         ring.slots
             .get(slot)
-            .map(|s| (HANDLE(s.handle as *mut core::ffi::c_void), ring.generation))
+            .map(|s| (HANDLE(s.handle as *mut core::ffi::c_void), born))
     }
 
     /// The ring's own texture for a slot (the conversion side; sessions open the handle instead).
     fn slot_texture(&self, slot: usize) -> Option<ID3D11Texture2D> {
         self.slots.lock().slots.get(slot).map(|s| s.texture.clone())
+    }
+
+    /// Which texture `slot` is right now (see [`SlotState::born`]).
+    fn slot_born(&self, slot: usize) -> Option<u64> {
+        self.slots.lock().roster.born(slot)
     }
 
     /// A slot holding frame `value`, or `None` when that frame was dropped.
@@ -965,7 +977,9 @@ struct Converter {
     vp: ID3D11VideoProcessor,
     in_views: Vec<ID3D11VideoProcessorInputView>,
     /// Index-aligned with the ring's slots; created on first use because the ring can grow.
-    out_views: Vec<Option<ID3D11VideoProcessorOutputView>>,
+    /// With the texture each belongs to ([`SlotState::born`]): the ring can also shrink and grow
+    /// again, and the old view would write to a texture nobody reads.
+    out_views: Vec<Option<(u64, ID3D11VideoProcessorOutputView)>>,
     ready11: ID3D11Fence,
     free11: ID3D11Fence,
     resolved11: ID3D11Fence,
@@ -1118,8 +1132,12 @@ impl Converter {
         if self.out_views.len() <= slot {
             self.out_views.resize_with(slot + 1, || None);
         }
-        if let Some(view) = &self.out_views[slot] {
-            return Ok(view.clone());
+        // The slot is claimed, so it cannot be replaced while this runs.
+        let born = ring.slot_born(slot).unwrap_or_default();
+        if let Some((of, view)) = &self.out_views[slot] {
+            if *of == born {
+                return Ok(view.clone());
+            }
         }
         let texture = ring
             .slot_texture(slot)
@@ -1141,7 +1159,7 @@ impl Converter {
             )?
         };
         let view = view.ok_or_else(|| anyhow::anyhow!("no video processor output view"))?;
-        self.out_views[slot] = Some(view.clone());
+        self.out_views[slot] = Some((born, view.clone()));
         Ok(view)
     }
 }
@@ -1283,6 +1301,23 @@ mod ring_tests {
         assert_eq!(r.find(2), Some(1)); // A value lives on exactly one slot, and an unwritten slot holds none.
         assert_eq!(r.slots.iter().filter(|s| s.value == 2).count(), 1);
         assert_eq!(r.find(3), None);
+    }
+
+    /// Growing used to mark every slot as replaced, and a session with one of them in the encoder
+    /// ended there: a Link stopped for a second in the middle of a game.
+    #[test]
+    fn growing_replaces_nothing_and_a_slot_made_again_is_a_new_one() {
+        let mut r = Roster::new(3);
+        let before: Vec<_> = (0..3).map(|i| r.born(i)).collect();
+        r.ensure(6);
+        assert_eq!((0..3).map(|i| r.born(i)).collect::<Vec<_>>(), before);
+        let fourth = r.born(3);
+        assert_eq!(r.shrink_to(3, u64::MAX), 3);
+        assert_eq!(r.born(3), None);
+        r.ensure(6);
+        assert!(r.born(3).is_some());
+        assert_ne!(r.born(3), fourth, "another texture at the same index");
+        assert_eq!((0..3).map(|i| r.born(i)).collect::<Vec<_>>(), before);
     }
 
     #[test]
