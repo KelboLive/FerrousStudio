@@ -1,124 +1,180 @@
 # Architecture
 
-The README lists the crates; this is how they run. It is meant to answer "where does this belong?"
-before adding a source, encoder, filter or output.
+How Ferrous Studio is put together, and where to look when you want to change something.
 
-## Ownership
+It is one Windows program written in Rust. The window (`app/`) shows what is happening and passes on what you click. The
+**engine** (`crates/ferrous-engine`) does the work on its own threads, so a busy window never holds up a stream.
 
-| Layer | Owns | Does not |
+## From source to stream
+
+```
+ screens, games, cameras, files, web pages, other PCs
+                        │
+                 ferrous-capture          each source keeps its newest picture ready
+                        │
+                 ferrous-engine           60 times a second: which scene, which pictures
+                        │
+                 ferrous-render           draws the scene on the graphics card
+                        │
+      ┌─────────────────┼──────────────────┬────────────────────┐
+   preview        landscape picture   vertical picture   Ferrous Link, virtual camera
+ (the window)           │                  │
+                        └────────┬─────────┘
+                                 │
+             NVIDIA: ferrous-nvenc encodes on the card, FFmpeg only packs the result
+             others: FFmpeg encodes and packs
+                                 │
+                          ferrous-output ──► a file, or RTMP / SRT / WHIP
+```
+
+Sound takes its own path: `ferrous-audio` reads devices and sources, mixes 6 tracks, and hands 10 ms at a time to every
+output.
+
+A few choices explain most of the design:
+
+- **Pictures stay on the graphics card when they can.** The window and the engine share one Direct3D 12 device, so the
+  preview is a texture and never travels through memory. On NVIDIA cards the finished picture goes to the encoder the
+  same way. Other encoders need a copy in memory, because FFmpeg runs as a separate program.
+- **Nothing is drawn twice.** A still scene isn't drawn again, an unchanged source isn't uploaded again, and outputs with
+  the same settings share one encoder.
+- **Helpers are separate programs.** FFmpeg, OBS plugins, browser sources and VST3 scanning run outside the app, so one
+  of them crashing doesn't end your stream. Windows closes them all if the app goes away (`app/src/job.rs`).
+- **The graphics card can fail and come back.** After a driver reset the engine rebuilds what it needs and outputs carry
+  on. If that keeps failing, drawing moves to the processor. See [DEVICE-OWNERSHIP.md](DEVICE-OWNERSHIP.md).
+
+## The parts
+
+Each part owns one job. Knowing what it must *not* do is usually the quickest way to decide where something belongs.
+
+| Part | Its job | What it leaves to others |
 |---|---|---|
-| `app` (egui) | windows, docks, settings UI, wizards, command palette | composite frames or talk to FFmpeg |
-| `ferrous-engine` | render clock, scene/source lifecycle, outputs, links, perf accounting | encode pixels or decode media |
-| `ferrous-render` | coming from the engine's frame queue to a composed frame or texture | capture, start processes, block on I/O |
-| `ferrous-capture` | one source's frames: WGC, FFmpeg media, browser, app audio, Link, plugins | know about scenes or outputs |
-| `ferrous-output` | FFmpeg child processes: record, stream, replay segments, multitrack | decide settings |
-| `ferrous-encode` | encoder catalogue, probing, FFmpeg argument construction | own a process |
-| `ferrous-nvenc` | NVENC on the compositor's D3D12 device | capture or mux |
-| `ferrous-link` | discovery, sender/receiver, codecs | render |
-| `ferrous-audio`, `ferrous-vst3`, `ferrous-vcam`, `ferrous-obs`, `ferrous-plugins` | their subsystem | reach into the engine |
+| `app` | The window: panels, menus, settings, setup, search, tray icon | Drawing scenes, talking to FFmpeg |
+| `ferrous-engine` | The clock, scenes, starting and stopping sources and outputs, reconnecting | Encoding, decoding |
+| `ferrous-core` | Shared types: scenes, settings, profiles, OBS import | Anything that touches a device |
+| `ferrous-capture` | Getting pictures (and app sound) from one source | Knowing about scenes or outputs |
+| `ferrous-render` | Drawing a scene, picture filters, transitions; a processor version of the same | Capturing, starting programs, waiting on files |
+| `ferrous-audio` | Devices, mixer, sound filters, loudness, soundboard, GoXLR | Pictures |
+| `ferrous-encode` | The list of encoders, testing which work here, building FFmpeg options | Running outputs |
+| `ferrous-nvenc` | NVIDIA encoding inside the app | Writing files |
+| `ferrous-output` | FFmpeg processes: recording, streaming, replay clips | Choosing settings |
+| `ferrous-link` | Ferrous Link: finding PCs, encryption, sending and receiving | Drawing |
+| `ferrous-tiktok` | TikTok LIVE: sign-in through Streamlabs, the room, chat and gifts | Streaming itself |
+| `ferrous-remote` | The server Stream Deck and similar tools connect to (obs-websocket 5) | Deciding what a request does: that is `app/src/remote.rs` |
+| `ferrous-obs` | Talking to the OBS plugin helper | Running the plugins: that is `tools/obs-host` |
+| `ferrous-plugin-api`, `ferrous-plugins` | The native plugin interface, and loading plugins | |
+| `ferrous-vst3` | Running VST3 sound effects | |
+| `ferrous-vcam`, `ferrous-vcam-source` | The virtual camera, and the DLL Windows loads for it | |
+| `ferrous-matte` | Background removal | |
+| `ferrous-bench` | The speed tests in setup | |
+| `ferrous-sysmon` | Processor, memory and graphics card readings | |
+| `ferrous-loudness-ffi`, `ferrous-update-ffi` | Loudness measuring; checking the signature of update information | |
 
-## Data path
+Also in the repository: `plugins/example` (start your own plugin from this), `plugins/vst3-test-gain` (for tests),
+`fuzz` (robustness tests) and `vendor` (copies of egui with small changes, each described in its `FERROUS-PATCH.md`).
 
-```
-capture source ──► VideoFrame (BGRA on CPU, or a shared D3D12 texture + fence)
-                        │
-                 renderer / compositor  (GPU wgpu, CPU fallback)
-                        │
-        ┌───────────────┼────────────────┬───────────────┐
-     preview        output frame      vertical frame   Link / virtual camera
-   (egui texture)   (BGRA/NV12)         (9:16)
-                        │
-            ferrous-output ──► FFmpeg (mux/encode) ──► file / RTMP-SRT-WHIP
-            ferrous-nvenc  ──► NVENC ──► ferrous-output (mux only)
-```
+These crates are built and tested but **not part of the app**: `ferrous-ffgpu`, `ferrous-mf-encode`,
+`ferrous-multiview`, `ferrous-remote-dispatch` and `ferrous-webdock`. They are left over from experiments and an earlier
+interface. Don't build on them without asking.
 
-With *GPU preview* the compositor and the window share one `wgpu::Device`; the preview is a
-texture, never read back. Otherwise the GPU draws the preview at window size and copies only that.
-The read-back is chosen per frame: NV12 when the encoder takes it, JPEG YCbCr for the JPEG Link,
-BGRA only when the preview, a transition or the virtual camera needs pixels.
+## Finding your way in the code
+
+Three files are very large: `ferrous-render/src/gpu.rs` and `ferrous-engine/src/lib.rs` have about 19,000 lines each, and
+`app/src/docks.rs` about 5,000. Search them instead of reading them from the top.
+
+### The window (`app/src`)
+
+| File | What is in it |
+|---|---|
+| `main.rs` | Start-up: logging, crash reports, creating the window |
+| `app/mod.rs` | `FerrousApp`, everything the window knows, and the per-frame loop |
+| `app/live_bar.rs`, `app/menus.rs`, `titlebar.rs` | The top bar, its menus, and how it stands in for the Windows title bar |
+| `app/preview.rs`, `app/canvas_edit.rs`, `canvas_drag.rs`, `canvas_handles.rs` | The preview, and moving, resizing and cropping on it |
+| `app/scenes.rs`, `app/sources.rs`, `app/source_rows.rs`, `add_source.rs` | The Scenes and Sources panels, and adding a source |
+| `app/controls.rs`, `app/transitions.rs` | Start and stop buttons, Studio Mode, transitions |
+| `app/mixer_dock.rs`, `mixer.rs` | The Audio Mixer: layout, then meters and faders |
+| `layout.rs`, `app/dock.rs`, `docks.rs`, `docks/view.rs` | Panel layouts, then the Stats and Performance Monitor panels |
+| `settings_ui/` | The Settings window, one file for each page in `pages/` |
+| `kit.rs`, `sheet.rs`, `theme.rs`, `icons.rs`, `fonts.rs` | The shared look: controls, dialogs, colors, icons |
+| `helper.rs`, `preflight.rs`, `eric.rs`, `quips.rs` | Eric and the check before you go live |
+| `history.rs`, `app/edit_history.rs` | Undo and redo |
+| `palette.rs`, `app/commands.rs` | The Ctrl+K search and what it can do |
+| `webdock.rs`, `tray.rs`, `hotkeys.rs`, `update.rs`, `diagnostics.rs` | Web page panels, tray icon, hotkeys, update check, the diagnostics zip |
+
+### The engine room (`crates`)
+
+| File | What is in it |
+|---|---|
+| `ferrous-capture/src/wgc.rs`, `dxgi.rs` | Screen, window and game capture; the second display capture method |
+| `ferrous-capture/src/mfcam.rs`, `mfmedia.rs`, `ffsource.rs` | Cameras and media files through Windows, with FFmpeg as the fallback |
+| `ferrous-capture/src/browser.rs`, `obs.rs`, `text.rs` | Web pages, OBS plugin sources, text |
+| `ferrous-render/src/gpu.rs`, `gpufx.rs` | Drawing scenes, and picture filters, on the graphics card |
+| `ferrous-render/src/gpu/aside.rs` | Extra pictures beside the main one: Studio Mode, Multiview, a watched source |
+| `ferrous-render/src/lib.rs`, `filters.rs` | The processor version of both |
+| `ferrous-nvenc/src/fabric.rs`, `share.rs`, `encoder.rs` | Color conversion, sharing one encoder, the encoder itself |
+| `ferrous-nvenc/src/settle.rs` | Makes Task Manager report the graphics card's real load |
+| `ferrous-output/src/lib.rs`, `lifecycle.rs`, `recovery.rs` | FFmpeg outputs, how they start and stop, restarting after a failure |
+| `ferrous-core/src/settings.rs`, `scene.rs`, `library.rs` | Settings, scenes, profiles and scene collections |
 
 ## Threads
 
-| Thread | Work |
+| Thread | What it does |
 |---|---|
-| `render` | the composition clock; never waits on a source, output or reconnect |
-| `preview` | draws the window preview from the last composed frame |
-| `start source <id>` | source start-up (device opens, FFmpeg spawn) so the render thread doesn't stall |
-| `reconnect` | stream reconnects, off the render thread |
-| `output-video`, `output-audio`, `output-log` | one output's pipe feeding, loopback audio socket and FFmpeg stderr |
-| `sysmon` | system/process/GPU sampling at 1 Hz |
-| `virtual-camera` | publishes frames to the camera's shared region |
-| per-source workers | WGC/FFmpeg/browser/Link/plugin threads and the matte worker |
+| Window | Draws the interface. It never waits on the network, a device or a file |
+| `render` | The engine's clock. It never waits on a source, an output or a reconnect |
+| `preview` | Prepares preview pictures for the window |
+| `start source …`, `source-stop` | Opening and closing sources, which can be slow |
+| `audio-mixer` | Mixes sound every 10 ms |
+| `output-video`, `output-audio`, `output-log` | Feed one FFmpeg output and read its messages |
+| `gpu-encoder`, `gpu-settle` | NVIDIA encoding, and the Task Manager fix |
+| `reconnect` | Gets a dropped stream back |
+| `link-…` | Ferrous Link |
+| `sysmon` | Reads processor and graphics card load once a second |
 
-Rules that keep this simple: frames cross threads as immutable `Arc`s or shared textures with a
-fence; the render thread owns the compositor; a source or output failing turns into a status/error
-on the engine, not a panic on the render thread.
+Each source also has a thread of its own.
 
-## Where code lives
+Rules that keep this reliable:
 
-Some crates are split by responsibility; these are the files to look in first:
+1. Pictures move between threads as read-only shared data, or as a shared texture with a fence that says when it is ready.
+2. Only the `render` thread uses the compositor.
+3. Queues have a limit. When something falls behind, it drops old work and says so.
+4. A source or output that fails becomes a message in the app. It doesn't take the engine down.
 
-| Path | Holds |
+## Adding something
+
+**A source.** Add its settings to `SourceConfig` in `ferrous-core/src/scene.rs`, the capture to `ferrous-capture`, and
+its tile to `app/src/add_source.rs`.
+
+**A picture filter.** Write it for the graphics card in `ferrous-render/src/gpufx.rs` and for the processor in
+`filters.rs`. A test compares the two.
+
+**An encoder.** Add it to `ferrous-encode/src/catalog.rs`, make sure `probe.rs` tests it before it is offered, and map its
+quality settings in `args.rs`.
+
+**A setting.** Add it to `ferrous-core/src/settings.rs` with a default for older profiles, to both `new-user*.json` files
+in `crates/ferrous-core/tests/fixtures`, to its page in `app/src/settings_ui/pages`, and give it a name in
+`app/src/settings_diff.rs` so the settings search finds it.
+
+**A panel.** Add it to `Dock` in `app/src/layout.rs`, and draw it from `app/src/app/dock.rs`.
+
+**A plugin** needs no change here. See [PLUGINS.md](PLUGINS.md).
+
+## Files it keeps
+
+Everything is in `%APPDATA%\Ferrous Studio`: `profiles` (settings), `collections` (scenes), `plugins`, and the log,
+`ferrous-studio.log`. Files are written to a temporary name first and then swapped in, so a crash can't leave half a file.
+
+Set these before starting the app when you are looking into a problem:
+
+| Variable | What it does |
 |---|---|
-| `crates/ferrous-output/src/command.rs` | FFmpeg argument construction, stream URLs, log redaction |
-| `crates/ferrous-output/src/lib.rs` | the output process, conversion helpers, replay saving, packet sink |
-| `crates/ferrous-render/src/gpu.rs` | compositor, device setup, frame readback |
-| `crates/ferrous-render/src/gpu/preview.rs` | the preview pass (texture, shader, draw/copy) |
-| `crates/ferrous-render/src/gpu/nv12.rs` | the RGB→NV12 conversion pass |
-| `crates/ferrous-render/src/gpu/tests.rs` | the GPU-vs-CPU tests |
-| `app/src/app.rs` | `FerrousApp`: state, `new()`, the `eframe::App` impl and `Drop` |
-| `app/src/app/*.rs` | the panel and behaviour modules: properties, controls, sources, mixer, preview, chrome, dock viewer/dispatch, actions, start, history, overlays, preflight, editing, commands, source actions, window GPU, diagnostics |
-| `app/src/update.rs` | the once-a-launch GitHub release check and its toast |
-| `app/src/transitions_ui.rs` | the transition editor and luma-wipe thumbnails |
-| `app/src/widgets.rs` | shared small widgets (mixer buttons, pills, fit-to-screen) |
+| `FERROUS_CONFIG_DIR` | Uses another folder, so your own settings aren't touched |
+| `FERROUS_PERF_LOG=1` | Logs where frame time goes, every 5 seconds |
+| `FERROUS_GPU_STATS=1` | Logs the graphics card time of each step |
+| `FERROUS_CAPTURE_STATS=1` | Logs capture speed for each source |
+| `FERROUS_STARTUP_LOG=1` | Logs how long start-up takes |
 
-### Crates
+## Tests and releases
 
-```
-app/                 egui GUI: docks, settings, setup benchmark, wizards, remote-API bridge
-crates/
-  ferrous-core         scene model, settings, profiles/collections, OBS import, filter configs
-  ferrous-capture      sources: WGC, DirectShow/media (FFmpeg), text, browser (CDP), app audio, Link, plugins
-  ferrous-render       GPU (wgpu) and CPU compositors, video filters, transitions
-  ferrous-audio        WASAPI capture, mixer (6 tracks), audio filters, monitoring
-  ferrous-encode       encoder catalog, hardware probe, FFmpeg args, auto-config
-  ferrous-output       FFmpeg outputs: record, stream, replay segments, multitrack; MPEG-TS/IVF for GPU-encoded video
-  ferrous-nvenc        in-process NVENC fed from the compositor's texture (D3D12 -> D3D11 video processor -> NVENC)
-  ferrous-engine       render clock, source cache, outputs, destinations, links, perf accounting
-  ferrous-link         Ferrous Link sender/receiver, codecs, discovery, encryption
-  ferrous-remote       obs-websocket 5 protocol server
-  ferrous-plugin-api   stable C ABI for plugins
-  ferrous-plugins      plugin loader/host
-  ferrous-sysmon       system, process and Windows GPU counters
-  ferrous-bench        setup benchmark and ingest ranking
-  ferrous-vst3         VST3 host (load, process, parameters, state, editor window)
-  ferrous-vcam         virtual camera frame transport and Windows camera control
-  ferrous-vcam-source  the camera's Media Foundation source (COM DLL loaded by Windows' Frame Server)
-  ferrous-obs          OBS plugin bridge client and protocol
-tools/obs-host       ferrous-obs-host: runs OBS plugin sources on the real libobs
-plugins/example      example plugin (gradient source, invert filter, gain filter)
-plugins/vst3-test-gain  tiny VST3 effect used to test the VST3 host
-```
-
-On NVIDIA, the program picture is encoded inside Ferrous Studio straight from the GPU, as OBS does: the canvas is
-copied GPU to GPU into textures shared with a Direct3D 11 device, the GPU's video processor converts it to
-NV12 (BT.709), NVENC encodes it, and FFmpeg only muxes the compressed stream. Every other encoder goes
-through FFmpeg, the same way OBS uses libavcodec for most of its outputs, which gives one stable interface
-to every hardware and software encoder.
-
-## Adding things
-
-- **A capture source**: implement it in `ferrous-capture`, add its `SourceConfig` in
-  `ferrous-core`, and a tile in `app/src/add_source.rs`.
-- **An encoder**: add it to the `ferrous-encode` catalogue, probe it before offering it, and add its
-  argument/quality mapping in `ferrous-encode/src/args.rs`. Hardware zero-copy needs a path in
-  `ferrous-nvenc` (or a sibling) and an attached encoder in `ferrous-render`.
-- **A video filter**: add the CPU twin in `filters.rs` and the GPU pass in `gpufx.rs`; keep the
-  GPU-vs-CPU test within the tolerance documented in `gpu.rs`.
-- **An output**: `ferrous-output` owns the FFmpeg process and the target; the engine only starts and
-  stops it.
-
-## Testing and validation
-
-CI runs the CPU paths and skips GPU tests on software adapters; `docs/HARDWARE.md` records what has
-run on real hardware. `docs/RELEASING.md` describes the tag/release flow.
+The checks to run are in [CONTRIBUTING.md](../CONTRIBUTING.md). The automatic checks have no graphics card, camera or
+sound device; [HARDWARE.md](HARDWARE.md) records what has been tried on real ones.
+[RELEASING.md](RELEASING.md) describes making a release.

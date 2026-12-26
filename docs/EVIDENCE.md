@@ -1,5 +1,8 @@
 # Evidence: one command, one pinned build
 
+> The measuring scripts still have options for an interface that was removed in December 2026 (`-Shell qt`,
+> `ferrous_qt.exe`, `ui-qt`). Ignore those: the app is `app/`, and the scripts pick it by default.
+
 `tools/evidence.ps1` is the release evidence run. It refuses to start on a stale build or a busy
 machine, runs the gates and measurements in order, pins everything to one git revision and one set
 of binaries, and writes `EVIDENCE.md` + `evidence.json` with every raw artefact path.

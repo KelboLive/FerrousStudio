@@ -337,7 +337,7 @@ Those need the hardware/visual runs named in their documents.
 ## 5. The decisions
 
 Thirteen answers are open, and this document does not restate them. Read
-[`DECISIONS-OPEN.md`](../DECISIONS-OPEN.md) and reply by number.
+[`DECISIONS-OPEN.md`](DECISIONS-OPEN.md) and reply by number.
 
 The rows above depend on decisions **2** (Matte in the base binary — #33), **6** (quit bound —
 #23), **7** (undo cap — #21), **8** (a home for the 24 `panic_message` copies — #56), **9** (4K pool

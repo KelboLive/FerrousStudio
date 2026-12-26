@@ -1,383 +1,233 @@
-# Ferrous Studio user guide
+# User guide
 
-This is the practical guide: what to click to get a picture, sound, a recording or a stream, and
-how to set up the two-PC Ferrous Link. The [feature list](FEATURES.md) has everything it includes; the
-[troubleshooting page](#12-troubleshooting) at the end covers the common problems.
+How to get a picture, sound, a recording and a stream, and what to do when something goes wrong.
 
-Ferrous Studio starts in **Simple mode**: scenes, sources, the preview, the mixer and two big
-buttons. Switch to **Advanced** at the top right when you need studio mode, transitions, filters,
-stats or the Link sender controls. Your settings and scenes are the same in both modes.
+**Lost?** Press **Ctrl+K** and type what you want. It finds every command, scene, source and setting.
+
+1. [First run](#1-first-run)
+2. [Finding your way around](#2-finding-your-way-around)
+3. [Sources](#3-sources)
+4. [Scenes and Studio Mode](#4-scenes-and-studio-mode)
+5. [Sound](#5-sound)
+6. [Recording](#6-recording)
+7. [Streaming](#7-streaming)
+8. [Vertical video](#8-vertical-video)
+9. [TikTok LIVE](#9-tiktok-live)
+10. [Two PCs with Ferrous Link](#10-two-pcs-with-ferrous-link)
+11. [Coming from OBS](#11-coming-from-obs)
+12. [Keyboard and accessibility](#12-keyboard-and-accessibility)
+13. [Fixing problems](#13-fixing-problems)
+14. [Files, privacy and updates](#14-files-privacy-and-updates)
 
 ## 1. First run
 
-1. **Put something on screen.** In the Sources panel (left), pick one of the tiles: *My screen*,
-   *A window*, *A game*, *Camera*, *Text* or *Picture*. The picture appears in the preview.
-   *More kinds…* opens the full Add Source list.
-2. **Check the sound.** Say something: the microphone bar in the Audio Mixer (right) should move.
-   The desktop bar moves with the sound your PC is playing. Drag a fader to change a volume, or
-   click the speaker to mute.
-3. **Record.** Press **Start Recording**. The file is saved to your Videos folder; **Recordings**
-   opens it. To go live instead, press **Go Live** and paste your stream key once.
+Setup asks where you'll go live, tests your PC and picks settings that fit it. It takes about a minute, nothing goes
+live, and you can skip it. To run it again, open **Tools → Set up again…** (in Advanced mode).
 
-The first-run tour points at these three steps. **Ctrl+K** searches every command, scene, source
-and setting if you cannot find something.
+Then:
 
-## 2. Simple and Advanced
+1. **Add something to show.** Press **+** in the Sources panel and pick your screen, a game, a window or a camera. You see
+   it before you add it.
+2. **Check your sound.** Say something: the **Mic/Aux** bar in the Audio Mixer should jump.
+3. **Record or go live.** **Start Recording** saves a video to your Videos folder. **Start Streaming** needs your stream
+   key first, in **Settings → Stream**.
 
-- **Simple** is the short version: the essentials and the big Record/Go Live buttons.
-- **Advanced** adds the rest: studio mode, transitions, filters, the remaining docks, Ferrous Link
-  sender controls, stats and performance graphs.
+Eric, the little robot, checks your setup before you go live and offers to fix what he finds. You can turn him down or off
+in **Settings → General**.
 
-Useful Advanced entries:
+## 2. Finding your way around
 
-- **Project** has profiles and scene collections.
-- **View → Focus mode: preview + controls** closes every other panel; reopen them from **View →
-  Docks** when you are done.
-- **View → Monitoring windows** opens the program projector and the multiview.
-- **File** has Settings, the recordings folder, the config folder and Exit.
-- **Tools** installs the virtual camera and runs the setup benchmark or the quick wizard.
-- **Help** has Troubleshooting, Save diagnostics, the command palette and the update check.
+**The top bar** holds the menus, the search, and the window buttons. While you are live or recording it also shows for how
+long, and whether your microphone is on: click that to mute it. Drag the empty part to move the window, or double-click it
+to fill the screen. If you prefer the normal Windows title bar, turn off **One top bar** in **Settings → General**.
 
-**Settings** opens with **Ctrl+,**, the ⚙ button in Controls, or **File → Settings…**. It has five
-everyday tabs — General, Stream, Recording, Video and Audio — and **More** for Hotkeys, Ferrous Link
-and Advanced. The search box finds every setting, **Enter** jumps to the first match, and **Esc**
-closes without applying.
+**Simple or Advanced.** You start in Simple, with only the essentials. Choose **Advanced** in the **View** menu for Studio
+Mode, transitions, more panels and more menus. Your scenes and settings stay the same.
+
+**Panels** can be dragged by their title, resized and floated in their own window. The **Docks** menu (in Advanced) turns
+each one on or off, saves your layouts, and can lock everything in place.
+
+**Settings** opens with **Ctrl+,** and has a search of its own.
 
 ## 3. Sources
 
-**Add Source** offers screen, window, game, camera, application audio, media, image, colour, text,
-browser, Ferrous Link, test pattern and plugin sources.
+A source is anything in your picture. Press **+** in the Sources panel:
 
-- **Display Capture** records a whole monitor. Use it when a program blocks window capture.
-  **Display Capture (DXGI)** is the other Add Source option: it composes the cursor itself,
-  tone-maps an HDR monitor and caps at 60 fps, and it keeps the display awake because DXGI cannot
-  capture a monitor that is already off (use the default WGC path if the monitor may sleep).
-- **Window Capture** records one program's window.
-- **Game Capture** follows a running game without injecting into it; it is usually the best
-  quality and the lowest overhead for games.
-- **Camera** is a webcam or a capture card. **Application Audio** captures one program's sound.
+| Source | What it's for |
+|---|---|
+| **Game Capture** | Finds and follows your game. The best choice for games. Nothing is injected into the game |
+| **Display Capture** | Everything on one monitor |
+| **Window Capture** | One app's window |
+| **Video Capture Device** | A webcam or capture card |
+| **Application Audio** | The sound of one app |
+| **Image**, **Media**, **Text**, **Color** | Pictures, videos and music, words, a plain background |
+| **Browser** | Alerts, chat and other web pages |
+| **Scene** | One of your scenes inside another |
+| **Ferrous Link** | The picture from another PC |
+| **Display Capture (DXGI)**, **Test Pattern** | Under **Show more**: another way to capture a screen, and color bars for testing |
 
-With a source selected:
+Plugins, and OBS plugins if you have OBS, have groups of their own. **Use one I already have** adds a copy of a source from
+another scene without capturing it twice.
 
-- Drag it in the preview to move it; drag the corner handles to resize; use the round handle above
-  it to rotate.
-- Right-click for **Properties**, **Filters**, **Transform** (fit, stretch, centre, rotate),
-  **Order**, **Lock** and **Remove**.
-- Double-click a row in Sources to open Properties. **F2** renames it.
-- **Filters** include chroma key, colour correction, scroll, LUT, RNNoise noise suppression, gate,
-  compressor, limiter, gain and VST3 effects.
-- **Source Clone** reuses a live source with its own crop and filters, without capturing it twice.
+**On the preview:** drag to move, drag the corners to resize, and hold **Alt** while dragging an edge to crop. The round
+handle turns it. Sources snap to edges and to each other.
 
-Rows show the eye always; the lock and vertical-canvas toggles appear when the row is selected or
-under the pointer. All three are also in the right-click menu.
+**Right-click a source** for filters, transform, order, locking and more. The buttons under the preview do the most common
+ones.
 
-## 4. Scenes and studio mode
+**Filters** for the picture include chroma key, background removal and color correction. For sound there is noise
+suppression, gate, compressor, limiter and VST3 effects.
 
-**+ Scene** creates a scene; the menu also has templates (screen, chatting, gameplay) that add the
-usual sources and layout. Drag scene rows to reorder them, right-click for rename, duplicate,
-transition and delete.
+**Ctrl+Z** takes back what you did to your scenes, including volumes.
 
-- **Studio Mode** (Controls → **More**) gives you a second preview: arrange the next scene there and
-  press **Transition** to put it live.
-- Transitions are set per scene or globally: cut, fade, fade to colour, swipe, slide, stinger, luma
-  wipes, or your own wipe image.
-- **View → Monitoring windows** also opens the program projector (drag it to another monitor;
-  double-click for full screen) and the multiview.
+## 4. Scenes and Studio Mode
 
-## 5. Audio
+A scene is a set of sources. Press **+** in the Scenes panel for an empty one, or start from a template such as Gameplay or
+Just chatting. Click a scene to switch to it. The arrows at the top
+of the panel put scenes in order.
 
-The **Audio Mixer** has a strip for desktop audio, the microphone and every source that produces
-sound.
+In Advanced mode:
 
-- Drag a fader; double-click it for 0 dB. Ctrl-drag for fine movement, or use the arrow keys when
-  the fader has keyboard focus (0.5 dB per press; **Home** returns to 0 dB).
-- The speaker button mutes. The headphones button monitors the channel through your monitoring
-  device. The gear opens filters, tracks and monitoring.
-- Choose the desktop and microphone devices in **Settings → Audio**. Set the monitoring device
-  there too.
-- **Settings → Recording → Audio tracks** chooses which tracks a recording contains. Each source's
-  gear menu chooses which of those tracks it feeds, so game, voice and music can be separate.
-- The master's headphone key cycles **Off → Headphones only → Headphones + stream**. It changes only
-  what your headphones hear, never what the stream or recording gets, and a channel's own headphone
-  key is a different control.
+- **Scene Transitions** sets how one scene turns into the next: cut, fade, slide, a stinger video and more. Right-click a
+  scene to give it a transition of its own.
+- **Studio Mode** gives you a second preview. Get the next scene ready there, then press **Transition** to show it.
+- **View → Program projector** shows the finished picture in a window you can put full screen on another monitor.
+  **Multiview** shows every scene at once.
 
-### Loudness, peaks and the master limiter
+## 5. Sound
 
-The master block answers the two questions that matter without making you read an engineer's meter:
-**is the mix the right average level, and are the peaks safe?**
+Each channel in the **Audio Mixer** has a meter, a fader and a few buttons. The speaker mutes it, the headphones let you
+hear it yourself, and **⋯** opens filters, tracks and more. Double-click a fader for 0 dB. The buttons at the top switch
+between **Vertical** and **Horizontal**.
 
-- **LUFS is the perceived average level** of the whole mix. **dBFS and dBTP are peaks.** Platforms and
-  broadcasters care about both: a mix can be quiet on average and still have peaks that clip.
-- Pick what the mix is for with the button beside the verdict: **For streaming** (-14 LUFS), **For TV**
-  (-23 LUFS), or **My own level** with your own number. The meter draws it as a notch.
-- **Stream volume** says **good**, **a little quiet**, **too quiet**, **a little loud** or **too loud**.
-  Click it to see by how many dB to turn your sources up or down. With nothing playing it says **no
-  sound yet**, never a made-up number.
-- **Loudest parts may crackle** appears only when the true peak goes above **-1 dBTP**. Turn the master
-  gain or the loudest source down. The LIMITER row is the second clue: its bar shows how much the
-  limiter is pulling down (its ceiling is **-0.8 dB**), and a bar that moves constantly means the mix is
-  too loud rather than too dynamic.
-- **Streaming services normalize playback around -14 LUFS.** Pushing a streaming mix louder mostly
-  costs peaks without sounding louder to viewers; a broadcast mix is measured against -23 LUFS.
-- The details popup behind the loudness state keeps the numbers for anyone who wants them: **average
-  loudness**, **highest peaks** and **volume variation** (the engineer's INT, TP and LRA). Hover the
-  meter or use the state chip to open it.
+Choose your microphone and desktop sound in **Settings → Audio**, and which headphones to listen through.
 
-### Soundboard and GoXLR
+**Is it loud enough?** The top of the mixer says so in words, from too quiet to too loud. Click it for how much to turn
+things up or down. If it says the loudest parts may crackle, turn something down.
 
-- Open the **Soundboard** dock (View → Docks). Pads can use your own files, play OneShot, Loop or Hold,
-  have their own volume/colour and global hotkey, and can duck the microphone while they play.
-  Ferrous Studio adds a few synthesized starter sounds the first time the dock opens.
-- A **GoXLR / GoXLR Mini** is detected by its Windows device names. **Settings → Audio → Set up my
-  GoXLR** adds System/Game/Chat/Music/Sample and the Chat Mic as permanent mixer channels; unplugging
-  it greys them out instead of losing their settings.
+**Tracks.** Every source can go on any of 6 tracks, so your game, voice and music end up separate for editing. Pick the
+tracks to record in **Settings → Recording**.
+
+**Soundboard** (Docks menu): pads that play sounds, each with its own volume, color and hotkey. They can lower your
+microphone while they play.
+
+**GoXLR:** choose **Settings → Audio → Set up my GoXLR** to add its channels to the mixer.
 
 ## 6. Recording
 
-**Settings → Recording** is the main page:
+**Settings → Recording** has:
 
-- **Folder**, **File name** pattern and **Format**. MKV is the safe default: it survives a crash.
-  MP4 is the most compatible, but a crash can leave it unreadable; fragmented MP4 is safer.
-- **Quality profile** sets the encoder and bitrate/quality together. *Light*, *Balanced* and
-  *Small files* are the everyday choices; the full encoder settings are under **Advanced options**.
-- Hardware encoders (NVENC, AMF, Quick Sync) use the graphics card. Software (x264) uses the CPU and
-  gets more quality per bit but competes with your game.
-- **Replay buffer** keeps the last N seconds in memory. Start it from Controls → **More**, then
-  **Save Replay** writes the clip. A vertical clip can be saved at the same time.
-- **Recording presets and benchmark** compares settings by speed and quality (SSIM/VMAF) on your PC.
+- **Folder** and **File name**.
+- **File type.** MKV is the default and survives a crash. If you choose something that can't hold your sound or picture
+  format, the app tells you what it will use instead.
+- **Quality.** **Lighter** is easiest on your PC, **Best quality** looks best, **Small files** saves space. You can see
+  about how many GB an hour takes.
+- **Encoder.** One on your graphics card leaves your processor free for the game. The app only offers what passed a test
+  on your PC.
 
-The status bar shows the encoder speed; below 1.0x means it cannot keep up. **Start Recording** and
-**Stop Recording** are in Controls, and every action has a configurable hotkey in **Settings →
-More → Hotkeys**.
+**Replay buffer** keeps the last seconds in memory. Start it in Controls, and when something great happens press
+**Save Replay**. Give it a hotkey in **Settings → Hotkeys**. It can save a vertical clip too.
 
 ## 7. Streaming
 
-**Settings → Stream**:
+In **Settings → Stream**:
 
-- Pick a **Service** to fill in its server, or paste an RTMP/RTMPS, SRT or WHIP address.
-- Paste the **Stream key** from the service's dashboard. It is a secret; use **Show** only when
-  needed.
-- Choose the video encoder and bitrate. Keep the bitrate under about 80% of your upload speed; the
-  hint under Bitrate estimates the requirement.
-- **Additional destinations** stream to more than one place at once.
+1. Choose your **service**, or type a server address (RTMP, SRT or WHIP).
+2. Paste your **stream key** from the service's website. Keep it secret: anyone with it can stream as you.
+3. **Start from a preset** fills in the size and bitrate the service asks for.
 
-The stream reconnects automatically after a short network drop. The status bar shows bitrate,
-dropped frames and encoder speed.
+**Add another** streams to a second place at the same time. Each place needs its own upload speed, so stay well below what
+your connection can do.
 
-## 8. Video, vertical canvas and TikTok/Shorts
+If your internet drops, the stream reconnects by itself. The bar at the bottom shows bitrate and dropped frames.
 
-Enable **Settings → Video → Vertical canvas**. It adds a second 9:16 canvas with its own per-scene
-layout, alongside the main canvas.
+## 8. Vertical video
 
-- Add the source to the scene once; position it separately on the vertical canvas.
-- The **Vertical Canvas** dock (View → Docks) shows the 9:16 layout while you edit.
-- Stream or record it alongside the main canvas; the vertical replay option saves a ready-to-post
-  clip.
-- TikTok is not a preset in **Settings → Stream**: the **TikTok LIVE** dock (below) fills the
-  per-session server and key, or you can paste TikTok's server and your own key there.
+For TikTok, Shorts and Reels. Turn on the **Vertical canvas** in **Settings → Video**. Every scene then has a second,
+upright layout with the same sources.
 
-### Video and advanced rendering
+- The switch in the Sources panel chooses which layout you are **editing**.
+- The switch above the preview chooses what you **stream and record**: Landscape, Vertical or Both.
+- The **Vertical Canvas** panel shows the upright picture beside the normal one.
 
-**Settings → Video** sets the canvas and output size, the compositor (GPU with a CPU fallback),
-the vertical canvas and, under **Advanced rendering**, GPU priority, zero-copy encoding, GPU
-preview and **CPU placement (X3D)**.
+## 9. TikTok LIVE
 
-On a Ryzen X3D with two L3 cache groups, leave **CPU placement (X3D)** on **Auto**: while a
-fullscreen game is focused, Ferrous and its child processes run on the CCD without the extra 3D
-V-Cache, leaving the cache CCD to the game; all cores are restored when the game loses focus.
-**Always** keeps Ferrous on the frequency CCD; **Off** leaves affinity alone. The split is detected
-from the L3 cache topology, so the setting does nothing on a CPU without it. It applies to the
-whole app, not only Ferrous Link.
+You need a Streamlabs account linked to your TikTok, and LIVE access from TikTok.
 
-### GPU usage and diagnostics
+1. Open **TikTok LIVE** in the Docks menu, and choose **Sign in with Streamlabs**. Your browser opens; come back when it's
+   done.
+2. Turn on **Use TikTok for the next stream**, and set a title and category.
+3. Press **Go LIVE on TikTok**. The app opens the room and fills in the key.
+4. **End LIVE** stops the stream and closes the room.
 
-The **Stats** dock (View → Docks in Advanced mode) has two GPU rows. **GPU** is the single
-card-wide number Task Manager shows: the busiest engine on the graphics card. **GPU engines**
-splits Ferrous Studio's own share of that same counter by engine, so you can see which kind of work
-is costing the most:
+**TikTok LIVE Chat** shows chat, gifts and follows.
 
-- **3D** — drawing the scene, filters and preview, and compositing the picture.
-- **Copy** — texture copies and read-backs, such as sending a frame from the GPU to the preview,
-  capture or an encoder.
-- **Video Encode** / **Video Decode** — the graphics card's hardware H.264/HEVC codec engines, used
-  by recording, streaming and a Hardware Ferrous Link.
+## 10. Two PCs with Ferrous Link
 
-A single GPU percentage cannot show this split: a high **Copy** figure means copies and read-backs,
-not 3D rendering. Treat the breakdown as evidence, not a diagnosis — the busiest engine is not
-automatically the one to blame.
+Play on one PC and stream from the other. Install the **same version** on both, on the same network.
 
-To isolate a cost, change one thing at a time and watch **GPU engines**, frame time and the encoder
-log:
+**On the gaming PC:** open **Settings → Ferrous Link**, choose **Add an output**, and pick what the other PC sees. Use
+**Lowest delay** on a wired network and **Least network** on Wi-Fi. Set a **Pairing PIN**: without one, anyone on your
+network can watch. Press **Apply**.
 
-| Test | What it shows |
+**On the streaming PC:** press **+** in Sources, choose **Ferrous Link**, pick the other PC and type the PIN.
+
+If it isn't in the list, allow Ferrous Studio in Windows Firewall on both PCs, or type the address shown under **On the
+other PC**. VPNs and guest Wi-Fi often stop PCs from finding each other.
+
+## 11. Coming from OBS
+
+**File → Import from OBS Studio…** brings your scene collections and settings over, and tells you what it couldn't
+translate. Your OBS files aren't changed.
+
+Stream Deck, Touch Portal, Streamer.bot and TikFinity work the way they do with OBS: see [Remote control](REMOTE.md).
+
+**Profile** and **Scene Collection** in the top bar (Advanced) keep separate sets of settings and scenes, as in OBS.
+
+## 12. Keyboard and accessibility
+
+| Keys | What they do |
 |---|---|
-| Empty scene + static Hardware Link | Near-zero GPU; the encoder log should count the unchanged frames as `held`. |
-| HDR on vs off | The extra tone-map pass on an HDR display. |
-| Preview on vs off | The preview's render work. It only costs a read-back on the CPU fallback (GPU preview off, or the device cannot be shared); with GPU preview on it samples the compositor's texture. |
-| Static vs moving game | Capture, compositing and encoding work that only appears when the picture changes. |
-| Hardware Link vs JPEG | GPU video encoding versus CPU JPEG encoding, and the copies each path needs. |
+| **Ctrl+K** | Search everything |
+| **Ctrl+,** | Settings |
+| **Ctrl+Z**, **Ctrl+Shift+Z** | Undo, redo |
+| **F2**, **Del** | Rename or remove the selected source |
+| **Ctrl+C**, **Ctrl+V** | Copy and paste a source |
+| **Ctrl+G** | Group sources |
+| **Ctrl+E**, **Ctrl+F** | Edit transform, fit to screen |
+| Arrow keys | Move the selected source a little, or change a selected fader |
+| **Ctrl and +**, **Ctrl and −**, **Ctrl+0** | Bigger, smaller, normal size |
 
-For a repeatable sample outside the app, `tools/gpu-watch.ps1` samples Ferrous's own engines and
-writes `%TEMP%\ferrous-gpu-watch-<pid>.csv` with a per-engine summary; run it with
-`pwsh -File tools/gpu-watch.ps1 -ProcessName "Ferrous Studio" -Seconds 180`. See
-[Watch GPU usage](archive/PERFORMANCE.md#watch-gpu-usage) for how to read the four engines.
+Hotkeys that work while you play are in **Settings → Hotkeys**.
 
-For a written trace, set these environment variables before starting Ferrous Studio:
+**Settings → General** has bigger sizes, a **High contrast** look and meters that don't rely on red and green. Screen
+readers get names for the controls. Tab moves between them, and Space or Enter presses one.
 
-- `FERROUS_PERF_LOG=1` writes a summary every 5 seconds: frame rate, where frame time went
-  (sources/compose, outputs and previews), GPU wait, per-pass GPU time and what kept the main canvas
-  rendering.
-- `FERROUS_CAPTURE_STATS=1` writes the capture path and accepted rate, for example
-  `capture: WxH delivered …/s, accepted …/s, tone-mapped …/s avg … ms, path gpu|cpu`.
-- The encoder summary now includes `held`: frames a static Hardware Link kept from its last picture
-  instead of encoding again.
+## 13. Fixing problems
 
-The log is `%APPDATA%\Ferrous Studio\ferrous-studio.log`. In PowerShell:
+The same answers are in the app under **Help → Troubleshooting**.
 
-```powershell
-$env:FERROUS_PERF_LOG=1
-$env:FERROUS_CAPTURE_STATS=1
-& "C:\Path\To\Ferrous Studio.exe"
-```
-
-On a Ryzen X3D, **Settings → Video → Advanced rendering → CPU placement (X3D)** offers **Auto**,
-**Always** and **Off**. Auto confines Ferrous and its child processes to the frequency CCD while a
-fullscreen game is focused; Always keeps that placement, and Off leaves affinity alone. While a game
-is focused, check the mask with:
-
-```powershell
-Get-Process ferrous | Select-Object ProcessorAffinity
-```
-
-`0xFFFF0000` means CPUs 16–31, the frequency CCD on a 7950X3D. See
-[Video and advanced rendering](#video-and-advanced-rendering) for the setting itself.
-
-### TikTok LIVE dock
-
-Open the **TikTok LIVE** dock from View → Docks. It signs in to Streamlabs, creates the room for
-this session (title, category, mature flag), hands its server and key to Start Streaming, and ends
-the room when the stream stops. The **TikTok LIVE Chat** dock shows chat, gifts, follows and the live
-numbers. The stream key is per session, so let the dock fill it rather than pasting an old one.
-
-**What is available, and what is provider-limited.** The account is linked through Streamlabs in your
-browser (you need a Streamlabs account); the room is created and ended through Streamlabs' TikTok
-integration. What you get from the dock is the title, category, mature flag, Go Live, Cancel and End
-Live, plus the read-only chat feed.
-
-There is **no in-app 6-digit sign-in code** in this build. TikTok's "enter this code at this link" flow
-needs a device-authorisation grant on a registered TikTok developer application, which Ferrous does
-not have, so no code can be issued from our side. Design mockups that show a code field describe a
-screen this build does not implement; that is a provider limit, not a bug. If you already have a
-stream key from a TikTok LIVE or Streamlabs dashboard, paste TikTok's server and that key under
-**Settings → Stream** and go live without the dock.
-
-A room ends durably: the room id is kept until Streamlabs confirms the end (404 means done), with
-retries and backoff, and an unfinished end is retried on the next launch. A room that is still being
-created can be cancelled, and ending the room on exit takes at most 1.5 s. If sign-in has expired
-(401), sign in again instead of retrying; chat disconnects when the room ends.
-
-## 9. Ferrous Link: two PCs
-
-Ferrous Link sends the picture and sound from one PC to another on the same network, for example
-gaming PC → streaming PC. It is the successor to obs-teleport and works like a capture source on the
-receiving PC.
-
-**On the sending PC**
-
-1. Open **Settings → More → Ferrous Link** and add an output.
-2. Choose what to send: the program output, a scene, or a single source.
-3. Pick a codec:
-   - **JPEG** is the low-latency default, with a quality preset and optional full colour detail.
-     The whole frame is encoded on the CPU, like obs-teleport.
-   - **Lossless** keeps every pixel and alpha, for overlays; it needs much more bandwidth.
-   - **Hardware** uses a hardware encoder (H.264/HEVC) and needs the least bandwidth. An unchanged
-     picture is **held**, not re-encoded, so a static scene costs almost no GPU. **Gaming** sets
-     **P5** and **40,000 kbps** (40 Mbps); 20,000–50,000 kbps is the range that still looks
-     near-lossless at 1080p60.
-4. Set the resolution and frame rate (0 = the canvas values) and which audio track to send.
-5. Set a **PIN** or press **Generate**. Traffic is encrypted whenever a PIN is set.
-6. On a Ryzen X3D, leave **Settings → Video → Advanced rendering → CPU placement (X3D)** on
-   **Auto**; see [Video and advanced rendering](#video-and-advanced-rendering).
-
-Pushes are paced by frame count, so a slow tick cannot skip a 16.7 ms send slot and create a 33 ms
-gap.
-
-**On the receiving PC**
-
-1. **Add Source → Ferrous Link**.
-2. Pick the sender from the list, or type its computer name or address.
-3. Enter the same PIN if the sender has one.
-
-**Important: protocol v4.** Both PCs must run the same build. A 1.0.2 PC will show the "different
-version" message instead of connecting; install the current release on both. There is no fallback
-to the old PIN handshake.
-
-**PINs.** **Generate** makes a random 12-character code (48 bits). Eight or more characters is
-reasonable; a 4-digit PIN is only a speed bump. A short PIN is flagged in the field. A link with no
-PIN is open: anyone on the network can watch it.
-
-**If the sender is not in the list**, the PCs may be on different networks or the firewall may be
-blocking discovery. Allow Ferrous Studio through Windows Firewall (the installer can add the rule),
-check that both are on the same LAN, or connect by address. The sender's TCP port defaults to 47778
-and stays put across setting changes. Discovery uses UDP multicast; a VPN or a "guest" Wi-Fi network
-often blocks it.
-
-**Stats.** Both ends show bandwidth, latency, dropped frames and the negotiated codec, so you can
-tell a network problem from an encoder problem.
-
-## 10. Profiles, collections and OBS import
-
-- **Project → Profile** saves a complete settings profile (encoders, outputs, audio devices and so
-  on). **Project → Scene collection** saves the scenes and sources.
-- Use New, Duplicate, Rename and Remove in either menu. Profiles and collections are separate: a
-  profile does not change your scenes.
-- **Project → Scene collection → Import from OBS Studio…** reads an OBS scene-collection JSON. It
-  reports anything it could not translate (usually a plugin or a filter that has no equivalent).
-
-## 11. Keyboard and accessibility
-
-- **Tab / Shift+Tab** move between controls; **Enter** or **Space** presses the focused one. A thick
-  accent ring shows where the focus is.
-- In **Sources**, the arrow keys move between sources, **Enter** opens Properties and **Space**
-  shows or hides the selected source.
-- In the **mixer**, arrow keys change a focused fader by 0.5 dB; **Home** returns it to 0 dB.
-- **Ctrl+K** opens the command palette. **Ctrl+,** opens Settings. **Ctrl+Z / Ctrl+Shift+Z** undo and
-  redo. **F2** renames a scene or source.
-- **Settings → General** has the three interface styles (**Graphite**, **Studio Glass** and
-  **Broadcast**), the panel style for Studio Glass, interface zoom, high-contrast colours, the
-  animation setting and colour-blind-friendly meters. Screen readers get names, roles and states
-  through Windows accessibility.
-
-## 12. Troubleshooting
-
-| Symptom | What to try |
+| Problem | What to try |
 |---|---|
-| The capture is black | Use Display Capture for programs that block window capture. For a game, add Game Capture and pick the game while it is running. On a laptop with two graphics chips, set Ferrous Studio to the same GPU as the game in Windows Graphics settings. |
-| No microphone or game sound | Check the Audio Mixer bars; click a crossed-out speaker to unmute. Choose the right devices in Settings → Audio. |
-| Stuttering or dropped frames | Use the Light quality profile, lower the frame rate in Settings → Video, or choose a hardware encoder instead of x264. Check the encoder speed in the status bar. On a Ryzen X3D, leave **Settings → Video → Advanced rendering → CPU placement (X3D)** on **Auto** so Ferrous and its helpers stay off the cache CCD while a fullscreen game is focused. |
-| Recordings are huge | Use Balanced or Small files, a lower resolution or 30 fps. The bitrate hint shows the approximate size per hour. |
-| A recording will not play | Record to MKV (the default) and remux to MP4 afterwards. If one player is silent, try VLC or use AAC audio. |
-| The stream key is rejected | Copy it again from the service's dashboard; it is long and easy to truncate. Check the server and your upload speed. |
-| Ferrous Link cannot find the other PC | Same LAN? Firewall allowing Ferrous Studio? Try the computer name or address. Both PCs on the same build (protocol v4)? |
-| Ferrous Link connects but there is no picture | Check the sender's target, codec and whether its preview is moving. Hardware codec needs a working encoder on the sender. |
-| Everything is too small | Ctrl and + zooms; Settings → General has Interface size, interface styles and High-contrast colours. |
-| Something is broken and I want help | **Help → Save diagnostics…** writes a zip with the log, settings (passwords, keys and PINs removed), monitors and encoder results. Attach it to an issue. |
+| The picture is black | For a game, use Game Capture and pick the game while it runs. If that doesn't work, use Display Capture. On a laptop with two graphics chips, set Ferrous Studio to the same chip as the game in Windows' Graphics settings |
+| Nobody hears me, or there's no game sound | Look at the mixer. A crossed-out speaker is muted. If the bar doesn't move, choose the right device in Settings → Audio |
+| It stutters or drops frames | Choose **Lighter** under Quality, or 30 fps in Settings → Video. Use an encoder on your graphics card. On a Ryzen X3D, leave **Keep off your gaming cores** on **While gaming** |
+| Recordings are huge | Choose **Balanced** or **Small files** under Quality |
+| A recording won't open | Try VLC. Some players don't know every format |
+| The stream key is refused | Copy it again: they are long and easy to cut short. Check that the service is the right one |
+| I can't find a recording | **Recordings folder** in Controls opens it |
+| Something disappeared | **Ctrl+Z**. For a panel, look in the Docks menu, where you can also reset the layout |
 
-## 13. Files, privacy and updates
+**Still stuck?** **Help → Save diagnostics…** makes a zip with the log and your settings. Stream keys, passwords and PINs
+are taken out, and nothing is sent anywhere. Attach it to [a report](https://github.com/KelboLive/FerrousStudio/issues).
+Look through [known issues](KNOWN-ISSUES.md) first.
 
-- Settings, scenes, profiles and logs live in `%APPDATA%\Ferrous Studio`. **File → Open config
-  folder** opens it.
-- Recordings and replay clips go to the folder in Settings → Recording (Videos by default).
-- Ferrous Studio has no telemetry. The Qt shell's update check is user-initiated from About (it is
-  not run at startup and has no Settings toggle); when used it asks GitHub for the latest public
-  release and sends only the standard request headers plus the app version as the user agent.
-  The diagnostics zip is created only when you ask for it, and secrets are removed.
-- Updates are installed by running the newer installer over the current one; settings, profiles,
-  scenes and plugins are kept. In the beta, **Check for updates** only reports that a newer release
-  exists and links to its page: it never downloads or installs anything. Automatic download stays off
-  until the update manifest is signed with a key separate from the code-signing certificate and its
-  public key ships inside the app (see [`UPDATE-CHANNEL.md`](UPDATE-CHANNEL.md)).
+## 14. Files, privacy and updates
 
-For the security model of Ferrous Link, see [`LINK_THREAT_MODEL.md`](LINK_THREAT_MODEL.md) and
-[`LINK_PROTOCOL_V4.md`](LINK_PROTOCOL_V4.md). For the measured performance and profiling procedure,
-see [`PERFORMANCE.md`](archive/PERFORMANCE.md).
+Your settings and scenes are in `%APPDATA%\Ferrous Studio` (**File → Open config folder**). Recordings go to your Videos
+folder unless you choose another.
+
+There is no account and no tracking. [Privacy](../PRIVACY.md) lists everything the app connects to.
+
+To update, run the new installer over the old version, or replace the files of the portable version. Your settings and
+scenes stay. The app can tell you about a new version, but never installs one by itself.

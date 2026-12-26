@@ -1,72 +1,95 @@
 # Contributing
 
-Ferrous Studio is a Windows recording and streaming studio written in Rust. The crate layout and
-the data path, and the runtime view (ownership, threads, where to add a source/filter/encoder), are in
-[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), and what has and hasn't run on real hardware is in
-[`docs/HARDWARE.md`](docs/HARDWARE.md).
+Bug reports, fixes and ideas are welcome. [Report a problem](https://github.com/KelboLive/FerrousStudio/issues) if you
+don't want to write code: **Help → Save diagnostics…** in the app makes a zip to attach.
+
+To change the code, start with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). It says what each part does and where new
+things go. For anything large, or that changes how the app looks, open an issue first so we can agree on it.
 
 ## Setup
 
-- Windows 10 1809+ (64-bit), the Visual Studio "Desktop development with C++" workload, and the
-  Windows SDK.
-- Rust **1.100.0**, pinned by `rust-toolchain.toml`; rustup installs it on the first cargo command.
-- FFmpeg on `PATH` or set in Settings → Advanced. The BtbN GPL build the releases use is pinned in
-  `.github/workflows/windows.yml`.
-- `cargo install cargo-nextest --locked` and `cargo install cargo-deny --locked` for the same
-  checks CI runs.
+You need 64-bit Windows 10 (1903 or newer) or Windows 11, and:
+
+- Visual Studio Build Tools with **Desktop development with C++**, which includes the Windows SDK.
+- [Rust](https://rustup.rs). Automatic checks use **1.100.0**, set in `.github/workflows/windows.yml`.
+- FFmpeg on your `PATH`, or chosen in **Settings → Advanced**. Releases use the exact build listed in
+  [docs/FFMPEG_SOURCE.md](docs/FFMPEG_SOURCE.md).
 
 ```powershell
+git clone https://github.com/KelboLive/FerrousStudio.git
+cd FerrousStudio
 cargo run --release -p ferrous
 ```
 
-## Checks before a pull request
+The first build takes several minutes. After that, `cargo check -p ferrous` is the quick way to see if a change
+compiles. [docs/BUILD-DISCIPLINE.md](docs/BUILD-DISCIPLINE.md) has more on keeping builds fast.
 
-These are exactly what the `checks` and `test` jobs run:
+The app also builds and runs on Linux, which is handy for interface work. Screen capture, sound devices, the virtual
+camera and NVIDIA encoding only work on Windows.
+
+**Branches:** `ui/modern-shell` is the main branch. Start from it and send pull requests to it. `main` is an older
+version and is no longer developed.
+
+## Before a pull request
+
+Every pull request runs these checks. Running them first saves a round trip:
 
 ```powershell
+cargo install cargo-nextest cargo-deny cargo-machete --locked   # once
+
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo machete
 cargo deny check
 cargo nextest run --workspace --profile ci --cargo-profile ci-test --locked
 cargo test --workspace --doc --locked --profile ci-test
-$env:RUSTDOCFLAGS='-D warnings'; cargo doc --workspace --no-deps --locked; Remove-Item Env:RUSTDOCFLAGS
 python tools/check_links.py
+python -m unittest discover -s tools -p "test_*.py"
 ```
 
-`ci-test` is a CI-only Cargo profile: dependencies compile unoptimised and the test bins keep line
-tables, which cuts a cold test build substantially. It does not affect release builds or the shipped
-binary.
+The documentation build is checked too:
 
-`cargo deny` reads `deny.toml` (licences, advisories, sources). If a new dependency needs a licence
-that is not listed, add it to the allow list with a reason, or pick another dependency.
+```powershell
+$env:RUSTDOCFLAGS='-D warnings'; cargo doc --workspace --no-deps --locked; Remove-Item Env:RUSTDOCFLAGS
+```
 
-For changes to `.github/workflows/`, run [actionlint](https://github.com/rhysd/actionlint) on the
-workflow before pushing; the YAML parser alone does not catch expression or pinning mistakes.
+Good to know:
 
-The end-to-end suites start real FFmpeg and need it on `PATH`. GPU compositor tests skip when the
-adapter is software (WARP/llvmpipe); see `docs/HARDWARE.md`. Some tests need Edge/WebView2 (browser
-source) or an OBS install (plugin bridge) and skip or fail without them.
+- Some tests start real FFmpeg, so it has to be on your `PATH`.
+- Tests that compare graphics card output skip themselves on a software graphics adapter. A skip is not a pass.
+- Browser and OBS plugin tests need Microsoft Edge or an OBS install, and skip or fail without them.
+- `ci-test` is a build profile for tests only. It doesn't change the app.
+- `cargo deny` checks licenses and known security problems. If a new dependency needs a license that isn't in
+  `deny.toml`, add it there with the reason, or use another dependency.
+- If you change a file in `.github/workflows/`, check it with [actionlint](https://github.com/rhysd/actionlint).
 
-## Performance and quality
+## What we look for
 
-Performance changes are welcome, but **the picture comes first**. Removing a copy, an allocation, a
-lock or a redundant pass is lossless. Changing scaling, filtering, colour conversion, encoder
-settings, frame timing or the policy for dropping frames is not: measure it with the procedure in
-[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), comparing **quality (SSIM/VMAF, or PSNR where VMAF is not
-available) as well as speed**, and explain the result in the pull request. Do not trade picture
-quality for speed without that evidence and an explicit decision.
+- **One change per pull request.** Keep unrelated clean-up and formatting separate.
+- **Say what you ran and what happened**, including the graphics card if it matters.
+- **Interface changes need a screenshot.** Use the shared pieces in `app/src/kit.rs`, `sheet.rs`, `theme.rs` and
+  `icons.rs`, so new things match the rest. Write labels in plain words.
+- **Update the docs in the same pull request** if you change what the app does or how it is built.
+- **A new setting** needs a default for people who already have a profile, and a line in both
+  `crates/ferrous-core/tests/fixtures/new-user*.json` files. A test fails until it is there.
+- **Don't include** stream keys, recordings or anything from `out/` or `target/`.
 
-## Pull requests
+### Speed and picture quality
 
-- One reviewable behaviour per pull request; unrelated refactors and formatting go separately.
-- Include the exact command and the observed result, and say whether a passing result is a
-  hardware pass or a capability skip.
-- UI changes: include a screenshot. Public capability or build changes: update the README or
-  `docs/` in the same pull request.
-- Keep credentials, captures and `out/` out of the repository.
-- Contributions are accepted under GPL-2.0-or-later.
+Ferrous Studio should stay light enough to run next to a game, so speed improvements are welcome. The picture comes
+first, though. Removing a needless copy, wait or redraw is always fine. Changing scaling, colors, encoder settings or
+which frames are dropped is not, unless you measure quality as well as speed with the steps in
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md) and put the numbers in the pull request.
 
-## Releases
+Changes that make the graphics card do more need a good reason and before-and-after numbers. The rules are in
+[docs/GPU-BUDGET.md](docs/GPU-BUDGET.md).
 
-Tagging is documented in [`docs/RELEASING.md`](docs/RELEASING.md). Pushing a `v*` tag publishes the
-installer, the portable zip and `SHA256SUMS` with build provenance.
+## License
+
+Ferrous Studio is licensed under [GPL-3.0-or-later](LICENSE), and contributions are accepted under the same license. The
+plugin interface (`crates/ferrous-plugin-api`) and the example plugins are MIT or Apache-2.0, so plugins can use any
+license.
+
+Found a security problem? Please report it privately, as described in [SECURITY.md](SECURITY.md).
+
+Maintainers: making a release is described in [docs/RELEASING.md](docs/RELEASING.md).

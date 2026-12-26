@@ -7,7 +7,8 @@ place; the wording of the release notes stays a human decision.
     python tools/release.py prepare 1.0.2      bump Cargo.toml, CHANGELOG and the notes header
     python tools/release.py winget 1.0.2       update the winget manifests from the published release
     python tools/release.py winget-pr 1.0.2    open the microsoft/winget-pkgs pull request
-    python tools/release.py tag 1.0.2 --push   tag the commit and push main + tag
+    python tools/release.py update-json 1.0.2  write update.json from the published release, to sign
+    python tools/release.py tag 1.0.2 --push   tag the commit and push the release branch + tag
 """
 
 import argparse
@@ -24,6 +25,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VERSION_RE = re.compile(r'^version = "(\d+\.\d+\.\d+)"$', re.MULTILINE)
 TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
 PACKAGE_PATH = os.path.join("winget", "manifests", "k", "KelboLive", "FerrousStudio")
+# The branch releases come from (`main` is the older 1.1.4 line).
+RELEASE_BRANCH = "ui/modern-shell"
 WINGET_UPSTREAM = "microsoft/winget-pkgs"
 WINGET_FORK = "KelboLive/winget-pkgs"
 WINGET_PACKAGE_PATH = "manifests/k/KelboLive/FerrousStudio"
@@ -80,13 +83,17 @@ def prepare(version):
     if tuple(map(int, old.split("."))) >= tuple(map(int, version.split("."))):
         sys.exit(f"new version {version} must be newer than {old}")
 
-    cargo = read("Cargo.toml")
-    write("Cargo.toml", VERSION_RE.sub(f'version = "{version}"', cargo, count=1))
-
+    # Checked before anything is written, so a refusal leaves the tree as it was.
     changelog = read("CHANGELOG.md")
     if "## Unreleased" not in changelog:
         sys.exit("CHANGELOG.md has no '## Unreleased' section to turn into a release")
-    changelog = changelog.replace("## Unreleased", f"## v{version}", 1)
+
+    cargo = read("Cargo.toml")
+    write("Cargo.toml", VERSION_RE.sub(f'version = "{version}"', cargo, count=1))
+    # Every build uses --locked, so the lock file has to name the new version too.
+    run(["cargo", "update", "--workspace", "--offline"])
+
+    changelog = changelog.replace("## Unreleased", f"## v{version} - {time.strftime('%Y-%m-%d')}", 1)
     write("CHANGELOG.md", changelog)
 
     notes = read(os.path.join("docs", "RELEASE_NOTES.md"))
@@ -147,6 +154,44 @@ def winget(version):
 
     print(f"winget manifests updated for {version} ({digest})")
     print(f"validate: winget validate --manifest {os.path.relpath(target, ROOT)}")
+
+
+def update_manifest(version, sums, sizes, published_at):
+    """The `ferrous.update/1` document for a release (pure, so it can be tested)."""
+    base = "https://github.com/KelboLive/FerrousStudio/releases"
+    hashes = {}
+    for line in sums.splitlines():
+        digest, _, name = line.partition("  ")
+        hashes[name.strip()] = digest.strip().lower()
+    assets = []
+    for kind, name in (("installer", f"FerrousStudio-{version}-Setup.exe"),
+                       ("portable", f"FerrousStudio-{version}-portable-win64.zip")):
+        if name not in hashes or name not in sizes:
+            sys.exit(f"the release has no {name}, or SHA256SUMS does not list it")
+        assets.append({"os": "windows", "arch": "x86_64", "kind": kind,
+                       "url": f"{base}/download/v{version}/{name}",
+                       "size": sizes[name], "sha256": hashes[name]})
+    return {"schema": "ferrous.update/1", "version": version, "channel": "stable",
+            "published_at": published_at, "notes_url": f"{base}/tag/v{version}",
+            "min_supported": "1.0.0", "assets": assets}
+
+
+def update_json(version, out):
+    """Write update.json for a published release. Signing it is a separate, offline step."""
+    check_version(version)
+    rel = gh_json("api", f"repos/KelboLive/FerrousStudio/releases/tags/v{version}")
+    sizes = {a["name"]: a["size"] for a in rel["assets"]}
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        run(["gh", "release", "download", f"v{version}", "--repo", "KelboLive/FerrousStudio",
+             "-p", "SHA256SUMS", "-D", tmp, "--clobber"])
+        with open(os.path.join(tmp, "SHA256SUMS"), encoding="utf-8") as f:
+            sums = f.read()
+    doc = update_manifest(version, sums, sizes, rel["published_at"])
+    with open(out, "w", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(doc, indent=2) + "\n")
+    print(f"wrote {out}; sign it next, and do not edit it afterwards (docs/UPDATE-CHANNEL.md)")
 
 
 def winget_pr(version, dry_run=False):
@@ -223,7 +268,7 @@ Adds **Ferrous Studio {version}**, an open-source screen recording and streaming
 
 - **Installer type:** Inno Setup (`inno`), machine scope, elevation required, silent install supported.
 - **Source:** https://github.com/KelboLive/FerrousStudio
-- **License:** GPL-2.0-or-later
+- **License:** GPL-3.0-or-later
 - **SHA-256:** taken from the release's `SHA256SUMS`; `winget validate --manifest` passes locally.
 
 The installer has been run with the exact silent switches winget uses (`/SP- /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`). The `winget install --manifest` command itself needs an interactive UAC prompt, which the headless build environment cannot provide.
@@ -261,8 +306,8 @@ def tag(version, push):
     run(["git", "tag", "-a", f"v{version}", "-m", f"Ferrous Studio {version}"])
     print(f"tagged v{version}")
     if push:
-        run(["git", "push", "origin", "main", f"v{version}"])
-        print("pushed main and tag")
+        run(["git", "push", "--atomic", "origin", f"HEAD:{RELEASE_BRANCH}", f"v{version}"])
+        print(f"pushed {RELEASE_BRANCH} and the tag")
 
 
 def main():
@@ -279,6 +324,10 @@ def main():
     wp.add_argument("version")
     wp.add_argument("--dry-run", action="store_true")
 
+    u = sub.add_parser("update-json", help="write update.json for a published release")
+    u.add_argument("version")
+    u.add_argument("--out", default="update.json")
+
     t = sub.add_parser("tag", help="create (and optionally push) the release tag")
     t.add_argument("version")
     t.add_argument("--push", action="store_true")
@@ -290,6 +339,8 @@ def main():
         winget(args.version)
     elif args.command == "winget-pr":
         winget_pr(args.version, args.dry_run)
+    elif args.command == "update-json":
+        update_json(args.version, args.out)
     else:
         tag(args.version, args.push)
 

@@ -4,8 +4,8 @@ contact_links:
     url: https://github.com/KelboLive/FerrousStudio/security/advisories/new
     about: Please report security issues privately instead of opening a public issue.
   - name: Documentation
-    url: https://github.com/KelboLive/FerrousStudio/tree/main/docs
-    about: Architecture, hardware validation, benchmarks, plugins, release notes and the Link threat model.
+    url: https://github.com/KelboLive/FerrousStudio/tree/HEAD/docs
+    about: The user guide, known issues, tested hardware, plugins and how the code fits together.
   - name: Contributing and building
-    url: https://github.com/KelboLive/FerrousStudio/blob/main/CONTRIBUTING.md
+    url: https://github.com/KelboLive/FerrousStudio/blob/HEAD/CONTRIBUTING.md
     about: Local setup, the checks CI runs and the pull-request expectations.

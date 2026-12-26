@@ -736,7 +736,7 @@ mod tests {
         let note = four_k_note(&nvidia(), "h264_nvenc");
         assert!(note.contains("not offered here"), "{note}");
         assert!(
-            note.contains("SUPPORTED-CONFIGURATIONS.md"),
+            note.contains("HARDWARE.md"),
             "the note cites the evidence: {note}"
         );
         // The copy is the reviewed one.

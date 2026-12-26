@@ -20,7 +20,7 @@ or by a display name, so a monitor reorder, a window retitle or a camera rename 
 source at a different device. This note records today's resolution paths, the identity to store,
 the resolution order and refusal rule, the compatibility/migration decision, the failure surface,
 the cases that cannot be stable, the acceptance tests and the effort.
-**Read with:** [`KNOWN-ISSUES.md`](../KNOWN-ISSUES.md) KI-27 (the *sources* row, line 75 — the page
+**Read with:** [`KNOWN-ISSUES.md`](qt/KNOWN-ISSUES.md) KI-27 (the *sources* row, line 75 — the page
 currently uses `KI-27` twice, the second time for the virtual camera at line 77) and KI-28 (line 76),
 [`DESIGN-SOURCE-EDITOR.md`](DESIGN-SOURCE-EDITOR.md) §2.3/§3.4 (the defect this note expands),
 [`DESIGN-SCENE-GROUPS.md`](DESIGN-SCENE-GROUPS.md) §3.3 (the `schema_version` proposal),

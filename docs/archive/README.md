@@ -4,6 +4,9 @@ Older plans, audits, measurements and work reports, kept for their history. **No
 Each describes the app as it was when it was written, and some conclusions have since been proven wrong.
 Current documents are one level up, in [docs](../README.md).
 
+[qt/](qt/) is about an interface built on Qt that was tried and dropped in December 2026: its user guide, known issues,
+release checklist, release decisions and mockups. The app you can download never used it.
+
 | Document | What it covered |
 |---|---|
 | [BETA-SCOPE.md](BETA-SCOPE.md) | The reconciled beta scope: every owner scope item, post-beta feature and evidence-only item with its state, evidence file and what is still owed, plus the definition of done and the owner decisions the scope still needs. |
@@ -115,3 +118,5 @@ Current documents are one level up, in [docs](../README.md).
 The [wip](wip) folder has the reports written during single pieces of work. Their raw data (recordings of
 measurements, saved settings, screenshots) is no longer in the tree; it is in the Git history before this
 folder was made.
+- [CODE-MAP](CODE-MAP.md) (now part of [ARCHITECTURE](../ARCHITECTURE.md))
+- [DECISIONS-OPEN](DECISIONS-OPEN.md)

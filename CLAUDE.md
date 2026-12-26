@@ -1,105 +1,58 @@
-# CLAUDE.md — Ferrous Studio onboarding
+# CLAUDE.md: notes for an AI collaborator
 
-This file is the entry point for an AI collaborator. Read it first, then follow the "read order".
+Read this first, then `docs/ARCHITECTURE.md`.
 
 ## What this is
 
-Ferrous Studio is a Windows streaming/recording app: a Rust engine (capture, compositor,
-NVENC/FFmpeg outputs, audio, Ferrous Link) with one shell:
+Ferrous Studio is a Windows recording and streaming app in Rust. `app/` is the window (egui), and `crates/` is the
+engine: capture, drawing, NVENC and FFmpeg outputs, sound and Ferrous Link. GPL-3.0-or-later.
 
-- `app/` — the **shipping** egui/eframe shell (1.1.x). Do not rewrite it casually.
+Work happens on `ui/modern-shell`, the default branch. `main` is the older 1.1.4 line.
 
-Repository: `D:\Kelbo AI Dashboard Projects\FerrousStudio`, branch `ui/modern-shell`.
-GPL-3.0-or-later. wry is MIT/Apache.
+A second interface, built on Qt, was dropped on 2026-12-09. Pages about it are in `docs/archive/qt`. The tag
+`qt-dogfood-2026-12-08-b2` is the record of that code. Comments that mention "the Qt shell" are left over from it.
 
-The abandoned Qt shell, its C ABI payload and its spikes were removed on 2026-12-09. The tag
-`qt-dogfood-2026-12-08-b2` (on the remote) is the record of that tree; nothing here builds it.
+## Read next
 
-## Read order
+1. `docs/ARCHITECTURE.md`: how it fits together and where things are.
+2. `CONTRIBUTING.md`: the checks to run.
+3. `docs/GPU-BUDGET.md`: no change may raise the app's graphics card use without a measured reason.
+4. `docs/PLUGIN-ISOLATION.md` and `docs/DEVICE-OWNERSHIP.md`, for plugin crashes and graphics card resets.
 
-1. `docs/README.md` — the index of current documents.
-2. `docs/ARCHITECTURE.md` and `docs/CODE-MAP.md` — how the app is put together and where things are.
-3. `docs/GPU-BUDGET.md` — no change may raise app GPU usage; measure before and after.
-4. `docs/PLUGIN-ISOLATION.md` for plugin-host and device-loss work.
-
-`docs/archive/` is history: older plans, audits and measurements. The code cites some of it, and
-`docs/archive/PIPELINE-REBUILD-BRIEF.md` §7 lists the pipeline invariants the ground rules below refer
-to. Check the code before relying on any conclusion in there. Raw output of the measuring scripts goes
-to `docs/wip/`, which is not committed.
-
-## Ownership map
-
-- Engine/render: `crates/ferrous-engine`, `ferrous-render` (`gpu.rs` compositor, B3/B4 caches,
-  shared preview ring), `ferrous-core` (scenes/settings/frames).
-- Capture: `crates/ferrous-capture` (DXGI/WGC held rings, MF media, browser).
-- Encode/output: `ferrous-nvenc` (pools, session sharing), `ferrous-output` (FFmpeg, keyframes).
-- Link/audio/plugins: `ferrous-link`, `ferrous-audio`, `ferrous-obs`, `tools/obs-host`.
-- Multiview/projectors: `ferrous-multiview` (config, geometry, grid, validation — a plain rlib,
-  link it from Rust).
-- UI: `app/` (egui, shipping).
-- Docs: `docs/`. Do not rewrite the briefs; update task logs with evidence.
+`docs/archive/` is history. The code cites some of it, and `docs/archive/PIPELINE-REBUILD-BRIEF.md` §7 lists the rules the
+render pipeline has to keep. Check the code before relying on anything else in there. Raw output of the measuring scripts
+goes to `docs/wip/`, which is not committed.
 
 ## Commands
 
 ```powershell
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+cargo check -p ferrous
+cargo test -p ferrous
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo fmt --all -- --check
+python tools/check_links.py
 cargo run --release -p ferrous-engine --example render_bench -- 10 gpu light
 pwsh -File tools/pipeline-budget.ps1
-pwsh -File tools/gpu-probe.ps1 -Launch            # live GPU phases
-pwsh -File tools/package-app.ps1                  # classic app payload + zip
+pwsh -File tools/gpu-probe.ps1 -Launch
 ```
 
 ## Ground rules
 
-- One task per branch/PR; keep changes inside the task's ownership. Do not edit another task's
-  files unless coordinated.
-- Measure. Any speed change needs before/after numbers from `render_bench`, the pipeline budget,
-  or `gpu-probe`; any pixel change needs SSIM/VMAF parity.
-- Never regress the brief's §7 invariants (render thread never blocks, bounded queues, fences not
-  sleeps, read back only what the frame needs, idle stays idle, same-LUID encoder, CPU fallback).
-- `GPU-BUDGET.md` classifies GPU-busier changes as needs-proof/rejected; do not add GPU passes
-  without a measured product decision.
-- Nothing is published, tagged or signed without the owner's approval. Do not touch
-  `release/` or `dist/` unless the task is packaging.
-- **The egui shell (`app/`) is in soft maintenance** (owner decision 2026-12-04,
-  `BETA-RELEASE.md` §1.3). Fixes only: crash/data-loss/security, a parity regression, hardware
-  compatibility, mechanical compile fixes for a shared engine/ABI change, and build fixes. No new
-  panels, settings, source kinds, styling, hotkeys or non-regression perf work without the owner's
-  approval. A change touching `app/` must name its exception in the commit message.
-- Commit messages explain the measured change. Update the task log/result line in the brief.
+- **Nothing is published, tagged, signed or merged without the owner's approval.** That includes `main`.
+- The owner uses OBS as the yardstick: familiar, professional, light on the graphics card with the preview on.
+- Show a picture before changing how something looks. Use `kit.rs`, `sheet.rs`, `theme.rs` and `icons.rs`, and write
+  labels in plain words.
+- Measure. A speed change needs before-and-after numbers; a change to the picture needs a quality comparison.
+- Never break the pipeline rules: the render thread never waits, queues have a limit, fences instead of sleeps, read back
+  only what a frame needs, idle stays idle, the encoder uses the same card, and the processor can always take over.
+- Say what was not tested. The automatic checks have no graphics card, microphone or camera.
+- Keep `README.md`, `docs/GUIDE.md` and `docs/KNOWN-ISSUES.md` true in the same change.
+- Add a line under `## Unreleased` in `CHANGELOG.md` for anything a user would notice.
 
-## Current queue (the live list is `docs/archive/AUDIT-SUMMARY.md` §6; this is the short version)
-
-**Landed 2026-12-09/10:** #16 (the test pattern's clone; WGC was already zero-copy), #14 (Link sender
-JPEG scratch, **−218 / −388 MB**), #25 (`Slot.bgra` is now an `Option<Buffer>` the first copying frame
-allocates, counted as `host readback` and **not** in the VRAM gauge; the measured private-byte saving
-is ~0 MB — the slots lived inside an already-committed 64 MiB host-visible block), #25b (capture pool
-trim, **−41.5 / −73.7 MB** per source), #35 (MF media no longer pays a second conversion when no GPU
-consumer exists — a `GPU_GRACE` gate in `mfmedia.rs`, **−133.7 MB** dedicated at 4K60), the logging
-lane (audit rows 4/7/8: log-once audio errors, the shared ring retires on the first `prepare`
-failure, orderer stall warns first-then-every-5-s), #10 (the A/B ring), the compose-size policy
-(**2× the pane**), the occlusion cull, and the Qt shell removal.
-
-**Landed — do not re-open without checking the code first:** output lifecycle
-(`ferrous-output/src/lifecycle.rs`: `StopOutcome`, `StopReport`, `bytes_written`), the vertical canvas
-and its demand gate (`vertical_demanded`), the startup budget (#34), the source "unchanged" serial
-(`frame_serial` on basic/browser/dxgi), the egui A/B ring sizing (#10 —
-`SHELL_DRAWS_THE_PREVIEW_RING = false` is in, the screen claim is owed), the output converter's
-scale/convert allocations, the Link's retained join-DVR + receiver `native_dead` latch, and the Qt
-shell (removed; the tag `qt-dogfood-2026-12-08-b2` is the record).
-
-**Open:** #36 is P1-5, which `GPU-BUDGET.md` rejects — an owner decision, not a lane's to start. §6's
-named next move is the idle-edge convergence across the capture and render pools (`HUNT-RSS` §13.5);
-the remaining planned and owner-gated rows are in `AUDIT-SUMMARY.md` §1's table and
-`DECISIONS-OPEN.md`.
-
-**Verification owed:** #11 (`frame_serial` "unchanged" — fixed-unverified), #50 (preview-rect
-whole-pixel snap — screen claim owed), #46's `vertical_destination_with_session_key` fix (unverified).
-
-Owner decisions live in `docs/DECISIONS-OPEN.md`; the hardware validation matrix is the owner's.
-1.1.6 artifacts predate all of this and are rebuilt only when preparing a release.
+These symbols are checked by `tools/check-doc-claims.ps1` because older notes were wrong about them: outputs end through
+`StopOutcome` / `StopReport` (with `bytes_written`) in `ferrous-output`, and the vertical canvas is only drawn when
+`vertical_demanded` says so. Sources report an unchanged picture through `frame_serial`, and
+`SHELL_DRAWS_THE_PREVIEW_RING` is off in `app/`.
 
 ## Gotchas
 
@@ -129,6 +82,3 @@ Owner decisions live in `docs/DECISIONS-OPEN.md`; the hardware validation matrix
   `HEAD` = `ref: refs/heads/<branch>`, then `git -C <worktree> read-tree HEAD` to restore the index.
   Check `git worktree list` before trusting a child agent's "committed" claim, and never `git add -A`
   in someone else's worktree (their build dirs are not ignored yet).
-- **Beta scope (owner, 2026-12-04):** the beta is the merged P0 set + the OBS plugin UI + the
-  accessibility/DPI pass + package/soak. Projector output, the transitions GPU mix pass, scene groups
-  and studio mode's render half are post-beta and must not gate a release.

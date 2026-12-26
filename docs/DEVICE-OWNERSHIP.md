@@ -15,7 +15,7 @@ were read from the tree at `b7b2f13`; everything under "Design" is a proposal fo
 ## 1. What the tree does today *(verified)*
 
 1. **`WINDOW_DEVICE` is egui-only.** `ferrous_render::share_window_device` has exactly one caller,
-   `app/src/app.rs::share_window_device`, which lends eframe's wgpu device (adapter, device, queue)
+   `app/src/app/mod.rs::share_window_device`, which lends eframe's wgpu device (adapter, device, queue)
    to compositors created afterwards, only on DX12 and only with *GPU preview* on. `ferrous-ffi` and
    `ui-qt` never call it. The brief and `PLUGIN-ISOLATION.md` describe it as shared by the compositor,
    `ferrous-ffi` and the Qt preview; that is not what the code does.

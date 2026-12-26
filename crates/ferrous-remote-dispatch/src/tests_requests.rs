@@ -264,17 +264,17 @@ fn the_new_requests_are_listed_after_the_original_36_and_all_handled() {
     assert_eq!(v["availableRequests"].as_array().unwrap().len(), 49);
 }
 
-/// The list `GetVersion` reports is also written down for clients in `docs/REMOTE-PROTOCOL.md`
+/// The list `GetVersion` reports is also written down for clients in `docs/archive/qt/REMOTE-PROTOCOL.md`
 /// §2.5, "exactly this list, in this order". This is the test that fails when the two drift.
 #[test]
 fn the_documented_request_list_is_the_dispatch_table_in_order() {
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/REMOTE-PROTOCOL.md");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/archive/qt/REMOTE-PROTOCOL.md");
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
     let section = text
         .split("### 2.5")
         .nth(1)
-        .expect("docs/REMOTE-PROTOCOL.md should have a section 2.5");
+        .expect("docs/archive/qt/REMOTE-PROTOCOL.md should have a section 2.5");
     let block = section
         .split("```")
         .nth(1)

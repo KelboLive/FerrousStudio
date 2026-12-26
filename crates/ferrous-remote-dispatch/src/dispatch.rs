@@ -49,7 +49,7 @@ pub const REQUESTS: &[&str] = &[
     "ToggleReplayBuffer",
     "SaveReplayBuffer",
     "BroadcastCustomEvent",
-    // Added after the egui parity set (`docs/REMOTE-PROTOCOL.md` section 2.6), in `extra.rs`.
+    // Added after the egui parity set (`docs/archive/qt/REMOTE-PROTOCOL.md` section 2.6), in `extra.rs`.
     "GetSceneItemTransform",
     "SetSceneItemTransform",
     "GetSceneTransitionList",

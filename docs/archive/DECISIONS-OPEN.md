@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-08. **Status:** open — every item below needs an owner answer; none of them is
 implemented or implied. Once answered, the answer goes into
-[`PRODUCT-DECISIONS.md`](PRODUCT-DECISIONS.md) (the binding record), not here.
+[`PRODUCT-DECISIONS.md`](qt/PRODUCT-DECISIONS.md) (the binding record), not here.
 
 These are the decisions the evidence does not make for us. Each row below is one answer:
 **reply with the number and the option letter** (`4 → A`, `7 → defer`). The "recommendation" is
@@ -340,11 +340,11 @@ branch, or delete. Keeping costs two workspace members in CI; deleting loses the
 
 ## What is deliberately *not* on this page
 
-- Anything already decided in [`PRODUCT-DECISIONS.md`](PRODUCT-DECISIONS.md) (signing, publishing,
+- Anything already decided in [`PRODUCT-DECISIONS.md`](qt/PRODUCT-DECISIONS.md) (signing, publishing,
   version, TikTok, services, GPU-budget rule, installer, updates, telemetry, minimum target,
   two-machine plan, real-service proof).
 - Mechanical cleanups the owner does not need to arbitrate: the dead items in routed files, the
   remaining `#[allow(dead_code)]` sites, the engine's always-true `STUDIO_PREVIEW_PUBLISHED` — all
-  listed in [`HUNT-DEAD-CODE.md`](archive/HUNT-DEAD-CODE.md) §9 and owned by their lanes.
+  listed in [`HUNT-DEAD-CODE.md`](HUNT-DEAD-CODE.md) §9 and owned by their lanes.
 - Measurement gates that already have a pass/fail rule (the two-machine Link matrix, the 30 min
   soak, the GPU budget) — they are runs, not decisions.

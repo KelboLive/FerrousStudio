@@ -115,12 +115,12 @@ the detail.
 
 - **One machine is evidenced.** Everything here has run on a single RTX 4070 Ti SUPER / Windows 11 PC.
   AMD and Intel GPUs, hybrid laptops, Windows 10, 4K, mixed DPI and a CPU-only machine are untested,
-  not "supported". [`SUPPORTED-CONFIGURATIONS.md`](../SUPPORTED-CONFIGURATIONS.md)
+  not "supported". [`SUPPORTED-CONFIGURATIONS.md`](qt/SUPPORTED-CONFIGURATIONS.md)
 - **No real streaming service has been used.** The ingest path is proven against a local RTMP listener
-  only; whether Twitch or YouTube accepts the stream is owed. [`PRODUCT-DECISIONS.md`](../PRODUCT-DECISIONS.md)
+  only; whether Twitch or YouTube accepts the stream is owed. [`PRODUCT-DECISIONS.md`](qt/PRODUCT-DECISIONS.md)
   #12
 - **Ferrous Link has not run between two PCs with this build.** One host, including deliberately
-  starved CPUs, has been measured. [`PRODUCT-DECISIONS.md`](../PRODUCT-DECISIONS.md) #11
+  starved CPUs, has been measured. [`PRODUCT-DECISIONS.md`](qt/PRODUCT-DECISIONS.md) #11
 - **Projector fullscreen on a second display is unproven.** Projector windows open and draw here; a
   second-display fullscreen, Esc and unplug run is owed. [`wip/ui-parity/PROJECTOR-OUTPUT.md`](wip/ui-parity/PROJECTOR-OUTPUT.md)
 - **The update check only notifies.** There is no signed update manifest and no download/install step.
@@ -148,7 +148,7 @@ These three are deliberately out of this build; each has a decision or design of
 is a request for a feature, not a bug.
 
 - **Multiview live grid.** The Multiview dock edits and previews the configuration; the rendered N-up
-  grid is the next tier and is measurement-gated. [`PRODUCT-DECISIONS.md`](../PRODUCT-DECISIONS.md) #6,
+  grid is the next tier and is measurement-gated. [`PRODUCT-DECISIONS.md`](qt/PRODUCT-DECISIONS.md) #6,
   [`wip/perf/MULTIVIEW-DESIGN.md`](wip/perf/MULTIVIEW-DESIGN.md)
 - **Filters before/after preview.** The approved design reuses the existing preview target; the pane
   is not built. [`wip/ui-parity/FILTERS-AB.md`](wip/ui-parity/FILTERS-AB.md)

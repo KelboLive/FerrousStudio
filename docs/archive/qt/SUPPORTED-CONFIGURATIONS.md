@@ -4,7 +4,7 @@
 honest matrix: one machine has run the Qt beta, every other row is a **claim** (a supported statement
 with no direct run) or **untested** (we say nothing about it).
 
-Read this with [`HARDWARE.md`](HARDWARE.md) (the classic app's rows) and
+Read this with [`HARDWARE.md`](../../HARDWARE.md) (the classic app's rows) and
 [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §6.6 (the release gate). A row is only *Tested* when a
 named artifact in the tree proves it; "it should work" is not a row.
 
@@ -20,7 +20,7 @@ named artifact in the tree proves it; "it should work" is not a row.
 | Packaged launch | staged folder, clean profile, render thread stopped after 496 frames, exit 0 | `QT-INSTALLER.md:173-194` |
 
 A second PC exists (Ryzen 9 3900X + RTX 2070 SUPER) and the **classic egui** app has run on it
-([`HARDWARE.md`](HARDWARE.md)); the **Qt beta has not** — see [`PRODUCT-DECISIONS.md`](PRODUCT-DECISIONS.md)
+([`HARDWARE.md`](../../HARDWARE.md)); the **Qt beta has not** — see [`PRODUCT-DECISIONS.md`](PRODUCT-DECISIONS.md)
 #11.
 
 ## Minimum and recommended
@@ -107,7 +107,7 @@ Until a row above has evidence, the release notes, README and any support answer
 
 ## How a row becomes Tested
 
-Same contract as [`HARDWARE.md`](HARDWARE.md) §"Recording a result": commit, host (CPU/GPU/driver,
+Same contract as [`HARDWARE.md`](../../HARDWARE.md) §"Recording a result": commit, host (CPU/GPU/driver,
 Windows build), exact command or UI steps, observed result, and whether it was a pass, a capability
 skip (no adapter/feature) or a failure. A skip is not a pass. Attach the log or report next to the
 row and move the status in the same change.

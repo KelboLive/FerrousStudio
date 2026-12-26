@@ -87,6 +87,24 @@ class DefaultLocaleManifestTests(unittest.TestCase):
         self.assertIn("ManifestType: version", out)
 
 
+class UpdateManifestTests(unittest.TestCase):
+    NAMES = ("FerrousStudio-1.2.0-Setup.exe", "FerrousStudio-1.2.0-portable-win64.zip")
+
+    def test_it_lists_both_downloads_with_their_size_and_hash(self):
+        sums = f"{DIGEST}  {self.NAMES[0]}\n{DIGEST.upper()}  {self.NAMES[1]}\n"
+        sizes = {self.NAMES[0]: 10, self.NAMES[1]: 20}
+        doc = release.update_manifest("1.2.0", sums, sizes, "2026-12-27T00:00:00Z")
+        self.assertEqual(doc["schema"], "ferrous.update/1")
+        self.assertEqual([a["kind"] for a in doc["assets"]], ["installer", "portable"])
+        self.assertEqual([a["size"] for a in doc["assets"]], [10, 20])
+        self.assertEqual({a["sha256"] for a in doc["assets"]}, {DIGEST})
+        self.assertTrue(doc["assets"][0]["url"].endswith("/download/v1.2.0/" + self.NAMES[0]))
+
+    def test_a_missing_download_is_refused(self):
+        with self.assertRaises(SystemExit):
+            release.update_manifest("1.2.0", f"{DIGEST}  {self.NAMES[0]}\n", {self.NAMES[0]: 10}, "")
+
+
 class VersionTests(unittest.TestCase):
     def test_accepts_x_y_z(self):
         for version in ("1.0.3", "10.20.30"):

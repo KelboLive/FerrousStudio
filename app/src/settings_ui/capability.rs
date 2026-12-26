@@ -13,7 +13,7 @@ pub const RECOMMENDED_FIELDS: [&str; 4] = [
 
 /// The evidence page the capability warning links to.
 pub const CAPABILITY_DOC_URL: &str =
-    "https://github.com/KelboLive/FerrousStudio/blob/main/docs/HARDWARE-CAPABILITY.md";
+    "https://github.com/KelboLive/FerrousStudio/blob/HEAD/docs/HARDWARE-CAPABILITY.md";
 
 /// One recommended field's value, by path (`RECOMMENDED_FIELDS`).
 pub(super) fn recommended_value<'a>(settings: &'a Settings, path: &str) -> &'a str {

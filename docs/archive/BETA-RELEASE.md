@@ -15,7 +15,7 @@ what to do when a build is bad. It does not replace the deep documents it cites.
 > [`PACKAGING.md`](../PACKAGING.md). Nothing below is rewritten.
 
 Companions: [VALIDATION.md](../VALIDATION.md) (validation day),
-[KNOWN-ISSUES.md](../KNOWN-ISSUES.md) (the page testers read and quote), [USER-GUIDE.md](../USER-GUIDE.md)
+[KNOWN-ISSUES.md](qt/KNOWN-ISSUES.md) (the page testers read and quote), [USER-GUIDE.md](qt/USER-GUIDE.md)
 (what users read),
 [FFMPEG-STRATEGY.md](FFMPEG-STRATEGY.md) (the accepted FFmpeg decision and its measured sizes). The
 shipping egui release is a different pipeline: [RELEASING.md](../RELEASING.md).
@@ -54,7 +54,7 @@ merged and re-verified; the release must name the commit it was built from.
 | Link | sender/receiver panel with quality and reset | committed (`53a2aea`, `64dce9a`); one-host C4/C5 measured, two-machine pair owed |
 
 The known gaps inside those areas belong in the release note and
-[KNOWN-ISSUES.md](../KNOWN-ISSUES.md); see §6.
+[KNOWN-ISSUES.md](qt/KNOWN-ISSUES.md); see §6.
 
 ### 1.2 What is explicitly not in the beta
 
@@ -650,7 +650,7 @@ find it. Replace `<version>`, `<date>` and the link.
 > Report a problem with **View → Save diagnostics…** and attach the zip. Never post a stream key.
 > The known-issues page names each limit and how to work around it; quote its ID when you report.
 
-Point testers at [KNOWN-ISSUES.md](../KNOWN-ISSUES.md): it is the page they read and quote (`F-01`,
+Point testers at [KNOWN-ISSUES.md](qt/KNOWN-ISSUES.md): it is the page they read and quote (`F-01`,
 `KI-15`, …), and §5 there is the hotfix rule below. Keep the note and that page in step: if a limit
 changes there, change it here in the same commit, and never add a capability that is not in §1.1.
 
@@ -678,14 +678,14 @@ changes there, change it here in the same commit, and never add a capability tha
 Do **not** hotfix: cosmetic docking, a missing post-beta panel, KDDW tab order or side bars, a
 missing per-source cost, or any §1.2 item. Document those and keep the version stable.
 
-This is the same rule as [KNOWN-ISSUES.md](../KNOWN-ISSUES.md) §5, which is the tester-facing copy; if
+This is the same rule as [KNOWN-ISSUES.md](qt/KNOWN-ISSUES.md) §5, which is the tester-facing copy; if
 the two disagree, fix both in the same commit. A report that matches a fixed row in
 `KNOWN-ISSUES.md` §1 is a retest request on the current build, not a hotfix.
 
 ## 8. Decisions the owner must make before an RC
 
 **Answered 2026-12-07:** items 1 (version), 2 (publish path) and 3 (certificate) are recorded in
-[`PRODUCT-DECISIONS.md`](../PRODUCT-DECISIONS.md) as #3, #2 and #1. Item 4 was decided 2026-12-04. Items
+[`PRODUCT-DECISIONS.md`](qt/PRODUCT-DECISIONS.md) as #3, #2 and #1. Item 4 was decided 2026-12-04. Items
 5 (freeze commit) and 7 (licence source offer) are still open and are still the owner's.
 
 1. **Version scheme.** The workspace version is currently 1.1.6 and is shared with the egui

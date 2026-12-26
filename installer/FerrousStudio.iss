@@ -29,7 +29,8 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-MinVersion=10.0.17763
+; Windows 10 1903: Windows Graphics Capture starts there.
+MinVersion=10.0.18362
 PrivilegesRequired=admin
 CloseApplications=yes
 

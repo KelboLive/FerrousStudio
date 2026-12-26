@@ -289,7 +289,7 @@ other way round. Pairing `h264_nvenc` with `veryfast` (x264's default) makes FFm
   carries the family table (`PRESET_FAMILIES`); `settings_ui` has a parity test against the real
   catalog, so a drift between the two fails the build.
 
-The wiring is in `app/src/settings_ui.rs` (`SettingsWindow`):
+The wiring is in `app/src/settings_ui/mod.rs` (`SettingsWindow`):
 
 * `pub facts: HardwareFacts` — the dialog starts with `HardwareFacts::unknown()` and the app sets it
   once the engine is up (`window.facts = self.engine.hardware_facts();`). Unknown reads as "say

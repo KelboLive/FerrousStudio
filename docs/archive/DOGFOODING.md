@@ -6,7 +6,7 @@ or confusing, not to ship with it.
 
 **Scope:** the list below, in order — stop early if something blocks the rest and report that.
 **Machine:** Windows 10/11 with an NVIDIA GPU — a single RTX 4070 Ti SUPER is the only hardware that
-has run this build; see [`SUPPORTED-CONFIGURATIONS.md`](../SUPPORTED-CONFIGURATIONS.md) for what that
+has run this build; see [`SUPPORTED-CONFIGURATIONS.md`](qt/SUPPORTED-CONFIGURATIONS.md) for what that
 does and does not cover.
 
 Everything here is user-facing except the two bench commands in *Where the evidence is*.
@@ -228,7 +228,7 @@ processing change).
 ## 3. Known limitations (state these plainly, they are not bugs to file)
 
 Most of what a tester used to report here is now a **recorded decision of record** in
-[`PRODUCT-DECISIONS.md`](../PRODUCT-DECISIONS.md), with the evidence that would reopen it. Do not file
+[`PRODUCT-DECISIONS.md`](qt/PRODUCT-DECISIONS.md), with the evidence that would reopen it. Do not file
 those; point at the decision. What follows is only what still changes your pass, with a pointer where
 the limitation *is* a decision.
 
@@ -274,7 +274,7 @@ the limitation *is* a decision.
   RTX 4070 Ti SUPER. AMD/Intel GPUs, hybrid laptops and a CPU-only machine are not validated. The
   receiving + encoding pair (Ryzen 9 3900X + RTX 2070 SUPER) has never run **this build**, so its
   hand-off, decode and NVENC numbers are owed, not known. The full tested/claimed/untested matrix is
-  [`SUPPORTED-CONFIGURATIONS.md`](../SUPPORTED-CONFIGURATIONS.md).
+  [`SUPPORTED-CONFIGURATIONS.md`](qt/SUPPORTED-CONFIGURATIONS.md).
 - **Soundboard audibility/ducking is unverified** (see 2.10).
 - **The pinned artifact is the folder and zip.** Inno Setup *is* installed on this machine (6.7.4) and
   the 1.1.6 installer compile plus install/uninstall evidence is in

@@ -2,9 +2,9 @@
 
 **Date:** 2026-12-07 (owner). **Status:** binding until the evidence named in a row reopens it.
 **Scope:** the Qt beta (`ui-qt/`, `ferrous_qt.exe`) and the shared engine. The egui shell is in soft
-maintenance ([`BETA-RELEASE.md`](archive/BETA-RELEASE.md) §1.3) and is not being extended to match.
+maintenance ([`BETA-RELEASE.md`](../BETA-RELEASE.md) §1.3) and is not being extended to match.
 
-These twelve close the open questions in [`BETA-RELEASE.md`](archive/BETA-RELEASE.md) §8 and
+These twelve close the open questions in [`BETA-RELEASE.md`](../BETA-RELEASE.md) §8 and
 [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §7.1/§7.4. A decision is only changed by a new entry
 here that quotes the evidence for the change — not by a code comment, a mockup, or a reviewer's
 preference. Every "changes" line names what it touches on disk; the installer/package/version patch
@@ -51,7 +51,7 @@ distribution signing.
 **Reopens if:** a CA (OV/EV) certificate is acquired, or testers who cannot be asked to trust a
 certificate are blocked by SmartScreen, or the beta outgrows a known-tester list.
 
-**Proof / detail:** [`SIGNING.md`](SIGNING.md) (new), [`BETA-RELEASE.md`](archive/BETA-RELEASE.md) §4,
+**Proof / detail:** [`SIGNING.md`](../../SIGNING.md) (new), [`BETA-RELEASE.md`](../BETA-RELEASE.md) §4,
 [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §7.4.
 
 ---
@@ -69,7 +69,7 @@ claims.
 **Changes.**
 - `docs/archive/DOGFOOD-BUILD.md` pins are local annotated tags plus a durable copy under
   `D:\FerrousStudio-Pins\`; the tag is not pushed.
-- There is **no Qt publish path** ([`BETA-RELEASE.md`](archive/BETA-RELEASE.md) §3.3): no CI job uploads the
+- There is **no Qt publish path** ([`BETA-RELEASE.md`](../BETA-RELEASE.md) §3.3): no CI job uploads the
   Qt zip or Setup, and the only tag-driven job publishes the **egui** artifacts.
 - `release/` and `dist/` stay untouched; never `git push --tags` for a Qt build.
 - The gate is evidence, not a date: [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §6.2 (packaged
@@ -78,7 +78,7 @@ claims.
 **Reopens if:** both evidence sets exist **and** the owner approves a specific file list. Either half
 alone does not.
 
-**Proof / detail:** [`DOGFOOD-BUILD.md`](archive/DOGFOOD-BUILD.md), [`BETA-RELEASE.md`](archive/BETA-RELEASE.md)
+**Proof / detail:** [`DOGFOOD-BUILD.md`](../DOGFOOD-BUILD.md), [`BETA-RELEASE.md`](../BETA-RELEASE.md)
 §3.3/§8.2, [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) Phase 6.
 
 ---
@@ -110,7 +110,7 @@ build; a distinct prerelease version gives the beta its own identity and its own
 1. Both update checkers parse a three-part numeric version only and reject a suffix
    (`app/src/update.rs:163-176`, `ui-qt/updatebridge.cpp:242-270`), so a `1.2.0-beta.1` build reports
    "this build's version number could not be read". They need semver precedence (or a comparable core
-   version). See [`UPDATE-CHANNEL.md`](UPDATE-CHANNEL.md).
+   version). See [`UPDATE-CHANNEL.md`](../../UPDATE-CHANNEL.md).
 2. GitHub's `releases/latest` **excludes prereleases**, so a beta published as a prerelease is
    invisible to the JSON check; the beta channel is what the signed manifest is for (#8).
 
@@ -118,7 +118,7 @@ build; a distinct prerelease version gives the beta its own identity and its own
 must be a plain `X.Y.Z`), or a prerelease string breaks file/version metadata somewhere the tree
 depends on.
 
-**Proof / detail:** [`BETA-RELEASE.md`](archive/BETA-RELEASE.md) §3.1, [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md)
+**Proof / detail:** [`BETA-RELEASE.md`](../BETA-RELEASE.md) §3.1, [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md)
 §7.2, `QT-INSTALLER.md` (removed with the Qt shell).
 
 ---
@@ -144,7 +144,7 @@ screen cannot be implemented from our side.
 **Reopens if:** a TikTok developer application with the device-authorisation scope is approved, or
 Streamlabs changes its TikTok path in a way that removes account linking or room creation.
 
-**Proof / detail:** [`GUIDE.md`](GUIDE.md) §8, `docs/mockups/ui-tiktok.html`, `docs/archive/OBS-PARITY.md`
+**Proof / detail:** [`GUIDE.md`](../../GUIDE.md) §8, `docs/mockups/ui-tiktok.html`, `docs/archive/OBS-PARITY.md`
 (TikTok row), `ui-qt/tiktokbridge.cpp`.
 
 ---
@@ -168,7 +168,7 @@ claiming a service we have never ingested to would be a claim without evidence (
 **Reopens if:** a 10-minute ingest with a throwaway key (#12) is recorded for another service, or a
 service changes its ingest rules and the preset becomes wrong.
 
-**Proof / detail:** [`GUIDE.md`](GUIDE.md) §7, [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §2.6,
+**Proof / detail:** [`GUIDE.md`](../../GUIDE.md) §7, [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §2.6,
 `crates/ferrous-core/src/settings.rs`.
 
 ---
@@ -186,22 +186,22 @@ the base size.
 
 **Changes.**
 - T0 is the recommended first product tier; its blocker is the shell's programme-ring ownership and a
-  QML texture item, not the engine ([`docs/archive/wip/perf/MULTIVIEW-DESIGN.md`](archive/wip/perf/MULTIVIEW-DESIGN.md)
+  QML texture item, not the engine ([`docs/archive/wip/perf/MULTIVIEW-DESIGN.md`](../wip/perf/MULTIVIEW-DESIGN.md)
   §4.1, §5.1).
 - Tier (a) — one tile-size picture in every tile — is a measurement floor and **must not ship**.
 - Tier (b) needs its own before/after: `render_bench` (`light, heavy, 4k, static, filters, encode`),
   `tools/pipeline-budget.ps1` exit 0, and the shell's `--bench` preview phase.
 - Tier (c) is design-only; the number that decides it is a 2070S run, not this machine's.
 - The same gate applies to any other new consumer of pictures, including the filters A/B preview
-  ([`docs/archive/wip/ui-parity/FILTERS-AB.md`](archive/wip/ui-parity/FILTERS-AB.md): route A reuses the existing
+  ([`docs/archive/wip/ui-parity/FILTERS-AB.md`](../wip/ui-parity/FILTERS-AB.md): route A reuses the existing
   preview target; route C's read-back is forbidden).
 
 **Reopens if:** a tier-(b) change lands under budget on the same scene with `compose`/`passes`
 accounted for, or the 2070S measurement shows (c) is affordable and the owner wants scene-accurate
 tiles.
 
-**Proof / detail:** [`GPU-BUDGET.md`](GPU-BUDGET.md), [`docs/archive/wip/perf/MULTIVIEW-DESIGN.md`](archive/wip/perf/MULTIVIEW-DESIGN.md),
-[`docs/archive/wip/ui-parity/FILTERS-AB.md`](archive/wip/ui-parity/FILTERS-AB.md), [`PIPELINE-BUDGET.md`](PIPELINE-BUDGET.md).
+**Proof / detail:** [`GPU-BUDGET.md`](../../GPU-BUDGET.md), [`docs/archive/wip/perf/MULTIVIEW-DESIGN.md`](../wip/perf/MULTIVIEW-DESIGN.md),
+[`docs/archive/wip/ui-parity/FILTERS-AB.md`](../wip/ui-parity/FILTERS-AB.md), [`PIPELINE-BUDGET.md`](../../PIPELINE-BUDGET.md).
 
 ---
 
@@ -255,7 +255,7 @@ code execution path.
 - Today's behaviour stays exactly as shipped: one user-initiated request to
   `https://api.github.com/repos/KelboLive/FerrousStudio/releases/latest`, numeric version compare, a
   link to the release page, no startup check, no polling, no download
-  ([`docs/archive/wip/ui-parity/UPDATE-CHECK.md`](archive/wip/ui-parity/UPDATE-CHECK.md)).
+  ([`docs/archive/wip/ui-parity/UPDATE-CHECK.md`](../wip/ui-parity/UPDATE-CHECK.md)).
 - Offline stays an **error**, never "up to date".
 - The signed path already exists in the tree but is not wired: `crates/ferrous-update-ffi` is
   `ferrous.update/1` + a detached base64 Ed25519 signature over the manifest's exact bytes, channels
@@ -268,9 +268,9 @@ code execution path.
 byte refused, older manifest refused, asset hash mismatch refused), the key is held offline and
 separately from the code-signing certificate, **and** the owner accepts auto-download.
 
-**Proof / detail:** [`UPDATE-CHANNEL.md`](UPDATE-CHANNEL.md) (new),
-[`docs/archive/wip/ui-parity/UPDATE-CHECK.md`](archive/wip/ui-parity/UPDATE-CHECK.md),
-`crates/ferrous-update-ffi/README.md`, [`BETA-RELEASE.md`](archive/BETA-RELEASE.md) §1.2.
+**Proof / detail:** [`UPDATE-CHANNEL.md`](../../UPDATE-CHANNEL.md) (new),
+[`docs/archive/wip/ui-parity/UPDATE-CHECK.md`](../wip/ui-parity/UPDATE-CHECK.md),
+`crates/ferrous-update-ffi/README.md`, [`BETA-RELEASE.md`](../BETA-RELEASE.md) §1.2.
 
 ---
 
@@ -293,7 +293,7 @@ evidence without a collection endpoint to secure or disclose.
 **Reopens if:** the owner decides otherwise; that would need a published policy, a consent screen and a
 documented endpoint first — not a beta change.
 
-**Proof / detail:** `PRIVACY.md`, [`GUIDE.md`](GUIDE.md) §13, [`DOGFOODING.md`](archive/DOGFOODING.md) §2.15,
+**Proof / detail:** `PRIVACY.md`, [`GUIDE.md`](../../GUIDE.md) §13, [`DOGFOODING.md`](../DOGFOODING.md) §2.15,
 `ui-qt/diagnosticsbridge.cpp`, `ui-qt/ReportProblemDialog.qml`.
 
 ---
@@ -320,8 +320,8 @@ as equivalent.
 a lower floor for a reason we can test.
 
 **Proof / detail:** [`SUPPORTED-CONFIGURATIONS.md`](SUPPORTED-CONFIGURATIONS.md) (new),
-`crates/ferrous-capture/src/wgc.rs:1-2`, [`HARDWARE.md`](HARDWARE.md),
-[`CAPTURE-GPU-MATRIX.md`](archive/CAPTURE-GPU-MATRIX.md), [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §6.6.
+`crates/ferrous-capture/src/wgc.rs:1-2`, [`HARDWARE.md`](../../HARDWARE.md),
+[`CAPTURE-GPU-MATRIX.md`](../CAPTURE-GPU-MATRIX.md), [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §6.6.
 
 ---
 
@@ -337,7 +337,7 @@ matrix — a Link or stream that silently chooses AV1 on the sender cannot be re
 - No code change. The plan and the exact metrics to record live in
   [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §6.6; the row stays **UNTESTED**.
 - Evidence must distinguish the shells: the **classic egui** app has run on both PCs
-  ([`HARDWARE.md`](HARDWARE.md) rows), but **this Qt build** has never run on the 2070S and the
+  ([`HARDWARE.md`](../../HARDWARE.md) rows), but **this Qt build** has never run on the 2070S and the
   two-machine Link hand-off for it is owed. The shared engine does not make the shell's hand-off
   tested.
 - Codec expectations: H.264/HEVC on the 2070S; AV1 only on Ada (40-series) and only when the receiver
@@ -347,8 +347,8 @@ matrix — a Link or stream that silently chooses AV1 on the sender cannot be re
 idle-skip counters, queue depth, dropped/skipped output frames, ENCODE ms, CPU %, 2070S NVENC
 session/VRAM), or the owner substitutes different hardware.
 
-**Proof / detail:** [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §6.6, [`HARDWARE.md`](HARDWARE.md),
-[`DOGFOODING.md`](archive/DOGFOODING.md) §3, [`SUPPORTED-CONFIGURATIONS.md`](SUPPORTED-CONFIGURATIONS.md).
+**Proof / detail:** [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §6.6, [`HARDWARE.md`](../../HARDWARE.md),
+[`DOGFOODING.md`](../DOGFOODING.md) §3, [`SUPPORTED-CONFIGURATIONS.md`](SUPPORTED-CONFIGURATIONS.md).
 
 ---
 
@@ -365,13 +365,13 @@ codec, keyframe or reconnection rules — exactly what a user hits first.
   screenshot of the service dashboard accepting the stream
   ([`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §2.6).
 - Until then the only ingest evidence is the proven loopback run
-  ([`docs/archive/wip/perf/STREAM-PROBE.md`](archive/wip/perf/STREAM-PROBE.md)) and the wording says so.
+  ([`docs/archive/wip/perf/STREAM-PROBE.md`](../wip/perf/STREAM-PROBE.md)) and the wording says so.
 - A 10-second loopback does not satisfy this; neither does a local RTMP server on another machine.
 
 **Reopens / closes:** it is a gate, not a preference. The result changes the *claim*, not the decision.
 
 **Proof / detail:** [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §2.6,
-[`docs/archive/wip/perf/STREAM-PROBE.md`](archive/wip/perf/STREAM-PROBE.md), [`DOGFOODING.md`](archive/DOGFOODING.md) §2.2.
+[`docs/archive/wip/perf/STREAM-PROBE.md`](../wip/perf/STREAM-PROBE.md), [`DOGFOODING.md`](../DOGFOODING.md) §2.2.
 
 ---
 
@@ -379,18 +379,18 @@ codec, keyframe or reconnection rules — exactly what a user hits first.
 
 | Decision | Documents |
 |---|---|
-| 1 Signing | [`SIGNING.md`](SIGNING.md), [`BETA-RELEASE.md`](archive/BETA-RELEASE.md) §4, [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §7.4 |
-| 2 Publishing | [`DOGFOOD-BUILD.md`](archive/DOGFOOD-BUILD.md), [`BETA-RELEASE.md`](archive/BETA-RELEASE.md) §3.3/§8.2, [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) Phase 6 |
-| 3 Version | [`BETA-RELEASE.md`](archive/BETA-RELEASE.md) §3.1, [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §7.2, `QT-INSTALLER.md` (removed with the Qt shell) |
-| 4 TikTok | [`GUIDE.md`](GUIDE.md) §8, `docs/mockups/ui-tiktok.html`, `docs/archive/OBS-PARITY.md` |
-| 5 Services | [`GUIDE.md`](GUIDE.md) §7, [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §2.6 |
-| 6 GPU | [`GPU-BUDGET.md`](GPU-BUDGET.md), [`docs/archive/wip/perf/MULTIVIEW-DESIGN.md`](archive/wip/perf/MULTIVIEW-DESIGN.md), [`docs/archive/wip/ui-parity/FILTERS-AB.md`](archive/wip/ui-parity/FILTERS-AB.md) |
+| 1 Signing | [`SIGNING.md`](../../SIGNING.md), [`BETA-RELEASE.md`](../BETA-RELEASE.md) §4, [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §7.4 |
+| 2 Publishing | [`DOGFOOD-BUILD.md`](../DOGFOOD-BUILD.md), [`BETA-RELEASE.md`](../BETA-RELEASE.md) §3.3/§8.2, [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) Phase 6 |
+| 3 Version | [`BETA-RELEASE.md`](../BETA-RELEASE.md) §3.1, [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §7.2, `QT-INSTALLER.md` (removed with the Qt shell) |
+| 4 TikTok | [`GUIDE.md`](../../GUIDE.md) §8, `docs/mockups/ui-tiktok.html`, `docs/archive/OBS-PARITY.md` |
+| 5 Services | [`GUIDE.md`](../../GUIDE.md) §7, [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §2.6 |
+| 6 GPU | [`GPU-BUDGET.md`](../../GPU-BUDGET.md), [`docs/archive/wip/perf/MULTIVIEW-DESIGN.md`](../wip/perf/MULTIVIEW-DESIGN.md), [`docs/archive/wip/ui-parity/FILTERS-AB.md`](../wip/ui-parity/FILTERS-AB.md) |
 | 7 Installer | `QT-INSTALLER.md`, `QT-PACKAGING.md` (removed with the Qt shell), [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §4.2-§4.4 |
-| 8 Updates | [`UPDATE-CHANNEL.md`](UPDATE-CHANNEL.md), [`docs/archive/wip/ui-parity/UPDATE-CHECK.md`](archive/wip/ui-parity/UPDATE-CHECK.md), `crates/ferrous-update-ffi/README.md` |
-| 9 Telemetry | `PRIVACY.md`, [`GUIDE.md`](GUIDE.md) §13, `ui-qt/diagnosticsbridge.cpp` |
-| 10 Minimum | [`SUPPORTED-CONFIGURATIONS.md`](SUPPORTED-CONFIGURATIONS.md), [`HARDWARE.md`](HARDWARE.md), [`CAPTURE-GPU-MATRIX.md`](archive/CAPTURE-GPU-MATRIX.md) |
-| 11 Two-machine | [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §6.6, [`HARDWARE.md`](HARDWARE.md) |
-| 12 Stream proof | [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §2.6, [`docs/archive/wip/perf/STREAM-PROBE.md`](archive/wip/perf/STREAM-PROBE.md) |
+| 8 Updates | [`UPDATE-CHANNEL.md`](../../UPDATE-CHANNEL.md), [`docs/archive/wip/ui-parity/UPDATE-CHECK.md`](../wip/ui-parity/UPDATE-CHECK.md), `crates/ferrous-update-ffi/README.md` |
+| 9 Telemetry | `PRIVACY.md`, [`GUIDE.md`](../../GUIDE.md) §13, `ui-qt/diagnosticsbridge.cpp` |
+| 10 Minimum | [`SUPPORTED-CONFIGURATIONS.md`](SUPPORTED-CONFIGURATIONS.md), [`HARDWARE.md`](../../HARDWARE.md), [`CAPTURE-GPU-MATRIX.md`](../CAPTURE-GPU-MATRIX.md) |
+| 11 Two-machine | [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §6.6, [`HARDWARE.md`](../../HARDWARE.md) |
+| 12 Stream proof | [`RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) §2.6, [`docs/archive/wip/perf/STREAM-PROBE.md`](../wip/perf/STREAM-PROBE.md) |
 
 Note on paths: the multiview, filters A/B, stream-probe and update-check documents live under
 `docs/archive/wip/` in this tree. They are the authoritative designs/evidence for those rows; they are not

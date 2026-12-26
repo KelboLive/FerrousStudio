@@ -40,7 +40,7 @@ source tree (for example its vendored dependencies). Only OBS's own GPL-2.0-or-l
 - License: MIT **or** Apache-2.0 (`MIT OR Apache-2.0`)
 - Copyright: (c) 2018-2021 Emil Ernerfeldt and the egui contributors.
 
-`vendor/egui-winit/` is a vendored copy of the `egui-winit` 0.37.0 crate, locally modified so
+`vendor/egui-winit/` is a vendored copy of the `egui-winit` 0.38.1 crate, locally modified so
 pointer motion no longer forces a repaint per event: the newest position is delivered on the next
 frame the app schedules (drags still repaint immediately). The change is marked with `Ferrous
 patch` comments and described in `vendor/egui-winit/FERROUS-PATCH.md`; everything else is upstream.
@@ -54,10 +54,9 @@ Both MIT and Apache-2.0 are compatible with Ferrous Studio's GPL-3.0 distributio
 - License: MIT **or** Apache-2.0 (`MIT OR Apache-2.0`)
 - Copyright: (c) 2018-2021 Emil Ernerfeldt and the egui contributors.
 
-`vendor/egui/` is a vendored copy of the `egui` 0.37.0 crate. It is locally modified so a pass
-whose only input is pointer motion does not schedule egui's extra "settle" pass; button, key,
-wheel and file events still do. The change is marked with a `Ferrous patch` comment and described
-in `vendor/egui/FERROUS-PATCH.md`; everything else is upstream.
+`vendor/egui/` is a vendored copy of the `egui` 0.38.1 crate. It is locally modified so the window
+redraws less often, and so menus and one-line text fields look right. The changes are marked with
+`Ferrous patch` comments and described in `vendor/egui/FERROUS-PATCH.md`; everything else is upstream.
 
 The license texts are at `vendor/egui/LICENSE-MIT` and `vendor/egui/LICENSE-APACHE`. Both MIT and
 Apache-2.0 are compatible with Ferrous Studio's GPL-3.0 distribution.

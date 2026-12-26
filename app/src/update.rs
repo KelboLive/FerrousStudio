@@ -14,8 +14,7 @@
 //!
 //! A missing, tampered or wrongly signed manifest is an **error**, never "up to date": the reason is
 //! the verifier's own message, and the key that signed (or the refusal) is logged. The key, the
-//! endpoints and the trust model are in `docs/UPDATE-CHANNEL.md`; the same flow and key are in the
-//! Qt shell (`ui-qt/updatebridge.cpp`).
+//! endpoints and the trust model are in `docs/UPDATE-CHANNEL.md`.
 
 use std::cmp::Ordering;
 use std::ffi::{c_char, CStr, CString};
@@ -28,9 +27,8 @@ use serde::Deserialize;
 
 /// The trusted update-signer Ed25519 public keys, as `(public key hex, key id)`.
 ///
-/// The key id is the first 8 bytes of SHA-256 of the raw 32-byte key, hex, for logs. This is the
-/// same key (and key id) as `kUpdatePublicKeys` in `ui-qt/updatebridge.cpp` and is **separate** from
-/// the Authenticode certificate: a stolen code-signing key must not sign manifests, and vice versa
+/// The key id is the first 8 bytes of SHA-256 of the raw 32-byte key, hex, for logs. It is
+/// **separate** from the Authenticode certificate: a stolen code-signing key must not sign manifests, and vice versa
 /// (`docs/SIGNING.md`). During a rotation the next key is appended here and both are accepted; the
 /// list is tried in order, and a burned key is removed the same way.
 const TRUSTED_UPDATE_KEYS: [(&str, &str); 1] = [(

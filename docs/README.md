@@ -1,29 +1,48 @@
-# Ferrous Studio documentation
+# Documentation
 
-The repository [README](../README.md) covers what Ferrous Studio is and how to install or build it. The documents here go deeper.
+**Using Ferrous Studio**
 
-| Document | What it covers |
+| Page | What it covers |
 |---|---|
-| [GUIDE.md](GUIDE.md) | The practical user guide: first run, sources, audio, recording, streaming, the vertical canvas, Ferrous Link, Soundboard/TikTok docks and troubleshooting. |
-| [FEATURES.md](FEATURES.md) | Everything the app includes, by area. |
-| [PLUGINS.md](PLUGINS.md) | The native C-ABI plugin format: sources, filters, the host and the example plugin. |
-| [OBS_PLUGIN_BRIDGE.md](OBS_PLUGIN_BRIDGE.md) | Running OBS plugin sources through the real `libobs`, and what is and isn't supported yet. |
-| [OBS-PLUGIN-HOST.md](OBS-PLUGIN-HOST.md) | The Rust side of the OBS plugin host: the `obs_plugin` source model, live settings, restart/status rules, the out-of-process host protocol and its CPU-copy frame path. |
-| [LINK_THREAT_MODEL.md](LINK_THREAT_MODEL.md) | What Ferrous Link protects, the attacks considered, the remaining weaknesses and the tests that verify the fixes. |
-| [LINK_PROTOCOL_V4.md](LINK_PROTOCOL_V4.md) | Protocol v4: the SPAKE2 PIN handshake, its wire flow and migration. |
-| [RELEASING.md](RELEASING.md) | Cutting a release: versioning, the tag workflow, checksums, provenance and the winget package. |
-| [RELEASE-MECHANICS.md](RELEASE-MECHANICS.md) | The mechanics behind the release: the GPL-3.0 source offer and what must be published, what may not be redistributed (WebView2, VST3, fonts/icons, FFmpeg, the Streamlabs client), the owner-gated upload set and order, and the egui-retirement preconditions. |
-| [PRODUCT-DECISIONS.md](PRODUCT-DECISIONS.md) | The decisions of record (#1-12: signing, publishing, version, TikTok, services, GPU tiers, installer defaults, updates, telemetry, minimum target, two-machine Link, stream proof) with the rationale, what each changes, and the evidence that would reopen it. |
-| [SUPPORTED-CONFIGURATIONS.md](SUPPORTED-CONFIGURATIONS.md) | The minimum/recommended OS and hardware matrix, and what is tested, claimed or untested on the single machine that has run this build. |
-| [UPDATE-CHANNEL.md](UPDATE-CHANNEL.md) | The read-only GitHub release check as shipped, the planned signed (Ed25519) manifest, the trust model, and the rule that auto-download waits for it. |
-| [SIGNING.md](SIGNING.md) | Self-signed Authenticode: key custody, the sign/verify order, what it proves to a tester and the one-path swap to a CA certificate. |
-| [GPU-BUDGET.md](GPU-BUDGET.md) | The binding rule for all pipeline, startup and UI work: no change may raise app GPU usage; includes the task classification and the before/after measurement protocol. |
-| [PLUGIN-ISOLATION.md](PLUGIN-ISOLATION.md) | Plugin-host crash recovery and D3D device-loss recovery: milestones, watchdogs, tests and blockers. |
-| [VALIDATION.md](VALIDATION.md) | Repeatable release validation: the 30-minute A/V soak and the WGC-vs-DXGI four-state capture matrix, with thresholds. |
-| [PIPELINE-BUDGET.md](PIPELINE-BUDGET.md) | The pipeline regression gate: `render_bench` scenes, counters, tolerances and baseline updates. |
+| [User guide](GUIDE.md) | Your first recording, sources, sound, streaming, vertical video, two PCs, and fixing problems |
+| [Features](FEATURES.md) | Everything the app includes |
+| [Known issues](KNOWN-ISSUES.md) | What doesn't work yet, or hasn't been proven |
+| [Tested hardware](HARDWARE.md) | Which graphics cards and Windows versions have really been tried |
+| [Remote control](REMOTE.md) | Stream Deck, Touch Portal, Streamer.bot and TikFinity |
+| [Privacy](../PRIVACY.md) | What the app connects to |
 
-## Archive
+**Building and changing it**
 
-[archive/](archive/README.md) holds older plans, audits, measurements and work reports. They describe the
-app as it was when each was written, and some of their conclusions have since been proven wrong. Check
-the code before relying on one.
+| Page | What it covers |
+|---|---|
+| [Contributing](../CONTRIBUTING.md) | Setting up, the checks to run, and what we look for |
+| [Architecture](ARCHITECTURE.md) | How the app is put together, and where things are |
+| [Plugins](PLUGINS.md) | Writing your own sources and filters |
+| [Fast builds](BUILD-DISCIPLINE.md) | Which command to use when |
+| [Measuring against OBS](BENCHMARKS.md) | A fair way to compare speed and picture quality |
+| [Accessibility](A11Y.md) | Names, focus order and contrast |
+
+**How particular parts work**
+
+| Page | What it covers |
+|---|---|
+| [Ferrous Link security](LINK_THREAT_MODEL.md) and [protocol](LINK_PROTOCOL_V4.md) | What a PIN protects, and how two PCs connect |
+| [OBS plugins](OBS_PLUGIN_BRIDGE.md) and [the plugin helper](OBS-PLUGIN-HOST.md) | Running OBS plugin sources with your OBS |
+| [Plugin crashes](PLUGIN-ISOLATION.md) and [graphics card resets](DEVICE-OWNERSHIP.md) | How the app recovers |
+| [Default settings](SETTINGS-DEFAULTS.md) | What a new user gets, and why |
+| [What this PC can do](HARDWARE-CAPABILITY.md) | How the app decides what to offer |
+| [Graphics card budget](GPU-BUDGET.md) and [render checks](PIPELINE-BUDGET.md) | Keeping it light |
+| [Two-PC tests](LINK-PAIR.md), [long-run tests](VALIDATION.md) and [the evidence script](EVIDENCE.md) | Testing on real hardware |
+
+**Releases**
+
+| Page | What it covers |
+|---|---|
+| [Making a release](RELEASING.md) | The steps, start to finish |
+| [Release notes](RELEASE_NOTES.md) | For the version being released |
+| [Update check](UPDATE-CHANNEL.md) | How the app learns about a new version |
+| [Local packages](PACKAGING.md) and [signing](SIGNING.md) | Building the zip on your own PC, and signing it |
+| [FFmpeg](FFMPEG_SOURCE.md) | The exact build that is included, and its source |
+
+[archive/](archive/README.md) holds old plans, audits and measurements. They describe the app as it was when they were
+written, so check the code before relying on one.

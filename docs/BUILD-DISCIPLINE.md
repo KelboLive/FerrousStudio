@@ -24,9 +24,9 @@ edit with a release build spends almost all of its time linking.
    the expensive pattern - batch it.
 4. **Do not touch `ferrous-core` casually.** It is a dependency of everything; one field there
    rebuilds the world. Land settings changes in one pass.
-5. **Read `docs/CODE-MAP.md` before grepping.** The four largest files are 16k, 14k, 11k and 7k lines
-   (`render/gpu.rs`, `engine/lib.rs`, `app.rs`, `settings_ui.rs`); reading them is the most expensive
-   thing a task can do, and a code map row costs nothing.
+5. **Look in `docs/ARCHITECTURE.md` before grepping.** `ferrous-render/src/gpu.rs` and
+   `ferrous-engine/src/lib.rs` have about 19,000 lines each; reading them from the top is the most
+   expensive thing a task can do.
 6. **One app instance, one GPU.** Probes, screenshots and benches serialise. Take the lock, do the
    work, release it - do not run two lanes' captures at once and then wonder why the numbers moved.
 7. **If several lanes rebuild the same crates**, install `sccache` and set `RUSTC_WRAPPER=sccache`.
@@ -44,12 +44,6 @@ edit -> cargo check -p <crate>            (1.7 s, loop)
 ```
 
 The merge adds `cargo test --workspace` and `cargo clippy --workspace` once, on a quiet machine.
-
-## Why this exists
-
-Four lanes queued on one 483 KB file tonight, and several verified with release builds after every
-edit. Neither was necessary: the file split is worth doing, but the build pattern was costing minutes
-per iteration for nothing.
 
 ## sccache (installed 2026-12-08; opt-in since 2026-12-09)
 

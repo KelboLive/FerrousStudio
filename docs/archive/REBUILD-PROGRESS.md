@@ -621,7 +621,7 @@ is `docs/archive/wip/gpu/MEASURE-RUNBOOK.md`.
 
 ## Decisions pending
 
-**Recorded 2026-12-07:** the owner accepted the defaults in [`PRODUCT-DECISIONS.md`](../PRODUCT-DECISIONS.md)
+**Recorded 2026-12-07:** the owner accepted the defaults in [`PRODUCT-DECISIONS.md`](qt/PRODUCT-DECISIONS.md)
 — self-signing, local pins only, `1.2.0-beta.1`, the installer defaults, notify-only updates, the
 minimum target, the two-machine plan and the real-service stream proof. The items that those decisions
 close are superseded below; FFmpeg is decided, and 10-bit/HDR, the Qt shipping milestone and the

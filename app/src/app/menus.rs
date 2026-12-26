@@ -177,7 +177,7 @@ impl FerrousApp {
             });
             ui.menu_button(menu("Help"), |ui| {
                 if ui.button(menu_text(Icon::Question, "User guide")).clicked() {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab("https://github.com/KelboLive/FerrousStudio/blob/main/docs/GUIDE.md"));
+                    ui.ctx().open_url(egui::OpenUrl::new_tab("https://github.com/KelboLive/FerrousStudio/blob/HEAD/docs/GUIDE.md"));
                     ui.close();
                 }
                 ui.separator();

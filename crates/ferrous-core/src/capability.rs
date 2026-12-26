@@ -180,7 +180,7 @@ pub const RULES: &[Evidence] = &[
         what: "4K60 recording/streaming end to end",
         value: 0.0,
         unit: "untested",
-        source: "docs/SUPPORTED-CONFIGURATIONS.md: \"Output | 4K60 recording/stream end to end | Untested\" (no 4K panel to validate against)",
+        source: "docs/HARDWARE.md: \"4K60 recording and streaming, end to end | Untested\" (no 4K panel to validate against)",
         estimate: false,
     },
     Evidence {
@@ -204,7 +204,7 @@ pub const RULES: &[Evidence] = &[
         what: "AMD/Intel hardware encoders in this build",
         value: 0.0,
         unit: "rule",
-        source: "docs/SUPPORTED-CONFIGURATIONS.md hardware matrix, 2 rows: \"AMD zero-copy encoding (AMF) Not implemented\" and \"Intel zero-copy encoding (Quick Sync) Not implemented\" - both run through FFmpeg",
+        source: "docs/HARDWARE.md hardware matrix, 2 rows: \"AMD zero-copy encoding (AMF) Not implemented\" and \"Intel zero-copy encoding (Quick Sync) Not implemented\" - both run through FFmpeg",
         estimate: false,
     },
     Evidence {
@@ -685,14 +685,14 @@ mod tests {
     }
 
     /// 4K with NVENC is Marginal, not Ok and not No: the canvas is measured, the end-to-end output
-    /// is not (`docs/SUPPORTED-CONFIGURATIONS.md`).
+    /// is not (`docs/HARDWARE.md`).
     #[test]
     fn nvenc_at_4k_is_marginal_on_todays_evidence() {
         let v = ge4070().capability(3840, 2160, 60, "h264_nvenc");
         let reason = v.reason().expect("4K NVENC is not Ok").to_string();
         assert!(matches!(v, Capability::Marginal(_)), "{v:?}");
         assert!(reason.contains("7.53"), "{reason}");
-        assert!(reason.contains("SUPPORTED-CONFIGURATIONS.md"), "{reason}");
+        assert!(reason.contains("HARDWARE.md"), "{reason}");
         // 1080p and 1440p NVENC are inside the measured/estimated envelope.
         assert_eq!(
             ge4070().capability(1920, 1080, 60, "h264_nvenc"),

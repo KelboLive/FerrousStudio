@@ -1,6 +1,6 @@
 # Measuring against OBS
 
-The README calls Ferrous Studio a modern successor to OBS. This is how that claim gets measured:
+Before saying Ferrous Studio is lighter or sharper than OBS, measure it:
 one machine, one source, one set of settings, three runs each. Record the numbers before claiming
 anything.
 
@@ -49,7 +49,7 @@ the measured bitrate, because a higher quality at a much larger file is not a fa
 ```
 commit:      <sha>
 host:        CPU, GPU + driver, Windows build
-adapter:     <name from Settings → Stats>
+adapter:     <name from the Stats panel>
 obs:         <version>
 settings:    1920x1080p60, NVENC H.264, CQP 20, P6, keyframe 2 s, B-frames 2
 source:      5 min, <scene>, recorded <date>

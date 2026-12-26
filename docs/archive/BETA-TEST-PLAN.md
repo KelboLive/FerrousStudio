@@ -185,4 +185,4 @@ Write down the step number, take a screenshot, save the diagnostics bundle and k
    tester cannot see — no error line, no red status, no chip change.
 
 Anything else is a normal finding: record it against the step, quote the nearest
-[KNOWN-ISSUES.md](../KNOWN-ISSUES.md) ID if one matches, and carry on.
+[KNOWN-ISSUES.md](qt/KNOWN-ISSUES.md) ID if one matches, and carry on.

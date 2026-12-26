@@ -98,7 +98,7 @@ Every line points at the document that owns the procedure. A gate is green only 
 the tree; "it passed earlier" is not green.
 
 1. **A frozen, clean commit.** `git status --porcelain` empty; branch, SHA and timestamp recorded; no
-   tag pushed. [`RELEASE-CHECKLIST.md`](../RELEASE-CHECKLIST.md) 0.1, 0.3.
+   tag pushed. [`RELEASE-CHECKLIST.md`](qt/RELEASE-CHECKLIST.md) 0.1, 0.3.
 2. **One version everywhere.** `Cargo.toml`, `ISCC /DAppVersion`, the zip and Setup names all read
    `1.2.0-beta.1`; the Add/Remove display name carries "(Preview Build)". §7.1–7.2, D3.
 3. **Source gates.** `cargo test --workspace`, clippy `-D warnings`, fmt, FFI header parity. Phase 1.

@@ -18,7 +18,7 @@ that is the only way this page can be useful before the next doc sweep.
   defers it.
 - **What ships:** BETA-RELEASE §1.1, including its `branch` markers. Two rows were still marked
   `branch` at the last edit (`feat/source-editor`, `feat/obs-properties`); this tree has them.
-- **Tester-facing copy:** [KNOWN-ISSUES.md](../KNOWN-ISSUES.md) was audited against this tree on
+- **Tester-facing copy:** [KNOWN-ISSUES.md](qt/KNOWN-ISSUES.md) was audited against this tree on
   2026-12-05 and corrected (F-09/F-10, and KI-03/05/06/07/26/27/31). Rows below cite the code; if a
   document still says "four source kinds" or "nothing persists", it predates that audit.
 - **[PARITY-MATRIX.md](PARITY-MATRIX.md)** is pinned to `a161b18` and is stale for S-03, S-04, S-07,

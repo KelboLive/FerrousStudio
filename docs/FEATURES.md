@@ -8,19 +8,19 @@ Everything Ferrous Studio includes, by area. The [user guide](GUIDE.md) explains
 - A second display capture method (DXGI), for when the normal one doesn't suit a game or screen.
 - Sound from one application.
 - Webcams and capture cards.
-- Pictures, colours, media files and web addresses, and text (typed or from a file).
+- Pictures, colors, media files and web addresses, and text (typed or from a file).
 - Web pages, for alerts and overlays, with transparency.
 - Ferrous Link from another PC.
 - Clones of a live source, with their own crop and filters and no second capture.
 - Plugin sources, including OBS plugin sources that run on your installed OBS.
-- HDR screens are converted to normal colours as they are captured.
+- HDR screens are converted to normal colors as they are captured.
 
 ## Scenes and editing
 
-- Move, resize, crop and rotate on the preview, as in OBS.
-- Groups, nested scenes, undo and redo.
+- Move, resize, crop and rotate on the preview, as in OBS. A new source is shown live before you add it.
+- Groups, nested scenes, and undo and redo that also cover volumes and closed panels.
 - Studio mode, with a transition for each scene.
-- Cut, fade, fade to colour, swipe, slide, stinger (with track matte), 27 wipes and your own wipe pictures.
+- Cut, fade, fade to color, swipe, slide, stinger (with track matte), 27 wipes and your own wipe pictures.
 - Multiview and full-screen projector windows.
 - Profiles and scene collections, and import of OBS scene collections.
 
@@ -32,7 +32,7 @@ Everything Ferrous Studio includes, by area. The [user guide](GUIDE.md) explains
 
 ## Filters
 
-- Picture: chroma key, background removal, colour correction, scroll and LUT.
+- Picture: chroma key, background removal, color correction, scroll and LUT.
 - Sound: noise suppression, gate, compressor, limiter, gain and VST3 effects.
 - Filters from plugins.
 
@@ -56,7 +56,7 @@ Everything Ferrous Studio includes, by area. The [user guide](GUIDE.md) explains
 
 - RTMP, RTMPS, SRT and WHIP, with automatic reconnect.
 - Several destinations at once.
-- A check for common problems before you go live.
+- A check for common problems before you go live, with a button that fixes or shows each one.
 - TikTok LIVE: sign in, start and end the room, and see chat, gifts and follows.
 
 ## Encoders
@@ -79,21 +79,24 @@ What has and hasn't run on real hardware is in [HARDWARE.md](HARDWARE.md).
 ## Control
 
 - Hotkeys that work while you are in a game.
-- The obs-websocket 5 protocol, for Stream Deck, Touch Portal, Streamer.bot and TikFinity.
+- The obs-websocket 5 protocol, for Stream Deck, Touch Portal, Streamer.bot and TikFinity: [what works](REMOTE.md).
 - Virtual camera (Windows 11).
 - Search for any command, scene, source or setting with Ctrl+K.
 
 ## Look and layout
 
+- One top bar with the menus, search, and what is live. The normal Windows title bar is one switch away.
 - Simple mode for the essentials, Advanced mode for everything.
 - Panels that can be moved, resized, floated and closed, with saved layouts and a layout lock.
 - Your own web page panels for chat, alerts and activity feeds.
 - Stats and performance panels.
-- Interface styles, interface size, high contrast, colour-blind meters and reduced motion.
+- Interface styles, interface size, high contrast, color-blind meters and reduced motion.
 
 ## Performance
 
 - Scenes and picture filters are drawn on the graphics card, with a processor fallback.
+- Under 1% of an RTX 4070 Ti SUPER in Task Manager with the preview on.
+- The preview slows down behind a game and stops when it is fully covered.
 - The window's frame rate can be capped without changing your video.
 - On Ryzen X3D processors, Ferrous Studio can move to the other cores while you play.
 

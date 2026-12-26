@@ -2,7 +2,7 @@
 
 This guide is for the **Qt shell**, `ferrous_qt.exe` — the preview build of the new interface.
 The shipping build is still the egui app (`Ferrous Studio.exe`, 1.1.x); its guide is
-[GUIDE.md](GUIDE.md). Install, do a first recording, go live, edit scenes and filters, read the
+[GUIDE.md](../../GUIDE.md). Install, do a first recording, go live, edit scenes and filters, read the
 mixer and docks, run the setup dialogs, and fix the common failures.
 
 The beta is deliberately partial. It is a real shell over the real engine, and engine settings and
@@ -45,7 +45,7 @@ Not in this build — plainly:
 | Runs beside the egui app | yes, separate files and registration | yes |
 
 Both payloads are built by `tools/package-qt.ps1`; neither is published yet. The installer is not
-signed until the self-signing step in [`SIGNING.md`](SIGNING.md) is run on the build, and a self-signed
+signed until the self-signing step in [`SIGNING.md`](../../SIGNING.md) is run on the build, and a self-signed
 build still warns on a clean machine. The installer is x64 only and needs Windows 10 version 1903
 (build 18362) or newer — Windows Graphics Capture, the capture path, starts there; the installer's own
 minimum is being raised to match (`PRODUCT-DECISIONS.md` #10). It does not add a firewall rule, a

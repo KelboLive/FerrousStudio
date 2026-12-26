@@ -5,29 +5,27 @@ and the application never uploads your recordings, scenes, settings, microphone 
 
 ## Network connections
 
-These are the only connections the application makes without you starting an output:
+This is everything the app connects to:
 
-- **Update check** (on by default; the Qt shell has **no** startup check and runs it only when you
-  press **Check for updates** in About). Shortly after startup, Ferrous Studio asks GitHub for the latest
-  release at `https://api.github.com/repos/KelboLive/FerrousStudio/releases/latest`. The request
-  carries a user agent of the form `FerrousStudio/1.0.2` and nothing else: no identifiers, settings,
-  scene names or footage. GitHub receives your IP address, as with any web request, and answers with
-  the public release information. Turn it off with **Settings → General → Check for updates at
-  startup**; **Help → Check for updates…** then runs it only when you ask. It never downloads or
-  installs anything (see `docs/UPDATE-CHANNEL.md`).
-- **Setup benchmark** (first run, or Tools → Setup & Benchmark). It measures upload speed by posting
-  pseudo-random bytes to `https://speed.cloudflare.com/__up`, and fetches Twitch's public ingest
-  list from `https://ingest.twitch.tv/ingests` to rank stream servers. Neither request carries
-  anything about you.
-- **Browser sources and custom browser docks** load the page you add, in WebView2. That page sees
-  the request as it would in a normal browser, including this PC's IP address and whatever cookies
-  it sets.
-- **Ferrous Link** uses multicast discovery on your local network and connects only to the PC you
-  choose. The stream is PIN-encrypted (ChaCha20-Poly1305) when a PIN is set.
+- **Update check.** When it starts, Ferrous Studio reads two small files from its releases on GitHub to see if there is a
+  newer version. Nothing about you or your PC is sent, but GitHub sees your IP address, as any website does. It never
+  downloads or installs anything. Turn it off in **Settings → General**; **Help → Check for updates…** then only looks
+  when you ask.
+- **Setup.** If you leave **Check my upload speed** on, it sends random data to `speed.cloudflare.com` for about 8
+  seconds. For Twitch it also gets the public server list from `ingest.twitch.tv`, and tries the closest ones in Twitch's
+  test mode if you typed in your stream key.
+- **Before you go live.** Eric checks that your streaming server answers.
+- **Streaming.** Only to the servers you set, and only while you are live.
+- **TikTok LIVE**, if you use it. You sign in through Streamlabs in your browser. The app then talks to Streamlabs to
+  open and close your room, and to TikTok for chat, gifts and gift pictures. Your sign-in is kept in Windows Credential
+  Manager on your PC.
+- **Web page sources and panels** load the page you add, which sees the same as it would in a browser.
+- **Media sources** open the address you type in.
+- **Ferrous Link** looks for other PCs on your own network, and connects to the one you choose. With a PIN the connection
+  is encrypted.
+- **Remote control** is off until you turn it on, and other PCs can't use it unless you allow that too.
 
-Streaming connects only to the RTMP, RTMPS, SRT or WHIP server you configure, and only while you
-are live. OBS plugin sources run the plugins you installed and are subject to those plugins' own
-behaviour.
+OBS plugins you use follow their own rules.
 
 ## Files on your PC
 

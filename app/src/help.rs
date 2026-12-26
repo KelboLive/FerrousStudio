@@ -118,14 +118,14 @@ pub fn tour(ctx: &egui::Context, step: &mut usize, progress: Progress, prefs: Pr
 pub const FAQ: &[(&str, &str)] = &[
     ("My screen or game capture is black", "Use Window Capture or Display Capture for most programs. For a game, add Game Capture and pick the game while it is running. Some programs block capture; if one does, capture the whole display instead. A laptop with two graphics chips may need Ferrous Studio set to the same one as the game in Windows Graphics settings."),
     ("Nobody can hear me / I can't hear the game", "Look at the Audio Mixer: the microphone and desktop bars should move when there is sound. If the speaker icon is crossed out, click it. Open Settings → Audio and make sure the right microphone and output device are chosen."),
-    ("The video stutters or drops frames", "Open Settings → Recording (or Stream) and pick the Light quality profile, or lower the frame rate in Settings → Video. If you have an NVIDIA, AMD or Intel graphics card, choose its encoder instead of Software (x264) so your processor is free for the game."),
+    ("The video stutters or drops frames", "Open Settings → Recording (or Stream) and pick Lighter under Quality, or lower the frame rate in Settings → Video. If you have an NVIDIA, AMD or Intel graphics card, choose its encoder instead of Software (x264) so your processor is free for the game."),
     ("The stream key is rejected or the stream won't connect", "Copy the key again from your streaming site's dashboard (it is long and easy to cut short) and paste it into Settings → Stream. Check that the server matches the service and that your internet is up."),
-    ("My recordings are huge", "Choose the Balanced or Small files quality profile in Settings → Recording. Recording at a lower resolution or 30 frames per second helps too. The hint under Bitrate shows roughly how many gigabytes an hour will take."),
+    ("My recordings are huge", "Choose Balanced or Small files under Quality in Settings → Recording. Recording at a lower resolution or 30 frames per second helps too. The line under it says roughly how many gigabytes an hour will take."),
     ("My recording won't play, or has no sound in some players", "Record to MKV (the default), then remux to MP4 if a site needs it. If a player is silent, try VLC, or record with the AAC audio codec in Settings → Recording."),
-    ("Where did my recording go?", "Click Recordings in the Controls panel, or File → Open recordings folder. You can change the folder in Settings → Recording."),
+    ("Where did my recording go?", "Click Recordings folder in the Controls panel, or File → Open recordings folder. You can change the folder in Settings → Recording."),
     ("I clicked something and want it back", "Press Ctrl+Z. Removing a source or scene also shows an Undo button for a few seconds."),
-    ("Everything is too small or hard to read", "Press Ctrl and + to zoom in, or open Settings → General for Interface size and High-contrast colours."),
-    ("I want more controls", "Switch from Simple to Advanced at the top right. Everything you had is waiting there: more panels, studio mode, transitions, filters and more. You can switch back at any time."),
+    ("Everything is too small or hard to read", "Press Ctrl and + to zoom in, or open Settings → General for a bigger size and the High contrast look."),
+    ("I want more controls", "Open the View menu and pick Advanced. Everything you had is waiting there: more panels, studio mode, transitions, filters and more. You can switch back at any time."),
 ];
 
 pub fn troubleshooting(ctx: &egui::Context, open: &mut bool, filter: &mut String) {

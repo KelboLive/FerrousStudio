@@ -11,12 +11,12 @@ does not replace the binding documents it cites:
 > **Status (2026-12-09): historical — the Qt shell is removed.** Frozen at
 > `qt-dogfood-2026-12-08-b2` (`df857c8`) and removed on `cleanup/remove-qt` (`baabbad`); several
 > documents linked below (`QT-*`, `BENCH-AUTOMATION.md`) are deleted there. Do not cut a Qt beta from
-> this list. The classic app's release path is [`BETA-NOTES.md`](archive/BETA-NOTES.md) +
-> [`PACKAGING.md`](PACKAGING.md) (`tools/package-app.ps1`).
+> this list. The classic app's release path is [`BETA-NOTES.md`](../BETA-NOTES.md) +
+> [`PACKAGING.md`](../../PACKAGING.md) (`tools/package-app.ps1`).
 
-- [BETA-RELEASE.md](archive/BETA-RELEASE.md) — process, beta scope (§1.1/§1.2), soft freeze (§1.3), signing
+- [BETA-RELEASE.md](../BETA-RELEASE.md) — process, beta scope (§1.1/§1.2), soft freeze (§1.3), signing
   decision (§4), go/no-go (§5.2).
-- [VALIDATION.md](VALIDATION.md) — validation day, soak, accessibility.
+- [VALIDATION.md](../../VALIDATION.md) — validation day, soak, accessibility.
 - [KNOWN-ISSUES.md](KNOWN-ISSUES.md) — the tester-facing list.
 
 Branch `ui/modern-shell`. The Qt shell is **not** the `dist` payload. Nothing in this list publishes,
@@ -153,7 +153,7 @@ state; if it is absent, nothing in the note may promise it.
   this reconciliation needs").
 
 **Freeze evidence bundle:** run `pwsh -File tools/acceptance.ps1 -Mode Full` on the frozen commit and
-keep the bundle; see [`wip/perf/ACCEPTANCE.md`](archive/wip/perf/ACCEPTANCE.md). It records the commit, the
+keep the bundle; see [`wip/perf/ACCEPTANCE.md`](../wip/perf/ACCEPTANCE.md). It records the commit, the
 stage logs, the artifact hashes, the full-verify / pipeline-budget / soak gates, and it keeps the
 two-machine and clean-VM items marked OWED rather than PASS.
 
@@ -859,7 +859,7 @@ Get-FileHash target\qt-package\FerrousStudio-Qt\ffmpeg.exe -Algorithm SHA256
 ## 7.4 Self-signed build and SmartScreen (decision recorded)
 
 **Superseded 2026-12-07:** the build is **self-signed** (`PRODUCT-DECISIONS.md` #1,
-[`SIGNING.md`](SIGNING.md)) — the payload and Setup are signed with a certificate held outside the
+[`SIGNING.md`](../../SIGNING.md)) — the payload and Setup are signed with a certificate held outside the
 repository, and SmartScreen still warns because a self-signed certificate has no reputation. Publish
 the SHA-256 either way, and say "self-signed, SmartScreen warned on a clean machine" rather than
 "unsigned". The checklist below still applies, in addition to `SIGNING.md`'s verify steps.
