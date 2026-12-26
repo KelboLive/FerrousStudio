@@ -1255,6 +1255,9 @@ pub struct UiSettings {
     pub simple_mode: bool,
     /// The Advanced layout, parked here while Simple mode is on.
     pub advanced_layout: Option<String>,
+    /// The app's own top bar takes the place of the Windows title bar. Off puts that one back.
+    #[serde(default = "yes")]
+    pub one_bar: bool,
     /// Interface zoom, 0.8 to 2.0.
     pub ui_scale: f32,
     /// Black background, white text, strong outlines.
@@ -1335,6 +1338,7 @@ impl Default for UiSettings {
             ui_scale: 1.0,
             high_contrast: false,
             meter_patterns: false,
+            one_bar: true,
             reduce_motion: false,
             tour_done: false,
             onboarding_done: false,

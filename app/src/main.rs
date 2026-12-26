@@ -45,6 +45,7 @@ mod starter_sounds;
 mod startup;
 mod theme;
 mod tiktok;
+mod titlebar;
 #[cfg(windows)]
 mod tray;
 mod update;
@@ -107,6 +108,7 @@ fn main() -> eframe::Result {
             .with_inner_size([inner.x, inner.y])
             .with_min_inner_size([floor.x, floor.y])
             .with_app_id("ferrous")
+            .with_decorations(!titlebar::wanted())
             .with_icon(brand::window_icon()),
         // Remember window size/position, floating dock positions and sizes,
         // and side/bottom panel sizes between sessions.
@@ -119,6 +121,8 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             crate::startup::window_shown();
+            #[cfg(windows)]
+            titlebar::win::install(cc);
             theme::apply(&cc.egui_ctx);
             let app = app::FerrousApp::new(cc, work_area, floor);
             // The tray owns the notification icon and drains its callback in `App::logic`, which

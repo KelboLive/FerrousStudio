@@ -60,6 +60,7 @@ mod eric_shell;
 mod frame;
 mod hooks;
 mod library;
+mod live_bar;
 mod menus;
 mod remote_tick;
 mod shell_widgets;
@@ -80,7 +81,6 @@ use preview::{
 };
 use scenes::{Place, Rename};
 use sources::menu_text;
-use status::status_pill;
 
 use audio_devices::*;
 use canvas_switch::*;
@@ -137,6 +137,8 @@ pub struct FerrousApp {
     edit_vertical: bool,
     /// Last frame's content size, for layout decisions that need room (the `Both` split).
     viewport: Vec2,
+    /// The window is drawn without the bar Windows would give it.
+    one_bar_now: bool,
     /// A mode applied while an output was live: that output keeps the canvas it started on, so the
     /// mode is for the next start. The status bar warns while this is set; a change back to the
     /// running mode clears it.
@@ -538,6 +540,7 @@ impl FerrousApp {
             selected: None,
             edit_vertical,
             viewport: Vec2::new(1440.0, 880.0),
+            one_bar_now: crate::titlebar::wanted(),
             output_mode_deferred: None,
             pending_canvas_layout: None,
             preview_tex: None,
@@ -1758,6 +1761,7 @@ impl eframe::App for FerrousApp {
             self.eric_advice.is_some(),
         );
 
+        self.sync_title_bar(&ctx);
         egui::Panel::top("top")
             .exact_size(theme::top_bar_height())
             .show_separator_line(false)

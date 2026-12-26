@@ -67,6 +67,15 @@ impl SettingsWindow {
                     self.draft.ui.ui_scale = sizes[i];
                 }
             });
+            let what = "Menus, search and live status share the top row. Off brings back the Windows title bar";
+            flag(
+                ui,
+                "ui.one_bar",
+                "One top bar",
+                what,
+                focus,
+                &mut self.draft.ui.one_bar,
+            );
             let what = "Meters get a pattern in the loud zones, and colors that don't rely on red against green";
             flag(
                 ui,

@@ -21,7 +21,9 @@ impl FerrousApp {
             v.widgets.hovered.bg_stroke = Stroke::NONE;
         }
         let simple = self.settings.ui.simple_mode;
-        ui.horizontal_centered(|ui| {
+        let inside = ui.max_rect();
+        self.live_glow(ui);
+        let menus = ui.horizontal_centered(|ui| {
             let logo = ui.add(
                 egui::Image::new(&self.logo)
                     .fit_to_exact_size(Vec2::splat(26.0))
@@ -214,29 +216,9 @@ impl FerrousApp {
                     ui.close();
                 }
             });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.available_width() > 180.0 && search_box(ui).clicked() {
-                    self.palette.toggle();
-                }
-                ui.add_space(theme::SPACE_S);
-                let st = self.engine.status();
-                if st.streaming.active || st.streaming.reconnecting {
-                    let text = if st.streaming.reconnecting && !st.streaming.active {
-                        "Reconnecting".to_string()
-                    } else {
-                        format!("Live {}", fmt_duration(st.streaming.elapsed))
-                    };
-                    status_pill(ui, &text, theme::live());
-                }
-                if st.recording.active {
-                    status_pill(
-                        ui,
-                        &format!("Rec {}", fmt_duration(st.recording.elapsed)),
-                        theme::rec(),
-                    );
-                }
-            });
+            ui.min_rect().right()
         });
+        self.bar_right(ui, inside, menus.inner);
     }
 
     /// Undo and what can be done to the selected source, as OBS's Edit menu has it.
@@ -321,57 +303,4 @@ fn named(verb: &str, what: Option<String>) -> String {
     let long = what.chars().count() > 34;
     let what: String = what.chars().take(if long { 33 } else { 34 }).collect();
     format!("{verb} {}{}", what.trim_end(), if long { "…" } else { "" })
-}
-
-/// The search field's look: it opens the command search (Ctrl+K), where the typing happens.
-fn search_box(ui: &mut egui::Ui) -> egui::Response {
-    let room = ui.available_width() - theme::SPACE_M;
-    let w = if room > 320.0 { 236.0 } else { 34.0 };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
-    let p = ui.painter();
-    let fill = if resp.hovered() {
-        theme::hover_fill()
-    } else {
-        theme::well()
-    };
-    p.rect_filled(rect, theme::radius_control(), fill);
-    icons::paint(
-        p,
-        Rect::from_center_size(
-            egui::pos2(rect.left() + 17.0, rect.center().y),
-            Vec2::splat(16.0),
-        ),
-        Icon::Search,
-        theme::muted(),
-    );
-    if w > 100.0 {
-        let font = theme::font_ui(theme::TYPE_MICRO);
-        p.text(
-            egui::pos2(rect.left() + 34.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            "Search anything",
-            font.clone(),
-            theme::muted(),
-        );
-        p.text(
-            egui::pos2(rect.right() - 12.0, rect.center().y),
-            Align2::RIGHT_CENTER,
-            "Ctrl+K",
-            font,
-            theme::muted(),
-        );
-    }
-    if resp.has_focus() {
-        p.rect_stroke(
-            rect,
-            theme::radius_control(),
-            theme::focus_ring(),
-            StrokeKind::Inside,
-        );
-    }
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Search anything"));
-    resp.on_hover_text("Find any setting, action, scene or source")
 }

@@ -1025,6 +1025,7 @@ const LABELS: &[(&str, &str)] = &[
     ("ui.max_fps", "Window frame rate"),
     ("ui.meter_patterns", "Colour-blind-friendly meters"),
     ("ui.motion", "Animations"),
+    ("ui.one_bar", "One top bar"),
     ("ui.preflight", "Pre-flight checks"),
     ("ui.confirm_stop", "Ask before stopping a stream"),
     ("ui.theme", "Interface style"),

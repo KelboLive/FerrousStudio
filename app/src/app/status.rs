@@ -5,32 +5,6 @@
 // Child modules share the parent's imports and private helpers.
 use super::*;
 
-/// A status chip ("● LIVE 00:42", "REC 00:03:12"): the one chip style, shared by
-/// the top bar and the Controls header.
-pub(super) fn status_pill(ui: &mut egui::Ui, text: &str, color: Color32) {
-    egui::Frame::new()
-        .fill(color.linear_multiply(0.16))
-        .stroke(Stroke::new(1.0, color.linear_multiply(0.85)))
-        .corner_radius(CornerRadius::same(theme::radius_control() as u8))
-        .inner_margin(egui::Margin::symmetric(
-            theme::SPACE_S as i8,
-            theme::SPACE_XS as i8,
-        ))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = theme::SPACE_XS;
-            ui.horizontal(|ui| {
-                let (dot, _) = ui.allocate_exact_size(Vec2::splat(theme::SPACE_S), Sense::hover());
-                ui.painter()
-                    .circle_filled(dot.center(), theme::SPACE_S / 2.0, color);
-                ui.label(
-                    RichText::new(text)
-                        .font(theme::font_ui(theme::TYPE_MICRO))
-                        .color(color),
-                );
-            });
-        });
-}
-
 /// One reading of the status bar: an icon and a few plain words.
 struct Reading {
     icon: Icon,
