@@ -92,6 +92,69 @@ pub fn wash_tile(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32
     );
 }
 
+/// The colour an icon has in menus and toolbars, so the same action looks the same everywhere: red
+/// takes something away, green adds or saves, amber is a file or a warning, the rest tell kinds
+/// apart.
+pub fn hue_of(icon: Icon) -> Color32 {
+    use crate::theme::{self, hue};
+    use Icon as I;
+    match icon {
+        I::Trash | I::Close | I::Eject | I::Record | I::Muted | I::Minus => theme::rec(),
+        I::Plus
+        | I::Save
+        | I::Import
+        | I::Download
+        | I::Group
+        | I::Image
+        | I::Scene
+        | I::Grid
+        | I::Check
+        | I::Speaker => hue::green(),
+        I::Folder
+        | I::Lock
+        | I::Unlock
+        | I::Star
+        | I::Question
+        | I::Lightning
+        | I::Crop
+        | I::Wrench
+        | I::Music
+        | I::Text => hue::amber(),
+        I::Gear | I::Filters | I::Fade | I::Game | I::Center | I::Chart => hue::violet(),
+        I::Megaphone | I::Color | I::Media | I::Chat | I::Cut | I::Phone => hue::pink(),
+        I::Eye
+        | I::EyeOff
+        | I::Display
+        | I::Transform
+        | I::Fit
+        | I::Faders
+        | I::FlipH
+        | I::FlipV
+        | I::Search => hue::cyan(),
+        I::Swap | I::Browser | I::Link | I::Gauge | I::Layers | I::Studio => hue::teal(),
+        I::Dots => hue::grey(),
+        _ => hue::blue(),
+    }
+}
+
+/// A menu row's icon and words: the icon on a small [`wash_tile`] in its own colour.
+pub fn entry(icon: Icon, text: impl Into<egui::RichText>) -> egui::Atoms<'static> {
+    entry_in(icon, hue_of(icon), text)
+}
+
+/// [`entry`] in a colour of the caller's.
+pub fn entry_in(
+    icon: Icon,
+    color: Color32,
+    text: impl Into<egui::RichText>,
+) -> egui::Atoms<'static> {
+    let tile = egui::Atom::paint(Vec2::splat(24.0), move |ui: &egui::Ui, args| {
+        wash_tile(ui.painter(), args.rect, icon, color);
+    });
+    let text: egui::RichText = text.into();
+    egui::IntoAtoms::into_atoms((tile, text))
+}
+
 /// [`tile`] laid out in line.
 pub fn tile_ui(ui: &mut egui::Ui, side: f32, icon: Icon, color: Color32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), egui::Sense::hover());

@@ -97,7 +97,7 @@ impl egui::Widget for Tool<'_> {
         let (rect, resp) = ui.allocate_exact_size(self.size, egui::Sense::click());
         let enabled = ui.is_enabled();
         let radius = CornerRadius::same(theme::radius_control() as u8);
-        if enabled && (resp.hovered() || resp.is_pointer_button_down_on()) {
+        if self.icon.is_none() && enabled && (resp.hovered() || resp.is_pointer_button_down_on()) {
             let fill = if resp.is_pointer_button_down_on() {
                 theme::pressed_fill()
             } else {
@@ -111,13 +111,24 @@ impl egui::Widget for Tool<'_> {
             theme::disabled(theme::muted())
         };
         if let Some(icon) = self.icon {
-            let side = rect.width().min(rect.height()).min(16.0);
-            icons::paint(
-                ui.painter(),
-                egui::Rect::from_center_size(rect.center(), Vec2::splat(side)),
-                icon,
-                color,
-            );
+            // On a tile in its own colour, as the rows above it are; without one while it can't be
+            // used.
+            let side = rect.width().min(rect.height()).min(26.0);
+            let tile = egui::Rect::from_center_size(rect.center(), Vec2::splat(side));
+            let hue = icons::hue_of(icon);
+            if enabled {
+                if resp.hovered() {
+                    let lit = if resp.is_pointer_button_down_on() {
+                        0.10
+                    } else {
+                        0.18
+                    };
+                    ui.painter().rect_filled(tile, 8.0, hue.gamma_multiply(lit));
+                }
+                icons::wash_tile(ui.painter(), tile, icon, hue);
+            } else {
+                icons::paint(ui.painter(), tile.shrink(5.0), icon, color);
+            }
         } else if let Some(glyph) = self.glyph {
             ui.painter().text(
                 rect.center(),

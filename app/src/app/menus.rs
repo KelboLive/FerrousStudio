@@ -59,7 +59,7 @@ impl FerrousApp {
                     ui.close();
                 }
                 ui.separator();
-                if ui.button(menu_text(Icon::Gear, "Settings…   Ctrl+,")).clicked() {
+                if ui.add(egui::Button::new(menu_text(Icon::Gear, "Settings…")).shortcut_text("Ctrl+,")).clicked() {
                     self.settings_win.open_with(&self.settings, &self.scenes);
                     ui.close();
                 }
@@ -78,7 +78,8 @@ impl FerrousApp {
                 }
             });
             ui.menu_button(menu("Edit"), |ui| self.edit_menu(ui));
-            ui.menu_button(menu("View"), |ui| {
+            crate::kit::form_menu(ui, menu("View"), |ui| {
+                ui.set_width(330.0);
                 // Simple / Advanced: which app this is, so it leads the menu.
                 if let Some(simple_now) = mode_switch(ui, simple) {
                     if simple_now != simple {
@@ -108,13 +109,10 @@ impl FerrousApp {
                 }
                 ui.separator();
                 crate::kit::menu_group(ui, |ui| {
-                ui.label(RichText::new("Monitoring windows").strong());
-                if ui.checkbox(&mut self.projector_open, "Program projector").on_hover_text("A window with the live program. Drag it to another monitor and double-click it for full screen.").changed() {
-                    ui.close();
-                }
-                if ui.checkbox(&mut self.multiview_open, "Multiview (all scenes)").on_hover_text("Every scene at once; click one to switch. Starts the sources of scenes that aren't live while it's open.").changed() {
-                    ui.close();
-                }
+                    crate::kit::switch(ui, &mut self.projector_open, "Program projector")
+                        .on_hover_text("A window with the live program. Drag it to another monitor and double-click it for full screen.");
+                    crate::kit::switch(ui, &mut self.multiview_open, "Multiview (all scenes)")
+                        .on_hover_text("Every scene at once; click one to switch. Starts the sources of scenes that aren't live while it's open.");
                 });
             });
             if !simple {
@@ -142,7 +140,7 @@ impl FerrousApp {
                     let dll = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("ferrous_vcam.dll")));
                     let installed = ferrous_vcam::win::installed();
                     let label = if installed { "Reinstall Virtual Camera…" } else { "Install Virtual Camera…" };
-                    if ui.add_enabled(dll.as_ref().is_some_and(|d| d.exists()), egui::Button::new(label)).on_hover_text("Registers Ferrous Studio's camera with Windows (asks for administrator rights once)").clicked() {
+                    if ui.add_enabled(dll.as_ref().is_some_and(|d| d.exists()), egui::Button::new(menu_text(Icon::Webcam, label))).on_hover_text("Registers Ferrous Studio's camera with Windows (asks for administrator rights once)").clicked() {
                         if let Some(d) = &dll {
                             match ferrous_vcam::win::install(d) {
                                 Ok(()) => self.toast("Virtual camera installed", false),
@@ -154,7 +152,7 @@ impl FerrousApp {
                     if installed {
                         // Destructive: its own group, after a separator.
                         ui.separator();
-                        if ui.button("Uninstall Virtual Camera…").clicked() {
+                        if ui.button(super::sources::menu_danger("Uninstall Virtual Camera…")).clicked() {
                             if let Some(d) = &dll {
                                 match ferrous_vcam::win::uninstall(d) {
                                     Ok(()) => self.toast("Virtual camera removed", false),
@@ -181,7 +179,7 @@ impl FerrousApp {
                     ui.close();
                 }
                 ui.separator();
-                if ui.button(menu_text(Icon::Search, "Search everything…   Ctrl+K")).clicked() {
+                if ui.add(egui::Button::new(menu_text(Icon::Search, "Search everything…")).shortcut_text("Ctrl+K")).clicked() {
                     self.palette.toggle();
                     ui.close();
                 }
@@ -211,7 +209,7 @@ impl FerrousApp {
                     ui.close();
                 }
                 ui.separator();
-                if ui.button(format!("{}  Check for updates… (you have {})", Icon::Undo.glyph(), crate::update::CURRENT)).on_hover_text("Asks GitHub for the latest release.").clicked() {
+                if ui.add(egui::Button::new(menu_text(Icon::Download, "Check for updates…")).shortcut_text(crate::update::CURRENT)).on_hover_text("Asks GitHub for the latest release.").clicked() {
                     self.update_check.check_now(ui.ctx());
                     ui.close();
                 }
@@ -278,7 +276,7 @@ impl FerrousApp {
         if row(
             ui,
             self.clip_item.is_some(),
-            Icon::Layers,
+            Icon::Import,
             "Paste source",
             "Ctrl+V",
         ) {

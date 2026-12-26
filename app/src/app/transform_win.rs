@@ -165,7 +165,7 @@ impl FerrousApp {
                             SourceAction::ResetTransform,
                         ),
                     ] {
-                        let b = egui::Button::new(super::sources::menu_text(icon, text));
+                        let b = egui::Button::new(format!("{}  {text}", icon.glyph()));
                         if show && ui.add_enabled(on, b).clicked() {
                             action = Some(a);
                         }

@@ -43,42 +43,41 @@ pub fn preview_menu(ui: &mut egui::Ui, settings: &mut UiSettings) {
 }
 
 fn preview_choices(ui: &mut egui::Ui, settings: &mut UiSettings) {
-    ui.checkbox(
-        &mut settings.preview_enabled,
-        RichText::new("Enable preview").color(theme::text()),
-    )
-    .on_hover_text("Turn off to save the CPU/GPU used to draw the preview. Streaming and recording are unaffected.");
+    ui.set_width(314.0);
+    kit::switch(ui, &mut settings.preview_enabled, "Preview").on_hover_text(
+        "Turn off to save the CPU and GPU used to draw it. Streaming and recording are unaffected.",
+    );
     ui.add_enabled_ui(settings.preview_enabled, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Preview rate").color(theme::muted()));
-            for (fps, label) in [(0, "Match canvas"), (30, "30"), (15, "15")] {
-                let tone = if settings.preview_max_fps == fps {
-                    theme::text()
-                } else {
-                    theme::muted()
-                };
-                ui.selectable_value(&mut settings.preview_max_fps, fps, RichText::new(label).color(tone));
-            }
-        });
-        ui.checkbox(
-            &mut settings.preview_slow_when_inactive,
-            RichText::new("Slow the preview to 30 fps while another window is in front")
-                .color(theme::text()),
-        )
-        .on_hover_text("Saves GPU and CPU for your game while Ferrous is behind it. Streaming and recordings are unaffected.");
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Vertical preview detail").color(theme::muted()));
-            for (level, label) in [(0u8, "Full"), (1, "Half"), (2, "Quarter")] {
-                let tone = if settings.vertical_preview_detail == level {
-                    theme::text()
-                } else {
-                    theme::muted()
-                };
-                ui.selectable_value(&mut settings.vertical_preview_detail, level, RichText::new(label).color(tone));
+        let choice = |ui: &mut egui::Ui, name: &str, add: &mut dyn FnMut(&mut egui::Ui)| {
+            ui.horizontal(|ui| {
+                ui.add_space(2.0);
+                ui.label(name);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    add(ui);
+                });
+            })
+            .response
+        };
+        // Right to left, so the lists are written backwards.
+        choice(ui, "Frame rate", &mut |ui| {
+            for (fps, label) in [(15, "15"), (30, "30"), (0, "Full")] {
+                ui.selectable_value(&mut settings.preview_max_fps, fps, label);
             }
         })
-        .response
+        .on_hover_text("How often the preview is drawn. Full is as often as your video.");
+        choice(ui, "Vertical detail", &mut |ui| {
+            for (level, label) in [(2u8, "Quarter"), (1, "Half"), (0, "Full")] {
+                ui.selectable_value(&mut settings.vertical_preview_detail, level, label);
+            }
+        })
         .on_hover_text("How sharp the vertical preview is drawn. Half or Quarter costs less and looks softer. Your stream and recordings stay full quality.");
+        kit::switch(
+            ui,
+            &mut settings.preview_slow_when_inactive,
+            "Slow down behind other windows",
+        )
+        .on_hover_text("Draws the preview at 30 fps while another window is in front, which leaves more for your game. Streaming and recordings are unaffected.");
     });
 }
 
@@ -113,7 +112,7 @@ pub fn view_menu(
         ui.add_space(gap - 2.0);
     }
     ui.separator();
-    let entry = |icon: crate::icons::Icon, text: &str| format!("{}  {text}", icon.glyph());
+    use crate::icons::entry;
     let edit_custom = ui
         .button(entry(crate::icons::Icon::Browser, "Custom browser docks…"))
         .on_hover_text("Add docks that show a web page: chat, alerts, activity feeds")

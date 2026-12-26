@@ -293,7 +293,7 @@ impl FerrousApp {
                             ui.close();
                         }
                         ui.separator();
-                        if ui.add_enabled(count > 1, egui::Button::new(RichText::new(menu_text(Icon::Trash, "Delete")).color(theme::live()))).on_hover_text("Ctrl+Z brings it back.").clicked() {
+                        if ui.add_enabled(count > 1, egui::Button::new(super::sources::menu_danger("Delete"))).on_hover_text("Ctrl+Z brings it back.").clicked() {
                             let name = self.scenes.scenes[i].name.clone();
                             self.scenes.remove_scene(i);
                             self.studio_scene = self.studio_scene.min(self.scenes.scenes.len() - 1);

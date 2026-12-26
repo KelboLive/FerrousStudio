@@ -89,9 +89,20 @@ const ROW_COLORS: [([u8; 3], &str); 8] = [
 ];
 
 /// A menu entry's words with their icon in front.
-pub(super) fn menu_text(icon: Icon, text: &str) -> String {
-    format!("{}  {text}", icon.glyph())
+pub(super) fn menu_text(icon: Icon, text: &str) -> egui::Atoms<'static> {
+    icons::entry(icon, text)
 }
+
+/// A menu row that takes something away: red words as well.
+pub(super) fn menu_danger(text: &str) -> egui::Atoms<'static> {
+    icons::entry(Icon::Trash, RichText::new(text).color(theme::live()))
+}
+
+/// The rows that change what is in front of what.
+const FRONT: (Icon, &str) = (Icon::Upload, "Bring to Front");
+const UP: (Icon, &str) = (Icon::ArrowUp, "Move Up");
+const DOWN: (Icon, &str) = (Icon::ArrowDown, "Move Down");
+const BACK: (Icon, &str) = (Icon::Download, "Send to Back");
 
 /// The Transform submenu: the source's right-click menu and the bar under the picture share it.
 pub(super) fn transform_menu(ui: &mut egui::Ui) -> Option<SourceAction> {
@@ -172,32 +183,33 @@ pub(super) fn source_menu(ui: &mut egui::Ui, m: MenuState) -> Option<SourceActio
     use ferrous_core::{BlendMode, ItemTransition, ItemTransitionKind, ScaleFilter};
     let pick: std::cell::Cell<Option<SourceAction>> = std::cell::Cell::new(None);
     ui.set_min_width(230.0);
-    let item = |ui: &mut egui::Ui, label: &str, a: SourceAction| {
+    let item = |ui: &mut egui::Ui, label: egui::Atoms<'static>, a: SourceAction| {
         if ui.button(label).clicked() {
             pick.set(Some(a));
             ui.close();
         }
     };
-    let maybe = |ui: &mut egui::Ui, on: bool, label: &str, keys: &str, a: SourceAction| {
-        if ui
-            .add_enabled(on, egui::Button::new(label).shortcut_text(keys))
-            .clicked()
-        {
-            pick.set(Some(a));
-            ui.close();
-        }
-    };
+    let maybe =
+        |ui: &mut egui::Ui, on: bool, label: egui::Atoms<'static>, keys: &str, a: SourceAction| {
+            if ui
+                .add_enabled(on, egui::Button::new(label).shortcut_text(keys))
+                .clicked()
+            {
+                pick.set(Some(a));
+                ui.close();
+            }
+        };
     if m.group || m.many > 1 {
         // What works on a group or on several at once; the rest is for one source's picture.
         if m.many > 1 {
             ui.label(RichText::new(format!("{} sources", m.many)).color(theme::muted()));
             let label = menu_text(Icon::Group, "Group");
-            maybe(ui, true, &label, "Ctrl+G", SourceAction::Group);
+            maybe(ui, true, label, "Ctrl+G", SourceAction::Group);
         } else {
             let label = menu_text(Icon::Rename, "Rename\u{2026}");
-            maybe(ui, true, &label, "F2", SourceAction::Rename);
+            maybe(ui, true, label, "F2", SourceAction::Rename);
             let label = menu_text(Icon::Layers, "Ungroup");
-            maybe(ui, true, &label, "Ctrl+Shift+G", SourceAction::Ungroup);
+            maybe(ui, true, label, "Ctrl+Shift+G", SourceAction::Ungroup);
         }
         ui.separator();
         let (icon, label) = if m.visible {
@@ -205,13 +217,13 @@ pub(super) fn source_menu(ui: &mut egui::Ui, m: MenuState) -> Option<SourceActio
         } else {
             (Icon::Eye, "Show")
         };
-        item(ui, &menu_text(icon, label), SourceAction::ToggleVisible);
+        item(ui, menu_text(icon, label), SourceAction::ToggleVisible);
         let (icon, label) = if m.locked {
             (Icon::Unlock, "Unlock")
         } else {
             (Icon::Lock, "Lock")
         };
-        item(ui, &menu_text(icon, label), SourceAction::ToggleLock);
+        item(ui, menu_text(icon, label), SourceAction::ToggleLock);
         ui.separator();
         ui.menu_button(menu_text(Icon::Transform, "Transform"), |ui| {
             ui.set_min_width(230.0);
@@ -253,53 +265,53 @@ pub(super) fn source_menu(ui: &mut egui::Ui, m: MenuState) -> Option<SourceActio
                 ),
             ] {
                 if show {
-                    maybe(ui, true, &menu_text(icon, label), keys, a);
+                    maybe(ui, true, menu_text(icon, label), keys, a);
                 }
             }
         });
         ui.menu_button(menu_text(Icon::Layers, "Order"), |ui| {
             for (on, label, a) in [
-                (m.can_raise, "Bring to Front", SourceAction::MoveTop),
-                (m.can_raise, "Move Up", SourceAction::MoveUp),
-                (m.can_lower, "Move Down", SourceAction::MoveDown),
-                (m.can_lower, "Send to Back", SourceAction::MoveBottom),
+                (m.can_raise, FRONT, SourceAction::MoveTop),
+                (m.can_raise, UP, SourceAction::MoveUp),
+                (m.can_lower, DOWN, SourceAction::MoveDown),
+                (m.can_lower, BACK, SourceAction::MoveBottom),
             ] {
-                maybe(ui, on, label, "", a);
+                maybe(ui, on, menu_text(label.0, label.1), "", a);
             }
         });
         ui.separator();
-        let label = menu_text(Icon::Trash, "Remove");
-        maybe(ui, true, &label, "Del", SourceAction::Remove);
+        let label = menu_danger("Remove");
+        maybe(ui, true, label, "Del", SourceAction::Remove);
         return pick.get();
     }
     maybe(
         ui,
         true,
-        &menu_text(Icon::Rename, "Rename\u{2026}"),
+        menu_text(Icon::Rename, "Rename\u{2026}"),
         "F2",
         SourceAction::Rename,
     );
     maybe(
         ui,
         true,
-        &menu_text(Icon::Group, "Put in a Group"),
+        menu_text(Icon::Group, "Put in a Group"),
         "Ctrl+G",
         SourceAction::Group,
     );
     item(
         ui,
-        &menu_text(Icon::Filters, "Filters"),
+        menu_text(Icon::Filters, "Filters"),
         SourceAction::Filters,
     );
     item(
         ui,
-        &menu_text(Icon::Sliders, "Properties"),
+        menu_text(Icon::Sliders, "Properties"),
         SourceAction::Properties,
     );
     ui.separator();
     item(
         ui,
-        &if m.visible {
+        if m.visible {
             menu_text(Icon::EyeOff, "Hide")
         } else {
             menu_text(Icon::Eye, "Show")
@@ -308,7 +320,7 @@ pub(super) fn source_menu(ui: &mut egui::Ui, m: MenuState) -> Option<SourceActio
     );
     item(
         ui,
-        &if m.locked {
+        if m.locked {
             menu_text(Icon::Unlock, "Unlock")
         } else {
             menu_text(Icon::Lock, "Lock")
@@ -323,19 +335,37 @@ pub(super) fn source_menu(ui: &mut egui::Ui, m: MenuState) -> Option<SourceActio
         }
     });
     ui.menu_button(menu_text(Icon::Layers, "Order"), |ui| {
-        maybe(ui, m.can_raise, "Bring to Front", "", SourceAction::MoveTop);
-        maybe(ui, m.can_raise, "Move Up", "", SourceAction::MoveUp);
-        maybe(ui, m.can_lower, "Move Down", "", SourceAction::MoveDown);
+        maybe(
+            ui,
+            m.can_raise,
+            menu_text(FRONT.0, FRONT.1),
+            "",
+            SourceAction::MoveTop,
+        );
+        maybe(
+            ui,
+            m.can_raise,
+            menu_text(UP.0, UP.1),
+            "",
+            SourceAction::MoveUp,
+        );
         maybe(
             ui,
             m.can_lower,
-            "Send to Back",
+            menu_text(DOWN.0, DOWN.1),
+            "",
+            SourceAction::MoveDown,
+        );
+        maybe(
+            ui,
+            m.can_lower,
+            menu_text(BACK.0, BACK.1),
             "",
             SourceAction::MoveBottom,
         );
     });
     ui.menu_button(menu_text(Icon::Color, "Appearance"), |ui| {
-        crate::kit::form_menu(ui, "Set Color", |ui| {
+        crate::kit::form_menu(ui, menu_text(Icon::Color, "Set Color"), |ui| {
             ui.horizontal(|ui| {
                 for (c, name) in ROW_COLORS {
                     let col = Color32::from_rgb(c[0], c[1], c[2]);
@@ -368,7 +398,7 @@ pub(super) fn source_menu(ui: &mut egui::Ui, m: MenuState) -> Option<SourceActio
                 ui.close();
             }
         });
-        ui.menu_button("Scale Filtering", |ui| {
+        ui.menu_button(menu_text(Icon::Fit, "Scale Filtering"), |ui| {
             for f in ScaleFilter::ALL {
                 if ui.radio(m.filter == f, f.label()).clicked() {
                     pick.set(Some(SourceAction::ScaleFilter(f)));
@@ -376,7 +406,7 @@ pub(super) fn source_menu(ui: &mut egui::Ui, m: MenuState) -> Option<SourceActio
                 }
             }
         });
-        ui.menu_button("Blending Mode", |ui| {
+        ui.menu_button(menu_text(Icon::Layers, "Blending Mode"), |ui| {
             for b in BlendMode::ALL {
                 if ui.radio(m.blend == b, b.label()).clicked() {
                     pick.set(Some(SourceAction::Blend(b)));
@@ -387,10 +417,10 @@ pub(super) fn source_menu(ui: &mut egui::Ui, m: MenuState) -> Option<SourceActio
     });
     let transition_menu =
         |ui: &mut egui::Ui,
-         title: &str,
+         (icon, title): (Icon, &str),
          cur: Option<ItemTransition>,
          make: fn(Option<ItemTransition>) -> SourceAction| {
-            ui.menu_button(title, |ui| {
+            ui.menu_button(menu_text(icon, title), |ui| {
                 if ui.radio(cur.is_none(), "None (cut)").clicked() {
                     pick.set(Some(make(None)));
                     ui.close();
@@ -425,67 +455,102 @@ pub(super) fn source_menu(ui: &mut egui::Ui, m: MenuState) -> Option<SourceActio
             });
         };
     ui.menu_button(menu_text(Icon::Swap, "Show and Hide Transitions"), |ui| {
-        transition_menu(ui, "When Shown", m.show, SourceAction::ShowTransition);
-        transition_menu(ui, "When Hidden", m.hide, SourceAction::HideTransition);
+        transition_menu(
+            ui,
+            (Icon::Eye, "When Shown"),
+            m.show,
+            SourceAction::ShowTransition,
+        );
+        transition_menu(
+            ui,
+            (Icon::EyeOff, "When Hidden"),
+            m.hide,
+            SourceAction::HideTransition,
+        );
     });
     ui.separator();
     ui.menu_button(menu_text(Icon::Copy, "Copy and Paste"), |ui| {
-        maybe(ui, true, "Copy", "Ctrl+C", SourceAction::Copy);
+        maybe(
+            ui,
+            true,
+            menu_text(Icon::Copy, "Copy"),
+            "Ctrl+C",
+            SourceAction::Copy,
+        );
         maybe(
             ui,
             m.can_paste,
-            "Paste (Reference)",
+            menu_text(Icon::Import, "Paste (Reference)"),
             "Ctrl+V",
             SourceAction::PasteReference,
         );
         maybe(
             ui,
             m.can_paste,
-            "Paste (Duplicate)",
+            menu_text(Icon::Import, "Paste (Duplicate)"),
             "",
             SourceAction::PasteDuplicate,
         );
         ui.separator();
-        item(ui, "Copy Filters", SourceAction::CopyFilters);
+        item(
+            ui,
+            menu_text(Icon::Filters, "Copy Filters"),
+            SourceAction::CopyFilters,
+        );
         maybe(
             ui,
             m.can_paste_filters,
-            "Paste Filters",
+            menu_text(Icon::Filters, "Paste Filters"),
             "",
             SourceAction::PasteFilters,
         );
     });
     item(
         ui,
-        &menu_text(Icon::Copy, "Duplicate (as a clone)"),
+        menu_text(Icon::Copy, "Duplicate (as a clone)"),
         SourceAction::Duplicate,
     );
     ui.menu_button(menu_text(Icon::Dots, "More"), |ui| {
-        ui.menu_button("Add Source", |ui| {
+        ui.menu_button(menu_text(Icon::Plus, "Add Source"), |ui| {
             for (i, k) in crate::add_source::Kind::BUILTIN.iter().enumerate() {
-                item(ui, &k.title(), SourceAction::AddSource(i));
+                let (icon, hue) = k.look();
+                item(
+                    ui,
+                    icons::entry_in(icon, hue, k.title()),
+                    SourceAction::AddSource(i),
+                );
             }
         });
         if ui
-            .button("Open Source Projector")
+            .button(menu_text(Icon::Display, "Open Source Projector"))
             .on_hover_text("Double-click the window for full screen on its monitor.")
             .clicked()
         {
             pick.set(Some(SourceAction::Projector));
             ui.close();
         }
-        item(ui, "Save Source Screenshot", SourceAction::Screenshot);
         item(
             ui,
-            if m.keep_running {
-                "Allow to sleep when hidden"
-            } else {
-                "Keep running when hidden"
-            },
+            menu_text(Icon::Image, "Save Source Screenshot"),
+            SourceAction::Screenshot,
+        );
+        item(
+            ui,
+            menu_text(
+                Icon::Lightning,
+                if m.keep_running {
+                    "Allow to sleep when hidden"
+                } else {
+                    "Keep running when hidden"
+                },
+            ),
             SourceAction::ToggleKeepRunning,
         );
         if ui
-            .add_enabled(m.has_size, egui::Button::new("Resize output (source size)"))
+            .add_enabled(
+                m.has_size,
+                egui::Button::new(menu_text(Icon::Transform, "Resize output (source size)")),
+            )
             .on_hover_text("Sets the canvas to this source's size.")
             .clicked()
         {
@@ -495,10 +560,7 @@ pub(super) fn source_menu(ui: &mut egui::Ui, m: MenuState) -> Option<SourceActio
     });
     ui.separator();
     if ui
-        .add(
-            egui::Button::new(RichText::new(menu_text(Icon::Trash, "Remove")).color(theme::live()))
-                .shortcut_text("Del"),
-        )
+        .add(egui::Button::new(menu_danger("Remove")).shortcut_text("Del"))
         .clicked()
     {
         pick.set(Some(SourceAction::Remove));

@@ -2060,6 +2060,8 @@ pub enum Lit {
 
 /// A small icon button: `t` is how far it is switched on, so the dock's mute crossfade still reads.
 ///
+/// `rest` is the icon's colour while it is off, over a faint wash of the same.
+///
 /// On is a fill plus its ink, never colour alone; in the colour-blind (`theme::patterns`) mode the
 /// fill is also hatched, the same second cue the meter's hot zones use.
 #[allow(clippy::too_many_arguments)]
@@ -2070,6 +2072,7 @@ pub fn strip_toggle(
     icon: Icon,
     t: f32,
     colour: Color32,
+    rest: Color32,
     lit: Lit,
 ) -> egui::Response {
     let resp = ui.interact(rect, id, Sense::click());
@@ -2082,7 +2085,8 @@ pub fn strip_toggle(
         theme::pressed_fill()
     } else {
         theme::control_fill().lerp_to_gamma(theme::hover_fill(), hover_t)
-    };
+    }
+    .lerp_to_gamma(rest, 0.10);
     let t = t.clamp(0.0, 1.0);
     let p = ui.painter_at(rect.expand(1.0));
     let on_fill = match lit {
@@ -2100,8 +2104,8 @@ pub fn strip_toggle(
         Lit::Solid => theme::on(colour),
         Lit::Soft => colour,
     };
-    let ink = theme::text()
-        .lerp_to_gamma(theme::muted(), 0.35 * (1.0 - hover_t))
+    let ink = rest
+        .lerp_to_gamma(theme::text(), 0.35 * hover_t)
         .lerp_to_gamma(on_ink, t);
     icons::paint(
         &p,
@@ -2127,11 +2131,17 @@ pub fn mute_button(
     t: f32,
 ) -> egui::Response {
     let icon = if muted { Icon::Muted } else { Icon::Speaker };
-    strip_toggle(ui, rect, id, icon, t, theme::live(), Lit::Solid).on_hover_text(if muted {
-        "Unmute"
-    } else {
-        "Mute"
-    })
+    strip_toggle(
+        ui,
+        rect,
+        id,
+        icon,
+        t,
+        theme::live(),
+        theme::hue::green(),
+        Lit::Solid,
+    )
+    .on_hover_text(if muted { "Unmute" } else { "Mute" })
 }
 
 /// Monitoring on/off, lit while you can hear the channel.
@@ -2143,12 +2153,15 @@ pub fn monitor_button(ui: &mut egui::Ui, rect: Rect, id: egui::Id, mode: u8) -> 
     };
     let t = if mode == 0 { 0.0 } else { 1.0 };
     let colour = theme::hue::cyan();
-    strip_toggle(ui, rect, id, Icon::Headphones, t, colour, Lit::Soft).on_hover_text(tip)
+    // Off is grey: it is the one button here whose colour says that something is on.
+    let off = theme::hue::grey();
+    strip_toggle(ui, rect, id, Icon::Headphones, t, colour, off, Lit::Soft).on_hover_text(tip)
 }
 
 /// The channel's menu.
 pub fn menu_button(ui: &mut egui::Ui, rect: Rect, id: egui::Id) -> egui::Response {
-    strip_toggle(ui, rect, id, Icon::Dots, 0.0, theme::accent(), Lit::Soft)
+    let hue = theme::hue::violet();
+    strip_toggle(ui, rect, id, Icon::Dots, 0.0, hue, hue, Lit::Soft)
         .on_hover_text("Filters, tracks, rename and more")
 }
 
@@ -2340,7 +2353,9 @@ fn ellipsis_prefix(text: &str, mut fits: impl FnMut(&str) -> bool) -> String {
     format!("{}…", text[..end].trim_end())
 }
 
-/// The name row's galley: the whole name at `TYPE_BODY`, else the whole name at
+const NAME_SIZE: f32 = 13.0;
+
+/// The name row's galley: the whole name at `NAME_SIZE`, else the whole name at
 /// `TYPE_MICRO`, else micro with an ellipsis. The name is trimmed first, so a stored
 /// trailing space can neither spend a glyph nor sit in front of the ellipsis.
 fn fitted_name(
@@ -2354,7 +2369,8 @@ fn fitted_name(
         ui.painter()
             .layout_no_wrap(s.to_owned(), theme::font_display(size), colour)
     };
-    let body = layout(text, theme::TYPE_BODY);
+    // One size below body, so a long name beside a short one isn't visibly smaller.
+    let body = layout(text, NAME_SIZE);
     let micro = layout(text, theme::TYPE_MICRO);
     match name_fit(body.size().x, micro.size().x, max_w) {
         NameFit::Body => body,

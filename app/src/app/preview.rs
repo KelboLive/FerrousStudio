@@ -1412,7 +1412,11 @@ impl FerrousApp {
                 menu_action = source_menu(ui, state);
                 ui.separator();
             }
-            crate::docks::preview_menu(ui, &mut self.settings.ui);
+            // One row, not five: on a source this menu is long already.
+            let row = super::sources::menu_text(Icon::Display, "Preview");
+            crate::kit::form_menu(ui, row, |ui| {
+                crate::docks::preview_menu(ui, &mut self.settings.ui);
+            });
         });
         if let (Some(a), Some((id, _))) = (menu_action, target) {
             self.source_action(id, a, vert);
