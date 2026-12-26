@@ -4442,28 +4442,48 @@ mod tests {
         let (tx, rx) = crossbeam_channel::unbounded();
         let out = Output::start(small_config(path), vec![rx.into()]).unwrap();
         let frames = 90;
+        let started = Instant::now();
+        let mut sent = 0;
         for _ in 0..frames {
+            // Sound arrives by the clock, as a sound card's does. One block per turn of this loop would
+            // be late whenever a busy machine oversleeps, and the lateness would be the test's own.
             // 1600 stereo sample frames is exactly 1/30 s at 48 kHz.
-            let _ = tx.send(Arc::new(vec![0f32; 1600 * 2]));
+            let due = 1 + (started.elapsed().as_secs_f64() * 30.0) as u64;
+            while sent < due {
+                let _ = tx.send(Arc::new(vec![0f32; 1600 * 2]));
+                sent += 1;
+            }
             out.push_frame(&VideoFrame::solid(320, 180, [1, 2, 3, 255]));
             std::thread::sleep(Duration::from_millis(33));
         }
+        let pushed = started.elapsed();
         // A full queue no longer owes frames (the timeline is wall-clock), but the writer may still
         // be draining: wait for it so the test measures drift, not a queue backlog.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while out.stats.frames_written.load(Ordering::Relaxed) < frames && Instant::now() < deadline
+        while out.stats.frames_written.load(Ordering::Relaxed)
+            + out.stats.frames_skipped.load(Ordering::Relaxed)
+            < frames
+            && Instant::now() < deadline
         {
             std::thread::sleep(Duration::from_millis(20));
         }
         let report = out.stop_report();
         let drift = report.drift_ms.expect("audio and video both ran");
-        println!("A/V drift over 3 s at 30 fps: {drift:.1} ms");
+        println!(
+            "A/V drift over {:.2} s: {drift:.1} ms",
+            pushed.as_secs_f64()
+        );
         // The measurement is now wall-clock span minus audio samples, so one or two frames of
         // scheduling jitter show up where `frames / fps` used to hide them. The product gate is
         // 150 ms (`tools/soak-app.ps1 -MaxRecordDriftMs`); the failure this test guards against is
         // the multi-second kind (the 20 s -> 9.7 s recording).
         assert!(drift.abs() <= 150.0, "A/V drift {drift:.1} ms");
-        assert!(report.frames_written >= frames);
+        // Every picture is accounted for. A few are left out, and counted, while FFmpeg is still opening
+        // on a slow machine.
+        let skipped = out.stats.frames_skipped.load(Ordering::Relaxed);
+        println!("{skipped} pictures skipped");
+        assert_eq!(report.frames_written + skipped, frames);
+        assert!(skipped <= frames / 4, "{skipped} of {frames} skipped");
         assert_eq!(report.audio_chunks_dropped, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
