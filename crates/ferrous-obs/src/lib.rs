@@ -261,6 +261,9 @@ pub struct Host {
     epoch: u64,
 }
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// Hands out a fresh [`Host::epoch`] per spawned host.
 static HOST_EPOCH: AtomicU64 = AtomicU64::new(0);
 
@@ -274,7 +277,12 @@ impl Host {
             .ok_or_else(|| anyhow!("OBS Studio isn't installed (or set FERROUS_OBS_DIR)"))?;
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
-        let mut child = Command::new(&exe)
+        let mut command = Command::new(&exe);
+        // The host is a console program and the app has no console to share with it: without this
+        // Windows opens a blank one, which flashed up the first time Add Source was opened.
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
+        let mut child = command
             .arg("--obs-dir")
             .arg(&obs)
             .arg("--media-port")

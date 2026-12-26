@@ -860,6 +860,9 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 fn probe(exe: &Path, module: &Path) -> bool {
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--probe-module").arg(module);
+    // No console window of its own (CREATE_NO_WINDOW).
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
     if let Some(d) = std::env::args().skip_while(|a| a != "--obs-dir").nth(1) {
         cmd.arg("--obs-dir").arg(d);
     }
