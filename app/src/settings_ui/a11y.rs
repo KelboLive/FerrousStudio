@@ -321,6 +321,12 @@ mod a11y_tests {
         stop("recording", "replay", "Replay buffer", Role::Button),
         stop(
             "recording",
+            "replay.with_stream",
+            "Start with your stream",
+            Role::Check,
+        ),
+        stop(
+            "recording",
             "replay.seconds",
             "Replay buffer length",
             Role::Spin,
@@ -560,7 +566,7 @@ mod a11y_tests {
         // Deterministic per-tab lengths: changing the table must update these on purpose.
         assert_eq!(chain("general").len(), 25);
         assert_eq!(chain("stream").len(), 31);
-        assert_eq!(chain("recording").len(), 34);
+        assert_eq!(chain("recording").len(), 35);
         assert_eq!(chain("video").len(), 29);
         assert_eq!(chain("audio").len(), 20);
         assert_eq!(chain("hotkeys").len(), 19);

@@ -112,20 +112,32 @@ pub(crate) fn segmented(
         .and_then(|pos| index_at(pos.x));
     let p = ui.painter();
     p.rect_filled(rect, radius, theme::well());
+    // The lit part slides to the choice in use.
+    let slid = ui.ctx().animate_value_with_time(
+        resp.id.with("slide"),
+        selected as f32,
+        theme::fade_time(),
+    );
+    let pill = segment(0).translate(egui::vec2(segment_w * slid, 0.0));
+    let settled = slid == selected as f32;
+    let round = if settled {
+        corners(selected)
+    } else {
+        egui::CornerRadius::same(inner)
+    };
+    p.rect_filled(pill, round, theme::selected_fill());
+    // The fill alone is not the language: selected always carries the rail.
+    let rail = if settled && selected == 0 {
+        radius
+    } else {
+        f32::from(inner)
+    };
+    theme::selection_rail(p, pill, rail, theme::accent());
     for (index, label) in labels.iter().enumerate() {
         let seg = segment(index);
         let on = index == selected;
         let hovered_here = hovered == Some(index) && enabled[index] && !on;
-        if on {
-            p.rect_filled(seg, corners(index), theme::selected_fill());
-            // The fill alone is not the language: selected always carries the rail.
-            theme::selection_rail(
-                p,
-                seg,
-                if index == 0 { radius } else { inner as f32 },
-                theme::accent(),
-            );
-        } else if hovered_here {
+        if hovered_here {
             p.rect_filled(seg, corners(index), theme::hover_fill());
         }
         let ink = if on || hovered_here {

@@ -222,14 +222,14 @@ pub(super) fn secondary_action_with(
         },
     );
     let radius = theme::radius_control();
-    let hover = enabled && resp.hovered();
+    let lit = if enabled {
+        crate::kit::lit(ui, &resp)
+    } else {
+        0.0
+    };
     let down = enabled && resp.is_pointer_button_down_on();
-    let fill = if !enabled {
+    let rest = if !enabled {
         theme::control_fill()
-    } else if down {
-        theme::pressed_fill()
-    } else if hover {
-        theme::hover_fill()
     } else if selected {
         match lead {
             Lead::Icon(_, hue) if !theme::high_contrast() => {
@@ -239,6 +239,11 @@ pub(super) fn secondary_action_with(
         }
     } else {
         theme::control_fill()
+    };
+    let fill = if down {
+        theme::pressed_fill()
+    } else {
+        rest.lerp_to_gamma(theme::hover_fill(), lit)
     };
     let ink = if enabled {
         theme::text()
@@ -291,7 +296,7 @@ pub(super) fn secondary_action_with(
         ink,
     );
     let resp = if cut { resp.on_hover_text(label) } else { resp };
-    if hover {
+    if lit > 0.5 {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, label));
@@ -315,9 +320,8 @@ pub(super) fn disclosure_row(
         theme::muted()
     };
     let p = ui.painter();
-    if resp.hovered() {
-        p.rect_filled(rect, theme::radius_control(), theme::hover_fill());
-    }
+    let fill = theme::hover_fill().gamma_multiply(crate::kit::lit(ui, &resp));
+    p.rect_filled(rect, theme::radius_control(), fill);
     if resp.has_focus() {
         p.rect_stroke(
             rect,

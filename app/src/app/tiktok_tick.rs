@@ -21,7 +21,7 @@ impl FerrousApp {
             || self.session_prompt.is_some();
         let Some(t) = &mut self.tiktok else { return };
         t.watch_stream(streaming);
-        t.chat.animate = self.settings.ui.motion > 0;
+        t.chat.animate = !theme::calm();
         t.chat.poll();
         t.persist(false);
         let Some(result) = t.poll_start() else { return };

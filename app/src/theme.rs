@@ -157,6 +157,42 @@ pub fn calm() -> bool {
     CALM.load(Ordering::Relaxed)
 }
 
+/// How long a fade or a slide takes, in seconds; none when nothing should animate.
+pub fn fade_time() -> f32 {
+    if calm() {
+        0.0
+    } else {
+        0.12
+    }
+}
+
+/// Windows' own "Animation effects" switch is off. Read once: it is not something people flip while
+/// streaming.
+pub fn system_calm() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        };
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *OFF.get_or_init(|| {
+            let mut on = windows::core::BOOL(1);
+            // SAFETY: the call writes one BOOL, which `on` is.
+            let read = unsafe {
+                SystemParametersInfoW(
+                    SPI_GETCLIENTAREAANIMATION,
+                    0,
+                    Some((&raw mut on).cast()),
+                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                )
+            };
+            read.is_ok() && !on.as_bool()
+        })
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 /// Applies the accessibility settings; cheap to call every frame.
 pub fn sync_access(ctx: &egui::Context, contrast: bool, patterns: bool, calm: bool) {
     PATTERNS.store(patterns, Ordering::Relaxed);
@@ -864,7 +900,7 @@ pub fn apply(ctx: &egui::Context) {
         s.spacing.scroll.dormant_handle_opacity = 0.30;
         // The thumb gets room of its own: floating over the content it covered right-aligned units.
         s.spacing.scroll.floating_allocated_width = 10.0;
-        s.animation_time = if calm() { 0.0 } else { 0.12 };
+        s.animation_time = fade_time();
 
         // One type ramp for the whole app: 12 / 14 / 15 / 18, integers only.
         s.text_styles.clear();
@@ -1069,8 +1105,9 @@ pub fn sheen(paint: &egui::Painter, rect: egui::Rect, radius: f32) {
     );
 }
 
-/// A convex rounded rect filled by a colour function. One fan from the centre
-/// to the perimeter: the same mesh cost as a single `rect_filled`.
+/// A convex rounded rect filled by a colour function: one fan from the centre to the perimeter, and
+/// a rim one pixel wide that fades out, so the corners are smooth. egui only smooths the shapes it
+/// makes itself; a mesh is drawn as it is.
 fn rounded_gradient(
     paint: &egui::Painter,
     rect: egui::Rect,
@@ -1093,17 +1130,24 @@ fn rounded_gradient(
     ];
     let mut m = egui::Mesh::default();
     m.colored_vertex(rect.center(), color(rect.center()));
+    let half = 0.5 / paint.pixels_per_point();
     let mut n = 0u32;
     for (c, start) in corners {
         for i in 0..=8 {
             let a = start + i as f32 / 8.0 * std::f32::consts::FRAC_PI_2;
-            let p = c + egui::vec2(a.cos(), a.sin()) * r;
-            m.colored_vertex(p, color(p));
+            let out = egui::vec2(a.cos(), a.sin());
+            // Half a pixel in on both axes, so straight sides stay as crisp as before.
+            let p = c + out * r;
+            m.colored_vertex(p - out * half, color(p));
+            m.colored_vertex(p + out * half, Color32::TRANSPARENT);
             n += 1;
         }
     }
-    for i in 1..=n {
-        m.add_triangle(0, i, if i == n { 1 } else { i + 1 });
+    for i in 0..n {
+        let (a, b) = (1 + i * 2, 1 + (i + 1) % n * 2);
+        m.add_triangle(0, a, b);
+        m.add_triangle(a, a + 1, b + 1);
+        m.add_triangle(a, b + 1, b);
     }
     paint.add(egui::Shape::mesh(m));
 }

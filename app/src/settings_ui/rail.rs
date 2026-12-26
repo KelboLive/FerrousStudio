@@ -23,8 +23,9 @@ pub(super) fn rail_item(
         theme::raise(p, rect, radius);
     } else if response.is_pointer_button_down_on() {
         p.rect_filled(rect, radius, theme::pressed_fill());
-    } else if response.hovered() {
-        p.rect_filled(rect, radius, theme::card_fill());
+    } else {
+        let fill = theme::card_fill().gamma_multiply(crate::kit::lit(ui, &response));
+        p.rect_filled(rect, radius, fill);
     }
     if response.has_focus() || highlighted {
         p.rect_stroke(rect, radius, theme::focus_ring(), egui::StrokeKind::Inside);

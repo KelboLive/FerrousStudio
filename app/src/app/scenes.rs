@@ -190,8 +190,9 @@ impl FerrousApp {
                         ui.painter().rect_filled(row, radius, theme::selected_fill());
                         theme::selection_rail(ui.painter(), row, radius, theme::accent());
                         theme::raise(ui.painter(), row, radius);
-                    } else if r.hovered() {
-                        ui.painter().rect_filled(row, radius, theme::hover_fill());
+                    } else {
+                        let fill = theme::hover_fill().gamma_multiply(crate::kit::lit(ui, &r));
+                        ui.painter().rect_filled(row, radius, fill);
                     }
                     if r.has_focus() {
                         ui.painter()

@@ -117,14 +117,12 @@ impl egui::Widget for Tool<'_> {
             let tile = egui::Rect::from_center_size(rect.center(), Vec2::splat(side));
             let hue = icons::hue_of(icon);
             if enabled {
-                if resp.hovered() {
-                    let lit = if resp.is_pointer_button_down_on() {
-                        0.10
-                    } else {
-                        0.18
-                    };
-                    ui.painter().rect_filled(tile, 8.0, hue.gamma_multiply(lit));
-                }
+                let lit = if resp.is_pointer_button_down_on() {
+                    0.10
+                } else {
+                    0.18 * crate::kit::lit(ui, &resp)
+                };
+                ui.painter().rect_filled(tile, 8.0, hue.gamma_multiply(lit));
                 icons::wash_tile(ui.painter(), tile, icon, hue);
             } else {
                 icons::paint(ui.painter(), tile.shrink(5.0), icon, color);
@@ -262,7 +260,7 @@ pub fn action_button_with(
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let radius = CornerRadius::same(theme::radius_control() as u8);
     let down = resp.is_pointer_button_down_on();
-    let hover = resp.hovered();
+    let lit = crate::kit::lit(ui, &resp);
     let p = ui.painter();
 
     // The language's two fill states: hover lifts 6 % toward white, pressed is 2 % darker than
@@ -270,10 +268,8 @@ pub fn action_button_with(
     let lift = |c: Color32| {
         if down {
             c.gamma_multiply(0.98)
-        } else if hover {
-            c.lerp_to_gamma(Color32::WHITE, 0.06)
         } else {
-            c
+            c.lerp_to_gamma(Color32::WHITE, 0.06 * lit)
         }
     };
     let (ink, dot) = match tone {
@@ -359,7 +355,7 @@ pub fn action_button_with(
 
     let enabled = ui.is_enabled();
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, active, label));
-    if hover {
+    if lit > 0.5 {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     tip(resp, label)

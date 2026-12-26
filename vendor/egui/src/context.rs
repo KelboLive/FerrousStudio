@@ -851,6 +851,9 @@ impl Default for Context {
     }
 }
 
+/// Ferrous patch: how often something that fades or slides is drawn, at most (120 times a second).
+pub(crate) const ANIMATION_FRAME: Duration = Duration::from_millis(8);
+
 impl Context {
     /// Add a [`GlyphRasterizer`], e.g. the browser on web, or for custom glyphs.
     ///
@@ -3871,7 +3874,8 @@ impl Context {
 
         let animation_in_progress = 0.0 < animated_value && animated_value < 1.0;
         if animation_in_progress {
-            self.request_repaint();
+            // Ferrous patch: a fade doesn't need every frame of a 240 Hz display.
+            self.request_repaint_after(ANIMATION_FRAME);
         }
 
         if target_value {
@@ -3897,7 +3901,8 @@ impl Context {
         });
         let animation_in_progress = animated_value != target_value;
         if animation_in_progress {
-            self.request_repaint();
+            // Ferrous patch: a fade doesn't need every frame of a 240 Hz display.
+            self.request_repaint_after(ANIMATION_FRAME);
         }
 
         animated_value

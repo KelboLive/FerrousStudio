@@ -993,6 +993,14 @@ const LABELS: &[(&str, &str)] = &[
     ("replay.format", "Replay clip format"),
     ("replay.seconds", "Replay buffer length"),
     ("replay.vertical_too", "Also save vertical clips"),
+    (
+        "replay.with_stream",
+        "Start the replay buffer with the stream",
+    ),
+    (
+        "replay.keep_after_stream",
+        "Keep the replay buffer after the stream",
+    ),
     ("soundboard.duck_channels", "Soundboard ducked channels"),
     ("soundboard.duck_db", "Soundboard ducking"),
     ("soundboard.pads", "Soundboard pads"),
@@ -1024,7 +1032,7 @@ const LABELS: &[(&str, &str)] = &[
     ("ui.high_contrast", "High-contrast colours"),
     ("ui.max_fps", "Window frame rate"),
     ("ui.meter_patterns", "Colour-blind-friendly meters"),
-    ("ui.motion", "Animations"),
+    ("ui.animations", "Animations"),
     ("ui.one_bar", "One top bar"),
     ("ui.preflight", "Pre-flight checks"),
     ("ui.confirm_stop", "Ask before stopping a stream"),
@@ -1860,7 +1868,7 @@ fn number_value(path: &[String], number: &serde_json::Number) -> FieldValue {
             _ => "Off",
         });
     }
-    if last == "vertical_preview_detail" {
+    if last == "vertical_preview_detail" || last == "preview_detail" {
         return plain(match value as i64 {
             1 => "Half width",
             2 => "Quarter width",

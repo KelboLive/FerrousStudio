@@ -320,11 +320,7 @@ fn search_box(ui: &mut egui::Ui, rect: Rect) -> egui::Response {
     let resp = ui.interact(rect, ui.id().with("bar_search"), Sense::click());
     let p = ui.painter();
     let round = theme::radius_control();
-    let fill = if resp.hovered() {
-        theme::hover_fill()
-    } else {
-        theme::well()
-    };
+    let fill = theme::well().lerp_to_gamma(theme::hover_fill(), crate::kit::lit(ui, &resp));
     p.rect_filled(rect, round, fill);
     p.rect_stroke(
         rect,

@@ -153,6 +153,8 @@ shell's default arrangement.
 | `seconds` | 30 | 30 | A 30-second buffer is the platform-shareable default (`GUIDE.md` replay section). |
 | `format` | `Mp4` | `Mp4` | A replay clip is written when saved, so the crash-safety argument for MKV does not apply; MP4 plays everywhere. |
 | `vertical_too` | `false` | `false` | No second file unless asked. |
+| `with_stream` | `false` | `false` | Off, as in OBS: the buffer uses memory. |
+| `keep_after_stream` | `false` | `false` | A buffer that came on with the stream goes off with it. |
 
 ### `LinkOutputSettings` (list empty by default)
 
@@ -172,7 +174,7 @@ shell's default arrangement.
 | `preview_enabled` | `true` | `true` | The preview is the primary view (`GUIDE.md`). |
 | `preview_max_fps` | 30 | 30 | The preview composes/publishes at 30 fps; the canvas and the output keep `video.fps` (60 by default). Measured: 30 fps preview cut focused 3D from 13.43 % to 9.58 % (`a98b95d`, `POLISH-LEDGER.md` §1). `0` still means uncapped. |
 | `preview_slow_when_inactive` | `true` | `true` | Nobody watches a covered window at full rate; the GPU time is the game's. |
-| `vertical_preview_detail` | 0 | 0 | 0 = as sharp as the dock shows it; the cheaper modes are opt-in. |
+| `vertical_preview_detail`, `preview_detail` | 0 | 0 | 0 = as sharp as the dock shows it; the cheaper modes are opt-in. |
 | `max_fps` | 60 | 60 | The window's redraw ceiling matches the canvas rate; the preview's own cap is 30. |
 | `simple_mode` | `true` | `true` | A new user starts with scenes, sources, preview, mixer and the big buttons. |
 | `layout` / `advanced_layout` | `null` | `null` | The default arrangement, not a saved tree. |

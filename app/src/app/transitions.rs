@@ -180,12 +180,13 @@ fn transition_tiles(ui: &mut egui::Ui, kind: &mut TransitionKind) {
                 let p = ui.painter();
                 let fill = if resp.is_pointer_button_down_on() {
                     theme::pressed_fill()
-                } else if resp.hovered() {
-                    theme::hover_fill()
-                } else if on {
-                    theme::selected_fill()
                 } else {
-                    theme::control_fill()
+                    let rest = if on {
+                        theme::selected_fill()
+                    } else {
+                        theme::control_fill()
+                    };
+                    rest.lerp_to_gamma(theme::hover_fill(), crate::kit::lit(ui, &resp))
                 };
                 p.rect_filled(rect, radius, fill);
                 theme::raise(p, rect, radius);

@@ -710,7 +710,13 @@ impl Prepared {
             let opacity = emath::easing::quadratic_out(opacity); // slow fade-out = quick fade-in
             ui.multiply_opacity(opacity);
             if opacity < 1.0 {
-                ctx.request_repaint();
+                // Ferrous patch: see `ANIMATION_FRAME`.
+                ctx.request_repaint_after(crate::context::ANIMATION_FRAME);
+            }
+            // Ferrous patch: a menu also comes down the last few points into its place.
+            if matches!(ui.stack().kind(), Some(UiKind::Menu | UiKind::Popup)) {
+                let up = emath::Vec2::new(0.0, -6.0 * (1.0 - opacity));
+                ctx.set_transform_layer(self.layer_id, emath::TSTransform::from_translation(up));
             }
         }
 

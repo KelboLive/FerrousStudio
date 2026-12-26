@@ -634,6 +634,7 @@ pub fn keep_layout(old: &UiSettings, new: &mut UiSettings) {
     new.preview_enabled = old.preview_enabled;
     new.preview_max_fps = old.preview_max_fps;
     new.vertical_preview_detail = old.vertical_preview_detail;
+    new.preview_detail = old.preview_detail;
     new.layout_rev = old.layout_rev;
     new.tall_layout = old.tall_layout;
     new.simple_mode = old.simple_mode;

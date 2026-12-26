@@ -488,6 +488,8 @@ impl egui_stack::TabViewer for DockViewer<'_> {
         } else if tab.is_canvas() {
             self.app.canvas_dock(ui, *tab);
         } else {
+            // A panel that was behind another one fades in when its tab is picked.
+            crate::kit::fade_in(ui, egui::Id::new(("dock_shown", tab.id())), 0);
             theme::in_dock(|| self.app.dock_contents(ui, *tab));
         }
     }

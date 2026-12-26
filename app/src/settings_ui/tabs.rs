@@ -116,7 +116,7 @@ pub(super) const INDEX: &[(&str, Tab, &str)] = &[
     (
         "Replay buffer",
         Tab::Recording,
-        "instant replay clip save last seconds",
+        "instant replay clip save last seconds automatic start with stream",
     ),
     (
         "Recording presets and benchmark",

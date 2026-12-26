@@ -127,6 +127,7 @@ microphone while they play.
 
 **Replay buffer** keeps the last seconds in memory. Start it in Controls, and when something great happens press
 **Save Replay**. Give it a hotkey in **Settings → Hotkeys**. It can save a vertical clip too.
+To have it on for every stream, turn on **Settings → Recording → Start with your stream**.
 
 ## 7. Streaming
 

@@ -332,6 +332,8 @@ pub struct FerrousApp {
     starting: Vec<(StartKind, std::sync::mpsc::Receiver<(String, bool)>)>,
     /// The Controls dock is short this frame: shorter buttons, Settings/Recordings beside the title.
     controls_row_h: f32,
+    /// See `FerrousApp::replay_with_stream`.
+    replay_follow: controls::ReplayFollow,
     palette: crate::palette::Palette,
     /// The pre-flight window: what was about to start, and what was found.
     preflight: Option<(crate::preflight::Kind, Vec<crate::preflight::Check>)>,
@@ -629,6 +631,7 @@ impl FerrousApp {
             tiktok_built: false,
             starting: Vec::new(),
             controls_row_h: 36.0,
+            replay_follow: Default::default(),
             palette: Default::default(),
             preflight: None,
             eric_advice: None,
@@ -888,6 +891,7 @@ impl FerrousApp {
         self.sync_preview_config(ctx);
         self.persist_mixer_state();
         self.poll_starts();
+        self.replay_with_stream();
         for ev in self.engine.drain_events() {
             match ev {
                 EngineEvent::Info(m) => self.toast(m, false),
@@ -2465,7 +2469,10 @@ mod switch_surface_tests {
             );
             assert_eq!(settings.output, target);
 
-            // The next frame paints the new selection from the settings it is given.
+            // Once the lit part has slid over, it marks the new selection from the settings.
+            for _ in 0..20 {
+                let _ = run_output_switch(&ctx, &settings, Vec::new());
+            }
             let (_, out) = run_output_switch(&ctx, &settings, Vec::new());
             let (text, filled) = painted(&out);
             let now = find(&text, label_of(target));

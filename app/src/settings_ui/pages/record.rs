@@ -192,6 +192,25 @@ impl SettingsWindow {
         let tall = self.draft.video.vertical.is_some();
         let rp = &mut self.draft.replay;
         card(ui, |ui| {
+            let what = "Goes on by itself when you go live, and off when the stream ends";
+            flag(
+                ui,
+                "replay.with_stream",
+                "Start with your stream",
+                what,
+                focus,
+                &mut rp.with_stream,
+            );
+            if rp.with_stream {
+                flag(
+                    ui,
+                    "replay.keep_after_stream",
+                    "Keep it on after the stream ends",
+                    "",
+                    focus,
+                    &mut rp.keep_after_stream,
+                );
+            }
             let what = "Press your hotkey after something great happens. Kept in memory until then";
             row(
                 ui,

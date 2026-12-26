@@ -194,10 +194,9 @@ fn tile_back(ui: &Ui, r: Rect, resp: &egui::Response, on: bool) {
     let p = ui.painter();
     let fill = if on {
         theme::selected_fill()
-    } else if resp.hovered() && enabled {
-        theme::hover_fill()
     } else {
-        theme::card_fill()
+        let _ = enabled;
+        theme::card_fill().lerp_to_gamma(theme::hover_fill(), kit::lit(ui, resp))
     };
     p.rect_filled(r, radius, fill);
     theme::raise(p, r, radius);

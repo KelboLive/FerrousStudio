@@ -28,7 +28,7 @@ Everything Ferrous Studio includes, by area. The [user guide](GUIDE.md) explains
 
 - A second 9:16 canvas with its own layout for every scene.
 - Stream or record the landscape picture, the vertical one, or both.
-- Vertical replay clips.
+- Vertical replay clips, and a replay buffer that can start with your stream.
 
 ## Filters
 
@@ -90,7 +90,7 @@ What has and hasn't run on real hardware is in [HARDWARE.md](HARDWARE.md).
 - Panels that can be moved, resized, floated and closed, with saved layouts and a layout lock.
 - Your own web page panels for chat, alerts and activity feeds.
 - Stats and performance panels.
-- Interface styles, interface size, high contrast, color-blind meters and reduced motion.
+- Interface styles, interface size, high contrast, color-blind meters and a switch for animations.
 
 ## Performance
 

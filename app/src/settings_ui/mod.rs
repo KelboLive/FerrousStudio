@@ -541,6 +541,8 @@ impl SettingsWindow {
                                     .show(ui, |ui| {
                                         // The scroll bar has already taken its part.
                                         ui.set_width(ui.available_width());
+                                        let id = egui::Id::new("settings_page_shown");
+                                        crate::kit::fade_in(ui, id, self.tab.key());
                                         match self.tab {
                                             Tab::Home => self.home_page(ui),
                                             Tab::General => self.appearance(ui),

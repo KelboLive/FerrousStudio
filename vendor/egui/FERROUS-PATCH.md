@@ -1,6 +1,6 @@
 # egui (Ferrous fork)
 
-This is a copy of the `egui` 0.37.0 crate source (<https://crates.io/crates/egui>), vendored so
+This is a copy of the `egui` 0.38.1 crate source (<https://crates.io/crates/egui>), vendored so
 Ferrous can carry one small patch. The tree was taken from the published crate; the extra
 `tests/drop_zone.rs` is upstream's own test file, kept so the declared test target still builds.
 
@@ -34,6 +34,10 @@ the top of the box. `kit::tests::text_sits_in_the_middle_of_its_box` covers it.
 
 `src/containers/menu.rs`, `menu_style`: menu rows keep 8 points either side of their words, not 2, so
 the words of a lit row don't touch its edge.
+
+`src/context.rs`, `src/containers/area.rs`: fades and slides ask for a frame every 8 ms instead of as soon
+as possible, so they are smooth without drawing 240 times a second on a fast display. Menus also slide the
+last 6 points into place while they fade in.
 
 The change is marked with a `Ferrous patch` comment. Re-vendoring a newer egui means re-applying
 that edit and re-checking the pointer-cost measurement in `docs/RUN-HANDOFF.md`.

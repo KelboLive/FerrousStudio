@@ -825,10 +825,12 @@ impl FerrousApp {
                             if selected {
                                 p.rect_filled(row, radius, theme::selected_fill());
                                 theme::selection_rail(p, row, radius, theme::accent());
-                            } else if resp.hovered() {
-                                p.rect_filled(row, radius, theme::hover_fill());
-                            } else if let Some(c) = tint {
-                                p.rect_filled(row, radius, c.linear_multiply(0.18));
+                            } else {
+                                if let Some(c) = tint {
+                                    p.rect_filled(row, radius, c.linear_multiply(0.18));
+                                }
+                                let lit = crate::kit::lit(ui, &resp);
+                                p.rect_filled(row, radius, theme::hover_fill().gamma_multiply(lit));
                             }
                             if resp.has_focus() {
                                 p.rect_stroke(row, radius, theme::focus_ring(), StrokeKind::Inside);
@@ -939,24 +941,25 @@ impl FerrousApp {
                          -> bool {
                             let resp = ui.interact(rect, ui.id().with(key), Sense::click());
                             let radius = theme::radius_control();
+                            let lit = crate::kit::lit(ui, &resp);
                             let p = ui.painter();
-                            if resp.hovered() {
-                                p.rect_filled(rect, radius, theme::hover_fill());
+                            // On: a tile in its colour, as the kind of source has at the left of the
+                            // row. Off: only the outline, so a list of hidden sources stays quiet.
+                            let side = rect.width().min(rect.height()).min(24.0);
+                            let tile =
+                                egui::Rect::from_center_size(rect.center(), Vec2::splat(side));
+                            let hue = icons::hue_of(ic);
+                            if on {
+                                // Quieter when it is on here and hidden on the other canvas.
+                                let hue = if dim { hue.gamma_multiply(0.55) } else { hue };
+                                p.rect_filled(tile, 7.0, hue.gamma_multiply(0.16 * lit));
+                                icons::wash_tile(p, tile, ic, hue);
+                            } else {
+                                p.rect_filled(tile, 7.0, theme::hover_fill().gamma_multiply(lit));
+                                let ink = theme::muted().gamma_multiply(0.75);
+                                let ink = ink.lerp_to_gamma(theme::text(), lit);
+                                icons::paint(p, tile.shrink(tile.width() * 0.18), ic, ink);
                             }
-                            let side = rect.width().min(rect.height()).min(17.0);
-                            icons::paint(
-                                p,
-                                egui::Rect::from_center_size(rect.center(), Vec2::splat(side)),
-                                ic,
-                                if !on {
-                                    theme::disabled(theme::muted())
-                                } else if dim {
-                                    // On here, hidden on the other canvas.
-                                    theme::muted()
-                                } else {
-                                    theme::text()
-                                },
-                            );
                             if resp.has_focus() {
                                 p.rect_stroke(
                                     rect,

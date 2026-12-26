@@ -709,6 +709,12 @@ pub struct ReplaySettings {
     /// Also keep a vertical-canvas buffer and save a ready-to-post vertical clip.
     #[serde(default)]
     pub vertical_too: bool,
+    /// Start the buffer when a stream starts, and stop it when that stream ends.
+    #[serde(default)]
+    pub with_stream: bool,
+    /// Leave a buffer that started with the stream running after the stream ends.
+    #[serde(default)]
+    pub keep_after_stream: bool,
 }
 
 impl Default for ReplaySettings {
@@ -717,6 +723,8 @@ impl Default for ReplaySettings {
             seconds: 30,
             format: RecordingFormat::Mp4,
             vertical_too: false,
+            with_stream: false,
+            keep_after_stream: false,
         }
     }
 }
@@ -1262,6 +1270,9 @@ pub struct UiSettings {
     /// cheaper to draw; the stream and recordings are unaffected.
     #[serde(default)]
     pub vertical_preview_detail: u8,
+    /// The same for the landscape preview.
+    #[serde(default)]
+    pub preview_detail: u8,
     /// Draw the preview at no more than 30 fps while another window (a game) is in front of Ferrous.
     /// Nobody watches a covered window at full rate, and on a single PC the preview's GPU and CPU
     /// time comes straight out of the game's.
@@ -1280,8 +1291,11 @@ pub struct UiSettings {
     pub theme: String,
     /// Glass panels on Studio Glass: 0 solid, 1 light, 2 full.
     pub glass: u8,
-    /// Animations: 0 off, 1 reduced, 2 full. Backdrops no longer animate.
+    /// Not used any more: it was 0 for everybody, with no control. See `animations`.
     pub motion: u8,
+    /// Short fades and slides when something opens, closes or lights up.
+    #[serde(default = "yes")]
+    pub animations: bool,
     /// Simple layout: only scenes, sources, preview, mixer and the big
     /// record / stream buttons. Off = every dock and menu.
     pub simple_mode: bool,
@@ -1358,6 +1372,7 @@ impl Default for UiSettings {
             preview_enabled: true,
             preview_max_fps: 30,
             vertical_preview_detail: 0,
+            preview_detail: 0,
             preview_slow_when_inactive: true,
             layout_rev: 0,
             tall_layout: None,
@@ -1365,6 +1380,7 @@ impl Default for UiSettings {
             theme: "graphite".into(),
             glass: 2,
             motion: 0,
+            animations: true,
             simple_mode: true,
             advanced_layout: None,
             ui_scale: 1.0,
@@ -1739,9 +1755,10 @@ impl Settings {
         }
         u.glass = u.glass.min(2);
         u.motion = u.motion.min(2);
-        // "Reduce motion" was its own switch; it is now Animations: Off.
+        // "Reduce motion" was its own switch; it is now Animations, off.
         if std::mem::take(&mut u.reduce_motion) {
             u.motion = 0;
+            u.animations = false;
         }
         u.max_fps = if u.max_fps == 0 {
             0

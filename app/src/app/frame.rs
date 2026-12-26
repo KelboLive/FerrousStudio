@@ -150,6 +150,16 @@ impl FramePace {
         Duration::from_secs_f64(1.0 / f64::from(fps))
     }
 
+    /// One frame while something is being dragged: as often as the display shows one. The window
+    /// is presented in step with the display, so asking sooner than it can show costs nothing more.
+    /// Somebody who capped the window under 60 did it to save power, and keeps the cap.
+    pub(super) fn drag_interval(&self) -> Duration {
+        match self.max_fps.load(Ordering::Relaxed) {
+            1..60 => self.frame_interval(),
+            _ => MIN_WAKE,
+        }
+    }
+
     /// Records the frame that is starting.
     pub(super) fn present(&self) {
         let now = self.now_nanos();
@@ -244,7 +254,11 @@ impl FramePace {
             PointerNeed::None => {}
             PointerNeed::Now => {
                 self.pointer_last.store(now, Ordering::Relaxed);
-                self.wake(ctx);
+                if self.pointer_down.load(Ordering::Relaxed) {
+                    self.wake_in(ctx, self.drag_interval());
+                } else {
+                    self.wake(ctx);
+                }
             }
             PointerNeed::After(ms) => {
                 self.pointer_last.store(now, Ordering::Relaxed);

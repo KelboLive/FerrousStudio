@@ -28,8 +28,8 @@ OUT = ROOT / "app/assets/fonts"
 ICONS = {
     "Plus": ("plus", "bold"), "Minus": ("minus", "bold"), "ArrowUp": ("arrow-up", "bold"),
     "ArrowDown": ("arrow-down", "bold"), "Play": ("play", "fill"), "Stop": ("stop", "fill"),
-    "Record": ("record", "fill"), "Eye": ("eye", "fill"), "EyeOff": ("eye-slash", "fill"),
-    "Lock": ("lock-simple", "fill"), "Unlock": ("lock-simple-open", "fill"), "Trash": ("trash", "fill"),
+    "Record": ("record", "fill"), "Eye": ("eye", "bold"), "EyeOff": ("eye-slash", "bold"),
+    "Lock": ("lock-simple", "bold"), "Unlock": ("lock-simple-open", "bold"), "Trash": ("trash", "fill"),
     "Save": ("clock-counter-clockwise", "bold"), "Monitor": ("video-camera", "fill"),
     "Broadcast": ("broadcast", "bold"), "Studio": ("monitor-play", "fill"), "Gear": ("gear-six", "fill"),
     "Folder": ("folder-open", "fill"), "Dots": ("dots-three", "bold"), "Grid": ("squares-four", "fill"),

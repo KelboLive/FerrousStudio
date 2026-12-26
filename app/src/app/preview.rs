@@ -1099,7 +1099,7 @@ impl FerrousApp {
                 (false, n) => n,
             },
             width: if main_px > 0 {
-                fit(main_px, cw)
+                fit(main_px >> self.settings.ui.preview_detail.min(2), cw)
             } else {
                 self.preview_sent.map_or(1280, |c| c.width)
             },

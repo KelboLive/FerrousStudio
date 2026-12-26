@@ -105,7 +105,67 @@ fn fmt_bytes(bytes: u64) -> String {
     }
 }
 
+/// The replay buffer that goes on and off with the stream (Settings > Recording). It watches the
+/// stream itself, so it works however the stream was started: button, hotkey, remote or TikTok.
+#[derive(Default)]
+pub(super) struct ReplayFollow {
+    was_live: bool,
+    /// The buffer that is running was started here, so it is ours to stop.
+    ours: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReplayStep {
+    Nothing,
+    Start,
+    Stop,
+}
+
+impl ReplayFollow {
+    /// `replay` is running or on its way up (`starting`).
+    fn step(
+        &mut self,
+        live: bool,
+        replay: bool,
+        starting: bool,
+        wanted: &ferrous_core::settings::ReplaySettings,
+    ) -> ReplayStep {
+        let went_live = live && !self.was_live;
+        self.was_live = live;
+        if went_live {
+            if wanted.with_stream && !replay && !starting {
+                self.ours = true;
+                return ReplayStep::Start;
+            }
+        } else if self.ours && !starting {
+            if !replay {
+                // Stopped by hand, or it never came up.
+                self.ours = false;
+            } else if !live {
+                self.ours = false;
+                if !wanted.keep_after_stream {
+                    return ReplayStep::Stop;
+                }
+            }
+        }
+        ReplayStep::Nothing
+    }
+}
+
 impl FerrousApp {
+    pub(super) fn replay_with_stream(&mut self) {
+        let live = self.engine.is_streaming();
+        let replay = self.engine.is_replay_active();
+        let starting = self.is_starting(StartKind::Replay);
+        let step = self
+            .replay_follow
+            .step(live, replay, starting, &self.settings.replay);
+        if step != ReplayStep::Nothing {
+            // Off while it runs and on while it doesn't: the same toggle does both.
+            self.perform(HotkeyAction::ToggleReplayBuffer);
+        }
+    }
+
     /// Starts an output on a helper thread; its message is shown when it's done (see `poll_starts`).
     pub(super) fn start_in_background(
         &mut self,
@@ -680,6 +740,67 @@ impl FerrousApp {
             }
             Fix::AddSource => self.open_add_source(),
         }
+    }
+}
+
+#[cfg(test)]
+mod replay_follow_tests {
+    use super::{ReplayFollow, ReplayStep::*};
+    use ferrous_core::settings::ReplaySettings;
+
+    fn want(with_stream: bool, keep_after_stream: bool) -> ReplaySettings {
+        ReplaySettings {
+            with_stream,
+            keep_after_stream,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn it_goes_on_and_off_with_the_stream() {
+        let (mut f, w) = (ReplayFollow::default(), want(true, false));
+        assert_eq!(f.step(false, false, false, &w), Nothing);
+        assert_eq!(f.step(true, false, false, &w), Start);
+        assert_eq!(f.step(true, false, true, &w), Nothing);
+        assert_eq!(f.step(true, true, false, &w), Nothing);
+        assert_eq!(f.step(false, true, false, &w), Stop);
+        assert_eq!(f.step(false, false, false, &w), Nothing);
+    }
+
+    #[test]
+    fn a_stream_that_ends_at_once_still_stops_it() {
+        let (mut f, w) = (ReplayFollow::default(), want(true, false));
+        assert_eq!(f.step(true, false, false, &w), Start);
+        assert_eq!(f.step(false, false, true, &w), Nothing);
+        assert_eq!(f.step(false, true, false, &w), Stop);
+    }
+
+    #[test]
+    fn it_can_stay_on_after_the_stream() {
+        let (mut f, w) = (ReplayFollow::default(), want(true, true));
+        assert_eq!(f.step(true, false, false, &w), Start);
+        assert_eq!(f.step(true, true, false, &w), Nothing);
+        assert_eq!(f.step(false, true, false, &w), Nothing);
+    }
+
+    #[test]
+    fn a_buffer_somebody_started_is_left_alone() {
+        let (mut f, w) = (ReplayFollow::default(), want(true, false));
+        assert_eq!(f.step(true, true, false, &w), Nothing);
+        assert_eq!(f.step(false, true, false, &w), Nothing);
+        // Stopped by hand during the stream, then started again: theirs from then on.
+        assert_eq!(f.step(true, false, false, &w), Start);
+        assert_eq!(f.step(true, true, false, &w), Nothing);
+        assert_eq!(f.step(true, false, false, &w), Nothing);
+        assert_eq!(f.step(true, true, false, &w), Nothing);
+        assert_eq!(f.step(false, true, false, &w), Nothing);
+    }
+
+    #[test]
+    fn off_means_off() {
+        let (mut f, w) = (ReplayFollow::default(), want(false, false));
+        assert_eq!(f.step(true, false, false, &w), Nothing);
+        assert_eq!(f.step(false, false, false, &w), Nothing);
     }
 }
 

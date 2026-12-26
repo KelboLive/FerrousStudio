@@ -49,6 +49,9 @@ pub fn preview_menu(ui: &mut egui::Ui, settings: &mut UiSettings) {
         kit::menu_choice(ui, Icon::Gauge, "Frame rate", &mut settings.preview_max_fps, &rates)
             .on_hover_text("How often the preview is drawn. Full is as often as your video.");
         let detail = [(0u8, "Full"), (1, "Half"), (2, "Quarter")];
+        let level = &mut settings.preview_detail;
+        kit::menu_choice(ui, Icon::Display, "Landscape detail", level, &detail)
+            .on_hover_text("How sharp the landscape preview is drawn. Half or Quarter costs less and looks softer. Your stream and recordings stay full quality.");
         let level = &mut settings.vertical_preview_detail;
         kit::menu_choice(ui, Icon::Phone, "Vertical detail", level, &detail)
             .on_hover_text("How sharp the vertical preview is drawn. Half or Quarter costs less and looks softer. Your stream and recordings stay full quality.");
@@ -205,11 +208,10 @@ fn dock_card(ui: &mut egui::Ui, l: &mut Layout, d: Dock, title: &str, size: Vec2
         theme::control_fill().gamma_multiply(0.55)
     };
     let lit = resp.hovered() && free && !on_pop;
-    let fill = if lit {
-        base.lerp_to_gamma(Color32::WHITE, 0.06)
-    } else {
-        base
-    };
+    let lit = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("lit"), lit, theme::fade_time());
+    let fill = base.lerp_to_gamma(Color32::WHITE, 0.06 * lit);
     let radius = theme::radius_control();
     p.rect_filled(r, radius, fill);
     let edge = if resp.has_focus() {

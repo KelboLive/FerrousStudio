@@ -193,6 +193,44 @@ pub fn menu_group<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
         .inner
 }
 
+/// How lit something under the pointer is, 0 to 1: it fades in and out instead of snapping.
+pub fn lit(ui: &Ui, resp: &egui::Response) -> f32 {
+    let on = resp.hovered() && ui.is_enabled();
+    ui.ctx()
+        .animate_bool_with_time(resp.id.with("lit"), on, theme::fade_time())
+}
+
+/// Fades in what `ui` draws when `key` is not what it was, or when it comes back after not being
+/// drawn. Not the first time: that is the window opening, which has its own fade.
+pub fn fade_in(ui: &mut Ui, id: egui::Id, key: impl std::hash::Hash + std::fmt::Debug) {
+    #[derive(Clone, Copy)]
+    struct Shown {
+        key: u64,
+        since: f64,
+        pass: u64,
+    }
+    let key = egui::Id::new(key).value();
+    let (now, pass) = (ui.input(|i| i.time), ui.ctx().cumulative_pass_nr());
+    let since = match ui.data(|d| d.get_temp::<Shown>(id)) {
+        None => f64::NEG_INFINITY,
+        Some(s) if s.key != key || s.pass + 1 < pass => now,
+        Some(s) => s.since,
+    };
+    ui.data_mut(|d| d.insert_temp(id, Shown { key, since, pass }));
+    let time = theme::fade_time();
+    let t = if time > 0.0 {
+        ((now - since) as f32 / time).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if t < 1.0 {
+        // Never quite nothing: the page is there from the first frame, it only settles.
+        ui.multiply_opacity(egui::lerp(0.25..=1.0, t));
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(8));
+    }
+}
+
 /// The height of a [`menu_switch`] or [`menu_choice`].
 const MENU_ROW: f32 = 36.0;
 
@@ -202,8 +240,9 @@ fn menu_name(ui: &mut Ui, icon: Icon, name: &str, sense: Sense) -> (Rect, egui::
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), MENU_ROW), sense);
     let on = ui.is_enabled();
     let p = ui.painter();
-    if on && resp.hovered() && sense.senses_click() {
-        p.rect_filled(r, theme::radius_control(), theme::hover_fill());
+    if on && sense.senses_click() {
+        let fill = theme::hover_fill().gamma_multiply(lit(ui, &resp));
+        p.rect_filled(r, theme::radius_control(), fill);
     }
     let tile = Rect::from_center_size(pos2(r.left() + 20.0, r.center().y), Vec2::splat(24.0));
     let hue = if on {
@@ -317,10 +356,10 @@ pub fn menu_cards(ui: &mut Ui, cards: [(Icon, &str, &str); 2], chosen: usize) ->
             let (r, resp) = ui.allocate_exact_size(vec2(w, 52.0), Sense::click());
             let radius = theme::radius_control();
             let p = ui.painter();
-            let fill = match (on, resp.hovered()) {
-                (true, _) => theme::selected_fill(),
-                (_, true) => theme::hover_fill(),
-                _ => theme::control_fill(),
+            let fill = if on {
+                theme::selected_fill()
+            } else {
+                theme::control_fill().lerp_to_gamma(theme::hover_fill(), lit(ui, &resp))
             };
             p.rect_filled(r, radius, fill);
             if on || resp.has_focus() {
@@ -467,10 +506,10 @@ pub fn size(ui: &mut Ui, w: &mut u32, h: &mut u32, max: (u32, u32)) {
 /// A square button that is only an icon.
 pub fn icon_button(ui: &mut Ui, icon: Icon, tip: &str) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(Vec2::splat(FIELD_H), Sense::click());
-    let fill = match (resp.is_pointer_button_down_on(), resp.hovered()) {
-        (true, _) => theme::pressed_fill(),
-        (_, true) => theme::hover_fill(),
-        _ => theme::control_fill(),
+    let fill = if resp.is_pointer_button_down_on() {
+        theme::pressed_fill()
+    } else {
+        theme::control_fill().lerp_to_gamma(theme::hover_fill(), lit(ui, &resp))
     };
     let p = ui.painter();
     p.rect_filled(r, theme::radius_control(), fill);
@@ -526,10 +565,10 @@ fn wide(
 ) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
     let quiet = fill == theme::control_fill();
-    let fill = match (resp.is_pointer_button_down_on(), resp.hovered()) {
-        (true, _) => fill.lerp_to_gamma(Color32::BLACK, 0.12),
-        (_, true) => fill.lerp_to_gamma(Color32::WHITE, 0.10),
-        _ => fill,
+    let fill = if resp.is_pointer_button_down_on() {
+        fill.lerp_to_gamma(Color32::BLACK, 0.12)
+    } else {
+        fill.lerp_to_gamma(Color32::WHITE, 0.10 * lit(ui, &resp))
     };
     let radius = theme::radius_control();
     let p = ui.painter();

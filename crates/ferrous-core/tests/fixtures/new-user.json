@@ -81,7 +81,9 @@
   "replay": {
     "seconds": 30,
     "format": "Mp4",
-    "vertical_too": false
+    "vertical_too": false,
+    "with_stream": false,
+    "keep_after_stream": false
   },
   "hotkeys": [],
   "remote": {
@@ -107,6 +109,7 @@
     "preview_enabled": true,
     "preview_max_fps": 30,
     "vertical_preview_detail": 0,
+    "preview_detail": 0,
     "preview_slow_when_inactive": true,
     "layout_rev": 0,
     "tall_layout": null,
@@ -114,6 +117,7 @@
     "theme": "graphite",
     "glass": 2,
     "motion": 0,
+    "animations": true,
     "simple_mode": true,
     "advanced_layout": null,
     "ui_scale": 1.0,

@@ -25,7 +25,7 @@ impl FerrousApp {
             ctx,
             self.settings.ui.high_contrast,
             self.settings.ui.meter_patterns,
-            self.settings.ui.motion == 0,
+            !self.settings.ui.animations || theme::system_calm(),
         );
 
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {

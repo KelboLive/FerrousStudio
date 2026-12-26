@@ -1022,12 +1022,19 @@ pub fn fader(
         Vec2::new(handle, across)
     };
     let h = Rect::from_center_size(hc, size);
-    let radius = 5.0;
-    p.rect_filled(
-        h.translate(Vec2::new(0.0, 2.0)).expand(0.5),
-        radius,
-        Color32::from_black_alpha(110),
-    );
+    // On whole pixels, or its straight edges blur while it moves.
+    let ppp = p.pixels_per_point();
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let h = Rect::from_min_size(Pos2::new(snap(h.left()), snap(h.top())), h.size());
+    let hc = h.center();
+    let radius = 6.0;
+    let shadow = egui::epaint::Shadow {
+        offset: [0, 2],
+        blur: 5,
+        spread: 0,
+        color: Color32::from_black_alpha(130),
+    };
+    p.add(shadow.as_shape(h, radius));
     let enabled = ui.is_enabled();
     let shade = |v: u8| {
         let c = Color32::from_rgb(v, v.saturating_add(2), v.saturating_add(7));
@@ -1046,15 +1053,18 @@ pub fn fader(
         (shade(238 + lift), shade(180 + lift))
     };
     theme::gradient_down(&p, h, top, bottom, radius);
-    let grip = if vertical {
-        Vec2::new(across * 0.5 - 7.0, 0.0)
-    } else {
-        Vec2::new(0.0, across * 0.5 - 5.0)
-    };
-    p.line_segment(
-        [hc - grip, hc + grip],
-        Stroke::new(2.0, Color32::from_rgb(0x4a, 0x50, 0x60)),
+    // The groove: a dark rounded slot with a thread of light under it.
+    let slot = Rect::from_center_size(
+        hc,
+        if vertical {
+            Vec2::new(across - 16.0, 2.0)
+        } else {
+            Vec2::new(2.0, across - 12.0)
+        },
     );
+    let lit = if vertical { Vec2::Y } else { Vec2::X };
+    p.rect_filled(slot.translate(lit), 1.0, Color32::from_white_alpha(120));
+    p.rect_filled(slot, 1.0, Color32::from_rgb(0x4a, 0x50, 0x60));
     if resp.has_focus() {
         p.rect_stroke(
             rect,

@@ -76,6 +76,15 @@ impl SettingsWindow {
                 focus,
                 &mut self.draft.ui.one_bar,
             );
+            let what = "Short fades and slides. They cost nothing while nothing moves";
+            flag(
+                ui,
+                "ui.animations",
+                "Animations",
+                what,
+                focus,
+                &mut self.draft.ui.animations,
+            );
             let what = "Meters get a pattern in the loud zones, and colors that don't rely on red against green";
             flag(
                 ui,

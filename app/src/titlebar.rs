@@ -142,7 +142,11 @@ pub fn buttons(ui: &mut Ui, row: Rect) -> [Rect; 3] {
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
         let hover = resp.hovered() || native_hover == Some(b);
         let down = resp.is_pointer_button_down_on() || native_down == Some(b);
-        paint(ui.painter(), r, b, maximized, hover, down);
+        let id = resp.id.with("lit");
+        let lit = ui
+            .ctx()
+            .animate_bool_with_time(id, hover || down, theme::fade_time());
+        paint(ui.painter(), r, b, maximized, lit, down);
         if resp.has_focus() {
             ui.painter().rect_stroke(
                 r,
@@ -162,15 +166,16 @@ pub fn buttons(ui: &mut Ui, row: Rect) -> [Rect; 3] {
     rects
 }
 
-fn paint(p: &egui::Painter, r: Rect, b: Button, maximized: bool, hover: bool, down: bool) {
-    let closing = b == Button::Close && (hover || down);
-    let (fill, ink) = if closing {
-        (theme::live(), Color32::WHITE)
-    } else if hover || down {
-        (theme::hover_fill(), theme::text())
+fn paint(p: &egui::Painter, r: Rect, b: Button, maximized: bool, lit: f32, down: bool) {
+    let (over, ink) = if b == Button::Close {
+        (
+            theme::live(),
+            theme::text().lerp_to_gamma(Color32::WHITE, lit),
+        )
     } else {
-        (theme::control_fill(), theme::text())
+        (theme::hover_fill(), theme::text())
     };
+    let fill = theme::control_fill().lerp_to_gamma(over, lit);
     let fill = if down { fill.gamma_multiply(0.8) } else { fill };
     p.rect_filled(r, theme::radius_control(), fill);
     let (c, line, s) = (r.center(), Stroke::new(1.5, ink), 4.5);

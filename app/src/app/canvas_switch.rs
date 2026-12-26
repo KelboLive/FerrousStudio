@@ -231,8 +231,8 @@ fn canvas_tile(
     let radius = theme::radius_control();
     let fill = if chosen {
         theme::selected_fill()
-    } else if enabled && resp.hovered() {
-        theme::hover_fill()
+    } else if enabled {
+        theme::control_fill().lerp_to_gamma(theme::hover_fill(), crate::kit::lit(ui, &resp))
     } else {
         theme::control_fill()
     };
