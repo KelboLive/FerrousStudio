@@ -1217,12 +1217,13 @@ fn link_health(senders: &[LinkSenderStats], receivers: &[LinkReceiverQuality]) -
 
     // Worst receiver first: the summary is about the Link that needs attention.
     let mut worst: Option<(u8, &LinkReceiverQuality)> = None;
-    let mut drops = 0u64;
+    let mut lost = 0u64;
     let mut p95 = 0.0f32;
     let mut max_severity = 0u8;
     for r in receivers {
         let st = &r.state;
-        drops += st.frames_dropped;
+        // Without the ones left out on purpose while nobody was looking at the Link.
+        lost += st.frames_dropped.saturating_sub(st.frames_idle_skipped);
         if st.handoff_ms_p95 > 0.0 {
             p95 = p95.max(st.handoff_ms_p95);
         }
@@ -1239,9 +1240,9 @@ fn link_health(senders: &[LinkSenderStats], receivers: &[LinkReceiverQuality]) -
     // The chip already says the state, so the line carries only the numbers it summarises.
     let mut text = String::new();
     if p95 > 0.0 {
-        text.push_str(&format!("{p95:.0} ms p95 · "));
+        text.push_str(&format!("{p95:.0} ms delay · "));
     }
-    text.push_str(&format!("{drops} drops"));
+    text.push_str(&format!("{lost} lost"));
     let tone = match max_severity {
         0 => LinkTone::Ok,
         1 => LinkTone::Text,
@@ -4143,7 +4144,7 @@ mod tests {
         let live = LinkHealth {
             compact: true,
             chip: link_state_chip("live", 0, 0),
-            text: "0 drops".into(),
+            text: "0 lost".into(),
             tone: LinkTone::Ok,
         };
         assert_eq!(link_state_sentence(&live), "Link state: live");
@@ -4270,7 +4271,7 @@ mod tests {
         assert!(health.compact);
         assert_eq!(health.tone, LinkTone::Ok);
         assert_eq!(
-            health.text, "0 drops",
+            health.text, "0 lost",
             "the chip says the state; no p95 is not 0 ms p95"
         );
 
@@ -4281,8 +4282,14 @@ mod tests {
         measured.state.handoff_ms_max = 31.0;
         let health = link_health(&senders, std::slice::from_ref(&measured));
         assert!(health.compact);
-        assert_eq!(health.text, "29 ms p95 · 0 drops");
+        assert_eq!(health.text, "29 ms delay · 0 lost");
         assert_eq!(health.tone, LinkTone::Ok);
+
+        // Hiding the source or the preview leaves pictures out on purpose. That is not loss.
+        measured.state.frames_dropped = 3340;
+        measured.state.frames_idle_skipped = 3338;
+        let health = link_health(&senders, std::slice::from_ref(&measured));
+        assert_eq!(health.text, "29 ms delay · 2 lost");
 
         // Each of these opens the block on its own and is never green.
         type Opener = (&'static str, fn(&mut LinkReceiverState));
