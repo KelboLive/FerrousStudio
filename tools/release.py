@@ -99,9 +99,7 @@ def prepare(version):
     notes = read(os.path.join("docs", "RELEASE_NOTES.md"))
     notes = re.sub(r"^# Ferrous Studio \d+\.\d+\.\d+", f"# Ferrous Studio {version}", notes, count=1)
     notes = notes.replace(f"FerrousStudio-{old}-", f"FerrousStudio-{version}-")
-    notes = notes.replace(
-        f"releases/tag/v{old}", f"releases/tag/v{version}"
-    )
+    notes = notes.replace(f"/v{old}/", f"/v{version}/").replace(f"/tag/v{old}", f"/tag/v{version}")
     write(os.path.join("docs", "RELEASE_NOTES.md"), notes)
 
     print(f"prepared {version} (was {old})")

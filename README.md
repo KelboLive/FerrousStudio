@@ -11,11 +11,9 @@ No account needed. No ads. No tracking.
 
 [**Download**](https://github.com/KelboLive/FerrousStudio/releases/latest) &nbsp;|&nbsp; [User guide](docs/GUIDE.md) &nbsp;|&nbsp; [All features](docs/FEATURES.md) &nbsp;|&nbsp; [Report a problem](https://github.com/KelboLive/FerrousStudio/issues)
 
-![Ferrous Studio's main window: the preview, scenes, sources, audio mixer and controls](docs/screenshot.png)
+![Ferrous Studio while live and recording: the preview, scenes, sources, audio mixer and controls](docs/screenshot.png)
 
 </div>
-
-> The picture shows the new design, which is still being tested. The current release, 1.1.6, looks different.
 
 ## What it does
 
@@ -26,6 +24,8 @@ No account needed. No ads. No tracking.
 - **Capture games safely.** Nothing is injected into the game.
 - **Use two PCs.** Ferrous Link sends picture and sound from your gaming PC to your streaming PC over your home network.
 - **Arrange it your way.** Drag, resize or float the panels, and save your layouts.
+- **Stay out of your game's way.** Under 1% of the graphics card with the preview on, measured in Task Manager on an
+  RTX 4070 Ti SUPER.
 
 ## Your privacy
 
@@ -41,17 +41,18 @@ The [privacy page](PRIVACY.md) lists every connection the app makes, and the cod
 
 ## Coming from OBS
 
-- Import your OBS scene collections.
-- Stream Deck, Touch Portal and Streamer.bot connect the way they do to OBS.
+- Import your OBS scene collections and settings.
+- Stream Deck, Touch Portal and Streamer.bot connect the way they do to OBS. [What works](docs/REMOTE.md).
 - Some OBS plugin sources work, using your installed copy of OBS. OBS plugin filters don't yet.
 
 ## Install
 
-1. Download the **portable zip** from the [latest release](https://github.com/KelboLive/FerrousStudio/releases/latest).
-2. Extract it to a folder of its own.
-3. Run `ferrous.exe` in that folder.
+1. Download **`FerrousStudio-…-Setup.exe`** from the [latest release](https://github.com/KelboLive/FerrousStudio/releases/latest)
+   and run it.
+2. Windows may warn you, because the app isn't signed: choose **More info**, then **Run anyway**.
 
-FFmpeg is included. The app isn't signed, so Windows may warn you the first time: choose **More info**, then **Run anyway**.
+FFmpeg is included. Rather not install anything? Download the **portable zip**, extract it to a folder of its own and run
+`Ferrous Studio.exe`.
 
 **You need** 64-bit Windows 10 (1903 or newer) or Windows 11, and a graphics card that supports DirectX 12.
 The virtual camera needs Windows 11.
@@ -60,12 +61,10 @@ New here? The [user guide](docs/GUIDE.md) starts with your first recording.
 
 ## What has been tested
 
-Ferrous Studio is developed and tested on NVIDIA RTX cards, where it encodes video directly on the graphics card.
-AMD and Intel encoders are included but have not been tested on real hardware yet. The
-[known issues](docs/KNOWN-ISSUES.md) and [tested hardware](docs/HARDWARE.md) lists have the details.
-
-Uses about as much of your graphics card as OBS: under 1% in Task Manager with the preview on, tested on an
-RTX 4070 Ti SUPER. This is in the newest test builds, and not in 1.1.6 yet.
+Ferrous Studio is developed on Windows 11 with NVIDIA RTX cards, where it encodes video directly on the graphics card.
+AMD and Intel cards and Windows 10 should work, but nobody has tried them yet. If you do, please
+[tell us how it went](https://github.com/KelboLive/FerrousStudio/issues). The lists of [known issues](docs/KNOWN-ISSUES.md)
+and [tested hardware](docs/HARDWARE.md) have the details.
 
 ## Build it yourself
 
@@ -78,12 +77,16 @@ cd FerrousStudio
 cargo run --release -p ferrous
 ```
 
-[CONTRIBUTING.md](CONTRIBUTING.md) covers tests and pull requests, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) how
-the code fits together, and [docs/](docs/README.md) everything else. To try the newest test build instead, sign in to
-GitHub, open **Actions**, then **Windows build**, and download `FerrousStudio-windows-x64` from a recent run.
+[Contributing](CONTRIBUTING.md) covers the checks and pull requests, [Architecture](docs/ARCHITECTURE.md) how the code
+fits together, and [docs/](docs/README.md) everything else.
+
+To try the newest test build, sign in to GitHub, open **Actions**, then **Windows build**, and download
+`FerrousStudio-windows-x64` from a recent run.
 
 ## License
 
 [GPL-3.0-or-later](LICENSE). The TikTok LIVE panel is derived from
-[StreamLabsTikTokStreamKeyGenerator](https://github.com/Loukious/StreamLabsTikTokStreamKeyGenerator). Ferrous Studio
-contains no OBS code and is not affiliated with the OBS Project or TikTok.
+[StreamLabsTikTokStreamKeyGenerator](https://github.com/Loukious/StreamLabsTikTokStreamKeyGenerator). One small part, which draws
+the mouse pointer in the second display capture method, is adapted from [OBS Studio](https://github.com/obsproject/obs-studio).
+[Third-party notices](THIRD-PARTY-NOTICES.md) list everything. Ferrous Studio is not affiliated with the OBS Project,
+Streamlabs or TikTok.

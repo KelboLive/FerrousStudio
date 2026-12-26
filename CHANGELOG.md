@@ -1,7 +1,91 @@
 # Changelog
 
-Newest first. Each entry lists what changed for users; the detail and test evidence live in
-[`docs/archive/PROGRESS.md`](docs/archive/PROGRESS.md).
+Newest first. What changed for people using the app. Older entries link to work logs that are now in
+[`docs/archive`](docs/archive/README.md).
+
+## v1.2.0 - 2026-12-27
+
+A new look, a much lighter preview, and a lot of small things that were in the way.
+
+### New
+- **Three stingers to use right away:** Molten, Burn and Forge, made for Ferrous Studio, with sound.
+- **Stingers play their own sound,** with a volume beside the other stinger settings.
+- **Redesigned from top to bottom.** Every panel, menu, dialog and settings page shares one look, with colored icons and
+  plain words. It keeps OBS's arrangement.
+- **One top bar.** Menus, search, live time, recording time and your microphone share a row with the window buttons. A
+  thin red line shows you are live. **Settings → General → One top bar** brings the Windows title bar back.
+- **Three matching themes.** Ferrous, Nebula (was Studio Glass) and Midnight (was Broadcast), plus high contrast. They
+  share one design and change only its colors. Midnight no longer paints the window red as if you were live.
+- **See a source before you add it,** live and with its settings.
+- **A new app icon.**
+- **Eric is a robot now.** He checks your setup, fixes what he can and takes you to the rest. His jokes and his moving
+  about can each be turned off.
+- **Setup** handles several places to stream at once and listens to your microphone while you talk.
+- **Ask before stopping a stream,** on by default.
+- **TikTok LIVE** shows the real gift pictures in chat.
+- **Calmer TikTok panels.** Your profile picture, titles you used before, and a warning with an Unmute button when your
+  microphone is muted before a LIVE.
+- **A Docks menu,** where panels are switched on and off without the menu closing.
+- **The replay buffer can start with your stream.** Settings → Recording → Start with your stream.
+- **Short fades and slides** in menus, buttons and pages, and dragging at your screen's full speed. A window nobody
+  touches draws no more often than before. **Settings → General → Animations** turns them off.
+- **The landscape preview has a detail setting** too, beside the vertical one.
+- **Undo covers more:** volumes and closed panels too, and it says what it took back. Muting is never undone, so it can't
+  open your microphone by surprise.
+
+### Lighter
+- **Graphics card use with the preview on is under 1 %** in Task Manager on an RTX 4070 Ti SUPER, where 1.1.6 could show
+  far more. A good part of that was Windows counting the card as busy when it had already finished.
+- Studio Mode, Multiview, transitions and nested scenes stay on the graphics card.
+- The preview stops while another window fully covers it. Streams and recordings don't change.
+- A dozen browser sources need less than half the memory, and a third of the processes.
+- Browser sources take about half the time per picture. Only the part that changed is sent to the card.
+
+### Fixed
+- See-through WebM videos lost their transparency, so a stinger covered the scene in black.
+- Starting a stream or recording could freeze the app when the graphics card had run out of room.
+- Every stinger held up the picture for a moment, and its first pictures were lost.
+- The TikTok panel used more and more memory during a long LIVE while it was hidden.
+- The advice on stream volume counted all the sound since the app was opened. It now starts over with each stream.
+- Muting and moving a volume slider could click.
+- The volume sliders' knobs had jagged corners, and the lock and eye in Sources were small and washed out.
+- The soundboard's headphone button did nothing, and its volume wasn't kept.
+- Closing the window while it was minimized lost its size.
+- Sound from a scene you were only preparing in Studio Mode, or that showed in Multiview, could be heard on stream.
+- Desktop sound could go silent for good with Voicemeeter and similar devices.
+- Some choices of file type and sound format recorded silence or failed to start. The app now offers what fits, and says
+  what it will use instead.
+- Replay clips couldn't be saved with an AV1 encoder.
+- A blank window flashed the first time you pressed + in Sources.
+- Settings could grow until it filled the screen, and its pages reopened scrolled to the bottom.
+- Typing a name in a menu closed the menu.
+- Closing the app while it was minimized made it open tiny for a moment the next time.
+- Undo could get stuck and do nothing.
+- **Browser sources can't run away with your PC's memory.** There is only ever one browser, crashed pages and windows a
+  page opened by itself are cleaned up, a page that keeps failing is tried less and less often, and Windows holds the
+  browser to a memory limit. Typing an address no longer opens a page for every letter.
+- **Display Capture (DXGI)** could flicker or freeze, and showed a rotated monitor sideways.
+- With several monitors, HDR brightness is now measured for each one.
+- Cameras and videos could go blank for a moment.
+- Network cameras (RTSP) had no sound, and one that was switched off could leave a process waiting for good.
+- The TikTok chat showed somebody else's LIVE after you had watched one and then went live yourself.
+- Application Audio went silent when the program was restarted.
+- **Game Capture** started over again and again with games that show their frame rate in the window title.
+- **H.264 on NVIDIA cards** could stop after two pictures and leave a Ferrous Link black. A Link whose encoder stops now
+  starts again by itself.
+- Starting a second output, such as a recording during a stream, could stop the first one's encoder for a moment.
+- Ferrous Studio now tells you when a game is using so much of the graphics card that your video skips pictures.
+- The Performance Monitor counted Link pictures it left out on purpose as lost.
+- The bottom bar showed Ferrous Studio's processor use per core, so it could read above 100%.
+- **Let Ferrous Studio go first on the graphics card** now covers screen capture and encoding too, not only drawing.
+- **Ferrous Link:** a lossless link on a bad network could show a wrong picture, and a source coming back into a scene
+  could start with a broken one.
+- The soundboard's channel in the mixer ignored its headphone button, and forgot its volume, mute, tracks, delay, filters
+  and name. Muted GoXLR channels could unmute themselves.
+- **Help → User guide** opened an old version of the guide.
+
+### Changed
+- The installer needs Windows 10 version 1903, as screen capture always has.
 
 ## v1.1.6 - 2026-12-02 - game-friendly Ferrous Link and interface polish
 
@@ -61,8 +145,6 @@ Newest first. Each entry lists what changed for users; the detail and test evide
   `/CLEAN=1` is passed.
 
 ### Build and release
-- The 1.1.6 setup and portable artifacts must be rebuilt before handoff: these changes postdate the
-  current files.
 
 ## v1.1.5 - the interface styles release
 
