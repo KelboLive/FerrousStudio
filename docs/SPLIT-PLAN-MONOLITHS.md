@@ -1,0 +1,178 @@
+# SPLIT-PLAN-MONOLITHS — replan of record for the two ~19,000-line files
+
+Status: plan of record, 2026-12-27, measured on `ui/modern-shell` at `66caf88`. **No code is moved by
+this document.** It supersedes [`archive/SPLIT-PLAN-RENDER-TIMING.md`](archive/SPLIT-PLAN-RENDER-TIMING.md),
+which was never executed (see §1). Two surgical extractions, each pure code motion, each gated on the
+crate's tests. The full split of either monolith stays gated on evidence (§7).
+
+Read with [`ARCHITECTURE.md`](ARCHITECTURE.md) (the parts table) and
+[`BUILD-DISCIPLINE.md`](BUILD-DISCIPLINE.md) (why these files are searched, not read).
+
+---
+
+## 1. Why this is a replan, not the old plan
+
+The 2026-12-09 plan (`defd5d5`) named two extractions — `engine/perf.rs` and `render/gpu/timing.rs` —
+and set a decision rule: *do the extraction, then watch the next two or three lanes; if conflicts still
+land in `gpu.rs`, the full split is justified with evidence.* Neither the extraction nor the lane-watching
+happened. The plan was archived on 2026-12-25 (`b66326a`, "tidy docs") **without an execution note**, so
+the archive read as completed history when it was an abandoned plan. Its line anchors had already drifted
+(~1,400 lines: `gpu.rs` 18,285 → 19,704, engine 17,406 → 19,683).
+
+This replan re-measures (§2), refreshes every anchor against the current tree (§4–§5), and re-scopes
+honestly where the tree has moved since (§5's note). The archived plan is kept as the record; its status
+block now points here.
+
+## 2. Fresh evidence (measured 2026-12-27)
+
+Since the old plan (114 commits, 5 merges — 2 dependabot, 2 audit lanes, 1 redesign merge):
+
+| signal | reading |
+|---|---|
+| commit heat | `engine/lib.rs` **13** commits (#2), `gpu.rs` **12** (#3); `app/mod.rs` 14 (#1, expected churn for the per-frame loop) |
+| single-commit growth | the redesign (`54dfcac`) added **746 lines** to the two files in one commit (engine +391, gpu +389) |
+| file growth | `gpu.rs` 18,285 → 19,704; engine 17,406 → 19,683 |
+| demonstrated conflicts | only 5 merges since the plan, mostly trivial; the redesign merge touched `gpu.rs` +45/−1 |
+
+**Read:** the files are still the hottest non-app code, and one commit can still drop ~750 lines into
+them — the collision *risk* is real. But demonstrated *conflict cost* since the plan is low (few merges,
+mostly trivial). That is exactly the gap the old plan's lane-watching was meant to close, and it was never
+closed. So: the surgical extraction is still justified (cheap, pure motion, removes the collision site);
+the full split is **not yet** justified by conflict evidence (§7).
+
+## 3. Decision
+
+- **Do the two surgical extractions** (§4, §5): pure motion, one commit each, gated on tests + a perf-line
+  diff (§6). They remove the timestamp machinery and the perf log from the two hot files' inline bodies.
+- **Do not commit to the full split yet.** It stays gated on evidence (§7). The extraction is the cheap
+  half; the full split is a 1–1.5 day bet that needs the conflict evidence the old plan never collected.
+- **Follow-on (separate task):** the file-size gate that stops *new* monoliths (§8). Its allowlist links to
+  the split tasks this plan names.
+
+## 4. Extraction 1 — `crates/ferrous-engine/src/perf.rs`
+
+`PerfLog` is self-contained: a struct, one impl block, three name constants, and its own tests. Nothing
+outside the engine names `PerfLog`/`FRAME_STAGES`/`GPU_PASSES`/`MAIN_REASONS` (checked). The render loop
+keeps its method *calls*; only the `use` path changes.
+
+**What moves** (anchors refreshed 2026-12-27):
+
+| item | today | notes |
+|---|---|---|
+| `FRAME_STAGES` | `lib.rs:603` | `pub const`, the perf-line stage names |
+| `struct PerfLog` | `lib.rs:635` | fields incl. `main_reasons` (:644), `gpu` (:646), `pipe: PipelineCounters` (:653) |
+| `GPU_PASSES` | `lib.rs:664` | pass names |
+| `MAIN_REASONS` | `lib.rs:679` | 10 entries; its index const at :692 |
+| `impl PerfLog` | `lib.rs:976–1190` | `new`, `ui`, `gpu_busy_line`, `nv12_consumers`, `nv12_consumers_line`, `pipeline`, `main_canvas`, `gpu_passes`, `gpu_segments`, `frame` |
+| the perf line | `lib.rs:1143–1187` | built inside `frame` — **the artefact the refactor must not disturb** (§6) |
+| `perf_log_tests` | `lib.rs:17435–17533` | ~99 lines, moves with the struct |
+
+**What stays:** the render loop and every `perf.*` call site (46 references in `lib.rs`; e.g. `gpu_passes`
+at :9912). They call methods on the value, so no body is edited.
+
+**Shape:** `pub(super) struct PerfLog` + the three constants in `perf.rs`; `lib.rs` keeps
+`mod perf;` and `use perf::PerfLog;` (or `pub(super) use`). `FRAME_STAGES` stays `pub` if anything outside
+the crate reads it — checked: nothing does, so it can become `pub(super)`.
+
+**Drift since the old plan:** the `line` method it listed is **gone** — the formatting moved into `frame`.
+Three methods were added (`ui`, `pipeline`, `main_canvas`), and `MAIN_REASONS` + `pipe` joined the struct.
+The extraction must move the *current* shape, not the old plan's list.
+
+## 5. Extraction 2 — `crates/ferrous-render/src/gpu/timing.rs`
+
+The program-timestamp machinery. **Honest re-scope:** the old plan called this "forty lines"; the current
+tree has it spread across **~15 sites** — creation, a YUV-pass counter, the mark writes and resolve/copy
+inside `record`, `read_times`, and the preview pipeline. It is still pure motion (wrap, don't rewrite), but
+it is a larger commit than the old plan implied.
+
+**What moves** (anchors refreshed 2026-12-27):
+
+| item | today | notes |
+|---|---|---|
+| constants block | `gpu.rs:2936–2973` | 12 constants; `SEGMENTS` (:2959) is `pub` and re-exported by `render/lib.rs` — the re-export path must survive |
+| `timing` field | `gpu.rs:4280` | `Option<(wgpu::QuerySet, wgpu::Buffer, f32)>` → `Option<Timing>` |
+| query-set + resolve creation | `gpu.rs:4590–4602`, `:5334` | `Timing::new(device, queue, period)` |
+| `yuv_timed_now` counter | `gpu.rs:6107–6124` (+ resets :4810/:4874/:5393/:6391/:8254) | the YUV-pass count; becomes `Timing` state |
+| mark writes in `record` | `gpu.rs:7589`, `:7744–7955` | `write_timestamp` + `segment_mark` calls → `Timing::mark(enc, Mark::…)` |
+| resolve/copy block | `gpu.rs:7962–8002` | `resolve_query_set` + `copy_buffer_to_buffer` → `Timing::resolve(enc, slot)` |
+| `read_times` | `gpu.rs:8970–9040` | **already a dedicated fn** (a partial refactor since the old plan) → `Timing::read(data)` |
+| preview-pipeline use | `gpu.rs:9432–9433` | writes `PREVIEW_TS_INDEX`; `Timing` must expose that index |
+
+**What stays:** `Slot.ts` / `Slot.yuv_timed` (`gpu.rs:9050`, `:4318`) — per-slot read-back buffers, not the
+machinery's. **`SideTiming`** (`gpu.rs:4021–4085`, ~65 lines) is *independent* — its own query set, it never
+touches these constants — so it is a clean seam and can move into `timing.rs` in the same commit or stay;
+recommended: move it, so `timing.rs` is the whole home of timing.
+
+**Shape:**
+
+```rust
+pub(super) struct Timing { queries: wgpu::QuerySet, resolve: wgpu::Buffer, period: f32, yuv_timed: u32 }
+pub(super) struct Timings { pub pass: Option<f32>, pub yuv: Option<f32>, pub total: Option<f32>,
+                            pub segs: [f32; SEGMENTS], pub preview: Option<f32> }
+impl Timing {
+    fn new(device: &wgpu::Device, period: f32) -> Option<Self>;
+    fn mark(&self, enc: &mut wgpu::CommandEncoder, at: Mark);
+    fn resolve(&self, enc: &mut wgpu::CommandEncoder, slot_ts: &wgpu::Buffer);
+    fn read(&self, data: &[u8]) -> Timings;
+    const PREVIEW_INDEX: u32;   // for the preview pipeline's write
+}
+```
+
+`GpuCompositor` keeps `timing: Option<Timing>` and calls four methods instead of inlining the sites above.
+
+## 6. Verification — identical output, not "tests pass"
+
+The bar is the repo's own, stricter than green tests:
+
+1. **Capture a perf line before the change.** Run the app or `render_bench` with `FERROUS_PERF_LOG=1`; save
+   one full line (it prints every 5 s). This is the artefact the refactor must not disturb.
+2. Move the code. `cargo check -p ferrous-engine` / `-p ferrous-render`.
+3. `cargo test -p ferrous-engine --lib` and `-p ferrous-render --lib` — all green; **record the count in the
+   commit message** (the old plan's 179/197 are stale; the count at extraction time is the baseline).
+4. **Diff the perf line** after against the captured one: same terms, same order, same decimals. A refactor
+   that reorders a format string is a behaviour change for every tool that greps it
+   (`tools/pipeline-budget.ps1`, `tools/dock-scrub.ps1`, the docs).
+5. `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo fmt --all -- --check`.
+6. Pure motion: no body edits, no "while I'm here" fixes. One commit per extraction.
+
+## 7. What this is not — the full split, and what would justify it
+
+This plan does **not** split either monolith. The full split of `gpu.rs` is 5–7 commits and 1–1.5 days (the
+`app.rs` precedent: 11,476 → 8 modules in 3 commits, ~3,000 lines/commit). Its hard part is specific:
+`gpu.rs` is one giant `impl GpuCompositor` (`gpu.rs:4478`, ~100 fields on the struct at `:4130`), and
+splitting an impl across modules means either `pub(super)` on ~100 fields, or regrouping fields into
+sub-structs — and the second is a real refactor, not code motion.
+
+`engine/lib.rs` is easier (more free functions, smaller impls): `PerfLog`, `PreviewSerial`, `Outputs`/
+`Shared`/`LiveOutputs`, `DropWatch`, `PreviewWorker`, `GpuBusy`, `LinkGpuWatch`, `RebuildPhases`,
+`SceneLayers` are natural modules, plus ~34 inline test modules (~2,000 lines).
+
+**The full split is justified when** — with evidence, not intent:
+
+- conflicts demonstrably land in these files across parallel lanes (the old plan's lane-watching, finally
+  run), **or**
+- the size gate's allowlist (§8) carries a concrete split task with a deadline, and the owner approves it.
+
+If it happens: `gpu.rs` first, re-estimate after. The natural seams are the file's *separate structs* —
+`EncoderGroup` (:1005), `YuvPass` (:2801), `DamageRect` (:3076), `SolidPass`/`PrefixPass`/`TransitionPass`
+(:3245–4030), `SideTiming` (:4021), `PreviewPipeline`/`PreviewPass` (:9203–9530), `Nv12Filter`/`Nv12Scale`/
+`Nv12Pass` (:9530–10152) — each can move to its own file under `gpu/` (which exists; `gpu/aside.rs` is the
+precedent). The ~3,200 lines of tests at the tail (`:16536–19704`) move out too.
+
+## 8. Follow-on — the file-size gate (prevention)
+
+A separate task, not part of this plan: `tools/check-file-size.ps1` + a CI step + a CONTRIBUTING line. Fail
+when a tracked `.rs` file crosses a threshold (suggested **6,000 lines**) unless allowlisted with a linked
+split task. The allowlist is a debt register that only shrinks: the two monoliths go on it **with the split
+tasks this plan names** (§4–§5 now, §7 if justified). The gate stops *new* monoliths; this plan pays off the
+two known ones. Build it after this plan lands, so the allowlist links to real tasks.
+
+---
+
+## Order of work
+
+1. Extraction 1 (`engine/perf.rs`) — clean, ~250 lines + tests, low risk. Do first.
+2. Extraction 2 (`render/gpu/timing.rs`) — larger (~200 lines, ~15 sites), still pure motion. Do second.
+3. Re-measure heat/conflicts after both land. If conflicts still concentrate, open the full-split task (§7)
+   with evidence; otherwise the extraction saved the day and the full split stays unnecessary.
+4. Build the size gate (§8) once the split tasks exist to link to.

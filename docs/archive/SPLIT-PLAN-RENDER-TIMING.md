@@ -1,8 +1,11 @@
 # SPLIT-PLAN-RENDER-TIMING — the surgical extraction
 
-**Status: plan of record, 2026-12-09.** Two extractions, each pure code motion into its own module,
-each gated on the crate's tests. Not the full split of either monolith — see §5 for why, and what
-would justify that later.
+**Status: plan of record, 2026-12-09. Never executed.** Neither `gpu/timing.rs` nor `engine/perf.rs` was
+ever created; the plan was archived on 2026-12-25 (`b66326a`) without an execution note, and its line
+anchors had already drifted (~1,400 lines). **Superseded by
+[`../SPLIT-PLAN-MONOLITHS.md`](../SPLIT-PLAN-MONOLITHS.md)**, which re-measures, refreshes every anchor,
+and re-scopes the two extractions against the current tree. The figures and line ranges below are the
+2026-12-09 plan, kept as the record.
 
 ## 1. Why this cut and not another
 
