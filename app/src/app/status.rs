@@ -215,7 +215,7 @@ impl FerrousApp {
             }
             right.push(Reading::new(
                 Icon::Cpu,
-                format!("CPU {:.1}%", sys.own.cpu),
+                format!("CPU {:.1}%", share_of_pc(sys.own.cpu, sys.cores)),
                 6,
                 format!(
                     "Ferrous Studio's own use. The whole PC is at {:.0}%.",
@@ -346,9 +346,21 @@ fn encoder_words(id: &str) -> String {
     format!("{maker} {codec}")
 }
 
+/// A process reading counts one busy core as 100 %; the bar and its tip speak of the whole processor.
+fn share_of_pc(process: f32, cores: usize) -> f32 {
+    process / cores.max(1) as f32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bar said 173.8 % next to "the whole PC is at 15 %", on 32 threads.
+    #[test]
+    fn our_own_share_is_of_the_whole_processor() {
+        assert!((share_of_pc(173.8, 32) - 5.43).abs() < 0.01);
+        assert_eq!(share_of_pc(50.0, 0), 50.0);
+    }
 
     #[test]
     fn a_wide_bar_shows_every_reading() {
