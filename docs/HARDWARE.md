@@ -12,7 +12,7 @@ passing says nothing about another.
 | NVIDIA encoding, straight from the card | **Tested** | H.264 and HEVC on both PCs. AV1 needs an RTX 40 card or newer |
 | Graphics card use with the preview on | **Tested** | Under 1 % in Task Manager on the RTX 4070 Ti SUPER |
 | Game capture | **Tested** | Call of Duty |
-| Ferrous Link: JPEG, lossless and hardware | **Tested** | Between the two PCs |
+| Ferrous Link: JPEG, lossless and hardware | **Tested** | Between the two PCs. H.264 at 1440p60 for 45 minutes with a game using the whole card: 58 new pictures a second on average |
 | HDR screen capture | Runs, picture not compared | Used on an HDR screen every day. Bright highlights haven't been measured against OBS |
 | 4K60 recording and streaming, end to end | Untested | No 4K screen to try it on |
 | Drawing with Vulkan | Untested | `WGPU_BACKEND=vulkan cargo run --release -p ferrous` |

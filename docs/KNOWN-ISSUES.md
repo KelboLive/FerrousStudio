@@ -33,7 +33,7 @@ If you use one of these, a note on how it went really helps. [HARDWARE.md](HARDW
 | Other encoders than NVIDIA's | They work through FFmpeg, so each picture is copied through memory. That costs more than on NVIDIA. |
 | AV1 | Recording in AV1 needs MKV, MP4 or fragmented MP4. Replay clips use HEVC or H.264 instead. |
 | Twitch | Only takes H.264. Ferrous Studio warns you before you go live with something else. |
-| Ferrous Link | Use the same version on both PCs. Without a PIN, anyone on your network can watch. |
+| Ferrous Link | Use the same version on both PCs. Without a PIN, anyone on your network can watch. Only **Your whole picture** is encoded straight on an NVIDIA card; a single source or scene goes through FFmpeg. |
 | Hotkeys | They may not work while Ferrous Studio is hidden in the tray. |
 | Stream Deck and similar | The common requests work: scenes, sources, mute, volume, recording, streaming, replay and Studio Mode. [The full list](REMOTE.md). |
 | TikTok LIVE | Needs a Streamlabs account linked to your TikTok, and LIVE access from TikTok. |
@@ -43,5 +43,8 @@ If you use one of these, a note on how it went really helps. [HARDWARE.md](HARDW
 - **The preview slows down behind a game.** It drops to 30 fps when another window is in front, and stops when the window
   is completely covered, to leave the graphics card to your game. Your stream and recording don't change. You can turn the
   first one off under **View → Preview**.
+- **Your video skips pictures while you play.** A game that uses all of the graphics card leaves nothing for anyone else.
+  Turn on **Settings → Video → Let Ferrous Studio go first on the graphics card**, and limit the game's frame rate a
+  little.
 - **Some games can't be captured as a window or a game.** Use **Display Capture** instead.
 - **The microphone in the top bar only shows while you are live or recording.**

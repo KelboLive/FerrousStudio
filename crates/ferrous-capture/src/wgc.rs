@@ -2142,7 +2142,8 @@ pub struct GameSource {
     cursor: bool,
     fps: u32,
     max_fps: u32,
-    inner: Option<(WgcSource, u32, String)>,
+    /// The running capture, and the window it is of.
+    inner: Option<(WgcSource, u32, isize)>,
     /// Bumped whenever the captured window changes or goes away, so [`Source::frame_serial`] moves
     /// even when the new window's own count equals the old one's.
     window_changes: u64,
@@ -2169,7 +2170,7 @@ enum Found {
     /// The same window that is already captured.
     Same,
     /// A new game window, its capture already started (or failed to start).
-    Started(anyhow::Result<WgcSource>, u32, String),
+    Started(anyhow::Result<WgcSource>, u32, isize),
 }
 
 impl GameSource {
@@ -2292,10 +2293,7 @@ impl GameSource {
             .is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(300));
         let (program, cursor, fps, max_fps) =
             (self.program.clone(), self.cursor, self.fps, self.max_fps);
-        let current = self
-            .inner
-            .as_ref()
-            .map(|(_, pid, title)| (*pid, title.clone()));
+        let current = self.inner.as_ref().map(|(_, pid, window)| (*pid, *window));
         let (tx, rx) = crossbeam_channel::bounded(1);
         let spawned = std::thread::Builder::new()
             .name("game search".into())
@@ -2303,15 +2301,17 @@ impl GameSource {
                 let found = match find_game(&program) {
                     None => Found::Nothing(report.then(describe_big_windows)),
                     Some(w) => {
-                        let ident = (w.process_id().unwrap_or(0), w.title().unwrap_or_default());
+                        // The window itself, not its title: a game that writes its frame rate
+                        // there was captured anew at every search.
+                        let ident = (w.process_id().unwrap_or(0), w.as_raw_hwnd() as isize);
                         if current.is_some_and(|c| c == ident) {
                             Found::Same
                         } else {
                             log::info!(
                                 "game capture: capturing {} \"{}\"",
                                 process_name_of(&w).unwrap_or_default(),
-                                ident
-                                    .1
+                                w.title()
+                                    .unwrap_or_default()
                                     .chars()
                                     .filter(|c| !c.is_control()
                                         && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{feff}'))
@@ -2360,10 +2360,10 @@ impl GameSource {
                 }
             }
             Found::Same => {}
-            Found::Started(Ok(mut s), pid, title) => {
+            Found::Started(Ok(mut s), pid, window) => {
                 self.release();
                 s.set_activity(self.activity);
-                self.inner = Some((s, pid, title));
+                self.inner = Some((s, pid, window));
                 // Losing the game later is reported straight away.
                 self.last_report = None;
             }

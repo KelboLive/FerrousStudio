@@ -174,6 +174,16 @@ Play on one PC and stream from the other. Install the **same version** on both, 
 **Lowest delay** on a wired network and **Least network** on Wi-Fi. Set a **Pairing PIN**: without one, anyone on your
 network can watch. Press **Apply**.
 
+What does the work depends on **Picture**:
+
+| Picture | Who does the work |
+|---|---|
+| **Lowest delay** | The processor sends each frame as a JPEG picture. **Full color detail** takes about twice the work |
+| **Least network** | The encoder you choose. With **Your whole picture** and an NVIDIA encoder it stays on the graphics card; anything else goes through FFmpeg, which costs more |
+| **Lossless** | The processor, and a very fast network |
+
+If the picture stutters while you play, see [Fixing problems](#13-fixing-problems).
+
 **On the streaming PC:** press **+** in Sources, choose **Ferrous Link**, pick the other PC and type the PIN.
 
 If it isn't in the list, allow Ferrous Studio in Windows Firewall on both PCs, or type the address shown under **On the
