@@ -63,6 +63,9 @@ jobs:
       - name: Release tool tests
         run: python -m unittest discover -s tools -p "test_*.py"
 
+      - name: File size gate
+        run: pwsh -File tools/check-file-size.ps1
+
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_VERSION }}

@@ -45,6 +45,7 @@ cargo nextest run --workspace --profile ci --cargo-profile ci-test --locked
 cargo test --workspace --doc --locked --profile ci-test
 python tools/check_links.py
 python -m unittest discover -s tools -p "test_*.py"
+pwsh -File tools/check-file-size.ps1
 ```
 
 The documentation build is checked too:
@@ -70,6 +71,8 @@ Good to know:
 - **Interface changes need a screenshot.** Use the shared pieces in `app/src/kit.rs`, `sheet.rs`, `theme.rs` and
   `icons.rs`, so new things match the rest. Write labels in plain words.
 - **Update the docs in the same pull request** if you change what the app does or how it is built.
+- **Keep files small.** A tracked `.rs` file over 6,000 lines fails `tools/check-file-size.ps1`. Split in the
+  same change, or add an allowlist entry with a reason and a linked task — the register only shrinks.
 - **A new setting** needs a default for people who already have a profile, and a line in both
   `crates/ferrous-core/tests/fixtures/new-user*.json` files. A test fails until it is there.
 - **Don't include** stream keys, recordings or anything from `out/` or `target/`.

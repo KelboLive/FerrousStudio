@@ -159,13 +159,25 @@ If it happens: `gpu.rs` first, re-estimate after. The natural seams are the file
 `Nv12Pass` (:9530–10152) — each can move to its own file under `gpu/` (which exists; `gpu/aside.rs` is the
 precedent). The ~3,200 lines of tests at the tail (`:16536–19704`) move out too.
 
-## 8. Follow-on — the file-size gate (prevention)
+## 8. The file-size gate (prevention) — landed 2026-12-27
 
-A separate task, not part of this plan: `tools/check-file-size.ps1` + a CI step + a CONTRIBUTING line. Fail
-when a tracked `.rs` file crosses a threshold (suggested **6,000 lines**) unless allowlisted with a linked
-split task. The allowlist is a debt register that only shrinks: the two monoliths go on it **with the split
-tasks this plan names** (§4–§5 now, §7 if justified). The gate stops *new* monoliths; this plan pays off the
-two known ones. Build it after this plan lands, so the allowlist links to real tasks.
+`tools/check-file-size.ps1` + a CI step in `.github/workflows/windows.yml` + a CONTRIBUTING line. A tracked
+`.rs` file over **6,000 lines** fails unless allowlisted; `vendor/` is skipped (upstream code). The allowlist
+is a debt register that only shrinks — an entry whose file drops under the threshold fails as stale.
+
+Measured on landing (2026-12-27, `4911e4f`): **four** files are over the threshold, not two, and the
+allowlist carries all four honestly:
+
+| file | lines | entry |
+|---|---|---|
+| `crates/ferrous-render/src/gpu.rs` | 19,704 | monolith; task = §5 extraction, §7 full split gated on evidence |
+| `crates/ferrous-engine/src/lib.rs` | 19,683 | monolith; task = §4 extraction, §7 full split gated on evidence |
+| `crates/ferrous-nvenc/src/sys.rs` | 9,854 | bindgen-generated; permanent exemption, not debt |
+| `crates/ferrous-link/src/receiver.rs` | 7,451 | real debt, no split task yet; candidate for the next replan |
+
+The gate stops *new* monoliths; this plan pays off the two known ones. Verified both directions on landing:
+default run PASS (333 files checked, 4 allowlisted); threshold 5,000 fails on the first unallowlisted file
+(`crates/ferrous-output/src/lib.rs`, 5,051); threshold 20,000 fails every entry as stale.
 
 ---
 
@@ -175,4 +187,4 @@ two known ones. Build it after this plan lands, so the allowlist links to real t
 2. Extraction 2 (`render/gpu/timing.rs`) — larger (~200 lines, ~15 sites), still pure motion. Do second.
 3. Re-measure heat/conflicts after both land. If conflicts still concentrate, open the full-split task (§7)
    with evidence; otherwise the extraction saved the day and the full split stays unnecessary.
-4. Build the size gate (§8) once the split tasks exist to link to.
+4. The size gate (§8) has landed; its allowlist links to the split tasks above.
