@@ -51,8 +51,7 @@ pwsh -File tools/gpu-probe.ps1 -Launch
 
 These symbols are checked by `tools/check-doc-claims.ps1` because older notes were wrong about them: outputs end through
 `StopOutcome` / `StopReport` (with `bytes_written`) in `ferrous-output`, and the vertical canvas is only drawn when
-`vertical_demanded` says so. Sources report an unchanged picture through `frame_serial`, and
-`SHELL_DRAWS_THE_PREVIEW_RING` is off in `app/`.
+`vertical_demanded` says so. Sources report an unchanged picture through `frame_serial`.
 
 ## Gotchas
 

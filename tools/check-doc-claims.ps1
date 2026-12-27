@@ -7,7 +7,7 @@
     Three documentation errors were found by hand on 2026-12-09, and each one cost something:
 
       * CLAUDE.md's queue listed five items as remaining that were all built, and a lane was sent
-        at finished work (#10, which SHELL_DRAWS_THE_PREVIEW_RING = false already fixed);
+        at finished work (#10, already fixed by the time the checker was written);
       * AUDIT-SUMMARY #35 said "media/camera" when the camera has no GPU path at all;
       * AUDIT-SUMMARY #25 said "count them" about buffers that are host memory, not VRAM.
 
@@ -45,7 +45,8 @@ $claims = @(
     @{ Doc = 'CLAUDE.md'; Symbol = 'bytes_written';                Where = 'crates/ferrous-output/src' }
     @{ Doc = 'CLAUDE.md'; Symbol = 'vertical_demanded';            Where = 'crates/ferrous-engine/src' }
     @{ Doc = 'CLAUDE.md'; Symbol = 'frame_serial';                 Where = 'crates/ferrous-capture/src' }
-    @{ Doc = 'CLAUDE.md'; Symbol = 'SHELL_DRAWS_THE_PREVIEW_RING'; Where = 'app/src' }
+    # SHELL_DRAWS_THE_PREVIEW_RING was claimed here until the redesign (54dfcac, 2026-12-24) removed
+    # the shell's whole A/B preview-ring path; nothing in app/src is left to claim.
 
     # AUDIT-SUMMARY rows are deliberately absent: its "one-line fix" column names the symbol a
     # *proposed* change would touch, not one that has landed. A claim here must be a statement that
