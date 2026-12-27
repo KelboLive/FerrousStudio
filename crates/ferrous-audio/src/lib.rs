@@ -836,6 +836,104 @@ const DEVICE_NOTICE_CAP: usize = 32;
 
 /// Appends a notice to `watch` (bounded), logging it once. A run of identical messages from one slot
 /// is collapsed: a device that is plugged and unplugged ten times must not fill the UI with noise.
+/// A channel with a device of its own, such as one of a GoXLR's.
+struct ExtraInput {
+    channel: Arc<AudioChannel>,
+    name: String,
+    device: String,
+    loopback: bool,
+    stream: Option<cpal::Stream>,
+    health: Arc<StreamHealth>,
+    /// Not before this, so a device that opens and stops at once is not opened in a loop.
+    next_try: Option<Instant>,
+    /// The user was told that it is silent.
+    told: bool,
+}
+
+impl ExtraInput {
+    fn new(channel: Arc<AudioChannel>, e: &ferrous_core::ExtraAudioInput) -> Self {
+        Self {
+            channel,
+            name: e.name.clone(),
+            device: e.device.clone(),
+            loopback: e.loopback,
+            stream: None,
+            health: Arc::default(),
+            next_try: None,
+            told: false,
+        }
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        (self.stream.is_none() || self.health.failed.load(Ordering::Relaxed))
+            && self.next_try.is_none_or(|at| now >= at)
+    }
+
+    fn open(&mut self, host: &cpal::Host, now: Instant) -> Result<(), String> {
+        self.next_try = Some(now + DEVICE_RETRY);
+        if self.stream.take().is_some() {
+            log::warn!("\"{}\" stopped: {}", self.name, self.health.reason());
+        }
+        self.health.failed.store(false, Ordering::Relaxed);
+        let (device, buffer) = (Some(self.device.as_str()), self.channel.buffer.clone());
+        let opened = if self.loopback {
+            open_desktop(host, device, buffer, &self.health)
+        } else {
+            open_mic(host, device, buffer, &self.health)
+        };
+        self.channel.active.store(opened.is_ok(), Ordering::Relaxed);
+        self.stream = Some(opened.map_err(|e| format!("{e:#}"))?.0);
+        Ok(())
+    }
+}
+
+/// Opens what is not running, and tells the user once when a channel falls silent and once when it
+/// is back. They used to be opened a single time, at the start: a GoXLR that was plugged in later,
+/// or held by another app, stayed silent without a word.
+fn tend_extras(extras: &mut [ExtraInput], host: &cpal::Host, mixer: &Mixer, now: Instant) {
+    let (mut silent, mut back, mut why) = (Vec::new(), Vec::new(), String::new());
+    for e in extras.iter_mut().filter(|e| e.due(now)) {
+        match e.open(host, now) {
+            Ok(()) if e.told => {
+                e.told = false;
+                back.push(e.name.clone());
+            }
+            Ok(()) => {}
+            Err(error) if !e.told => {
+                e.told = true;
+                log::warn!("\"{}\" unavailable: {error}", e.name);
+                why = plain_open_error(&error);
+                silent.push(e.name.clone());
+            }
+            Err(_) => {}
+        }
+    }
+    if !silent.is_empty() {
+        let message = extras_silent(&silent, &why);
+        mixer.push_device_notice(DeviceKind::Output, message, true);
+    }
+    if !back.is_empty() {
+        let message = format!("Sound is back from {}", listed(&back));
+        mixer.push_device_notice(DeviceKind::Output, message, false);
+    }
+}
+
+/// "System", "System and Game", "System, Game and Chat".
+fn listed(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
+fn extras_silent(names: &[String], why: &str) -> String {
+    format!(
+        "No sound from {}: {why}. Ferrous Studio keeps trying.",
+        listed(names)
+    )
+}
+
 /// AUDCLNT_E_DEVICE_IN_USE: an app opened the device in exclusive mode.
 const DEVICE_IN_USE: u32 = 0x8889_000A;
 
@@ -1286,6 +1384,7 @@ impl Mixer {
         step: &DeviceStep,
         opened: Result<String, String>,
     ) {
+        let unheard = self.nobody_listens(kind);
         let in_use = opened
             .as_ref()
             .err()
@@ -1405,8 +1504,23 @@ impl Mixer {
             notice = Some((held_message(kind), true));
         }
         if let Some((message, error)) = notice {
-            push_notice(&mut watch, kind, message, error);
+            if !(error && unheard) {
+                push_notice(&mut watch, kind, message, error);
+            }
         }
+    }
+
+    /// A failure of the monitoring device while no headphone button is on. It is open all the time,
+    /// but a warning about it would be about something the user doesn't use. The retry says it as
+    /// soon as they do.
+    fn nobody_listens(&self, kind: DeviceKind) -> bool {
+        kind == DeviceKind::Monitor
+            && self.master_monitor() == MonitorMode::Off
+            && self
+                .channels
+                .lock()
+                .iter()
+                .all(|c| c.monitor() == MonitorMode::Off)
     }
 
     /// Records a user-requested switch that succeeded (device thread).
@@ -1428,6 +1542,9 @@ impl Mixer {
     /// Records a refused user switch: the previous device is still open (§14.15).
     pub(crate) fn note_device_error(&self, kind: DeviceKind, message: String) {
         self.watch.lock().slots[kind.index()].error = Some(message.clone());
+        if self.nobody_listens(kind) {
+            return;
+        }
         self.push_device_notice(kind, message, true);
     }
 
@@ -1733,33 +1850,12 @@ impl AudioEngine {
                             }
                         }
                     }
-                    let extras_opened: Vec<(Arc<AudioChannel>, cpal::Stream)> = extras
+                    let mut extras: Vec<ExtraInput> = extras
                         .iter()
                         .filter(|(_, e)| e.enabled && !e.device.trim().is_empty())
-                        .filter_map(|(ch, e)| {
-                            let ignore = Arc::new(StreamHealth::default());
-                            let opened = if e.loopback {
-                                open_desktop(
-                                    &host,
-                                    Some(e.device.as_str()),
-                                    ch.buffer.clone(),
-                                    &ignore,
-                                )
-                            } else {
-                                open_mic(&host, Some(e.device.as_str()), ch.buffer.clone(), &ignore)
-                            };
-                            match opened {
-                                Ok((s, _)) => {
-                                    ch.active.store(true, Ordering::Relaxed);
-                                    Some((ch.clone(), s))
-                                }
-                                Err(e2) => {
-                                    log::warn!("\"{}\" unavailable: {e2}", e.name);
-                                    None
-                                }
-                            }
-                        })
+                        .map(|(ch, e)| ExtraInput::new(ch.clone(), e))
                         .collect();
+                    tend_extras(&mut extras, &host, &mixer, Instant::now());
                     // Monitoring output: plays the mix of channels set to monitor. Kept open even
                     // when nothing is being monitored (the mixer then sends no chunks at all, so
                     // the callback just writes silence): tearing a WASAPI stream down and reopening
@@ -1830,6 +1926,7 @@ impl AudioEngine {
                             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
                         }
+                        tend_extras(&mut extras, &host, &mixer, Instant::now());
                         for kind in DeviceKind::ALL {
                             let k = kind.index();
                             if !watched[k] {
@@ -1950,7 +2047,7 @@ impl AudioEngine {
                             }
                         }
                     }
-                    drop((streams, extras_opened));
+                    drop((streams, extras));
                 })
                 .expect("spawn audio device thread")
         };
@@ -4408,6 +4505,46 @@ mod reopen_tests {
         // The third backs off 250 ms.
         assert_eq!(g.on_error(KEY, 60_002), ReopenAction::Wait);
         assert_eq!(g.on_error(KEY, 60_252), ReopenAction::Retry);
+    }
+
+    #[test]
+    fn silent_channels_are_named_in_one_message() {
+        let names: Vec<String> = ["System", "Game", "Chat"].map(String::from).into();
+        assert_eq!(listed(&names[..1]), "System");
+        assert_eq!(listed(&names[..2]), "System and Game");
+        assert_eq!(
+            extras_silent(&names, "it was unplugged or turned off"),
+            "No sound from System, Game and Chat: it was unplugged or turned off. Ferrous Studio \
+             keeps trying."
+        );
+    }
+
+    /// Every GoXLR channel is tried again, but not in a loop.
+    #[test]
+    fn a_silent_channel_is_tried_again_after_a_while() {
+        let mixer = Mixer::default();
+        let ch = mixer.add_permanent("goxlr-system", "System", 1.0);
+        let mut e = ExtraInput::new(ch, &ferrous_core::ExtraAudioInput::default());
+        let t = Instant::now();
+        assert!(e.due(t), "straight away at the start");
+        e.next_try = Some(t + DEVICE_RETRY);
+        assert!(!e.due(t + Duration::from_secs(1)));
+        assert!(e.due(t + DEVICE_RETRY));
+    }
+
+    #[test]
+    fn monitoring_nobody_uses_is_not_warned_about() {
+        let mixer = Mixer::default();
+        let ch = mixer.add_permanent("mic", "Mic", 1.0);
+        mixer.note_device_error(DeviceKind::Monitor, "held".into());
+        assert!(mixer.take_device_notices().is_empty());
+        assert!(mixer.device_state(DeviceKind::Monitor).error.is_some());
+        ch.set_monitor(MonitorMode::MonitorAndOutput);
+        mixer.note_device_error(DeviceKind::Monitor, "held".into());
+        assert_eq!(mixer.take_device_notices().len(), 1);
+        ch.set_monitor(MonitorMode::Off);
+        mixer.note_device_error(DeviceKind::Output, "held".into());
+        assert_eq!(mixer.take_device_notices().len(), 1, "desktop sound always");
     }
 
     #[test]

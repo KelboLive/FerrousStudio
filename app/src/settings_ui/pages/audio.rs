@@ -70,7 +70,7 @@ impl SettingsWindow {
             let what = if added {
                 "Its channels are in the Audio Mixer, in a group called GoXLR"
             } else {
-                "Adds System, Game, Chat, Music, Sample and the Chat Mic as mixer channels"
+                "Adds System, Game, Chat, Music and Sample to the mixer, and uses its Chat Mic as your microphone"
             };
             row(ui, "audio.extra_inputs", name, what, None, |ui| {
                 if added {
@@ -81,6 +81,10 @@ impl SettingsWindow {
                     if kit::button(ui, Some(Icon::Plus), "Set up my GoXLR").clicked() {
                         let mut chans = ferrous_audio::goxlr::build_channels(d);
                         self.draft.audio.extra_inputs.append(&mut chans);
+                        // A microphone the user picked themselves stays.
+                        if self.draft.audio.mic_device.is_none() {
+                            self.draft.audio.mic_device.clone_from(&d.mic);
+                        }
                     }
                 }
             });

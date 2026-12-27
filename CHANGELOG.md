@@ -7,6 +7,10 @@ Newest first. What changed for people using the app. Older entries link to work 
 
 - When another app keeps your sound device to itself, Ferrous Studio says so once, in plain words. It showed a Windows
   error number, three times over, and again every few seconds.
+- **GoXLR channels** that couldn't be opened stayed silent without a word. They are tried again until they work, also after
+  the GoXLR was unplugged, and you are told.
+- **Set up my GoXLR** also picks its Chat Mic as your microphone, as it always said it did.
+- No more warnings about the headphone buttons' sound device while none of them is on.
 
 ## v1.2.0 - 2026-12-27
 
