@@ -381,7 +381,7 @@ pub struct FerrousApp {
     goxlr_misses: u32,
     /// The last audio-device notice the shell turned into a toast (see `device_notice_toasts`), so
     /// a device that keeps failing says so once instead of every time the engine reports it again.
-    last_device_notice: Option<(ferrous_audio::DeviceKind, String)>,
+    last_device_notice: [Option<String>; 3],
     /// The engine's per-slot device errors, in `device_states` order (input, output, monitoring).
     /// Refreshed when a notice says one changed and while one is up; the mixer's built-in strips
     /// show them (`audio_slot`). All `None` on a healthy machine.
@@ -655,7 +655,7 @@ impl FerrousApp {
             goxlr,
             goxlr_checked: std::time::Instant::now(),
             goxlr_misses,
-            last_device_notice: None,
+            last_device_notice: Default::default(),
             audio_device_errors: [None, None, None],
             // The engine's monitor and timings were set to match the loaded docks above.
             sysmon_active: sysmon,
@@ -2074,7 +2074,7 @@ mod tests {
             error: true,
             serial: 7,
         };
-        let mut shown = None;
+        let mut shown = Default::default();
         // The engine collapses a consecutive run in its own ring; a repeat that survives a take
         // (the ring was empty when the device failed the same way again) is still one report.
         let toasts = device_notice_toasts(vec![failing.clone(), failing.clone()], &mut shown);
@@ -2082,8 +2082,9 @@ mod tests {
         // A later frame's repeat is the same report, not a second toast.
         assert!(device_notice_toasts(vec![failing.clone()], &mut shown).is_empty());
         // What was shown is the notice's own sentence, still naming the device.
-        let (kind, message) = shown.expect("the first notice is the one kept");
-        assert_eq!(kind, DeviceKind::Input);
+        let message = shown[audio_slot(DeviceKind::Input)]
+            .as_ref()
+            .expect("the first notice is the one kept");
         assert!(message.contains("USB Microphone"), "{message}");
     }
 
@@ -2110,7 +2111,7 @@ mod tests {
              \"Speakers\" until it comes back",
             2,
         );
-        let mut shown = None;
+        let mut shown = Default::default();
         let toasts = device_notice_toasts(vec![mic.clone(), desk.clone()], &mut shown);
         assert_eq!(
             toasts,
@@ -2119,6 +2120,44 @@ mod tests {
         );
         assert!(toasts[0].0.contains("USB Microphone"));
         assert!(toasts[1].0.contains("Headphones (Realtek Audio)"));
+    }
+
+    /// Desktop sound and monitoring use one device. While another app held it, both failed at every
+    /// retry, and each made the other's message look new: the warnings came back every five seconds.
+    #[test]
+    fn two_slots_failing_in_turn_are_told_about_once() {
+        use ferrous_audio::{DeviceKind, DeviceNotice};
+        let notice = |kind, message: &str| DeviceNotice {
+            kind,
+            message: message.to_string(),
+            error: true,
+            serial: 1,
+        };
+        let mut shown = Default::default();
+        let both = vec![
+            notice(DeviceKind::Output, "held"),
+            notice(DeviceKind::Monitor, "held"),
+        ];
+        assert_eq!(device_notice_toasts(both.clone(), &mut shown).len(), 1);
+        for _ in 0..3 {
+            assert!(device_notice_toasts(both.clone(), &mut shown).is_empty());
+        }
+        // Different words, in turn: each once.
+        let mut shown = Default::default();
+        let both = vec![
+            notice(DeviceKind::Output, "a"),
+            notice(DeviceKind::Monitor, "b"),
+        ];
+        assert_eq!(device_notice_toasts(both.clone(), &mut shown).len(), 2);
+        assert!(device_notice_toasts(both, &mut shown).is_empty());
+        // Back, then gone again: worth saying again.
+        let mut back = notice(DeviceKind::Output, "back");
+        back.error = false;
+        assert_eq!(device_notice_toasts(vec![back], &mut shown).len(), 1);
+        assert_eq!(
+            device_notice_toasts(vec![notice(DeviceKind::Output, "a")], &mut shown).len(),
+            1
+        );
     }
 
     /// The mixer's two built-in strips are the two device slots; a soundboard or an extra input

@@ -836,6 +836,64 @@ const DEVICE_NOTICE_CAP: usize = 32;
 
 /// Appends a notice to `watch` (bounded), logging it once. A run of identical messages from one slot
 /// is collapsed: a device that is plugged and unplugged ten times must not fill the UI with noise.
+/// AUDCLNT_E_DEVICE_IN_USE: an app opened the device in exclusive mode.
+const DEVICE_IN_USE: u32 = 0x8889_000A;
+
+fn held_by_another_app(error: &str) -> bool {
+    error.contains(&(DEVICE_IN_USE as i32).to_string())
+}
+
+/// The same words for desktop sound and monitoring: they use one device, and it is one problem.
+fn held_message(kind: DeviceKind) -> String {
+    let what = match kind {
+        DeviceKind::Input => "microphone",
+        DeviceKind::Output | DeviceKind::Monitor => "speakers or headphones",
+    };
+    format!(
+        "Another app is keeping your {what} to itself, so Ferrous Studio can't use the sound. Close \
+         that app, or turn off exclusive mode for the device in Windows' sound settings."
+    )
+}
+
+/// What to say when `what` could not be opened.
+fn open_failed(kind: DeviceKind, what: &str, error: &str) -> String {
+    if held_by_another_app(error) {
+        log::warn!("audio device: {error}");
+        return held_message(kind);
+    }
+    format!("{what} unavailable: {}", plain_open_error(error))
+}
+
+/// Why a device did not open, in words. Windows has no text for its own sound errors, so all the
+/// user saw was a number. The number goes to the log.
+fn plain_open_error(error: &str) -> String {
+    const KNOWN: [(u32, &str); 5] = [
+        (
+            DEVICE_IN_USE,
+            "another app is keeping it to itself. Close that app, or turn off exclusive mode for the \
+             device in Windows' sound settings",
+        ),
+        // AUDCLNT_E_DEVICE_INVALIDATED
+        (0x8889_0004, "it was unplugged or turned off"),
+        // AUDCLNT_E_UNSUPPORTED_FORMAT
+        (0x8889_0008, "it uses a sound format that doesn't work here"),
+        // AUDCLNT_E_SERVICE_NOT_RUNNING
+        (0x8889_0010, "Windows' sound service isn't running"),
+        // E_ACCESSDENIED
+        (
+            0x8007_0005,
+            "Windows doesn't allow it. Check the microphone settings under Privacy & security",
+        ),
+    ];
+    for (code, words) in KNOWN {
+        if error.contains(&(code as i32).to_string()) {
+            log::warn!("audio device: {error}");
+            return words.to_string();
+        }
+    }
+    error.to_string()
+}
+
 fn push_notice(watch: &mut DeviceWatch, kind: DeviceKind, message: String, error: bool) {
     let repeated = watch
         .notices
@@ -1228,6 +1286,11 @@ impl Mixer {
         step: &DeviceStep,
         opened: Result<String, String>,
     ) {
+        let in_use = opened
+            .as_ref()
+            .err()
+            .is_some_and(|e| held_by_another_app(e));
+        let opened = opened.map_err(|e| plain_open_error(&e));
         let mut watch = self.watch.lock();
         let mut notice: Option<(String, bool)> = None;
         {
@@ -1258,7 +1321,7 @@ impl Mixer {
                         // the slot keeps reporting it; only the error is new.
                         state.error = Some(e.clone());
                         notice =
-                            Some((format!("could not open the new system default: {e}"), true));
+                            Some((format!("can't use the new default sound device: {e}"), true));
                     }
                 },
                 DeviceStep::FallBack { lost } => match opened {
@@ -1337,6 +1400,9 @@ impl Mixer {
                     }
                 },
             }
+        }
+        if in_use {
+            notice = Some((held_message(kind), true));
         }
         if let Some((message, error)) = notice {
             push_notice(&mut watch, kind, message, error);
@@ -1637,7 +1703,7 @@ impl AudioEngine {
                                 log::warn!("desktop audio unavailable: {e}");
                                 mixer.note_device_error(
                                     DeviceKind::Output,
-                                    format!("desktop audio unavailable: {e:#}"),
+                                    open_failed(DeviceKind::Output, "desktop audio", &format!("{e:#}")),
                                 );
                             }
                         }
@@ -1662,7 +1728,7 @@ impl AudioEngine {
                                 log::warn!("microphone unavailable: {e}");
                                 mixer.note_device_error(
                                     DeviceKind::Input,
-                                    format!("microphone unavailable: {e:#}"),
+                                    open_failed(DeviceKind::Input, "microphone", &format!("{e:#}")),
                                 );
                             }
                         }
@@ -1712,7 +1778,7 @@ impl AudioEngine {
                             log::info!("audio monitoring unavailable: {e}");
                             mixer.note_device_error(
                                 DeviceKind::Monitor,
-                                format!("audio monitoring unavailable: {e:#}"),
+                                open_failed(DeviceKind::Monitor, "audio monitoring", &format!("{e:#}")),
                             );
                         }
                     }
@@ -4342,6 +4408,31 @@ mod reopen_tests {
         // The third backs off 250 ms.
         assert_eq!(g.on_error(KEY, 60_002), ReopenAction::Wait);
         assert_eq!(g.on_error(KEY, 60_252), ReopenAction::Retry);
+    }
+
+    #[test]
+    fn a_device_another_app_keeps_is_said_in_words() {
+        let raw = "Failed to initialize audio client: OS Error -2004287478 (FormatMessageW() \
+                   returned error 317) (os error -2004287478)";
+        let said = plain_open_error(raw);
+        assert!(said.starts_with("another app is keeping it"), "{said}");
+        assert!(!said.contains("2004287478"));
+        assert_eq!(plain_open_error("something else"), "something else");
+        // One problem, one sentence.
+        let desktop = open_failed(DeviceKind::Output, "desktop audio", raw);
+        assert_eq!(
+            desktop,
+            open_failed(DeviceKind::Monitor, "audio monitoring", raw)
+        );
+        assert!(
+            desktop.starts_with("Another app is keeping your speakers"),
+            "{desktop}"
+        );
+        assert!(open_failed(DeviceKind::Input, "microphone", raw).contains("your microphone"));
+        assert_eq!(
+            open_failed(DeviceKind::Input, "microphone", "gone"),
+            "microphone unavailable: gone"
+        );
     }
 
     /// A real unplug (fallback to the default) or the device returning by label is a *different*

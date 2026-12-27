@@ -21,8 +21,9 @@ pub(super) fn strip_audio_slot(id: &str) -> Option<usize> {
 }
 
 /// The toasts one drained batch of engine device notices becomes: each notice's **own sentence**, in
-/// the order the engine published them, with a notice identical to the one shown last collapsed to
-/// nothing. `shown` is carried across frames by the shell, not reset per batch, so a device that
+/// the order the engine published them, with a notice identical to the one shown last for that slot
+/// collapsed to nothing. (Kept per slot: two devices failing in turn would otherwise each make the
+/// other's message new again, every few seconds.) `shown` is carried across frames by the shell, not reset per batch, so a device that
 /// keeps failing is reported once - and the first report for it is never dropped, because it is the
 /// one that sets `shown`.
 ///
@@ -30,17 +31,18 @@ pub(super) fn strip_audio_slot(id: &str) -> Option<usize> {
 /// batch returns an empty `Vec` without touching the heap, which is the ordinary frame.
 pub(super) fn device_notice_toasts(
     notices: Vec<ferrous_audio::DeviceNotice>,
-    shown: &mut Option<(ferrous_audio::DeviceKind, String)>,
+    shown: &mut [Option<String>; 3],
 ) -> Vec<(String, bool)> {
     let mut toasts = Vec::new();
     for notice in notices {
-        if shown
-            .as_ref()
-            .is_some_and(|(kind, message)| *kind == notice.kind && *message == notice.message)
-        {
+        let slot = audio_slot(notice.kind);
+        let said = shown[slot].as_ref() == Some(&notice.message);
+        // Two slots on one device say the same thing: once is enough.
+        let said_for_another = notice.error && shown.iter().flatten().any(|m| *m == notice.message);
+        shown[slot] = Some(notice.message.clone());
+        if said || said_for_another {
             continue;
         }
-        *shown = Some((notice.kind, notice.message.clone()));
         toasts.push((notice.message, notice.error));
     }
     toasts
