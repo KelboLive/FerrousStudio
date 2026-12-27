@@ -8,7 +8,7 @@
 mod aside;
 pub use aside::{AsideKind, AsidePixels, AsideSize};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -4181,8 +4181,11 @@ pub struct GpuCompositor {
     side_held: Vec<Arc<ferrous_core::SharedFrame>>,
     /// Studio Mode's pane, Multiview tiles and the watched source (see [`aside`]).
     asides: aside::Asides,
-    /// The last submission nobody read back (see [`Self::pace_unread`]).
-    unread: Option<wgpu::SubmissionIndex>,
+    /// Pictures nobody reads back that the card has not finished yet, oldest first (see
+    /// [`Self::set_aside`]).
+    late: VecDeque<Late>,
+    /// Timestamp buffers of finished ones, for the next.
+    spare_ts: Vec<wgpu::Buffer>,
     /// Set while a side render uploads its layers (see `texture_for`).
     side_preparing: bool,
     /// Set while the multiview sheet's tiles upload. Kept apart from the preview's set: the pane and
@@ -4746,7 +4749,8 @@ impl GpuCompositor {
             side_used: Vec::new(),
             side_held: Vec::new(),
             asides: Default::default(),
-            unread: None,
+            late: VecDeque::new(),
+            spare_ts: Vec::new(),
             side_preparing: false,
             sheet_preparing: false,
             sheet_held: Vec::new(),
@@ -5297,6 +5301,7 @@ impl GpuCompositor {
         for slot in 0..self.slots.len() {
             self.drain(slot);
         }
+        self.late.clear();
         let target = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("canvas"),
             size: wgpu::Extent3d {
@@ -5469,6 +5474,7 @@ impl GpuCompositor {
         for slot in 0..self.slots.len() {
             self.drain(slot);
         }
+        self.late.clear();
         self.target = None;
         self.target_view = None;
         self.slots.clear();
@@ -6263,6 +6269,9 @@ impl GpuCompositor {
             if !stale {
                 let cur = 1 - prev;
                 self.record(&groups, cur, nv12, draw_prefix);
+                if self.slots[prev].reads_no_pixels() {
+                    self.set_aside(prev);
+                }
                 let frame = self.collect(prev, buf);
                 self.pending = Some(cur);
                 self.pending_since = Some(std::time::Instant::now());
@@ -8295,15 +8304,70 @@ impl GpuCompositor {
         Some(self.collect(0, buf))
     }
 
-    /// A picture nobody reads back needs no waiting for. Waiting for the one before it instead
-    /// keeps the GPU at most a frame behind, without standing still for this frame's drawing.
+    /// A picture nobody reads back needs no waiting for.
     fn pace_unread(&mut self, slot: usize) {
         if self.slots[slot].expect == 0 {
-            let current = self.slots[slot].sub.take();
-            self.slots[slot].sub = std::mem::replace(&mut self.unread, current);
-        } else {
-            self.unread = None;
+            self.set_aside(slot);
         }
+    }
+
+    /// Lets the card finish `slot`'s picture in its own time; [`Self::settle_late`] keeps count.
+    ///
+    /// The card can be late with a picture that is little work: busy with a game, or with its queue
+    /// held up by a window. Waiting for each one then costs whole frames. Seen on a PC at 50 a
+    /// second instead of 60, with the card at 11 % and our own work at 0.3 %.
+    fn set_aside(&mut self, slot: usize) {
+        let s = &mut self.slots[slot];
+        let Some(sub) = s.sub.take() else { return };
+        let ts = if s.has_ts { s.ts.take() } else { None };
+        if ts.is_some() {
+            s.ts = Some(
+                self.spare_ts
+                    .pop()
+                    .unwrap_or_else(|| map_buffer(&self.device, "ts read", PREVIEW_TS_SLOT + 16)),
+            );
+        }
+        self.late.push_back(Late {
+            sub,
+            ts,
+            done: std::mem::take(&mut s.done),
+            expect: std::mem::take(&mut s.expect),
+            yuv_timed: s.yuv_timed,
+            preview_timed: s.preview_timed,
+        });
+        s.has_ts = false;
+    }
+
+    /// Lets go of the late pictures that are finished, and waits only while the card is more than
+    /// [`MAX_LATE`] behind. False if it did not finish one within `GPU_WAIT_LIMIT`.
+    fn settle_late(&mut self) -> bool {
+        while let Some(l) = self.late.front() {
+            let limit = if self.late.len() > MAX_LATE {
+                GPU_WAIT_LIMIT
+            } else {
+                std::time::Duration::ZERO
+            };
+            let finished = wait_done(&self.device, Some(l.sub.clone()), &l.done, l.expect, limit);
+            if !finished && limit.is_zero() {
+                break;
+            }
+            let Some(l) = self.late.pop_front() else {
+                break;
+            };
+            if let Some(ts) = l.ts {
+                if finished {
+                    self.read_times(&ts, l.yuv_timed, l.preview_timed);
+                }
+                ts.unmap();
+                self.spare_ts.push(ts);
+            }
+            if !finished {
+                self.note_stall();
+                return false;
+            }
+            self.stalls = 0;
+        }
+        true
     }
 
     /// Draws `groups` into a transition scratch texture (clear, every group, own submit). One
@@ -8704,6 +8768,15 @@ impl GpuCompositor {
     /// Gives up on `slot`'s work: the GPU didn't finish in time. Cancels the pending mappings and
     /// forgets their completion count, so a late callback can't be mistaken for the next frame's.
     fn abandon(&mut self, slot: usize) {
+        self.note_stall();
+        self.unmap_slot(slot);
+        let s = &mut self.slots[slot];
+        s.sub = None;
+        s.expect = 0;
+        s.done = Arc::new(AtomicUsize::new(0));
+    }
+
+    fn note_stall(&mut self) {
         self.stalls += 1;
         self.stalls_total += 1;
         if self.stalls == 1 || self.stalls.is_multiple_of(20) {
@@ -8713,11 +8786,6 @@ impl GpuCompositor {
                 self.stalls
             );
         }
-        self.unmap_slot(slot);
-        let s = &mut self.slots[slot];
-        s.sub = None;
-        s.expect = 0;
-        s.done = Arc::new(AtomicUsize::new(0));
     }
 
     fn unmap_slot(&self, slot: usize) {
@@ -8757,9 +8825,28 @@ impl GpuCompositor {
         Vec::with_capacity(len)
     }
 
+    /// What a picture nobody reads back is handed over as.
+    fn no_pixels_frame(&self) -> VideoFrame {
+        VideoFrame {
+            width: self.width,
+            height: self.height,
+            data: Arc::new(Vec::new()),
+            nv12: None,
+            nv12_jfif: false,
+            gpu: None,
+            src_nv12: None,
+            changes: None,
+        }
+    }
+
     fn collect(&mut self, slot: usize, buf: Vec<u8>) -> VideoFrame {
-        // Wait (a no-op when the GPU is already done) but keep the mappings.
         let waited = std::time::Instant::now();
+        // The late ones came first, so a wait for this one covers them too.
+        if self.slots[slot].sub.is_none() && !self.settle_late() {
+            self.last_wait_ms = waited.elapsed().as_secs_f32() * 1000.0;
+            return self.no_pixels_frame();
+        }
+        // Wait (a no-op when the GPU is already done) but keep the mappings.
         if self.slots[slot].sub.is_some() && !wait_slot(&self.device, &mut self.slots[slot]) {
             self.last_wait_ms = waited.elapsed().as_secs_f32() * 1000.0;
             self.abandon(slot);
@@ -8770,7 +8857,9 @@ impl GpuCompositor {
             return VideoFrame::new(self.width, self.height, out);
         }
         self.last_wait_ms = waited.elapsed().as_secs_f32() * 1000.0;
-        self.stalls = 0;
+        if self.slots[slot].expect > 0 {
+            self.stalls = 0;
+        }
         let (nw, nh) = self.nv12_size();
         let nv12_buf = self.slots[slot].has_nv12.then(|| {
             let full = self.nv12.as_ref().is_some_and(|p| p.full_chroma);
@@ -8828,16 +8917,7 @@ impl GpuCompositor {
         let mut frame = if s.has_bgra {
             VideoFrame::new(self.width, self.height, out)
         } else {
-            VideoFrame {
-                width: self.width,
-                height: self.height,
-                data: Arc::new(Vec::new()),
-                nv12: None,
-                nv12_jfif: false,
-                gpu: None,
-                src_nv12: None,
-                changes: None,
-            }
+            self.no_pixels_frame()
         };
         let mut handed = None;
         if let (true, Some(n), Some((yb, uvb)), Some(mut v)) =
@@ -8877,91 +8957,86 @@ impl GpuCompositor {
             }
             self.nv12_pool.push(a);
         }
-        if s.has_ts && self.timestamp_collection {
-            if let Some(ts) = &s.ts {
-                if let (Some((_, _, period)), Ok(data)) =
-                    (&self.timing, ts.slice(..).get_mapped_range())
-                {
-                    self.pipe.timestamp_reads += 1;
-                    let t0 = u64::from_le_bytes(data[0..8].try_into().unwrap_or_default());
-                    let t1 = u64::from_le_bytes(data[8..16].try_into().unwrap_or_default());
-                    drop(data);
-                    self.last_gpu_ms = (t1 > t0).then(|| (t1 - t0) as f32 * period / 1_000_000.0);
-                    self.perf_pass_ms = self.last_gpu_ms;
-                    // The conversion passes are only read if the whole buffer is mapped as asked.
-                    let n = s.yuv_timed as usize;
-                    if n > 0 {
-                        if let Ok(data) = ts.slice(..).get_mapped_range() {
-                            let mut total = 0u64;
-                            for k in 0..n {
-                                let at = 16 + 16 * k;
-                                let a = u64::from_le_bytes(
-                                    data[at..at + 8].try_into().unwrap_or_default(),
-                                );
-                                let b = u64::from_le_bytes(
-                                    data[at + 8..at + 16].try_into().unwrap_or_default(),
-                                );
-                                total += b.saturating_sub(a);
-                            }
-                            self.perf_yuv_ms = Some(total as f32 * period / 1_000_000.0);
-                        }
-                    }
-                    if self.encoder_timestamps {
-                        if let Ok(data) = ts.slice(..).get_mapped_range() {
-                            let at = TOTAL_TS_SLOT as usize;
-                            let a =
-                                u64::from_le_bytes(data[at..at + 8].try_into().unwrap_or_default());
-                            let b = u64::from_le_bytes(
-                                data[at + 8..at + 16].try_into().unwrap_or_default(),
-                            );
-                            self.perf_total_ms =
-                                (b > a).then(|| (b - a) as f32 * period / 1_000_000.0);
-                            // The segment marks, read the same way: copy+restore, read-back,
-                            // preview, feed. A mark the device did not write reads as zero and the
-                            // span collapses to 0 rather than a negative.
-                            let mark = |k: usize| {
-                                let at = SEG_TS_SLOT as usize + 8 * k;
-                                u64::from_le_bytes(data[at..at + 8].try_into().unwrap_or_default())
-                            };
-                            let to_ms = |from: u64, to: u64| {
-                                (from > 0 && to > from)
-                                    .then(|| (to - from) as f32 * period / 1_000_000.0)
-                            };
-                            let mut segs = [0.0f32; SEGMENTS];
-                            for (k, slot) in segs.iter_mut().enumerate() {
-                                let from = mark(k);
-                                let to = if k + 1 < SEGMENTS { mark(k + 1) } else { b };
-                                *slot = to_ms(from, to).unwrap_or(0.0);
-                            }
-                            static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                            if *DEBUG
-                                .get_or_init(|| std::env::var_os("FERROUS_SEG_DEBUG").is_some())
-                            {
-                                let marks: Vec<u64> = (0..SEGMENTS).map(mark).collect();
-                                log::info!(
-                                    "seg raw: a={a} b={b} marks={marks:?} period={period} segs={segs:?}"
-                                );
-                            }
-                            self.perf_seg_ms = Some(segs);
-                        }
-                    }
-                    if s.preview_timed {
-                        if let Ok(data) = ts.slice(..).get_mapped_range() {
-                            let at = PREVIEW_TS_SLOT as usize;
-                            let a =
-                                u64::from_le_bytes(data[at..at + 8].try_into().unwrap_or_default());
-                            let b = u64::from_le_bytes(
-                                data[at + 8..at + 16].try_into().unwrap_or_default(),
-                            );
-                            self.perf_preview_ms =
-                                (b > a).then(|| (b - a) as f32 * period / 1_000_000.0);
-                        }
-                    }
-                }
-            }
+        let times = if s.has_ts { s.ts.clone() } else { None };
+        if let Some(ts) = times {
+            let (yuv, preview) = (s.yuv_timed, s.preview_timed);
+            self.read_times(&ts, yuv, preview);
         }
         self.unmap_slot(slot);
         frame
+    }
+
+    /// Takes the measured times out of a finished picture's mapped buffer.
+    fn read_times(&mut self, ts: &wgpu::Buffer, yuv_timed: u32, preview_timed: bool) {
+        if !self.timestamp_collection {
+            return;
+        }
+        if let (Some((_, _, period)), Ok(data)) = (&self.timing, ts.slice(..).get_mapped_range()) {
+            self.pipe.timestamp_reads += 1;
+            let t0 = u64::from_le_bytes(data[0..8].try_into().unwrap_or_default());
+            let t1 = u64::from_le_bytes(data[8..16].try_into().unwrap_or_default());
+            drop(data);
+            self.last_gpu_ms = (t1 > t0).then(|| (t1 - t0) as f32 * period / 1_000_000.0);
+            self.perf_pass_ms = self.last_gpu_ms;
+            // The conversion passes are only read if the whole buffer is mapped as asked.
+            let n = yuv_timed as usize;
+            if n > 0 {
+                if let Ok(data) = ts.slice(..).get_mapped_range() {
+                    let mut total = 0u64;
+                    for k in 0..n {
+                        let at = 16 + 16 * k;
+                        let a = u64::from_le_bytes(data[at..at + 8].try_into().unwrap_or_default());
+                        let b = u64::from_le_bytes(
+                            data[at + 8..at + 16].try_into().unwrap_or_default(),
+                        );
+                        total += b.saturating_sub(a);
+                    }
+                    self.perf_yuv_ms = Some(total as f32 * period / 1_000_000.0);
+                }
+            }
+            if self.encoder_timestamps {
+                if let Ok(data) = ts.slice(..).get_mapped_range() {
+                    let at = TOTAL_TS_SLOT as usize;
+                    let a = u64::from_le_bytes(data[at..at + 8].try_into().unwrap_or_default());
+                    let b =
+                        u64::from_le_bytes(data[at + 8..at + 16].try_into().unwrap_or_default());
+                    self.perf_total_ms = (b > a).then(|| (b - a) as f32 * period / 1_000_000.0);
+                    // The segment marks, read the same way: copy+restore, read-back,
+                    // preview, feed. A mark the device did not write reads as zero and the
+                    // span collapses to 0 rather than a negative.
+                    let mark = |k: usize| {
+                        let at = SEG_TS_SLOT as usize + 8 * k;
+                        u64::from_le_bytes(data[at..at + 8].try_into().unwrap_or_default())
+                    };
+                    let to_ms = |from: u64, to: u64| {
+                        (from > 0 && to > from).then(|| (to - from) as f32 * period / 1_000_000.0)
+                    };
+                    let mut segs = [0.0f32; SEGMENTS];
+                    for (k, slot) in segs.iter_mut().enumerate() {
+                        let from = mark(k);
+                        let to = if k + 1 < SEGMENTS { mark(k + 1) } else { b };
+                        *slot = to_ms(from, to).unwrap_or(0.0);
+                    }
+                    static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    if *DEBUG.get_or_init(|| std::env::var_os("FERROUS_SEG_DEBUG").is_some()) {
+                        let marks: Vec<u64> = (0..SEGMENTS).map(mark).collect();
+                        log::info!(
+                            "seg raw: a={a} b={b} marks={marks:?} period={period} segs={segs:?}"
+                        );
+                    }
+                    self.perf_seg_ms = Some(segs);
+                }
+            }
+            if preview_timed {
+                if let Ok(data) = ts.slice(..).get_mapped_range() {
+                    let at = PREVIEW_TS_SLOT as usize;
+                    let a = u64::from_le_bytes(data[at..at + 8].try_into().unwrap_or_default());
+                    let b =
+                        u64::from_le_bytes(data[at + 8..at + 16].try_into().unwrap_or_default());
+                    self.perf_preview_ms = (b > a).then(|| (b - a) as f32 * period / 1_000_000.0);
+                }
+            }
+        }
     }
 }
 
@@ -9010,19 +9085,53 @@ const GPU_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// periods: far above normal jitter, below a perceptible pause.
 const PENDING_STALE_AFTER: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// How many pictures that nobody reads back the card may still have to finish, besides the newest,
+/// before we wait for it: three in all, 50 ms at 60 a second. No limit would let a card that is
+/// really too slow pile up work.
+const MAX_LATE: usize = 2;
+
+/// A picture nobody reads back, on its way through the card: what [`Slot`] had of it.
+struct Late {
+    sub: wgpu::SubmissionIndex,
+    ts: Option<wgpu::Buffer>,
+    done: Arc<AtomicUsize>,
+    expect: usize,
+    yuv_timed: u32,
+    preview_timed: bool,
+}
+
+impl Slot {
+    /// Nothing but the measured times comes back from this slot's picture.
+    fn reads_no_pixels(&self) -> bool {
+        !(self.has_bgra || self.has_preview || self.has_nv12)
+    }
+}
+
 /// Waits until `s`'s submission and its mappings have finished, keeping the mappings.
 /// False if that didn't happen within `GPU_WAIT_LIMIT`.
 fn wait_slot(device: &wgpu::Device, s: &mut Slot) -> bool {
-    let deadline = std::time::Instant::now() + GPU_WAIT_LIMIT;
-    if let Some(sub) = s.sub.take() {
+    let sub = s.sub.take();
+    wait_done(device, sub, &s.done, s.expect, GPU_WAIT_LIMIT)
+}
+
+/// Waits at most `limit` (zero: only looks) for a submission and its `expect` mappings.
+fn wait_done(
+    device: &wgpu::Device,
+    sub: Option<wgpu::SubmissionIndex>,
+    done: &AtomicUsize,
+    expect: usize,
+    limit: std::time::Duration,
+) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    if let Some(sub) = sub {
         if let Err(wgpu::PollError::Timeout) = device.poll(wgpu::PollType::Wait {
             submission_index: Some(sub),
-            timeout: Some(GPU_WAIT_LIMIT),
+            timeout: Some(limit),
         }) {
             return false;
         }
     }
-    while s.done.load(Ordering::SeqCst) < s.expect {
+    while done.load(Ordering::SeqCst) < expect {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero()
             || device
@@ -9032,7 +9141,7 @@ fn wait_slot(device: &wgpu::Device, s: &mut Slot) -> bool {
                 })
                 .is_err()
         {
-            return s.done.load(Ordering::SeqCst) >= s.expect;
+            return done.load(Ordering::SeqCst) >= expect;
         }
     }
     true
@@ -13066,6 +13175,33 @@ mod tests {
         // Leaving the pipeline gives a synchronous, current result again.
         let f3 = g.compose_into(&[layer(&frames[0])], Vec::new(), false);
         assert_eq!(&f3.data[..4], &frames[0].data[..4]);
+    }
+
+    /// Nobody reads the picture back, so a card that is behind must not hold up the next one; but
+    /// what it still has to do stays limited.
+    #[test]
+    fn a_picture_nobody_reads_is_not_waited_for() {
+        let Some(mut g) = gpu(64, 48) else { return };
+        let frames = scene();
+        g.set_want_bgra(false);
+        for i in 0..20 {
+            let (frame, _) = g.compose_pipelined(&[layer(&frames[i % 2])], Vec::new(), false);
+            assert!(frame.data.is_empty());
+            assert!(g.late.len() <= MAX_LATE, "{} late", g.late.len());
+            assert!(g.spare_ts.len() <= MAX_LATE + 1);
+        }
+        // Set aside, not waited for: even the newest one, which can't be finished yet for sure.
+        g.settle_late();
+        let before = g.late.len();
+        let slot = g.pending.take().expect("one is under way");
+        g.set_aside(slot);
+        assert_eq!(g.late.len(), before + 1);
+        assert!(g.slots[slot].sub.is_none(), "nothing left to wait for");
+        // The picture is still the right one once somebody does read it.
+        g.set_want_bgra(true);
+        let seen = g.compose_into(&[layer(&frames[1])], Vec::new(), false);
+        assert_eq!(&seen.data[..4], &[10, 200, 90, 255]);
+        assert_eq!(g.stalls(), (0, 0));
     }
 
     #[test]

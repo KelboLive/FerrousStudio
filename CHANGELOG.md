@@ -11,6 +11,8 @@ Newest first. What changed for people using the app. Older entries link to work 
   the GoXLR was unplugged, and you are told.
 - **Set up my GoXLR** also picks its Chat Mic as your microphone, as it always said it did.
 - No more warnings about the headphone buttons' sound device while none of them is on.
+- The picture no longer waits for the graphics card to finish the one before it when nothing needs it back. That could
+  hold Ferrous Studio at 50 fps instead of 60 while another window was in front, with the card almost idle.
 
 ## v1.2.0 - 2026-12-27
 
