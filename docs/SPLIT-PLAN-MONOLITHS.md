@@ -117,11 +117,14 @@ per-slot read-back buffers, not the machinery's.
 - `Timing::read` maps the slot buffer **once** (the old `read_times` re-mapped it up to four times);
   behaviour-equivalent, since the buffer is mapped and `timestamp_reads` increments once either way.
 
-**Measured:** `gpu.rs` 18,976 → 18,827 lines (−149); `timing.rs` 219 lines. Render lib tests: 204 passed,
-0 failed, 16 ignored — same count as before the move. Perf line diffed before/after (`render_bench 12 gpu
-light`, `FERROUS_PERF_LOG=1`): identical terms, identical order (the numbers move run-to-run on a shared
-GPU; the structure is what the refactor must not disturb — verified against a clean-tree run of the same
-harness). Clippy `-D warnings` and fmt clean; doc-claims 10/10, links green, file-size gate green.
+**Measured:** `gpu.rs` 19,704 → 19,551 lines (−153); `timing.rs` 229 lines — all-lines counts, the unit the
+size gate uses and the unit §4 and §8 use (the landing commit's message quoted non-blank counts,
+18,976 → 18,827 / 219; same motion, different unit — recorded here so the plan is internally consistent).
+Render lib tests: 204 passed, 0 failed, 16 ignored — same count as before the move. Perf line diffed
+before/after (`render_bench 12 gpu light`, `FERROUS_PERF_LOG=1`): identical terms, identical order (the
+numbers move run-to-run on a shared GPU; the structure is what the refactor must not disturb — verified
+against a clean-tree run of the same harness). Clippy `-D warnings` and fmt clean; doc-claims 10/10, links
+green, file-size gate green.
 
 ## 6. Verification — identical output, not "tests pass"
 
@@ -162,6 +165,15 @@ If it happens: `gpu.rs` first, re-estimate after. The natural seams are the file
 `Nv12Pass` (:9530–10152) — each can move to its own file under `gpu/` (which exists; `gpu/aside.rs` is the
 precedent). The ~3,200 lines of tests at the tail (`:16536–19704`) move out too.
 
+**Re-measured 2026-12-27, after both extractions landed (step 3): the conflict evidence does not justify
+the full split.** Window `defd5d5` (2026-12-09) → `6351061` (2026-12-27): 18 days, 119 commits. `gpu.rs`
+was touched by 14 commits and `engine/lib.rs` by 14, but of the 5 merges in the window only **one**
+(`5a0470c`, 2026-12-24) needed a resolution in either file, and that resolution was a single 45-line helper
+addition (`leave_readable`), not a repeated collision. Since the replan (`4911e4f`, 2026-12-27) only the two
+extractions touched them. Verdict: the extractions moved the machinery out of the inline bodies and the
+collision sites did not recur — **the full split stays unnecessary**. Reopen this section only if conflicts
+demonstrably return, or the owner approves a dated task.
+
 ## 8. The file-size gate (prevention) — landed 2026-12-27
 
 `tools/check-file-size.ps1` + a CI step in `.github/workflows/windows.yml` + a CONTRIBUTING line. A tracked
@@ -188,6 +200,6 @@ default run PASS (333 files checked, 4 allowlisted); threshold 5,000 fails on th
 
 1. Extraction 1 (`engine/perf.rs`) — clean, ~250 lines + tests, low risk. Do first.
 2. Extraction 2 (`render/gpu/timing.rs`) — larger (~200 lines, ~15 sites), still pure motion. Do second.
-3. Re-measure heat/conflicts after both land. If conflicts still concentrate, open the full-split task (§7)
-   with evidence; otherwise the extraction saved the day and the full split stays unnecessary.
+3. Re-measure heat/conflicts after both land — **done 2026-12-27, verdict in §7**: conflicts did not
+   concentrate; the extraction saved the day and the full split stays unnecessary.
 4. The size gate (§8) has landed; its allowlist links to the split tasks above.
