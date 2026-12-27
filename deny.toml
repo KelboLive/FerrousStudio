@@ -6,7 +6,10 @@ version = 2
 yanked = "warn"
 # `chrono` is unmaintained (RUSTSEC-2026-0543), not vulnerable. It is used only to format recording
 # file names; replacing it with `jiff` is a separate change. The weekly audit still reports it.
-ignore = ["RUSTSEC-2026-0543"]
+# `zbus` 5 (RUSTSEC-2026-0724) is only in Linux builds, through egui's screen reader support. The Windows app
+# does not contain it: `cargo tree --target x86_64-pc-windows-msvc -i zbus` prints nothing. The fix is in
+# zbus 6.9, which `accesskit_unix` does not use yet. Remove this when it does.
+ignore = ["RUSTSEC-2026-0543", "RUSTSEC-2026-0724"]
 
 [licenses]
 version = 2
