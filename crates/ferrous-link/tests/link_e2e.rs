@@ -990,7 +990,7 @@ fn an_idle_jpeg_link_releases_decoder_pools_and_resumes() {
         new_frame.is_some(),
         "a new picture after the resume within 2 s"
     );
-    let reacquired = r.stats.decoder_frames_reacquired.load(Ordering::Relaxed);
+    let reacquired = wait_reacquired(&s, &r, &frame(240));
     assert!(
         reacquired > 0,
         "the resume allocated at least one fresh pooled picture"
@@ -1005,6 +1005,22 @@ fn an_idle_jpeg_link_releases_decoder_pools_and_resumes() {
     );
     drop(r);
     drop(s);
+}
+
+/// The pictures allocated again after an idle release. Only a worker that had pictures to give back
+/// counts them, and any worker may take the first picture after the resume, so this keeps sending
+/// until one of those has had its turn.
+fn wait_reacquired(s: &LinkSender, r: &LinkReceiver, picture: &VideoFrame) -> u64 {
+    let from = Instant::now();
+    loop {
+        let count = r.stats.decoder_frames_reacquired.load(Ordering::Relaxed);
+        if count > 0 || from.elapsed() > Duration::from_secs(3) {
+            return count;
+        }
+        s.push_frame(picture);
+        let _ = r.latest_frame();
+        std::thread::sleep(Duration::from_millis(16));
+    }
 }
 
 /// C5(b) at the size in the inventory: 1080p, eight JPEG decode workers. Measures the pooled-picture
@@ -1104,7 +1120,7 @@ fn an_idle_1080p_jpeg_link_releases_pools_bodies_and_decode_scratch() {
     }
     let new_ms = new_start.elapsed().as_secs_f64() * 1000.0;
     assert!(new_frame.is_some(), "a new picture after resume");
-    let reacquired = r.stats.decoder_frames_reacquired.load(Ordering::Relaxed);
+    let reacquired = wait_reacquired(&s, &r, &frame_at(W, H, 240));
     assert!(reacquired > 0);
 
     // Phase 2: NV12 decode warms each worker's planar scratch (the `JpegDecoder::planar` row).
