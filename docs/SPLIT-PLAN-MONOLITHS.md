@@ -49,34 +49,37 @@ the full split is **not yet** justified by conflict evidence (§7).
 - **Follow-on (separate task):** the file-size gate that stops *new* monoliths (§8). Its allowlist links to
   the split tasks this plan names.
 
-## 4. Extraction 1 — `crates/ferrous-engine/src/perf.rs`
+## 4. Extraction 1 — `crates/ferrous-engine/src/perf.rs` — landed 2026-12-27
 
-`PerfLog` is self-contained: a struct, one impl block, three name constants, and its own tests. Nothing
-outside the engine names `PerfLog`/`FRAME_STAGES`/`GPU_PASSES`/`MAIN_REASONS` (checked). The render loop
-keeps its method *calls*; only the `use` path changes.
+`PerfLog` moved to its own module. The plan's original claim that "nothing outside the engine names
+`PerfLog`/`FRAME_STAGES`/`GPU_PASSES`/`MAIN_REASONS`" was **wrong on two counts**, and the extraction moved
+the *current* shape instead:
 
-**What moves** (anchors refreshed 2026-12-27):
+- **`FRAME_STAGES` is public API.** `examples/render_bench.rs` and `examples/multiview_tile_bench.rs` both
+  import `ferrous_engine::FRAME_STAGES`, so it stays `pub` in `lib.rs` (perf.rs imports it). It names
+  `FrameSample::stages_ms`, which stays in `lib.rs` too.
+- **`MAIN_REASONS` / `MAIN_REASON_RING` are not perf-only.** They are the main-canvas *demand vocabulary*:
+  `main_reasons(d: MainDemand)`, `ring_is_the_only_main_reason()` and the render loop (the `program_ring_gate_tests`
+  included) all use them; perf merely reports them. Moving them into `perf.rs` would make the render loop
+  import its own vocabulary from the perf module — the wrong dependency direction. They stay in `lib.rs`;
+  perf.rs imports them.
 
-| item | today | notes |
+**What moved** (verified against the tree at landing):
+
+| item | now | notes |
 |---|---|---|
-| `FRAME_STAGES` | `lib.rs:603` | `pub const`, the perf-line stage names |
-| `struct PerfLog` | `lib.rs:635` | fields incl. `main_reasons` (:644), `gpu` (:646), `pipe: PipelineCounters` (:653) |
-| `GPU_PASSES` | `lib.rs:664` | pass names |
-| `MAIN_REASONS` | `lib.rs:679` | 10 entries; its index const at :692 |
-| `impl PerfLog` | `lib.rs:976–1190` | `new`, `ui`, `gpu_busy_line`, `nv12_consumers`, `nv12_consumers_line`, `pipeline`, `main_canvas`, `gpu_passes`, `gpu_segments`, `frame` |
-| the perf line | `lib.rs:1143–1187` | built inside `frame` — **the artefact the refactor must not disturb** (§6) |
-| `perf_log_tests` | `lib.rs:17435–17533` | ~99 lines, moves with the struct |
+| `struct PerfLog` | `perf.rs` | `pub(super)`; fields incl. `main_reasons`, `gpu`, `pipe: PipelineCounters` |
+| `GPU_PASSES` | `perf.rs` | pass names; perf-only (checked: nothing else names it) |
+| `impl PerfLog` | `perf.rs` | `new`, `ui`, `gpu_busy_line`, `nv12_consumers`, `nv12_consumers_line`, `pipeline`, `main_canvas`, `gpu_passes`, `gpu_segments`, `frame` — the perf line is built inside `frame`, untouched |
+| `perf_log_tests` | `perf.rs` | ~99 lines, moves with the struct |
+| `lib.rs` | `mod perf;` + `use perf::PerfLog;` | the render loop keeps its method *calls*; only the `use` path changed |
 
-**What stays:** the render loop and every `perf.*` call site (46 references in `lib.rs`; e.g. `gpu_passes`
-at :9912). They call methods on the value, so no body is edited.
+**What stayed in `lib.rs`:** `FRAME_STAGES` (public API), `MAIN_REASONS` + `MAIN_REASON_RING` (demand
+vocabulary), `Laps` (the render loop's own stopwatch), and every `perf.*` call site.
 
-**Shape:** `pub(super) struct PerfLog` + the three constants in `perf.rs`; `lib.rs` keeps
-`mod perf;` and `use perf::PerfLog;` (or `pub(super) use`). `FRAME_STAGES` stays `pub` if anything outside
-the crate reads it — checked: nothing does, so it can become `pub(super)`.
-
-**Drift since the old plan:** the `line` method it listed is **gone** — the formatting moved into `frame`.
-Three methods were added (`ui`, `pipeline`, `main_canvas`), and `MAIN_REASONS` + `pipe` joined the struct.
-The extraction must move the *current* shape, not the old plan's list.
+**Measured:** `lib.rs` 19,683 → 19,328 lines (−355); `perf.rs` 371 lines. Engine lib tests: 191 passed,
+0 failed, 1 ignored — same count as before the move. Perf line diffed before/after (`render_bench 12 gpu
+light`, `FERROUS_PERF_LOG=1`): identical terms, identical order. Clippy `-D warnings` and fmt clean.
 
 ## 5. Extraction 2 — `crates/ferrous-render/src/gpu/timing.rs`
 
