@@ -8,6 +8,14 @@
 mod aside;
 pub use aside::{AsideKind, AsidePixels, AsideSize};
 
+mod timing;
+pub use timing::SEGMENTS;
+use timing::{
+    SideTiming, Timing, PREVIEW_TS_INDEX, PREVIEW_TS_OFFSET, PREVIEW_TS_SLOT, SEG_TS_INDEX,
+    SEG_TS_OFFSET, SEG_TS_SLOT, TOTAL_TS_INDEX, TOTAL_TS_OFFSET, TOTAL_TS_SLOT, YUV_TIMED,
+    YUV_TS_OFFSET,
+};
+
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -2932,46 +2940,6 @@ fn spare_yuv_push(spare: &mut Vec<YuvSet>, set: YuvSet) {
     }
 }
 
-/// NV12 conversion passes timed per frame (the rest still run, just unmeasured).
-const YUV_TIMED: u32 = 4;
-/// Timestamp results for the conversion passes are resolved here (a multiple of the resolve alignment).
-const YUV_TS_OFFSET: u64 = 256;
-/// The compose-submit pair: two queries written on the command encoder itself (before the first pass
-/// and after the last command), so `record` reports the whole submission - the passes, the copies and
-/// restore passes between them, and the encoder feed - not just the timed render passes. Written only
-/// when the device has `TIMESTAMP_QUERY_INSIDE_ENCODERS`.
-const TOTAL_TS_INDEX: u32 = 2 + 2 * YUV_TIMED;
-/// 256-aligned resolve offset for the compose pair (after the NV12 results).
-const TOTAL_TS_OFFSET: u64 = 512;
-/// Where the compose pair lands in a slot's read buffer (after the main pair and the NV12 pairs).
-const TOTAL_TS_SLOT: u64 = 16 + 16 * YUV_TIMED as u64;
-/// Segment marks inside one compose submission: after the compose passes, after the shared-canvas
-/// copy and its restore, after the BGRA read-back copy, and after the preview. `compose total`
-/// already spans the whole submission, so `other` in the perf line is what the named passes do not
-/// cover; these marks split that remainder into work a reader can name, instead of leaving it as a
-/// residual nobody can attribute (see `PERF-3D-ENGINE.md` and the `other 36.22` line).
-const SEG_TS_INDEX: u32 = TOTAL_TS_INDEX + 2;
-/// Resolve offset for the segment marks (after the compose pair), 256-aligned like the others.
-const SEG_TS_OFFSET: u64 = 768;
-/// Where the segment marks land in a slot's read buffer (after the compose pair).
-const SEG_TS_SLOT: u64 = TOTAL_TS_SLOT + 16;
-/// How many spans the marks produce: copy+restore, read-back, NV12, preview, encoder feed.
-pub const SEGMENTS: usize = 5;
-
-/// The preview pass's own pair. It is deliberately separate from `compose total`: the total also
-/// contains the copies/restores and the preview's read-back, so on its own it cannot price the pass.
-/// Reported as `preview pass` in the perf log's `GPU per pass`.
-///
-/// **Laid out after the segment marks**, not beside them: both branches claimed `TOTAL_TS_INDEX + 2`
-/// and `TOTAL_TS_SLOT + 16` independently, and a shared index would make one reading silently
-/// overwrite the other. Indices and slot offsets are derived from `SEG_*` so the two can never
-/// collide again.
-const PREVIEW_TS_INDEX: u32 = SEG_TS_INDEX + SEGMENTS as u32;
-/// 256-aligned resolve offset for the preview pair (after the segment marks).
-const PREVIEW_TS_OFFSET: u64 = SEG_TS_OFFSET + 256;
-/// Where the preview pair lands in a slot's read buffer (after the segment marks).
-const PREVIEW_TS_SLOT: u64 = SEG_TS_SLOT + 8 * SEGMENTS as u64;
-
 /// Cache keys at or above this are shared GPU textures (the rest are frame buffer addresses).
 const SHARED_KEY: usize = 1 << (usize::BITS - 1);
 /// Cache keys for program layer slots: one texture per plan position, so a source that produces a
@@ -4016,65 +3984,6 @@ pub fn device_creations() -> u64 {
     NEXT_DEVICE_SERIAL.load(Ordering::Relaxed) - 1
 }
 
-/// Timestamp queries for a preview target's side render: two queries, one resolve, one read buffer
-/// mapped one frame late.
-struct SideTiming {
-    queries: wgpu::QuerySet,
-    resolve: wgpu::Buffer,
-    read: wgpu::Buffer,
-    done: Arc<AtomicUsize>,
-    mapped: bool,
-    period: f32,
-}
-
-impl SideTiming {
-    fn new(device: &wgpu::Device, period: f32) -> Self {
-        let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
-            label: Some("preview pass time"),
-            ty: wgpu::QueryType::Timestamp,
-            count: 2,
-        });
-        let resolve = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("preview ts resolve"),
-            size: 16,
-            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let read = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("preview ts read"),
-            size: 16,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let done = Arc::new(AtomicUsize::new(0));
-        Self {
-            queries,
-            resolve,
-            read,
-            done,
-            mapped: false,
-            period,
-        }
-    }
-
-    /// Reads the previous side frame's timestamps if the GPU finished them. Never waits.
-    fn take_ms(&mut self) -> Option<f32> {
-        if !self.mapped || self.done.load(Ordering::SeqCst) == 0 {
-            return None;
-        }
-        let mut out = None;
-        if let Ok(data) = self.read.slice(..).get_mapped_range() {
-            let t0 = u64::from_le_bytes(data[0..8].try_into().unwrap_or_default());
-            let t1 = u64::from_le_bytes(data[8..16].try_into().unwrap_or_default());
-            out = (t1 > t0).then(|| (t1 - t0) as f32 * self.period / 1_000_000.0);
-        }
-        self.read.unmap();
-        self.mapped = false;
-        self.done.store(0, Ordering::SeqCst);
-        out
-    }
-}
-
 /// Per-frame temporaries of one composition, kept across frames so a steady frame allocates nothing
 /// (R8 of `AUDIT-RENDER-PIPELINE.md`).
 ///
@@ -4277,7 +4186,7 @@ pub struct GpuCompositor {
     device_serial: u64,
     software: bool,
     /// Timestamp queries around the compositing pass, when supported.
-    timing: Option<(wgpu::QuerySet, wgpu::Buffer, f32)>,
+    timing: Option<Timing>,
     /// Timestamp queries around a preview target's side render, when supported. Read one side
     /// frame late (a poll, never a wait), so measuring the pane never stalls the render thread.
     side_timing: Option<SideTiming>,
@@ -4587,20 +4496,7 @@ impl GpuCompositor {
             && device
                 .features()
                 .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
-        let timing = timestamps.then(|| {
-            let qs = device.create_query_set(&wgpu::QuerySetDescriptor {
-                label: Some("pass time"),
-                ty: wgpu::QueryType::Timestamp,
-                count: PREVIEW_TS_INDEX + 2,
-            });
-            let resolve = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ts resolve"),
-                size: PREVIEW_TS_OFFSET + 16,
-                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            (qs, resolve, queue.get_timestamp_period())
-        });
+        let timing = Timing::new(&device, queue.get_timestamp_period());
 
         log::info!("GPU compositor: device ready, building pipeline");
         // A sibling on the same device reuses the lender's record: one lost-device callback per
@@ -4894,8 +4790,8 @@ impl GpuCompositor {
         if !(self.encoder_timestamps && self.timestamps_on()) {
             return;
         }
-        if let Some((qs, ..)) = &self.timing {
-            enc.write_timestamp(qs, index);
+        if let Some(t) = &self.timing {
+            enc.write_timestamp(&t.queries, index);
         }
     }
 
@@ -4906,8 +4802,8 @@ impl GpuCompositor {
         }
         self.timing
             .as_ref()
-            .map(|(qs, ..)| wgpu::RenderPassTimestampWrites {
-                query_set: qs,
+            .map(|t| wgpu::RenderPassTimestampWrites {
+                query_set: &t.queries,
                 beginning_of_pass_write_index: Some(0),
                 end_of_pass_write_index: Some(1),
             })
@@ -6104,9 +6000,9 @@ impl GpuCompositor {
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: match &self.timing {
-                    Some((qs, ..)) if self.timestamps_on() && self.yuv_timed_now < YUV_TIMED => {
+                    Some(t) if self.timestamps_on() && self.yuv_timed_now < YUV_TIMED => {
                         Some(wgpu::RenderPassTimestampWrites {
-                            query_set: qs,
+                            query_set: &t.queries,
                             beginning_of_pass_write_index: Some(2 + 2 * self.yuv_timed_now),
                             end_of_pass_write_index: Some(3 + 2 * self.yuv_timed_now),
                         })
@@ -7585,8 +7481,8 @@ impl GpuCompositor {
         };
         let mut enc = self.device.create_command_encoder(&Default::default());
         if self.encoder_timestamps && self.timestamps_on() {
-            if let Some((qs, ..)) = &self.timing {
-                enc.write_timestamp(qs, TOTAL_TS_INDEX);
+            if let Some(t) = &self.timing {
+                enc.write_timestamp(&t.queries, TOTAL_TS_INDEX);
             }
         }
         let mix = self.pending_mix.take();
@@ -7893,7 +7789,7 @@ impl GpuCompositor {
             let timed = self.timestamps_on() && self.encoder_timestamps && self.timing.is_some();
             self.slots[slot].preview_timed = timed;
             let qs = if timed {
-                self.timing.as_ref().map(|(qs, ..)| qs)
+                self.timing.as_ref().map(|t| &t.queries)
             } else {
                 None
             };
@@ -7908,7 +7804,7 @@ impl GpuCompositor {
             let timed = self.timestamps_on() && self.encoder_timestamps && self.timing.is_some();
             self.slots[slot].preview_timed = timed;
             let qs = if timed {
-                self.timing.as_ref().map(|(qs, ..)| qs)
+                self.timing.as_ref().map(|t| &t.queries)
             } else {
                 None
             };
@@ -7951,29 +7847,29 @@ impl GpuCompositor {
             // command of our own: `compose total` covers the passes, the copies/restores between
             // them and the encoder feed, and `other` does not include the measurement itself.
             if self.encoder_timestamps {
-                if let (Some((qs, ..)), Some(_)) = (&self.timing, &self.slots[slot].ts) {
-                    enc.write_timestamp(qs, TOTAL_TS_INDEX + 1);
+                if let (Some(t), Some(_)) = (&self.timing, &self.slots[slot].ts) {
+                    enc.write_timestamp(&t.queries, TOTAL_TS_INDEX + 1);
                 }
             }
-            if let (Some((qs, resolve, _)), Some(ts)) = (&self.timing, &self.slots[slot].ts) {
+            if let (Some(t), Some(ts)) = (&self.timing, &self.slots[slot].ts) {
                 if self.encoder_timestamps {
                     enc.resolve_query_set(
-                        qs,
+                        &t.queries,
                         TOTAL_TS_INDEX..TOTAL_TS_INDEX + 2,
-                        resolve,
+                        &t.resolve,
                         TOTAL_TS_OFFSET,
                     );
-                    enc.copy_buffer_to_buffer(resolve, TOTAL_TS_OFFSET, ts, TOTAL_TS_SLOT, 16);
+                    enc.copy_buffer_to_buffer(&t.resolve, TOTAL_TS_OFFSET, ts, TOTAL_TS_SLOT, 16);
                     self.pipe.timestamp_resolves += 1;
                     // The segment marks: the same submission, split where a reader can name the work.
                     enc.resolve_query_set(
-                        qs,
+                        &t.queries,
                         SEG_TS_INDEX..SEG_TS_INDEX + SEGMENTS as u32,
-                        resolve,
+                        &t.resolve,
                         SEG_TS_OFFSET,
                     );
                     enc.copy_buffer_to_buffer(
-                        resolve,
+                        &t.resolve,
                         SEG_TS_OFFSET,
                         ts,
                         SEG_TS_SLOT,
@@ -7983,23 +7879,29 @@ impl GpuCompositor {
                 }
                 if self.slots[slot].preview_timed {
                     enc.resolve_query_set(
-                        qs,
+                        &t.queries,
                         PREVIEW_TS_INDEX..PREVIEW_TS_INDEX + 2,
-                        resolve,
+                        &t.resolve,
                         PREVIEW_TS_OFFSET,
                     );
-                    enc.copy_buffer_to_buffer(resolve, PREVIEW_TS_OFFSET, ts, PREVIEW_TS_SLOT, 16);
+                    enc.copy_buffer_to_buffer(
+                        &t.resolve,
+                        PREVIEW_TS_OFFSET,
+                        ts,
+                        PREVIEW_TS_SLOT,
+                        16,
+                    );
                     self.pipe.timestamp_resolves += 1;
                 }
                 // A zero-damage tile frame records no pass to timestamp; the query set then still
                 // holds the previous composition's sample, which is the closest available reading.
-                enc.resolve_query_set(qs, 0..2, resolve, 0);
-                enc.copy_buffer_to_buffer(resolve, 0, ts, 0, 16);
+                enc.resolve_query_set(&t.queries, 0..2, &t.resolve, 0);
+                enc.copy_buffer_to_buffer(&t.resolve, 0, ts, 0, 16);
                 self.pipe.timestamp_resolves += 1;
                 let n = self.yuv_timed_now;
                 if n > 0 {
-                    enc.resolve_query_set(qs, 2..2 + 2 * n, resolve, YUV_TS_OFFSET);
-                    enc.copy_buffer_to_buffer(resolve, YUV_TS_OFFSET, ts, 16, u64::from(16 * n));
+                    enc.resolve_query_set(&t.queries, 2..2 + 2 * n, &t.resolve, YUV_TS_OFFSET);
+                    enc.copy_buffer_to_buffer(&t.resolve, YUV_TS_OFFSET, ts, 16, u64::from(16 * n));
                     self.pipe.timestamp_resolves += 1;
                 }
             }
@@ -8971,71 +8873,16 @@ impl GpuCompositor {
         if !self.timestamp_collection {
             return;
         }
-        if let (Some((_, _, period)), Ok(data)) = (&self.timing, ts.slice(..).get_mapped_range()) {
+        if let (Some(t), Ok(data)) = (&self.timing, ts.slice(..).get_mapped_range()) {
             self.pipe.timestamp_reads += 1;
-            let t0 = u64::from_le_bytes(data[0..8].try_into().unwrap_or_default());
-            let t1 = u64::from_le_bytes(data[8..16].try_into().unwrap_or_default());
+            let times = t.read(&data, yuv_timed, self.encoder_timestamps, preview_timed);
             drop(data);
-            self.last_gpu_ms = (t1 > t0).then(|| (t1 - t0) as f32 * period / 1_000_000.0);
+            self.last_gpu_ms = times.pass;
             self.perf_pass_ms = self.last_gpu_ms;
-            // The conversion passes are only read if the whole buffer is mapped as asked.
-            let n = yuv_timed as usize;
-            if n > 0 {
-                if let Ok(data) = ts.slice(..).get_mapped_range() {
-                    let mut total = 0u64;
-                    for k in 0..n {
-                        let at = 16 + 16 * k;
-                        let a = u64::from_le_bytes(data[at..at + 8].try_into().unwrap_or_default());
-                        let b = u64::from_le_bytes(
-                            data[at + 8..at + 16].try_into().unwrap_or_default(),
-                        );
-                        total += b.saturating_sub(a);
-                    }
-                    self.perf_yuv_ms = Some(total as f32 * period / 1_000_000.0);
-                }
-            }
-            if self.encoder_timestamps {
-                if let Ok(data) = ts.slice(..).get_mapped_range() {
-                    let at = TOTAL_TS_SLOT as usize;
-                    let a = u64::from_le_bytes(data[at..at + 8].try_into().unwrap_or_default());
-                    let b =
-                        u64::from_le_bytes(data[at + 8..at + 16].try_into().unwrap_or_default());
-                    self.perf_total_ms = (b > a).then(|| (b - a) as f32 * period / 1_000_000.0);
-                    // The segment marks, read the same way: copy+restore, read-back,
-                    // preview, feed. A mark the device did not write reads as zero and the
-                    // span collapses to 0 rather than a negative.
-                    let mark = |k: usize| {
-                        let at = SEG_TS_SLOT as usize + 8 * k;
-                        u64::from_le_bytes(data[at..at + 8].try_into().unwrap_or_default())
-                    };
-                    let to_ms = |from: u64, to: u64| {
-                        (from > 0 && to > from).then(|| (to - from) as f32 * period / 1_000_000.0)
-                    };
-                    let mut segs = [0.0f32; SEGMENTS];
-                    for (k, slot) in segs.iter_mut().enumerate() {
-                        let from = mark(k);
-                        let to = if k + 1 < SEGMENTS { mark(k + 1) } else { b };
-                        *slot = to_ms(from, to).unwrap_or(0.0);
-                    }
-                    static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                    if *DEBUG.get_or_init(|| std::env::var_os("FERROUS_SEG_DEBUG").is_some()) {
-                        let marks: Vec<u64> = (0..SEGMENTS).map(mark).collect();
-                        log::info!(
-                            "seg raw: a={a} b={b} marks={marks:?} period={period} segs={segs:?}"
-                        );
-                    }
-                    self.perf_seg_ms = Some(segs);
-                }
-            }
-            if preview_timed {
-                if let Ok(data) = ts.slice(..).get_mapped_range() {
-                    let at = PREVIEW_TS_SLOT as usize;
-                    let a = u64::from_le_bytes(data[at..at + 8].try_into().unwrap_or_default());
-                    let b =
-                        u64::from_le_bytes(data[at + 8..at + 16].try_into().unwrap_or_default());
-                    self.perf_preview_ms = (b > a).then(|| (b - a) as f32 * period / 1_000_000.0);
-                }
-            }
+            self.perf_yuv_ms = times.yuv;
+            self.perf_total_ms = times.total;
+            self.perf_seg_ms = times.segs;
+            self.perf_preview_ms = times.preview;
         }
     }
 }

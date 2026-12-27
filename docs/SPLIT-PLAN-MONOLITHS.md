@@ -81,47 +81,47 @@ vocabulary), `Laps` (the render loop's own stopwatch), and every `perf.*` call s
 0 failed, 1 ignored — same count as before the move. Perf line diffed before/after (`render_bench 12 gpu
 light`, `FERROUS_PERF_LOG=1`): identical terms, identical order. Clippy `-D warnings` and fmt clean.
 
-## 5. Extraction 2 — `crates/ferrous-render/src/gpu/timing.rs`
+## 5. Extraction 2 — `crates/ferrous-render/src/gpu/timing.rs` — landed 2026-12-27
 
 The program-timestamp machinery. **Honest re-scope:** the old plan called this "forty lines"; the current
 tree has it spread across **~15 sites** — creation, a YUV-pass counter, the mark writes and resolve/copy
 inside `record`, `read_times`, and the preview pipeline. It is still pure motion (wrap, don't rewrite), but
-it is a larger commit than the old plan implied.
+it is a larger commit than the old plan implied. The shape below is what landed, not what the old plan
+sketched: the plan's `Timing::mark`/`Timing::resolve` methods and its `yuv_timed` field inside `Timing`
+were **not** what the tree wanted (see the deviations).
 
-**What moves** (anchors refreshed 2026-12-27):
+**What moved** (verified against the tree at landing):
 
-| item | today | notes |
+| item | now | notes |
 |---|---|---|
-| constants block | `gpu.rs:2936–2973` | 12 constants; `SEGMENTS` (:2959) is `pub` and re-exported by `render/lib.rs` — the re-export path must survive |
-| `timing` field | `gpu.rs:4280` | `Option<(wgpu::QuerySet, wgpu::Buffer, f32)>` → `Option<Timing>` |
-| query-set + resolve creation | `gpu.rs:4590–4602`, `:5334` | `Timing::new(device, queue, period)` |
-| `yuv_timed_now` counter | `gpu.rs:6107–6124` (+ resets :4810/:4874/:5393/:6391/:8254) | the YUV-pass count; becomes `Timing` state |
-| mark writes in `record` | `gpu.rs:7589`, `:7744–7955` | `write_timestamp` + `segment_mark` calls → `Timing::mark(enc, Mark::…)` |
-| resolve/copy block | `gpu.rs:7962–8002` | `resolve_query_set` + `copy_buffer_to_buffer` → `Timing::resolve(enc, slot)` |
-| `read_times` | `gpu.rs:8970–9040` | **already a dedicated fn** (a partial refactor since the old plan) → `Timing::read(data)` |
-| preview-pipeline use | `gpu.rs:9432–9433` | writes `PREVIEW_TS_INDEX`; `Timing` must expose that index |
+| constants block | `timing.rs` | 12 constants, `pub(super)`; `SEGMENTS` is `pub` and re-exported from `gpu.rs` (`pub use timing::SEGMENTS;`) so `render/lib.rs:31` still resolves |
+| `SideTiming` | `timing.rs` | the preview side-render timer, moved with the rest so `timing.rs` is the whole home of timing (the plan's recommendation) |
+| `Timing` struct + `new` | `timing.rs` | `{ queries, resolve, period }`, all `pub(super)`; `new(device, period) -> Option<Self>` keeps the `TIMESTAMP_QUERY` feature check verbatim |
+| `Timings` + `Timing::read` | `timing.rs` | the read-back computation from `read_times`, as `Timing::read(data, yuv_timed, encoder_timestamps, preview_timed) -> Timings` |
 
-**What stays:** `Slot.ts` / `Slot.yuv_timed` (`gpu.rs:9050`, `:4318`) — per-slot read-back buffers, not the
-machinery's. **`SideTiming`** (`gpu.rs:4021–4085`, ~65 lines) is *independent* — its own query set, it never
-touches these constants — so it is a clean seam and can move into `timing.rs` in the same commit or stay;
-recommended: move it, so `timing.rs` is the whole home of timing.
+**What stayed in `gpu.rs`** (entangled glue, not machinery): `read_times` as a thin wrapper that maps the
+slot buffer once and hands the fields to the perf fields; `timestamps_on` / `segment_mark` /
+`main_pass_timestamps`; the mark writes and the resolve/copy block inside `record`; the YUV-pass
+`timestamp_writes`; `yuv_timed_now`; and the `perf_*` fields. `Slot.ts` / `Slot.yuv_timed` stay too —
+per-slot read-back buffers, not the machinery's.
 
-**Shape:**
+**Deviations from the plan's sketch** (documented here so the plan stays true):
 
-```rust
-pub(super) struct Timing { queries: wgpu::QuerySet, resolve: wgpu::Buffer, period: f32, yuv_timed: u32 }
-pub(super) struct Timings { pub pass: Option<f32>, pub yuv: Option<f32>, pub total: Option<f32>,
-                            pub segs: [f32; SEGMENTS], pub preview: Option<f32> }
-impl Timing {
-    fn new(device: &wgpu::Device, period: f32) -> Option<Self>;
-    fn mark(&self, enc: &mut wgpu::CommandEncoder, at: Mark);
-    fn resolve(&self, enc: &mut wgpu::CommandEncoder, slot_ts: &wgpu::Buffer);
-    fn read(&self, data: &[u8]) -> Timings;
-    const PREVIEW_INDEX: u32;   // for the preview pipeline's write
-}
-```
+- `yuv_timed_now` stays on `GpuCompositor`, not inside `Timing`: it is per-frame state with five reset
+  sites; moving it into `Option<Timing>` makes every reset awkward. The plan's `Timing { …, yuv_timed }`
+  field was not what landed.
+- `Timings.segs` is `Option<[f32; SEGMENTS]>`, not `[f32; SEGMENTS]` as the plan wrote: `perf_seg_ms` is
+  already `Option`, and a pass that was not timed reads as `None` rather than a fabricated array.
+- The resolve/copy block and the mark writes stay in `record` (the most entangled site) rather than moving
+  as `Timing::mark` / `Timing::resolve`; the plan's method split was not worth the churn.
+- `Timing::read` maps the slot buffer **once** (the old `read_times` re-mapped it up to four times);
+  behaviour-equivalent, since the buffer is mapped and `timestamp_reads` increments once either way.
 
-`GpuCompositor` keeps `timing: Option<Timing>` and calls four methods instead of inlining the sites above.
+**Measured:** `gpu.rs` 18,976 → 18,827 lines (−149); `timing.rs` 219 lines. Render lib tests: 204 passed,
+0 failed, 16 ignored — same count as before the move. Perf line diffed before/after (`render_bench 12 gpu
+light`, `FERROUS_PERF_LOG=1`): identical terms, identical order (the numbers move run-to-run on a shared
+GPU; the structure is what the refactor must not disturb — verified against a clean-tree run of the same
+harness). Clippy `-D warnings` and fmt clean; doc-claims 10/10, links green, file-size gate green.
 
 ## 6. Verification — identical output, not "tests pass"
 
