@@ -23,19 +23,6 @@ A second interface, built on Qt, was dropped on 2026-12-09. Pages about it are i
 render pipeline has to keep. Check the code before relying on anything else in there. Raw output of the measuring scripts
 goes to `docs/wip/`, which is not committed.
 
-## Starting a new session
-
-When the owner asks for a new session, do two things in order:
-
-1. **Write a handoff first** — a short markdown file under `docs/wip/` (not committed) capturing the goal,
-   what is already done, the grounded findings (with file:line references), the constraints and ground rules
-   that still apply, the open questions, and a clear "next move" section.
-2. **Create a new session in this directory** whose first prompt is "read `<handoff path>` and continue from
-   its next-move section," plus the standing owner rules (measure before/after, `docs/GPU-BUDGET.md` is
-   binding, nothing merged/pushed/tagged/signed without the owner's approval).
-
-A handoff never merges, pushes, tags or signs anything on its own.
-
 ## Commands
 
 ```powershell
