@@ -241,10 +241,12 @@ If items 1–3 fail, the recommended path changes to option 2's spike or stops a
 
 `docs/GPU-BUDGET.md` classifies **B6 browser shared texture** as **needs proof** (line 111):
 "CEF/WebView2 GPU compositing may add GPU work even as it removes CPU work. Measure; the
-JPEG/dirty-rect interim is safe." The rule (lines 6–9, 134–141): no optimisation may increase the
-app's GPU usage; a CPU→GPU move is allowed only if it removes more GPU work than it adds, proven
-with a before/after measurement on the same scene, and only if every engine and VRAM stay flat or
-fall.
+JPEG/dirty-rect interim is safe." Under the **2026-12-28 revision** (real GPU cost, not a ban on
+CPU→GPU moves), a needs-proof item is accepted when §3's criteria are met: the idle states stay
+flat, frame time and missed frames do not get worse, whole-card load/power/VRAM stay flat or any
+rise is named by pass span, bounded and outweighed by the measured CPU/latency gain, and the
+feature has a fallback or off switch. The old "every engine flat or fall" gate is retired; the
+Windows per-process GPU counter is never the gate (§1, §6).
 
 What can rise: Chromium with GPU compositing under CEF (versus today's headless Edge, which
 already runs a GPU process), the host's one `CopyResource` per paint, and drawing from a shared
@@ -254,23 +256,38 @@ CPU decode (1.17 ms per frame at 1920×1080 in our harness; 0.21–0.25 ms auto-
 
 Plan, following `GPU-BUDGET.md` §1, §3 and §6:
 
-- **Four states** (§1): idle preview off; idle preview on; active typical scene with one browser
+- **Five states** (§1): idle preview off; idle preview on; active typical scene with one browser
   source (transparent animated overlay, plus an opaque animated page as a second case, and a
-  two-source case); encoding (stream/record). 60 s capture after a 10 s settle, same scene and
-  settings, before (CDP full-size) and after (CEF host; also report CDP auto-sized as the safe
-  baseline).
-- **Metrics**: per-engine `GPU Engine(*)` 3D / Copy / VideoDecode / VideoEncode / VideoProcessing,
-  dedicated VRAM and total process GPU memory **for app + host + CEF children**, frame time and
-  missed frames (GPU-BUDGET §1). Use the card's counters / `tools/gpu-probe.ps1`,
-  `tools/pipeline-budget.ps1`, `nvidia-smi`; **never** Task Manager's per-process GPU graph
-  (§6). Record the browser's helper pids via `Source::pids()` so the host's usage is attributed.
+  two-source case); encoding (stream/record); **contended** — a GPU-heavy game + stream/record +
+  the overlay, 60 s, recording game average fps, 1% low, output dropped frames, whole-card load
+  and the app's CPU. 60 s capture after a 10 s settle, same scene and settings, before (CDP
+  full-size) and after (CEF host; also report CDP auto-sized as the safe baseline).
+- **Metrics (use the real instruments, not the scheduled-time counter):** per GPU-BUDGET §6,
+  §6.1 and §7, judge by **whole-card `nvidia-smi`** (utilization, power draw, clocks; `pmon` while
+  the host is active for per-process SM), the app's own **`gpu busy` named spans**
+  (`FERROUS_PERF_LOG=1` / Stats dock: `ui`, `compose`, `copy`, `readback`, `nv12`, `preview`,
+  `feed`, `other`) plus new spans/counters for the host's ring copy and any readbacks, dedicated
+  **VRAM** and total process GPU memory, and frame time / missed frames. Windows' per-process
+  `GPU Engine(*)` counter (Task Manager's graph) is **scheduled time**, not load — 52.6 % mean /
+  86 % peak while `nvidia-smi` read 2–4 % and the app's passes 0.3–0.8 % (§6), calibrated at
+  ~5× unstable and seen above 100 % (§6.1); the `settle.rs` tiny present (2026-12-25) makes
+  Task Manager read lower but the counter is still scheduled time and cannot gate the budget.
+  It may be recorded as supporting "engine occupied" evidence only, never as the app's
+  utilisation. Record the browser's helper pids via `Source::pids()` so the host's usage is
+  attributed (`tools/gpu-probe.ps1`, `tools/gpu-engine-sample.ps1`,
+  `tools/pipeline-budget.ps1`, `nvidia-smi`).
 - **CPU**: process CPU of app + browser/host processes, `FERROUS_CAPTURE_STATS=1` browser lines
   (`decoded/s`, `decode avg`, `KB/s`), plus new counters for GPU frames published / ring copies /
   readbacks (should be 0 on GPU-only scenes).
-- **Acceptance**: every engine and VRAM flat or lower at the same fps and scene; CPU decode and
-  upload gone on the GPU path; CPU fallback still matches the GPU picture; if any engine rises,
-  redesign or revert (§3 step 5). Record the table in the task's Result line and update
-  `docs/GPU-BUDGET.md` B6 with the measured result (same format as Q1/L3).
+- **Acceptance** (with the real instruments above, per the revised §3 and default trade caps):
+  idle states flat; frame time and missed frames no worse at the same fps and scene; whole-card
+  load/power/VRAM flat or lower, or within the default caps (**≤ 2 pp** whole-card load and
+  **≤ 5 W** in app-only states, added pass/copy timed in ms/frame, VRAM bounded and stated) and
+  outweighed by the measured CPU saving (browser encode/decode/base64 and upload gone on the GPU
+  path); contended state keeps the game's average fps and 1% low and the output's dropped frames
+  unchanged; `other` does not grow; CPU fallback still matches the GPU picture; CDP fallback
+  exists and works. Record the table in the task's Result line and update `docs/GPU-BUDGET.md`
+  B6 with the measured result (same format as Q1/L3). If the trade does not pay, redesign or revert.
 - **Picture parity**: transparent overlay over a test pattern and over the current CDP capture:
   PSNR/SSIM plus a pixel diff on transparent edges, rounded corners and shadows; opaque page with
   text; animations; CSS transparency; no colour shift and no halos from premultiplication. Keep a
@@ -368,9 +385,11 @@ Plan, following `GPU-BUDGET.md` §1, §3 and §6:
 - Lifecycle parity: one shared browser, job limits cover CEF children, strays closed, idle/hidden
   stop and resume within the current timings, quiet-page first frame, crash/restart/patience,
   multi-source, device rebuild; no stray processes on exit.
-- **B6 proof** recorded in `docs/GPU-BUDGET.md` (task Result line + table): four states,
-  per-engine + VRAM + frame time + missed frames, before (CDP) vs after (host), every engine and
-  VRAM flat or lower; CPU decode/upload counters show the saving.
+- **B6 proof** recorded in `docs/GPU-BUDGET.md` (task Result line + table): five states,
+  whole-card `nvidia-smi` + `gpu busy` spans + VRAM + frame time + missed frames, before (CDP) vs
+  after (host), flat or within the default caps; contended state shows the game's fps/1% low and
+  output frames unchanged; CPU decode/upload counters show the saving. The scheduled-time
+  `GPU Engine(*)` counter is supporting evidence only (§6).
 - Spike results recorded for adapter selection, handle/fence type, artifact size/licence, CEF
   binding choice, and auto-size option.
 - `cargo test -p ferrous`, `cargo test -p ferrous-core`, `cargo test -p ferrous-capture`,

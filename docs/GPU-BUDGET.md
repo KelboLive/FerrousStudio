@@ -1,12 +1,31 @@
-# GPU budget: a hard non-regression rule
+# GPU budget: keeping the graphics card light, judged by real cost
 
 **Status:** binding constraint on the rebuild.
-**Written:** 2026-12-03.
+**Written:** 2026-12-03. **Revised:** 2026-12-28 (owner): real GPU cost, not a ban on moving work
+from the CPU.
 
-**Rule: no optimisation may increase the app's GPU usage.** If a change moves work from the CPU to
-the GPU, or adds a per-frame GPU pass, it is out of scope — even if it improves frame time, CPU
-load or code elegance. The only exception is a change that removes *more* GPU work than it adds,
-proven with a before/after measurement on the same scene.
+**Rule: the app must stay light on both the CPU and the GPU, leaving headroom for high-framerate
+gaming while streaming and recording.** A change may not make the app's real GPU or CPU cost
+worse without a measured, recorded reason. A change that removes work is always preferred. A
+change that moves work from the CPU to the GPU (or the other way), or adds a pass, copy or
+texture, is allowed when it is measured before and after with the real instruments (§1, §6) and
+the gain on one side pays for the cost on the other without touching the game or the output.
+
+**Balance, not a one-sided ban.** The machine is playing a game, streaming/recording and drawing
+the app's preview at the same time. Spend the side that has headroom in that contended state and
+take work off whichever side is starving. In practice on the target machine (Ryzen 3900X, RTX
+2070 Super, a GPU-heavy game) the GPU is the scarce side while encoding, so a CPU→GPU move must
+show it leaves the game's frame rate and the output's frames alone; a GPU→CPU move must show the
+app's CPU use in the contended state stays flat or lower.
+
+**Default trade caps** (starting point; the owner accepts anything larger in the table): in the
+app-only states a CPU→GPU move may add at most **2 percentage points** of whole-card utilisation
+and **5 W** of board power, its added pass/copy is named in a span with the time in ms/frame, and
+its new VRAM is bounded and stated. In the contended state the game's average fps and 1% low, the
+output's dropped frames and the app's CPU use must be unchanged within run-to-run noise. Judge GPU
+usage by whole-card `nvidia-smi` load and power, the app's `gpu busy` spans, VRAM and frame time;
+never by the Windows per-process GPU graph (§6), whose scheduled-time number this rule was
+originally written around.
 
 This applies to every task in:
 
@@ -18,16 +37,21 @@ This applies to every task in:
 
 ## 1. What "GPU usage" means here
 
-Measure per engine, on the same adapter, not a single aggregate:
+Measure real cost on the same adapter, with whole-family accounting (app plus any helper
+processes and their children — ffmpeg, browser/CEF):
 
-- `GPU Engine(*)\Utilization Percentage` split by `engtype_3D`, `engtype_Copy`,
-  `engtype_VideoDecode`, `engtype_VideoEncode`, `engtype_VideoProcessing`.
-- Dedicated VRAM and total process GPU memory.
-- Board power / GPU clock only as supporting evidence.
+- Whole-card `nvidia-smi` load, power draw and clocks — the gate (§6, §6.2).
+- The app's own `gpu busy` named pass spans (`ui`, `compose`, `copy`, `readback`, `nv12`,
+  `preview`, `feed`, `other`; §7), plus dedicated counters for any new pass, copy or readback.
+- Dedicated VRAM and total process GPU memory, including a new helper's ring/atlas.
 - Frame time and missed frames, so a "cheaper" change is not just slower elsewhere.
+- For a CPU→GPU move, the measured CPU saving (ms/s or cores, app + helpers) — the other half of
+  the trade.
 
-Windows' per-process aggregate can read too high; use the card's own counters (the Performance
-Monitor in Ferrous does this) and GPUView/PIX for per-pass attribution.
+Windows' per-process `GPU Engine(*)\Utilization Percentage` (Task Manager's graph) is scheduled
+time, not load (§6, §6.1): 52.6 % mean while `nvidia-smi` read 2–4 %, ~5× unstable and seen above
+100 %. It may be recorded as supporting "the engine was occupied" evidence only and is never the
+gate. GPUView/PIX or a new named span gives per-pass attribution.
 
 Record four states:
 
@@ -35,6 +59,12 @@ Record four states:
 2. **Idle**, preview on, empty scene, 60 s.
 3. **Active**, typical scene (capture + overlay + filters), 60 s.
 4. **Encoding**, the state the user cares about (stream/record).
+5. **Contended**, the state the balance is for: a GPU-heavy game + stream/record + typical scene,
+   60 s. Record the game's average fps and 1% low (or frame-time p99), the output's dropped
+   frames, whole-card load/power, the app's CPU and `gpu busy`, and the game's own GPU/CPU use.
+   If the test box cannot run the game, mark the row unmeasured and say so; a trade larger than
+   the default caps must be measured on the target 3900X + 2070 Super contended before it becomes
+   a default.
 
 Warm and cold launch separately for startup tasks.
 
@@ -49,7 +79,7 @@ These either remove GPU work or touch only CPU/disk/lifetime:
 | Task | Why it is safe |
 |---|---|
 | S1 GPU preview **implemented + default (2026-12-07)** | The compositor draws on the window's device and the preview samples it. Measured A/B, per-process GPU, 4 Hz sampling, 20 s idle + 20 s dwell-hover: read-back path **19.29 % idle / 21.09 % hover (+1.80 pp)**; shared device **5.49 % / 5.21 % (-0.28 pp)**; default run (no env override) **7.83 % / 7.44 % (-0.39 pp)**. Peak drops 27.58 % to 7.92 %. The CPU read-back stays as the automatic fallback when the device cannot be shared. |
-| S1 GPU preview default on DX12 | Removes the preview readback and the egui texture upload; the preview pass itself already exists. Verify per-engine before/after. |
+| S1 GPU preview default on DX12 | Removes the preview readback and the egui texture upload; the preview pass itself already exists. Verify with §3's real instruments. |
 | S2 lazy blend pipelines | Compiles fewer PSOs at startup; runtime draws unchanged. |
 | S3 pipeline cache | Removes repeated shader/PSO compilation; runtime unchanged. |
 | S4 lazy readback buffers | Removes unused VRAM allocation; no extra passes. |
@@ -99,15 +129,20 @@ Two defaults changed rather than a pass added. Neither adds GPU work.
 The v3 migration moves the old default (`gpu_priority: true`) to off once per profile and reports it;
 a profile already at v3 keeps an explicit on. See `SETTINGS-DEFAULTS.md` §6.
 
-### Needs proof - allowed only if every engine and VRAM stay flat or fall
+### Needs proof — measured trade, accepted when the numbers justify it
+
+Under the 2026-12-28 revision, a task here is accepted when it passes §3's criteria, not only when
+every engine reads flat: a measured GPU rise is allowed when it is named, bounded, outweighed by a
+measured CPU, latency or frame-rate gain, and recorded with a fallback or off switch. A task does
+not ship until its table is recorded.
 
 | Task | Risk |
 |---|---|
 | S1 GPU preview (again) | Device sharing can change queue behaviour; measure 3D/Copy/VideoProcessing and VRAM. |
 | U6 9-slice card chrome | Adds a texture; reduces shape draws. Measure fill and texture binds; keep the vector path if GPU rises. |
-| U7 icon mesh cache | CPU-only if it caches meshes. **Do not** switch to a texture atlas under this rule; that adds uploads. |
-| P0-3 async NVENC | May raise `VideoEncode` utilisation at the same fps. Keep synchronous if it does; prefer pool/lookahead sizing, which is neutral. |
-| P1-8 separable Lanczos | Adds an intermediate pass. Use the LUT version; skip separable if GPU rises. |
+| U7 icon mesh cache | CPU-only if it caches meshes. A texture atlas adds uploads and needs a §3 table showing it is cheaper. |
+| P0-3 async NVENC | May raise `VideoEncode` utilisation at the same fps. Prefer pool/lookahead sizing (neutral); async needs a table showing its latency/CPU gain pays for the cost. |
+| P1-8 separable Lanczos | Adds an intermediate pass. Prefer the LUT version; separable needs a §3 table. |
 | B6 browser shared texture | CEF/WebView2 GPU compositing may add GPU work even as it removes CPU work. Measure; the JPEG/dirty-rect interim is safe. |
 | B7 GPU media | If hardware decode is already on, removing the readback is a win. If it switches software decode to hardware, it raises `VideoDecode`; gate per source and keep software as an option. |
 | B12 auto-tune | Runs a short encode benchmark. User-triggered only; never on idle launch. |
@@ -115,16 +150,20 @@ a profile already at v3 keeps an explicit on. See `SETTINGS-DEFAULTS.md` §6.
 | P2-3 10-bit/HDR output | More bandwidth and encoder work. Out of scope until the user chooses it explicitly. |
 | L3 scaled / 4:4:4 Program JPEG Link — **proven 2026-12-08 (passes +2 on `heavy`, accepted)** | Before: a Program JPEG link at a size other than the canvas, or any 4:4:4 link, lost the zero-copy YCbCr path — the compositor copied the whole canvas back as BGRA (**8.29 MB/frame at 1080p**) and every worker ran a float-per-pixel BGRA box scale plus the JPEG colour conversion. After: the compositor's **existing** NV12 pass writes the link's size (`set_nv12_size`) and chroma layout (`set_nv12_chroma`, 4:2:0 or 4:4:4) and the sender encodes that JFIF directly — **no new pass, no new texture**; the two 720p NV12 draws (luma + chroma, `nv12PassesPerFrame` 0 → **2.00**) replace the read-back and the CPU scale. Measured 1080p→720p, q85, 60 fps, 10 s, one real loopback receiver: sender CPU **21.52 s → 2.83 s per 10 s** (**35.9 → 4.7 ms/frame, ≈2.15 → ≈0.28 cores**); `render_bench 8 gpu heavy` process CPU back-to-back **21.5/18.3 s → 5.9/5.4 s (−70 %)**, `bgra readbacks` **1.00 → 0.00**, compose GPU flat at 0.02 ms, link bitrate flat (47.98 vs 48.70 Mbps). Picture vs the CPU path, decoded and compared with a Lanczos-3 reduce: **+0.49 dB / +0.0049 SSIM at 4:2:0, +3.57 dB / +0.0051 SSIM at 4:4:4**. The non-regression gate's one regression (NV12 passes 2.00 vs a 0.00 baseline) is recorded as an **accepted, capped trade** in `tools/pipeline-budget-baseline.json` (max 2/frame, reason "L3", this section), not as a baseline edit — see `docs/PIPELINE-BUDGET.md`. `pipeline-budget:accepts heavy/nv12PassesPerFrame` |
 
-### Rejected under this constraint — do not implement as written
+### Out of scope unless measured and accepted — no blanket ban
 
-| Task | Why |
+Under the 2026-12-28 revision these are not banned for using the GPU; they are banned from
+shipping **unmeasured**. A row here moves to the table above once it has a §3 before/after table
+showing the trade pays.
+
+| Task | Why as written |
 |---|---|
-| P1-5 nested scenes on the GPU | Moves CPU composition to the GPU, adding 3D work. Keep the CPU path unless a GPU version removes more work than it adds (unlikely for small nested scenes). |
-| P1-7 GPU transitions | **Implemented 2026-12-07; owner reclassification pending — not approved.** The 2026-12-03 reason ("keep CPU transitions") predates the measurement. Counters on the integrated tree: compose passes **3.00/frame vs 2.00**, read-backs **1.00/frame vs 2.00–3.00**, CPU frame writes and uploads **0 vs 1** (`wip/ui-parity/TRANSITIONS-GPU.md` §5, `FINISH-QUEUE.md` L6). `pipeline-budget` is flat because no budgeted scene uses a transition. What is missing is a per-engine 3D/VRAM/frame-time series: the four-state `gpu-probe` run is the proof this row asks for. |
-| B8 content-aware encoder control | Adds a per-frame GPU complexity probe. Off by default / out of scope. |
-| B9 multi-adapter orchestration | Uses a second GPU; total app GPU usage rises. Out of scope. |
-| U7 icon texture atlas | Adds a texture upload and state changes; CPU mesh caching only. |
-| Any always-on shader effect, blur, particle layer or per-frame full-window pass | Directly raises GPU usage. |
+| P1-5 nested scenes on the GPU | Moves CPU composition to the GPU. Measure CPU compose saved against the GPU cost; keep the CPU path for small nested scenes where it does not pay. |
+| P1-7 GPU transitions | **Implemented 2026-12-07; owner reclassification pending — not approved.** The 2026-12-03 reason ("keep CPU transitions") predates the measurement. Counters on the integrated tree: compose passes **3.00/frame vs 2.00**, read-backs **1.00/frame vs 2.00–3.00**, CPU frame writes and uploads **0 vs 1** (`wip/ui-parity/TRANSITIONS-GPU.md` §5, `FINISH-QUEUE.md` L6). `pipeline-budget` is flat because no budgeted scene uses a transition. The missing piece is the four-state `gpu-probe`/`gpu busy`/whole-card demonstration; it is a normal needs-proof measurement now. |
+| B8 content-aware encoder control | Adds a per-frame GPU complexity probe. Needs proof if it lowers total load or encoder work; off by default and never automatic until measured. |
+| B9 multi-adapter orchestration | Uses a second GPU. Can be a user-selectable mode when it is off by default and both adapters are measured; total app GPU usage alone is no longer a ban. |
+| U7 icon texture atlas | Adds a texture upload and state changes; CPU mesh caching only unless a measured table shows the atlas is cheaper. |
+| Any always-on shader effect, blur, particle layer or per-frame full-window pass | Ban stands for **always-on** and automatic: a user-selectable mode must default off, explain the cost, and pass §3 if it is to be a default. |
 
 If a rejected item is still wanted as a *user-selectable* mode, it must default off, explain the
 cost, and never turn on automatically.
@@ -135,10 +174,26 @@ cost, and never turn on automatically.
 
 1. Pick the four states in §1.
 2. Run the same scene and settings on the current build and the change.
-3. Capture 60 s after a 10 s settle; record per-engine %, VRAM, frame time, missed frames.
+3. Capture 60 s after a 10 s settle. Record whole-card `nvidia-smi` load/power/clocks, the app's
+   `gpu busy` spans plus any new counters, VRAM, frame time and missed frames, and — for a
+   CPU→GPU move — the measured CPU saving across app + helper processes.
 4. Compare warm and cold launch for S-tasks.
-5. If any engine or VRAM rises at the same fps and scene, revert or redesign.
-6. Put the before/after table in the PR and in the task's Result line.
+5. Decide with the real numbers:
+   - **Idle stays idle:** the two idle states stay flat; a feature that is unused costs nothing.
+   - **No harm:** frame time and missed frames do not get worse at the same fps and scene.
+   - **Bounded, named cost:** whole-card load, power and VRAM stay flat or lower — or, within the
+     default trade caps above (2 pp, 5 W, bounded VRAM), the rise is named by pass span with its
+     ms/frame and outweighed by the measured CPU/latency gain. A larger trade is accepted by the
+     owner in the table below, with its fallback/off switch.
+   - **Contended stays whole:** with the game running, its average fps and 1% low and the output's
+     dropped frames do not get worse, and the card is not pushed from "busy" into "saturated".
+     On the target machine the GPU is the scarce side; on a CPU-starved scene the CPU is.
+   - **The other side is measured too:** a GPU→CPU move shows the app's contended CPU use flat or
+     lower, not just the GPU saving.
+   - **No unexplained cost:** `other` rising or a scheduled-time counter is not proof.
+   If the trade does not pay, redesign or revert.
+6. Put the before/after table in the PR and in the task's Result line; record accepted trades in
+   §2 / the table below.
 
 For projector work (N projectors, the multiview grid), the repeatable harness is
 `pwsh -File tools/pipeline-budget.ps1 -Projectors`; see
@@ -166,9 +221,10 @@ numbers above are that record; a new measurement needs a shell that can show the
 
 ## 4. Default posture
 
-When in doubt, choose the CPU-side, allocation-removal or copy-removal change. Those improve the
-app without spending GPU. A change that makes the GPU busier is not an optimisation under this
-budget, even if it makes a number smaller somewhere else.
+When in doubt, prefer the change that removes work or copies, then the side with headroom in the
+contended state (gaming + streaming/recording). A GPU move is not forbidden — bring the §3 table
+and the measured trade. A change that makes either side busier with no measured gain on the other
+is not an optimisation; at idle the app stays idle.
 
 ---
 
@@ -258,6 +314,15 @@ Windows engine counter, labelled *scheduling time, not utilisation*). A missing 
 **Rule: judge this app by `gpu busy` and nvidia-smi, never by Task Manager's GPU graph.** The graph
 is still useful for "is another process using the card", but its per-process percentage is scheduled
 time: it cannot gate this budget (§1) and it must not be quoted as the app's utilisation.
+
+**Update 2026-12-25: the present fix makes the graph read lower, and the instrument rule is unchanged.**
+`crates/ferrous-nvenc/src/settle.rs` now puts a 16×16 present into an unattached swap chain after the
+app's GPU work, ordered after it on the card. With hardware GPU scheduling Windows had kept counting
+the process as busy after its work was done; drawing 60 times a second read 34 % before, 0.5 % with
+the tiny present after (`settle.rs:1-19`; `FERROUS_GPU_SETTLE=0` turns it off, and the present is
+for the counter only). The number is now closer to the card's own load, but the counter still
+measures scheduled time and this rule does not change: gate by `gpu busy` spans, `nvidia-smi`
+(whole-card load, power draw), VRAM, frame time and missed frames — not the graph.
 
 ### 6.1 Calibrated, not inferred (2026-12-09)
 
