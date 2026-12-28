@@ -786,8 +786,10 @@ impl FerrousApp {
     }
 
     fn save_scenes_if_changed(&mut self, force: bool) {
-        if self.scenes != self.saved_scenes
-            && (force || self.last_scene_save.elapsed() > Duration::from_secs(2))
+        // Comparing a large imported collection walks every item. Autosave cannot run before the
+        // debounce expires, so keep that walk off the intervening preview frames.
+        if (force || self.last_scene_save.elapsed() > Duration::from_secs(2))
+            && self.scenes != self.saved_scenes
         {
             if let Err(e) = self
                 .library

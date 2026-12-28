@@ -15383,6 +15383,43 @@ mod idle_tests {
         }
     }
 
+    /// Offline probe for periodic source-sync stalls in a large imported collection. No capture
+    /// device, browser or network source is started; only the active scene's colour items run.
+    #[test]
+    #[ignore = "prints local source-sync timing for a synthetic 500-item collection"]
+    fn probe_large_scene_source_sync() {
+        let mut scenes = SceneCollection::default();
+        for scene in 1..20 {
+            scenes.add_scene(format!("Scene {scene}"));
+        }
+        for scene in 0..20 {
+            for item in 0..25 {
+                scenes.add_item_to(scene, format!("Item {scene}-{item}"), color());
+            }
+        }
+        let env = test_env();
+        let shown = shown_items(&scenes, 0, None, None, &[]);
+        let mut cache = HashMap::new();
+        sync_sources(&mut cache, &scenes, &env, &shown);
+        let mut samples = Vec::new();
+        for _ in 0..200 {
+            let started = Instant::now();
+            let shown = shown_items(&scenes, 0, None, None, &[]);
+            let video = video_items_for(&scenes, 0, None, None, &[], CanvasUse::BOTH, None);
+            let heard = heard_items(&scenes, 0, None, &[], CanvasUse::BOTH);
+            sync_sources_with_video(&mut cache, &scenes, &env, &shown, &video);
+            std::hint::black_box(heard);
+            samples.push(started.elapsed());
+        }
+        samples.sort();
+        eprintln!(
+            "500 items: source-sync median {:.3} ms, p95 {:.3} ms, max {:.3} ms",
+            samples[100].as_secs_f64() * 1000.0,
+            samples[190].as_secs_f64() * 1000.0,
+            samples[199].as_secs_f64() * 1000.0,
+        );
+    }
+
     /// A: item (visible), hidden item, nested scene B.  B: one item.  C: one item.
     fn collection() -> (SceneCollection, [u64; 5]) {
         let mut c = SceneCollection::default();
