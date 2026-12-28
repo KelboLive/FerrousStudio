@@ -164,6 +164,15 @@ struct RepeatFilter {
 }
 
 impl RepeatFilter {
+    fn is_repeat_owned(&mut self, payload: String) -> bool {
+        if self.last == payload {
+            return true;
+        }
+        self.last = payload;
+        false
+    }
+
+    #[cfg(test)]
     fn is_repeat(&mut self, payload: &str) -> bool {
         if self.last == payload {
             return true;
@@ -1805,7 +1814,7 @@ fn run(
         let Some(Message::Text(t)) = msg else {
             continue;
         };
-        let v: Value = serde_json::from_str(&t)?;
+        let mut v: Value = serde_json::from_str(&t)?;
         if matches!(
             v["method"].as_str(),
             Some("Inspector.targetCrashed" | "Target.detachedFromTarget")
@@ -1900,7 +1909,9 @@ fn run(
                     geometry = Some(m);
                 }
             }
-            let Some(b64) = p["data"].as_str() else {
+            // JSON parsing already owns this large string. Keep that allocation as the repeat
+            // filter's previous payload instead of copying the base64 screenshot a second time.
+            let Value::String(b64) = v["params"]["data"].take() else {
                 ack_screencast_frame(&mut cdp, &session, &mut ack)?;
                 continue;
             };
@@ -1910,7 +1921,7 @@ fn run(
             }
             // The page re-encoded to exactly the same bytes: the last frame is still current, so
             // there is nothing to decode, convert or hand to the compositor.
-            if repeats.is_repeat(b64) {
+            if repeats.is_repeat_owned(b64) {
                 if stats.on {
                     stats.repeats += 1;
                 }
@@ -1919,7 +1930,7 @@ fn run(
                 continue;
             }
             reserve_scratch(&mut rgb, hint);
-            let Some(n) = decode_base64(b64, &mut payload) else {
+            let Some(n) = decode_base64(&repeats.last, &mut payload) else {
                 ack_screencast_frame(&mut cdp, &session, &mut ack)?;
                 continue;
             };
@@ -2133,13 +2144,20 @@ mod tests {
     #[test]
     fn repeat_filter_drops_identical_payloads_only() {
         let mut filter = RepeatFilter::default();
-        assert!(!filter.is_repeat("first-frame"));
-        assert!(filter.is_repeat("first-frame"));
-        assert!(!filter.is_repeat("second-frame"));
-        assert!(filter.is_repeat("second-frame"));
+        let first = "first-frame".to_string();
+        let ptr = first.as_ptr();
+        assert!(!filter.is_repeat_owned(first));
+        assert_eq!(
+            filter.last.as_ptr(),
+            ptr,
+            "the parsed payload is moved, not copied"
+        );
+        assert!(filter.is_repeat_owned("first-frame".to_string()));
+        assert!(!filter.is_repeat_owned("second-frame".to_string()));
+        assert!(filter.is_repeat_owned("second-frame".to_string()));
         // A reset (navigation or format change) must not skip the next picture.
         filter.reset();
-        assert!(!filter.is_repeat("second-frame"));
+        assert!(!filter.is_repeat_owned("second-frame".to_string()));
     }
 
     #[test]
