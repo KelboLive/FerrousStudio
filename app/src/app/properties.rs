@@ -296,12 +296,14 @@ impl FerrousApp {
                             }
                         });
                     }
-                    SourceConfig::Browser { url, width, height, fps, css, .. } => {
+                    SourceConfig::Browser { url, width, height, fps, css, auto_size } => {
                         kit::label(ui, "Address", "");
                         kit::field(ui, egui::TextEdit::singleline(url).hint_text("https://"));
                         kit::size(ui, width, height, (3840, 2160));
                         kit::label(ui, "Frame rate", "");
                         kit::number(ui, fps, 1..=60, "fps");
+                        kit::switch(ui, auto_size, "Match capture size to canvas");
+                        kit::note(ui, "Reduces browser capture and decode work when this source is shown smaller than its page size. The page layout stays at the size above.");
                         kit::label(ui, "Custom CSS", "");
                         kit::field(ui, egui::TextEdit::multiline(css).desired_rows(2).code_editor().hint_text("body { background: transparent; }"));
                         kit::note(ui, "Drawn by Microsoft Edge in the background, with a transparent page.");
