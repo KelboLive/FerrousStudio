@@ -1667,6 +1667,11 @@ fn run(
     // this long without a poll, frames are acknowledged and dropped undecoded, and the page's screencast
     // is stopped until a frame is asked for again.
     const IDLE: Duration = Duration::from_secs(1);
+    // A hidden source can retain several full-size decode buffers indefinitely. Keep them for
+    // brief scene switches, then return the scratch while preserving the last published picture.
+    const IDLE_RELEASE: Duration = Duration::from_secs(30);
+    let mut idle_since: Option<Instant> = None;
+    let mut idle_released = false;
     let mut last_frame = Instant::now();
     let mut snapshot: Option<(u64, Instant)> = None;
     // A page that owes a picture this long is stuck (a script that never ends).
@@ -1693,6 +1698,20 @@ fn run(
     };
     while !stop.load(Ordering::Relaxed) {
         let idle = last_poll.lock().elapsed() >= IDLE;
+        if idle {
+            let since = idle_since.get_or_insert_with(Instant::now);
+            if !idle_released && since.elapsed() >= IDLE_RELEASE {
+                pool.clear();
+                payload = Vec::new();
+                rgb = Vec::new();
+                png = PngReader::default();
+                repeats = RepeatFilter::default();
+                idle_released = true;
+            }
+        } else {
+            idle_since = None;
+            idle_released = false;
+        }
         // A setting changed, and has rested since: the page follows without being opened again.
         let next = {
             let w = wanted.lock();
