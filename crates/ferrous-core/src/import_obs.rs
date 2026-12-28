@@ -205,8 +205,10 @@ fn map_source(kind: &str, s: &Value, name: &str) -> Result<SourceConfig, String>
                 height: s["height"].as_u64().unwrap_or(600) as u32,
                 fps: s["fps"].as_u64().unwrap_or(30) as u32,
                 css: s["css"].as_str().unwrap_or_default().to_string(),
-                // Imported layouts keep their exact OBS size; opting in is up to the user.
-                auto_size: false,
+                // Like a new browser source: the page keeps its exact OBS size and layout,
+                // and only the captured picture shrinks, and only when the item is shown at
+                // less than half that size.
+                auto_size: true,
             }
         }
         "wasapi_process_output_capture" => {
@@ -938,6 +940,45 @@ mod tests {
                 width: 1920,
                 height: 1080
             }
+        );
+    }
+
+    #[test]
+    fn imported_browser_sources_are_auto_sized() {
+        let json = r#"{
+          "current_scene": "Overlay",
+          "sources": [
+            {"id": "scene", "name": "Overlay", "settings": {"items": [
+              {"name": "Like Counter", "visible": true, "pos": {"x": 0, "y": 0}, "scale": {"x": 0.25, "y": 0.25}, "align": 5, "rot": 0}
+            ]}},
+            {"id": "browser_source", "name": "Like Counter", "settings": {
+              "url": "http://localhost:1234/", "width": 1920, "height": 1080, "fps": 30,
+              "css": "body { background: transparent; }", "is_local_file": false
+            }}
+          ]
+        }"#;
+        let (c, _) = import_json(json).unwrap();
+        let item = &c.scenes[0].items[0];
+        match &item.source {
+            SourceConfig::Browser {
+                url,
+                width,
+                height,
+                fps,
+                css,
+                auto_size,
+            } => {
+                assert_eq!(url, "http://localhost:1234/");
+                assert_eq!((*width, *height, *fps), (1920, 1080, 30));
+                assert_eq!(css, "body { background: transparent; }");
+                // Page layout stays OBS's; capture follows the shown size like a new source.
+                assert!(*auto_size);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            (item.transform.scale_x, item.transform.scale_y),
+            (0.25, 0.25)
         );
     }
 

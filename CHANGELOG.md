@@ -24,6 +24,11 @@ Newest first. What changed for people using the app. Older entries link to work 
   lowercase username, so a mixed-case handle used to say "No TikTok account"; it is now retried lowercased once.
 - The TikTok LIVE dock's error messages and status notes read the same way everywhere: they start with a capital letter
   and end with a period, like the rest of the app.
+- **Browser sources** have a new **Match capture size to canvas** switch. When the item is shown smaller than its page,
+  fewer pixels are captured, which is easier on the processor and memory; the page layout stays the same.
+- **Browser sources imported from OBS** now turn **Match capture size to canvas** on by default, like new browser
+  sources. Existing browser sources keep their setting; turn the switch on in the source's properties to shrink their
+  capture, or import the scene again.
 
 ## v1.2.0 - 2026-12-27
 

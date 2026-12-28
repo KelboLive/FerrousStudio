@@ -194,6 +194,10 @@ other PC**. VPNs and guest Wi-Fi often stop PCs from finding each other.
 **File → Import from OBS Studio…** brings your scene collections and settings over, and tells you what it couldn't
 translate. Your OBS files aren't changed.
 
+**Browser sources** imported from OBS turn on **Match capture size to canvas**, like new ones: the page keeps its OBS
+size and layout, and only the captured picture shrinks when the item is shown small. An OBS scene you imported before
+keeps its old setting; turn the switch on in the source's properties or import the scene again.
+
 Stream Deck, Touch Portal, Streamer.bot and TikFinity work the way they do with OBS: see [Remote control](REMOTE.md).
 
 **Profile** and **Scene Collection** in the top bar (Advanced) keep separate sets of settings and scenes, as in OBS.

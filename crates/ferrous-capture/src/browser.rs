@@ -2359,6 +2359,73 @@ mod tests {
         }
     }
 
+    /// Diagnostic only: a see-through overlay that repaints every frame (the shape of a like
+    /// counter or gift jar), captured at its full 1920x1080 page size versus auto-sized to the
+    /// 400x225 it is shown at (800x450, 2x supersample). Prints the `FERROUS_CAPTURE_STATS=1`
+    /// lines for each:
+    /// `$env:FERROUS_CAPTURE_STATS='1'; cargo test --release -p ferrous-capture bench_auto_size_overlay -- --ignored --nocapture`
+    #[test]
+    #[ignore = "starts a browser and prints capture stats; run with --ignored --nocapture"]
+    fn bench_auto_size_overlay() {
+        struct StderrLogger;
+        impl log::Log for StderrLogger {
+            fn enabled(&self, metadata: &log::Metadata) -> bool {
+                metadata.level() <= log::Level::Info
+            }
+            fn log(&self, record: &log::Record) {
+                eprintln!("[{}] {}", record.level(), record.args());
+            }
+            fn flush(&self) {}
+        }
+        static LOGGER: StderrLogger = StderrLogger;
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let _ = log::set_logger(&LOGGER);
+            log::set_max_level(log::LevelFilter::Info);
+        });
+        let _one = SERIAL.lock();
+        if find_browser().is_none() {
+            eprintln!("no browser; skipping");
+            return;
+        }
+        // No opaque body background, so Chromium keeps the page on the RGBA PNG path.
+        let page = "data:text/html,<html><body style='margin:0;overflow:hidden;font:28px sans-serif;color:white'>\
+            <div id=a style='position:absolute;left:40px;top:120px;width:420px;height:160px;border-radius:24px;\
+            background:rgba(40,20,90,.7);padding:20px'>Likes <b id=n>0</b></div>\
+            <script>let n=0;const el=document.getElementById('n');const a=document.getElementById('a');\
+            function f(){el.textContent=String(n++);a.style.transform=`translateX(${40*Math.sin(n/20)}px)`;\
+            requestAnimationFrame(f)}f()</script></body></html>";
+        let shown = (400.0f32, 225.0f32);
+        let auto = ferrous_core::scene::browser_capture_size(
+            (1920, 1080),
+            (shown.0 / 1920.0, shown.1 / 1080.0),
+        );
+        for (label, capture) in [
+            ("off (full page)", None),
+            ("on (shown 400x225)", Some(auto)),
+        ] {
+            eprintln!(
+                "--- auto-size {label}: 1920x1080 transparent animated page @30 fps, 12 s ---"
+            );
+            let mut src = if let Some(capture) = capture {
+                BrowserSource::start_auto(page, (1920, 1080), capture, 30, "")
+                    .expect("start browser")
+                    .0
+            } else {
+                BrowserSource::start(page, 1920, 1080, 30, "").expect("start browser")
+            };
+            let end = Instant::now() + Duration::from_secs(12);
+            let mut last = (0, 0);
+            while Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(100));
+                if let Some(f) = src.latest_frame() {
+                    last = (f.width, f.height);
+                }
+            }
+            eprintln!("--- auto-size {label}: last frame {last:?}");
+        }
+    }
+
     /// Diagnostic only: processor time of a typical see-through overlay (a chat box and an alert that
     /// keep moving), for this process and for the browser. Linux only (`/proc`).
     /// `cargo test --release -p ferrous-capture bench_overlay -- --ignored --nocapture`
