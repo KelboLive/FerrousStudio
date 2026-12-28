@@ -9,6 +9,9 @@ Newest first. What changed for people using the app. Older entries link to work 
   Studio and the picture is handed straight from the graphics card, like OBS, instead of being copied through memory
   every frame. It falls back to the normal path on its own when the session can't host a webview. Needs a restart to
   take effect, and it's off by default.
+- A looping **animated WebP** in a media source no longer plays a moment and then freezes. The loop lost its pictures
+  after the first pass; it now keeps playing. PNG, JPEG and BMP pictures get the same fix, and GIF and video clips
+  are unchanged.
 - When another app keeps your sound device to itself, Ferrous Studio says so once, in plain words. It showed a Windows
   error number, three times over, and again every few seconds.
 - **GoXLR channels** that couldn't be opened stayed silent without a word. They are tried again until they work, also after

@@ -266,10 +266,10 @@ const LOOP_REPEATS: usize = 5000;
 /// few frames it was holding back are lost (about 4 frames, 130 ms, measured on a 30 fps H.264 clip). The concat
 /// demuxer instead keeps one decoder running over the file repeated back to back, with no gap.
 /// Writes that list (a temporary `.ffconcat` file) for `input` and returns its path; `None` when `input`
-/// isn't a local file.
+/// isn't a local file, or is an image container the concat demuxer can't keep timestamps for.
 fn loop_list(input: &str) -> Option<String> {
     let path = std::path::Path::new(input);
-    if !path.is_file() {
+    if !path.is_file() || breaks_concat_loop(path) {
         return None;
     }
     let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
@@ -294,6 +294,17 @@ fn loop_list(input: &str) -> Option<String> {
     Some(list.to_string_lossy().replace('\\', "/"))
 }
 
+/// The image containers whose demuxer can't keep timestamps across a concat loop: every repeat after the
+/// first arrives with no valid timestamp and the decoder drops it, so the picture freezes (measured: a
+/// looping animated WebP delivered 61 frames in 8 s with 78 dropped; a looping PNG the same). These get
+/// FFmpeg's own `-stream_loop`, which loops them cleanly. GIF is not in the list: its loop measured clean.
+fn breaks_concat_loop(path: &Path) -> bool {
+    const IMAGES: [&str; 5] = ["webp", "png", "jpg", "jpeg", "bmp"];
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| IMAGES.contains(&e.to_ascii_lowercase().as_str()))
+}
+
 /// Arguments for the input side.
 pub fn input_args(input: &Input<'_>) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
@@ -309,7 +320,8 @@ pub fn input_args(input: &Input<'_>) -> Vec<String> {
             a.push("-re".into());
             let list = if *looping { loop_list(input) } else { None };
             if *looping && list.is_none() {
-                // Not a local file (a URL): FFmpeg's own loop, which hitches at the loop point.
+                // Not a local file (a URL), or an image container the concat demuxer breaks:
+                // FFmpeg's own loop, which hitches at the loop point on video but is clean here.
                 a.extend(["-stream_loop".into(), "-1".into()]);
             }
             if *hw_decode {
@@ -879,6 +891,54 @@ mod tests {
             source_fps: Some(30),
         });
         assert!(!once.iter().any(|x| x == "concat" || x == "-stream_loop"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_containers_loop_with_ffmpeg_not_the_concat_demuxer() {
+        let dir = std::env::temp_dir().join(format!("ferrous-img-loop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // The concat demuxer drops every repeat of an image container (measured on a real animated
+        // WebP: 61 frames in 8 s, 78 dropped — the picture freezes), so these loop with FFmpeg's
+        // own `-stream_loop` instead, which measured clean on the same file.
+        for name in [
+            "anim.webp",
+            "still.png",
+            "photo.jpg",
+            "photo.jpeg",
+            "photo.bmp",
+        ] {
+            let f = dir.join(name);
+            std::fs::write(&f, b"x").unwrap();
+            let a = input_args(&Input::Media {
+                input: f.to_str().unwrap(),
+                looping: true,
+                hw_decode: false,
+                fps: 0,
+                source_fps: Some(15),
+            });
+            assert!(
+                a.iter().any(|x| x == "-stream_loop"),
+                "{name} must not use the concat demuxer: {a:?}"
+            );
+            assert!(
+                !a.windows(2).any(|w| w == ["-f", "concat"]),
+                "{name}: {a:?}"
+            );
+        }
+        // GIF keeps the gapless concat loop: its loop measured clean, and the concat list is the
+        // better choice wherever it works.
+        let gif = dir.join("fun.gif");
+        std::fs::write(&gif, b"x").unwrap();
+        let a = input_args(&Input::Media {
+            input: gif.to_str().unwrap(),
+            looping: true,
+            hw_decode: false,
+            fps: 0,
+            source_fps: Some(15),
+        });
+        assert!(a.windows(2).any(|w| w == ["-f", "concat"]), "{a:?}");
+        assert!(!a.iter().any(|x| x == "-stream_loop"), "{a:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
