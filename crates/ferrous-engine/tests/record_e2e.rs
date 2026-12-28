@@ -1100,6 +1100,10 @@ fn vertical_destination_with_session_key() {
         },
     );
     let engine = Engine::start(settings, scenes);
+    engine.set_preview_config(PreviewConfig {
+        vertical: true,
+        ..Default::default()
+    });
     std::thread::sleep(Duration::from_millis(500));
     // Without the session key it refuses.
     assert!(engine.start_streaming().is_err());
