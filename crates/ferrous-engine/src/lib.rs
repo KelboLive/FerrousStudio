@@ -6829,6 +6829,52 @@ fn link_gpu_state(
     st
 }
 
+fn source_link_item_id(
+    scenes: &SceneCollection,
+    name: &str,
+    known: &mut HashMap<String, Option<u64>>,
+) -> Option<u64> {
+    if let Some(id) = known.get(name) {
+        return *id;
+    }
+    // Keep the original first-match rule for duplicate names, including across scenes.
+    let id = scenes
+        .scenes
+        .iter()
+        .flat_map(|scene| &scene.items)
+        .find(|item| item.name == name)
+        .map(|item| item.id);
+    known.insert(name.to_owned(), id);
+    id
+}
+
+#[cfg(test)]
+#[test]
+fn source_link_name_cache_keeps_first_match_and_refreshes_after_scene_edits() {
+    let mut scenes = SceneCollection::default();
+    let source = SourceConfig::Color {
+        bgra: [1, 2, 3, 255],
+        width: 16,
+        height: 16,
+    };
+    let first = scenes.add_item_to(0, "Camera", source.clone());
+    let second_scene = scenes.add_scene("Second");
+    scenes.add_item_to(second_scene, "Camera", source.clone());
+    let mut known = HashMap::new();
+    assert_eq!(
+        source_link_item_id(&scenes, "Camera", &mut known),
+        Some(first)
+    );
+    assert_eq!(
+        source_link_item_id(&scenes, "Camera", &mut known),
+        Some(first)
+    );
+    assert_eq!(source_link_item_id(&scenes, "New", &mut known), None);
+    let added = scenes.add_item_to(second_scene, "New", source);
+    known.clear(); // the render loop does this when the collection Arc changes
+    assert_eq!(source_link_item_id(&scenes, "New", &mut known), Some(added));
+}
+
 fn render_loop(
     shared: Arc<Shared>,
     audio: Arc<AudioEngine>,
@@ -6924,6 +6970,8 @@ fn render_loop(
     let mut last_override_generation = 0u64;
     let mut transition: Option<ActiveTransition> = None;
     let mut last_synced: Option<Arc<SceneCollection>> = None;
+    // Source-targeted Links resolve a name once per collection version, not on every video tick.
+    let mut source_link_ids: HashMap<String, Option<u64>> = HashMap::new();
     // Which canvases the last frame drew; decides which of the program scene's items need to run.
     let mut canvas_use = CanvasUse::BOTH;
     let mut canvas_seen = CanvasSeen::new(Instant::now());
@@ -7333,6 +7381,7 @@ fn render_loop(
         // move while it was hidden (AUDIT-CAPTURE finding 5).
         let mut visibility_changed = false;
         if collection_changed {
+            source_link_ids.clear();
             // A fixed path may be deep again after this edit; report it once more.
             nest_warnings.reported.clear();
         }
@@ -8877,12 +8926,7 @@ fn render_loop(
                         }
                     }
                     ferrous_core::LinkSourceTarget::Source { name } => {
-                        let id = scenes
-                            .scenes
-                            .iter()
-                            .flat_map(|s| &s.items)
-                            .find(|i| i.name == *name)
-                            .map(|i| i.id);
+                        let id = source_link_item_id(&scenes, name, &mut source_link_ids);
                         if let Some(id) = id {
                             if let std::collections::hash_map::Entry::Vacant(slot) =
                                 source_frames.entry(id)
