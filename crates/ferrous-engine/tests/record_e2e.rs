@@ -1128,6 +1128,15 @@ fn vertical_destination_with_session_key() {
         (l.first().is_some_and(|d| d.1)).then_some(l)
     });
     assert!(live[0].1, "destination live: {live:?}");
+    // Live means connected, not streaming: the render loop feeds the destination at its own pace,
+    // so stopping the instant it connects finalises an empty file. Wait for it to carry a frame.
+    wait_for("the destination to deliver a frame", || {
+        engine
+            .destination_status()
+            .first()
+            .is_some_and(|d| d.5 > 0)
+            .then_some(())
+    });
     engine.stop_streaming();
     std::thread::sleep(Duration::from_secs(2));
     let _ = server.wait();

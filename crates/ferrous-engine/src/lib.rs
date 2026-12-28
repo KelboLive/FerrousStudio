@@ -4273,8 +4273,12 @@ impl Engine {
         o.stream.is_some() || o.stream_retry.is_some() || !o.extras.is_empty()
     }
 
-    /// Extra destinations: (name, live, reconnecting, kbps, skipped).
-    pub fn destination_status(&self) -> Vec<(String, bool, bool, f32, u64)> {
+    /// Extra destinations: (name, live, reconnecting, kbps, skipped, frames delivered).
+    ///
+    /// "Frames delivered" counts the pictures the render loop has pushed through this destination's
+    /// encoder. A destination is live the moment it connects, before it has carried a single frame,
+    /// so this is the figure that says it is really streaming and not just attached.
+    pub fn destination_status(&self) -> Vec<(String, bool, bool, f32, u64, u64)> {
         self.shared
             .outputs
             .lock()
@@ -4282,17 +4286,25 @@ impl Engine {
             .iter()
             .map(|e| {
                 let live = e.output.as_ref().is_some_and(|o| o.is_running());
-                let (kbps, skipped) = e
+                let (kbps, skipped, frames) = e
                     .output
                     .as_ref()
                     .map(|o| {
                         (
                             o.stats.bitrate_kbps(),
                             o.stats.frames_skipped.load(Ordering::Relaxed),
+                            o.stats.frames_written.load(Ordering::Relaxed),
                         )
                     })
-                    .unwrap_or((0.0, 0));
-                (e.name.clone(), live, e.retry_at.is_some(), kbps, skipped)
+                    .unwrap_or((0.0, 0, 0));
+                (
+                    e.name.clone(),
+                    live,
+                    e.retry_at.is_some(),
+                    kbps,
+                    skipped,
+                    frames,
+                )
             })
             .collect()
     }
@@ -8947,7 +8959,7 @@ fn render_loop(
                             }
                         }
                         if let Some(f) = scene_frames.get(name) {
-                            l.sender.push_frame(&f);
+                            l.sender.push_frame(f);
                         }
                     }
                     ferrous_core::LinkSourceTarget::Source { name } => {

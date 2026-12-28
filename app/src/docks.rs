@@ -432,13 +432,13 @@ pub struct StatsData {
     pub channels: Vec<(String, f32, bool)>,
     pub links: Vec<LinkSenderStats>,
     pub receivers: Vec<LinkReceiverQuality>,
-    pub destinations: Vec<(String, bool, bool, f32, u64)>,
+    pub destinations: Vec<(String, bool, bool, f32, u64, u64)>,
 }
 
 pub struct StatsInput<'a> {
     pub status: &'a EngineStatus,
     pub sys: &'a Snapshot,
-    pub destinations: &'a [(String, bool, bool, f32, u64)],
+    pub destinations: &'a [(String, bool, bool, f32, u64, u64)],
     pub record_kbps_setting: u32,
     pub replay_active: bool,
     pub channels: &'a [(String, f32, bool)],
@@ -2110,7 +2110,7 @@ fn output_rows(s: &StatsInput<'_>) -> Vec<view::OutputRow> {
         (Icon::Broadcast, theme::hue::violet()),
         &s.status.streaming,
     )];
-    for (name, live, retry, kbps, skipped) in s.destinations {
+    for (name, live, retry, kbps, skipped, _frames) in s.destinations {
         rows.push(view::OutputRow {
             name: name.clone(),
             look: (Icon::Broadcast, theme::hue::pink()),
