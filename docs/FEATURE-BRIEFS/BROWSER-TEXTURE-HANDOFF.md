@@ -1,0 +1,380 @@
+# Feature brief: browser texture handoff (GPU frames from the browser)
+
+**Status:** scoped, not built. **Scoped 2026-12-28** from the browser-source perf work
+(`docs/wip/browser-source-perf-handoff.md`, uncommitted). Nothing here is implemented or implied by
+the current code; this is the plan for the proper fix (D7's shared-texture browser host, B6) and
+what building it has to respect. It replaces the "interim" answers (JPEG, dedup, auto-size) with
+the same mechanism OBS uses: the browser paints on the GPU and Ferrous draws that texture directly.
+
+Read with: `docs/GPU-BUDGET.md` (B6 is **needs proof**), `docs/archive/PIPELINE-REBUILD-BRIEF.md`
+§7 and D7, `docs/archive/WINDOWS-GPU-SCHEDULING.md` §5.
+
+## Why this exists (the before, in one paragraph)
+
+A Ferrous browser source is a headless Edge/Chrome driven over the Chrome DevTools Protocol:
+`Page.startScreencast` sends a **base64 PNG (or JPEG) of the whole viewport** every time the page
+repaints, and a per-source thread decodes it on the CPU to BGRA, which the compositor uploads with
+`queue.write_texture`. A transparent overlay (the shape of a TikFinity like counter or gift jar)
+stays on the lossless PNG path and pays a full-viewport decode every kept repaint. OBS embeds CEF
+and receives the browser's painted GPU texture, paying none of the encode/decode/upload. The CDP
+protocol cannot hand over a GPU texture (`docs/archive/PROGRESS.md:1664-1666`), so no CDP setting
+removes this; it needs a different browser host.
+
+Grounding for "what happens today" (all paths checked in the tree on 2026-12-28):
+
+- **One shared browser**: `SharedBrowser::start` launches the installed Edge/Chrome with
+  `--headless=new --remote-debugging-port=0 --mute-audio ...` (`browser.rs:826-864`), started
+  suspended and immediately put in a Windows job object (`browser.rs:873-887`): at most 48
+  processes and `clamp(half the PC's memory, 2 GB, 8 GB)` (`browser.rs:1378-1388`). Pages are
+  opened over CDP, stray pages are closed every 5 s (`tidy`, `browser.rs:981-999`), and pages share
+  one browser/GPU process.
+- **Capture path**: `Page.startScreencast` is given the capture size as `maxWidth`/`maxHeight` and
+  `everyNthFrame = 60/fps` (`browser.rs:734`, `1264`, `1767-1777`); the page viewport stays the
+  configured `width`x`height` (layout is unchanged by auto-size). Frames arrive base64-encoded;
+  identical payloads are skipped before decode; a transparent page stays lossless PNG (custom
+  single-pass `PngReader`), a page that proves opaque for 8 frames switches to JPEG q95
+  (`browser.rs:1-13`, `1951-1965`). Each kept frame is acknowledged after decode, so slow decode
+  throttles the page rather than the render thread (back-pressure).
+- **No dirty rectangles**: CDP screencast frames are whole-viewport images; the metadata carries
+  viewport/scroll offsets, not a damage rectangle (`browser.rs:574-580`). Row-level upload is
+  already recovered on the Ferrous side: `VideoFrame::compare_with` records changed row ranges
+  (`frame.rs:164-193`), and the compositor's `write_texture` writes only those rows when it still
+  holds a recent picture of the slot (`gpu.rs:5746-5783`).
+- **Idle / lifecycle**: after 1 s without a `latest_frame()` poll the source stops the screencast
+  and drops incoming frames undecoded; after 30 s it releases its decode buffers; a page that sits
+  still gets one snapshot after 3 s; a page owing a picture for 30 s is treated as stuck
+  (`browser.rs:1674-1688`, `1708-1779`).
+- **Compositor upload**: CPU frames go through `queue.write_texture` into a cached
+  `Bgra8Unorm` texture (`gpu.rs:5721-5836`); the path is keyed to skip unchanged pictures, and row
+  ranges are used when available.
+- **Existing GPU handoff plumbing**: `VideoFrame` already carries
+  `gpu: Option<Arc<SharedFrame>>` (`frame.rs:21-24`), where `SharedFrame` is an NT handle to a
+  shared D3D11 texture plus its adapter LUID, a keep-alive `guard`, and an optional shared fence
+  (`frame.rs:57-83`). WGC publishes frames this way (`wgc.rs:1950-1955`); the engine asks
+  `Source::latest_gpu_frame()` and falls back to `Source::latest_frame()` when the compositor
+  cannot take a GPU frame or the item's filters need CPU pixels (`ferrous-capture/src/lib.rs:144-151`,
+  `ferrous-engine/src/lib.rs:12070-12104`, `12321-12329`); the compositor opens the NT handle on
+  its D3D12 device, waits on the shared fence on the GPU, and caches it (`gpu.rs:5513-5559`,
+  `5603-5705`). The copy ring (`ferrous-link/src/gpu_ring.rs`, capture `gpu_ring.rs`) and the
+  held-surface ring (`gpu_ring.rs:1-20`) are reusable producers for this shape.
+- **Blend convention**: the compositor's Normal blend is **straight alpha**
+  (`SrcAlpha` / `OneMinusSrcAlpha`, `gpu.rs:907`). CEF's accelerated-paint texture is
+  **premultiplied**; OBS draws it with `ONE` / `INVSRCALPHA`
+  (`obs-browser-source.cpp:646`, commit `a76b4d8`). A CEF GPU frame therefore needs a
+  premultiplied blend state for that layer (a blend-state choice, not an extra pass). The current
+  CDP path is straight-alpha PNG.
+- **No page audio**: the shared browser is started with `--mute-audio` and the source has no audio
+  path. OBS's CEF source can carry page audio. Out of scope here; record as a parity gap.
+
+## What the contained fix already did (context, measured)
+
+The safe interim work is done and stays:
+
+- **Auto-size** captures at 2× the *shown* size when an item is displayed at less than half its
+  page size (`scene.rs:210-242`); it only shrinks, never upscales, and passed the 51.6 dB PSNR gate
+  (`bbf7ee2`). **OBS-imported browser sources now default to `auto_size: true`**
+  (`import_obs.rs:208-211`), matching new sources. Existing imported sources keep their stored
+  value, so the way to shrink an existing imported scene is the exposed switch
+  **Match capture size to canvas** (`app/src/app/properties.rs:305-306`, added in `ee6c408`).
+- **Measured** (`cargo test --release -p ferrous-capture --lib bench_auto_size_overlay --
+  --ignored --nocapture` with `FERROUS_CAPTURE_STATS=1`, log in
+  `docs/wip/bench-auto-size-overlay.log`): transparent 1920×1080 animated test page, 12 s per arm.
+  Both arms delivered 2 frames/s (the headless test page's paint rate; treat the per-frame ratio as
+  the result, not the absolute CPU/s):
+
+  | arm | capture | frames/s | decoded/s | decode avg (max) | payload |
+  |---|---|---|---|---|---|
+  | auto-size off | 1920×1080 | 2 | 2 | 1.17 ms (2.01–2.08) | 125–143 KB/s |
+  | auto-size on (shown 400×225) | 800×450 | 2 | 2 | 0.21–0.25 ms (0.40–0.44) | 30–33 KB/s |
+
+  About **4.7× cheaper decode per frame** and **~4.5× less PNG traffic** at the same frame count.
+  This is the local harness; the wife's real `decoded/s` and `decode avg` lines from her 2070 Super
+  machine are still owed before/after on her scene.
+- What it does **not** fix: every kept repaint is still a full-viewport PNG/JPEG encode in
+  Chromium, base64 over the DevTools socket, a CPU decode, and a GPU upload. Auto-size scales that
+  cost down only when an item is shown small; it does not remove it, and it does nothing for a
+  full-screen browser source.
+
+## Options for the handoff
+
+| # | Option | How it works | Cost / risk | Verdict |
+|---|---|---|---|---|
+| 1 | **CEF offscreen rendering (OSR) with accelerated paint, in a helper process** | A separate Ferrous helper hosts one CEF browser with windowless rendering (`CefWindowInfo::SetAsWindowless`), GPU compositing on. CEF paints offscreen and calls `OnAcceleratedPaint` with a shared NT texture handle (`CefAcceleratedPaintInfo::shared_texture_handle` on current CEF; `obs-browser` opens it with `gs_texture_open_nt_shared`, `browser-client.cpp:339-397`). The host copies the paint into Ferrous's own shared ring and publishes `VideoFrame::from_gpu`. | Bundles a CEF distribution (size, third-party notices, build/packaging); needs a CEF-capable helper (C++ against the official CEF binary, or the `cef` Rust bindings — check accelerated-paint support in the spike); CEF's GPU process chooses its adapter; no consumer fence from CEF (ring copy needed); premultiplied alpha. | **Recommended path** — this is what OBS does, so parity is by construction. |
+| 2 | **WebView2 composition target + a capture step** | `ICoreWebView2CompositionController` renders into a DirectComposition visual; capture it with Windows Graphics Capture or a copy from its surface. | No public "give me the surface texture" API for a scene source; a window/visual capture adds a copy and **whether alpha survives is unproven** (`PROGRESS.md:1664-1666`, `BEYOND-OBS.md:230-232`). Advantage: the WebView2 runtime is already on the machine (used by docks). | **Not recommended** unless a small spike proves same-adapter texture + alpha with no extra copy. |
+| 3 | **Stay on CDP; improve the CPU path** | Auto-size (done), row-range uploads (already in compositor), identical-frame skip, format switch, fps cap, idle stop. | CDP has no dirty rects (`browser.rs:574-580`); Chromium still encodes and sends whole-viewport images; decode/upload stay. | Safe fallback; cannot reach OBS parity for a full-size animated overlay. |
+| 4 | **Frame-paced CDP** (`HeadlessExperimental.beginFrame` with `--enable-begin-frame-control`) | Ask Chromium for a frame exactly on canvas ticks. | Changes cadence, not transport; does not work for every page (`BEYOND-OBS.md:221-232`); fragile flag. | Separate idea; not part of the texture scope. |
+
+## What it becomes (the after) — implementation-ready design
+
+### Shape
+
+1. **A helper process hosts the browser.** New separate program (working name `ferrous-browser-host`, sibling to
+   `tools/obs-host`), started only when the GPU path is wanted and the compositor can take shared
+   frames. It is the CEF **browser process**; CEF spawns its own renderer/GPU/utility children
+   inside the same job object (children inherit a job), so keep the existing safety rules: created
+   suspended, held in a job with a process-count cap and a whole-browser memory cap
+   (`browser.rs:873-887`, `1378-1388`; `MOST_PROCESSES = 48` and `clamp(half RAM, 2 GB, 8 GB)` must
+   be re-checked against CEF's process count — CEF adds a GPU process and possibly more
+   utilities). One host process = **one shared browser** for all sources, never two, preserving
+   the current page-set/tidy/eviction/patience model. Host profile directory is a per-run temp
+   folder like today's (`browser.rs:830-834`), removed on exit.
+2. **Control channel.** A local IPC (named pipe or stdio JSON, same bounded-answer style as the
+   current CDP client: every wait has a deadline, `ANSWER` 15 s, `browser.rs:64-65`) carrying the
+   operations the capture side uses today: open page (url, viewport, fps, CSS, capture size),
+   change URL/CSS/size/fps without reopening the page (after the 600 ms `SETTLE`, as now), close
+   page, list/close stray pages, query status. DevTools is not needed for rendering; if any
+   diagnostic later wants JS evaluation, `ExecuteJavaScript` covers it.
+3. **Frame transport: host-owned ring + shared fence.** The host creates a small ring (3 slots) of
+   D3D11 BGRA textures (`B8G8R8A8_UNORM`, premultiplied) created with an NT shared handle and a
+   shared D3D11 fence, exactly the primitive in `crates/ferrous-capture/src/gpu_ring.rs` /
+   `ferrous-link/src/gpu_ring.rs` (`Ring`/`HeldRing`, `SharedFence`). On each
+   `OnAcceleratedPaint` the host copies the CEF texture into a free slot with one `CopyResource`,
+   signals the fence, and sends the capture side `{slot id, seq, NT handle, fence handle + value,
+   width, height, premultiplied}`. The capture side keeps the slot's handle open (or opens it once
+   per ring generation) and publishes `VideoFrame::from_gpu(width, height, SharedFrame { id, seq,
+   handle, luid, guard, fence })`; the `guard` returns/recycles the slot once the compositor drops
+   the frame (the WGC/compositor pattern). `frame_serial` advances only when a new paint is
+   published.
+   - **Why a copy, not CEF's handle directly:** CEF gives no "consumer is done" callback for the
+     texture it hands over (OBS reopens the handle every paint and draws it later;
+     `obs-browser-source.cpp`/`browser-client.cpp:339-397`; its acquire-sync call is commented out
+     at `browser-client.cpp:381-382`). Holding CEF's handle could race the next paint. Rule 7.3
+     (fences, no reuse before the consumer releases) therefore requires our own ring; the copy is
+     one full-frame GPU copy per paint and is part of the B6 measurement.
+   - **Bounded, never waiting (§7.1, §7.2):** if no slot is free (consumer stalled), the newest
+     paint is dropped rather than waiting on the render thread; the previous frame stays valid.
+     The host's callback never blocks on the capture side.
+4. **Same adapter, checked before opening.** Pass the compositor's LUID to the source at creation
+   (`compositor.adapter_luid()`, `gpu.rs:5493-5500`; `SourceContext` today has ffmpeg/audio/fps/
+   notice only, `ferrous-capture/src/lib.rs:120-130`, and `start_config_source` at
+   `ferrous-engine/src/lib.rs:12578-12613` creates browser sources). The host creates its D3D11
+   device on that LUID and must make CEF's GPU process render on it too (force D3D11/ANGLE and the
+   adapter through CEF settings/flags; **verify in the spike** — Chromium's adapter choice is not
+   a documented contract). Only publish GPU frames whose LUID matches. If the host cannot be put
+   on the compositor's adapter, it must not hand over frames: fall back to the CDP path for that
+   source rather than letting `accepts_shared` see a mismatched frame — that function turns
+   `shared_ok` off for the whole compositor on one failed open (`gpu.rs:5513-5533`), which would
+   also take WGC's shared frames down. That global fallback is existing behaviour; do not rely on
+   it for a per-source decision.
+5. **Alpha: premultiplied flag.** Add a `premultiplied: bool` (or a small enum) to `VideoFrame` /
+   the cached texture so the compositor uses `ONE / OneMinusSrcAlpha` for CEF frames and keeps
+   `SrcAlpha / OneMinusSrcAlpha` for CDP/CPU frames (`gpu.rs:901-933`, `5513+`). It is a blend
+   state selection per layer; no extra pass. CPU readbacks of a CEF frame are either left
+   premultiplied (flag carried) or un-premultiplied once; pick one and test it.
+6. **CPU fallback on demand (rule 7.8).** Consumers that need pixels — CPU compositor, nested CPU
+   compose, plugin or background-removal filters (`gpu_resident_ok`,
+   `ferrous-engine/src/lib.rs:12070-12079`) — call `latest_frame()`, not `latest_gpu_frame()`.
+   Mirror WGC's `cpu_wanted` epoch (`wgc.rs:1939-1955`): `latest_frame()` stamps "CPU wanted"; the
+   host then copies the newest slot to a staging texture, maps it, and sends BGRA through shared
+   memory/pipe continuously while wanted, and stops when GPU-only consumers are polling again.
+   `latest_frame()` returns the newest CPU copy without blocking; until one arrives it returns the
+   last one (or `None`). A scene that only draws on the GPU must produce **zero** readbacks.
+   Alternative considered and rejected: running the CDP source in parallel as the CPU fallback —
+   it would double Chromium work for every browser source.
+7. **Page behaviour parity.** Keep the externally visible behaviour the CDP source has today:
+   - viewport/layout stays `width`×`height`; URL/CSS/size changes settle 600 ms then apply without
+     reloading for size-only changes (`SETTLE`, `browser.rs:1208-1209`, `1724-1761`); CSS injection
+     same as today;
+   - `fps` cap: CEF `SetWindowlessFrameRate(min(source fps, canvas fps))` instead of the
+     `everyNthFrame` skip;
+   - idle: after 1 s without `poll`/`latest_frame`, tell CEF `WasHidden(true)` / pause paints and
+     drop incoming paints; on the next poll resume and request one frame; after 30 s release host
+     buffers; quiet page gets one snapshot after 3 s; stuck page after 30 s; crash → retry with the
+     existing patience/backoff (`browser.rs:1306-1338`, `1674-1688`); strays closed/tidied; one
+     page's crash cannot take the host down without the existing restart path;
+   - `Source::pids()` reports host + CEF child processes for per-source CPU/GPU accounting;
+   - `Source::set_activity` is not required for the browser (visibility is already expressed by
+     polling), but hidden items stop being polled and thus idle by the 1 s rule as today.
+8. **Auto-size under CEF (tension, see below).** CDP shrinks the delivered image with
+   `maxWidth`/`maxHeight` while the viewport layout stays the page size. CEF OSR paints at the
+   windowless view rect, so shrinking the view rect changes the layout. Options:
+   - (a) keep the OSR view at the full page size and let the compositor scale the texture — the
+     switch does nothing on the GPU path and the texture is full-page VRAM/fill;
+   - (b) set the OSR view to the capture size and keep the CSS layout viewport at the page size
+     (device scale factor / zoom equivalent), so Chromium rasterises at the capture size while
+     laying out exactly as at page size. Must be checked against the existing auto-size quality
+     probe (`probe_auto_size_quality`, `browser.rs:3304` and the 51.6 dB / 0.99989 SSIM gate in
+     `bbf7ee2`) and against a layout screenshot (fonts, media queries, subpixel text);
+   - (c) copy+scale into the ring on the GPU at capture size (one scaling pass, smaller ring VRAM
+     and smaller compositor texture, but a GPU pass that B6 would have to count).
+   Recommendation: spike (b) first; if parity fails, choose between (a) with honest UI text or
+   (c) with measured cost. Do not ship a switch whose note promises capture savings on a path
+   where it does nothing.
+9. **Failure and escape hatches.** Keep the CDP source as the permanent fallback and default when:
+   the host fails to start, CEF cannot share (adapter mismatch, no D3D11/DX12, device loss
+   rebuild), or an env escape hatch is set (e.g. `FERROUS_BROWSER_GPU=0` to force CDP, mirroring
+   the `FERROUS_CAPTURE_STATS` style). The engine already recreates a dead source and keeps the
+   previous picture meanwhile. Log which path each browser source is on.
+
+### What is verified vs what the spike must prove
+
+Verified from code/docs above: the existing NT-handle + shared-fence GPU-frame path in Ferrous,
+the CEF shared-handle accelerated-paint mechanism in OBS (`a76b4d8`), premultiplied vs straight
+alpha, the absence of dirty rects in CDP, the current idle/format/decode behaviour, and B6's
+classification.
+
+Must be proved in a time-boxed spike **before** the full build:
+
+1. **A minimal CEF host** (pinned CEF Windows x64 binary) renders a transparent `data:` page with
+   GPU compositing and delivers `OnAcceleratedPaint` with a shared texture handle. Confirm the
+   handle type (NT handle) and that it can be opened on a D3D11 device on the chosen LUID;
+   confirm whether a shared D3D11 fence is usable or whether the copy needs another sync (CEF
+   does not supply a fence).
+2. **Open the host's ring texture on the compositor's wgpu D3D12 device** (the existing
+   `open_shared` path: `OpenSharedHandle` + LUID check + `wait_for_capture`) and draw it with
+   premultiplied blending. Measure the copy cost.
+3. **Adapter selection**: put CEF's GPU process on a specified LUID (or prove on this machine's
+   single-GPU setup and identify the flag/behaviour for dual-GPU machines), and verify the
+   mismatch fallback.
+4. **Exact distribution size, file list and licence/notice requirements** of the pinned CEF
+   artifact (the owner's pending download-size decision makes this a gating number, not a detail).
+5. **Whether the `cef` Rust bindings expose accelerated paint acceptably**, or whether a small C++
+   helper is required (OBS uses C++). The helper is the lower-risk route; the Rust bindings need
+   checking before choosing.
+6. **Auto-size option (b)** parity on the existing quality page.
+7. **Initial B6 numbers** on the test overlay: per-engine GPU + VRAM with CEF host vs the CDP
+   path (see the measurement plan).
+
+If items 1–3 fail, the recommended path changes to option 2's spike or stops at the contained fix.
+
+## GPU budget (binding) and measurement plan
+
+`docs/GPU-BUDGET.md` classifies **B6 browser shared texture** as **needs proof** (line 111):
+"CEF/WebView2 GPU compositing may add GPU work even as it removes CPU work. Measure; the
+JPEG/dirty-rect interim is safe." The rule (lines 6–9, 134–141): no optimisation may increase the
+app's GPU usage; a CPU→GPU move is allowed only if it removes more GPU work than it adds, proven
+with a before/after measurement on the same scene, and only if every engine and VRAM stay flat or
+fall.
+
+What can rise: Chromium with GPU compositing under CEF (versus today's headless Edge, which
+already runs a GPU process), the host's one `CopyResource` per paint, and drawing from a shared
+texture instead of an uploaded one. What falls: PNG/JPEG encode in the browser, base64 over CDP,
+CPU decode (1.17 ms per frame at 1920×1080 in our harness; 0.21–0.25 ms auto-sized), and the CPU
+`write_texture` upload (`uploads`/`uploaded_rows` counters in `gpu.rs:5756-5832`).
+
+Plan, following `GPU-BUDGET.md` §1, §3 and §6:
+
+- **Four states** (§1): idle preview off; idle preview on; active typical scene with one browser
+  source (transparent animated overlay, plus an opaque animated page as a second case, and a
+  two-source case); encoding (stream/record). 60 s capture after a 10 s settle, same scene and
+  settings, before (CDP full-size) and after (CEF host; also report CDP auto-sized as the safe
+  baseline).
+- **Metrics**: per-engine `GPU Engine(*)` 3D / Copy / VideoDecode / VideoEncode / VideoProcessing,
+  dedicated VRAM and total process GPU memory **for app + host + CEF children**, frame time and
+  missed frames (GPU-BUDGET §1). Use the card's counters / `tools/gpu-probe.ps1`,
+  `tools/pipeline-budget.ps1`, `nvidia-smi`; **never** Task Manager's per-process GPU graph
+  (§6). Record the browser's helper pids via `Source::pids()` so the host's usage is attributed.
+- **CPU**: process CPU of app + browser/host processes, `FERROUS_CAPTURE_STATS=1` browser lines
+  (`decoded/s`, `decode avg`, `KB/s`), plus new counters for GPU frames published / ring copies /
+  readbacks (should be 0 on GPU-only scenes).
+- **Acceptance**: every engine and VRAM flat or lower at the same fps and scene; CPU decode and
+  upload gone on the GPU path; CPU fallback still matches the GPU picture; if any engine rises,
+  redesign or revert (§3 step 5). Record the table in the task's Result line and update
+  `docs/GPU-BUDGET.md` B6 with the measured result (same format as Q1/L3).
+- **Picture parity**: transparent overlay over a test pattern and over the current CDP capture:
+  PSNR/SSIM plus a pixel diff on transparent edges, rounded corners and shadows; opaque page with
+  text; animations; CSS transparency; no colour shift and no halos from premultiplication. Keep a
+  checked-in visual/test gate next to `probe_auto_size_quality`.
+- **Lifecycle tests**: static page → no paints after the snapshot, zero readbacks; hidden source
+  idles in ~1 s and resumes; 30 s buffer release; crash/restart with backoff; two sources share one
+  host; job kills all on app exit and on crash; same-LUID refusal falls back to CDP with a plain
+  log line; compositor device rebuild re-opens textures; CPU compositor/plugin filter gets CPU
+  frames.
+
+## Where it would live
+
+| File / area | Change |
+|---|---|
+| `tools/browser-host` (new helper crate/program) or a C++ helper under `tools/` | CEF init, windowless OSR renderer (`GetViewRect`, `OnPaint`/`OnAcceleratedPaint`, `SetWindowlessFrameRate`, `WasHidden`, resize, CSS/URL updates), D3D11 device on the requested LUID, 3-slot shared ring + fence, control IPC, page lifecycle, stray-page tidy. Mirror `tools/obs-host` for how helpers are built, located and spawned. |
+| `crates/ferrous-capture/src/browser.rs` | Route browser sources to the GPU host when available; keep the CDP implementation as the fallback; same `Source` trait and `CaptureSize` live handle; add stats/counters and an ignored benchmark comparing CDP vs host. `find_browser()`/`SharedBrowser` stay for the fallback. |
+| `crates/ferrous-capture/src/lib.rs` | Extend `SourceContext` with the compositor adapter LUID (or a browser-specific target), create the host path there and in the engine's `start_config_source` (`ferrous-engine/src/lib.rs:12578-12613`); keep `set_gpu_capture` semantics. |
+| `crates/ferrous-capture/src/gpu_ring.rs` / `ferrous-link/src/gpu_ring.rs` | Reuse the NT-handle + shared-fence `Ring`/`HeldRing` primitives for the host ring (extract/share if the helper needs the same code; both are already separate from the renderer). |
+| `crates/ferrous-core/src/frame.rs` | Add the premultiplied flag (or blend hint) to `VideoFrame`; keep `SharedFrame`/`SharedFence` unchanged; make `to_bgra`/identity/`compare_with` paths carry it. |
+| `crates/ferrous-engine/src/lib.rs` | `item_frame_with` already prefers `latest_gpu_frame()` and falls back on `accepts_gpu_frame`; ensure browser GPU frames are only offered on the compositor's LUID and that CPU-fallback scenes stamp `latest_frame()` (WGC's `cpu_wanted` pattern). |
+| `crates/ferrous-render/src/gpu.rs` | Existing `open_shared`/`wait_for_capture`/ring `guard` path is reused; add the premultiplied blend pipeline/state for layers carrying the flag; consider per-frame refusal of a mismatched LUID without globally disabling `shared_ok` if the source-side guard is not enough (measure). |
+| `app/src/app/properties.rs` | Switch/note text for "Match capture size to canvas" must stay true on the GPU path (see auto-size tension); plain notice if a browser falls back. |
+| Packaging / docs | Helper binary in `tools/package-app.ps1` / installer / `app/src/main.rs` job setup; CEF binaries and notices (`THIRD-PARTY-NOTICES.md`); `CHANGELOG.md`, `docs/GUIDE.md`, `docs/KNOWN-ISSUES.md`, `docs/ARCHITECTURE.md`. |
+
+## Tensions and open questions (decisions needed)
+
+1. **CEF download size vs the pending download-size decision.** The owner already has an open
+   decision on download size (~290 MB, GPL FFmpeg ~200 MB). CEF is a Chromium distribution; its
+   artifact size must be measured for the pinned build before this is approved (tens to hundreds
+   of MB packed, more unpacked — do not quote a number until measured). Options: bundle it (bigger
+   installer), download on first use (network, firewall prompts, offline installs), or decline
+   CEF and stop at the contained CDP improvements (or try option 2). **Owner decision.**
+2. **Licence/notices.** CEF is BSD-3-Clause; the Chromium/third-party licences and any codec
+   notices must be shipped and listed (`THIRD-PARTY-NOTICES.md`). If the pinned CEF build carries
+   proprietary codecs (OBS's does), confirm redistribution terms before bundling. **Owner/legal
+   check.**
+3. **Auto-size semantics on the GPU path.** Option (a)/(b)/(c) above; the switch's note currently
+   says it "reduces browser capture and decode work". On the GPU path decode is gone, so the text
+   and behaviour must be decided together. **Recommended:** prove (b) in the spike; if parity
+   fails, show honest text and pick (a) or (c) with measured cost.
+4. **Adapter selection.** CEF/Chromium chooses its GPU adapter; forcing the compositor's LUID is
+   unverified and dual-GPU laptops could mismatch. **Recommended:** require same-LUID; fall back
+   to the CDP path per source on mismatch (never hand a mismatched frame to `accepts_shared`).
+5. **The copy cost and B6.** One full-frame GPU copy per paint is the price of obeying rule 7.3
+   without CEF's cooperation. If B6 shows GPU usage rising, either reduce (drop copy when the
+   consumer is current? copy only dirty rects from CEF's `RectList` — OBS ignores them, we could
+   use them for partial updates) or revert. **Measure first.**
+6. **Premultiplied alpha correctness.** A new blend state for CEF layers; visual diff must pass on
+   transparent edges/shadows. Also decide whether the compositor's layer cache key includes the
+   premultiplied flag when a source switches paths (CPU ↔ GPU).
+7. **Audio.** CEF can expose page audio (OBS `obs_source_output_audio`); Ferrous browser sources
+   are muted today. Out of scope for this change; note in GUIDE/KNOWN-ISSUES only if it becomes
+   user-visible.
+8. **Dual maintenance.** CDP and CEF hosts both live in the tree; the CDP path is the fallback and
+   must keep working (existing tests cover it). Decide whether the CEF host is default on Windows
+   when the spike passes, or env/opt-in until the owner has run it on her PC.
+9. **Helper language.** C++ CEF helper (OBS's shape, lower API risk) vs Rust `cef` bindings
+   (crates.io `cef` 158.1.1 exists; accelerated-paint support must be checked). Choose in the
+   spike after item 5 of the spike list.
+10. **Page parity details.** Current CDP path has a quiet-page snapshot at 3 s, a stuck page at
+    30 s, and CSS/URL/size live updates; CEF's `OnPaint` (software) is not called when shared
+    texture succeeds, so keep the shared path and use `Invalidate`/`SendExternalBeginFrame` only
+    if needed. Verify the snapshot/quiet behaviour still produces a first frame for a still page.
+
+## Recommended resolutions (pending owner sign-off)
+
+1. **Do the spike first, then decide CEF vs WebView2 vs stop.** Time-box a minimal CEF OSR helper
+   that proves the same-adapter shared texture opens on the wgpu D3D12 compositor, premultiplied
+   alpha survives, and reports the exact artifact size plus an initial B6 table on the transparent
+   overlay test page. Only after those numbers should the owner commit to bundling CEF. Until
+   then, the contained fix (auto-size) is the shipped improvement, and the CDP path stays default.
+2. **If the spike passes: build the CEF helper as a separate process behind the existing job
+   limits, keep CDP as the permanent fallback, default to CEF only after B6 shows every engine and
+   VRAM flat or lower on the same scene.** That matches OBS parity without giving up the safe
+   path if a machine's adapter cannot share.
+3. **Auto-size:** keep the switch working on the GPU path by proving OSR-at-capture-size with a
+   layout-preserving scale in the spike; if that does not clear the existing 51.6 dB gate, keep
+   the capture at page size on the GPU path and change the switch note so it no longer claims a
+   decode saving it cannot give (and decide whether to hide the switch on that path).
+4. **Never offer a shared frame from a different adapter**; per-source fallback to CDP, not the
+   compositor's global `shared_ok = false` path.
+5. **No audio in this change**; record it as a separate parity item.
+6. **Only the owner's approval starts the CEF download/bundling work.** All measurements and
+   briefs are local; nothing is merged, pushed, tagged or signed without sign-off.
+
+## Definition of done
+
+- A browser source on Windows is painted by the GPU host and drawn by the compositor from the
+  shared texture with **no CDP, base64, PNG/JPEG decode, or CPU upload** on the GPU path; a
+  transparent overlay and an opaque animated page look the same as the CDP path (visual diff
+  recorded, premultiplied alpha correct).
+- Same-LUID is enforced; mismatched or failed hosts fall back to the CDP source; a scene with
+  plugin/background-removal filters or the CPU compositor still gets correct CPU frames with zero
+  readbacks when only the GPU consumes.
+- Lifecycle parity: one shared browser, job limits cover CEF children, strays closed, idle/hidden
+  stop and resume within the current timings, quiet-page first frame, crash/restart/patience,
+  multi-source, device rebuild; no stray processes on exit.
+- **B6 proof** recorded in `docs/GPU-BUDGET.md` (task Result line + table): four states,
+  per-engine + VRAM + frame time + missed frames, before (CDP) vs after (host), every engine and
+  VRAM flat or lower; CPU decode/upload counters show the saving.
+- Spike results recorded for adapter selection, handle/fence type, artifact size/licence, CEF
+  binding choice, and auto-size option.
+- `cargo test -p ferrous`, `cargo test -p ferrous-core`, `cargo test -p ferrous-capture`,
+  `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo fmt --all -- --check`,
+  `python tools/check_links.py`, `tools/check-doc-claims.ps1` all pass; helper/packaging scripts
+  updated; `CHANGELOG.md`, `docs/GUIDE.md`, `docs/KNOWN-ISSUES.md`, `docs/ARCHITECTURE.md`,
+  `THIRD-PARTY-NOTICES.md` accurate; ignored benchmark/test added and listed.
