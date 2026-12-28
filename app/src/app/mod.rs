@@ -1367,6 +1367,15 @@ impl FerrousApp {
                     updates
                 );
                 self.preview_rate = Some((updates, bytes));
+                // TEMP DIAGNOSTIC (preview-jank investigation): raw focus state + effective preview cap.
+                let focused = ctx.input(|i| i.viewport().focused);
+                let eff = self.preview_sent.map(|c| c.max_fps);
+                log::info!(
+                    "DIAG focused={:?} eff_preview_max_fps={:?} slow_when_inactive={}",
+                    focused,
+                    eff,
+                    self.settings.ui.preview_slow_when_inactive
+                );
             }
             self.ui_rate = Some((now, passes));
         }

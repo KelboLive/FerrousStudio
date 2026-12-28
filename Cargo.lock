@@ -1941,9 +1941,11 @@ dependencies = [
  "sysinfo",
  "tungstenite",
  "wasapi",
+ "webview2-com",
  "windows",
  "windows-capture",
  "windows-future",
+ "windows-numerics",
 ]
 
 [[package]]

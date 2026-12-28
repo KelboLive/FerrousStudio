@@ -1,12 +1,38 @@
 # Feature brief: browser texture handoff (GPU frames from the browser)
 
-**Status:** scoped, not built. **Scoped 2026-12-28** from the browser-source perf work
-(`docs/wip/browser-source-perf-handoff.md`, uncommitted). Nothing here is implemented or implied by
-the current code; this is the plan for the proper fix (D7's shared-texture browser host, B6) and
-what building it has to respect. It replaces the "interim" answers (JPEG, dedup, auto-size) with
-the same mechanism OBS uses: the browser paints on the GPU and Ferrous draws that texture directly.
+**Status:** scoped, spike **proven end-to-end 2026-12-28** (phase 2: D3D12 ring + copy + fence;
+phase 3: 1080p cross-process copy measured), not built. **Owner decision 2026-12-28: the WebView2 route
+is chosen** as the GPU handoff path (no CEF bundle; CDP stays the universal fallback). **Scoped
+2026-12-28** from the browser-source perf work (`docs/wip/browser-source-perf-handoff.md`, uncommitted).
+Nothing here is implemented or implied by the current code; this is the plan for the proper fix (D7's
+shared-texture browser host, B6) and what building it has to respect. It replaces the "interim" answers
+(JPEG, dedup, auto-size) with the same mechanism OBS uses: the browser paints on the GPU and Ferrous draws
+that texture directly. **The CEF OSR spike proved the handoff** (60 fps, non-null varying handles, every
+handle opened in-callback via D3D12; CEF's GPU process is D3D12 on this machine) and **phase 2 proved the
+full host path** (3-slot D3D12 ring + shared fence, every paint copied in-callback at 60.7 fps;
+release-build copy cost 159 µs GPU / 372 µs total in-callback at 801×451, and **161 µs at the real
+1920×1080 capture size (phase 3)**, vs a 61.6 µs local baseline) — see
+`docs/wip/browser-source-perf-handoff.md` §"CEF spike — handoff PROVEN", §"CEF spike phase 2" and
+§"CEF spike phase 3". **The cost-comparison question is now answered** (§"Upload-vs-copy benchmark" +
+phase 3): the handoff is **not dearer per frame** than the old CDP path — at 801×451 the GPU costs are
+equal (~157–159 µs), and at 1080p the handoff is far cheaper: the measured cross-process copy is **161 µs**
+(phase 3, flat vs 801×451) while the old path's CPU→GPU `write_texture` upload scales linearly with
+resolution (157→665 µs). The one design correction the spike forces: the host ring/copy/fence must be
+**D3D12**, not D3D11 (shape item 3, updated below). The **premultiplied alpha visual diff is proven**
+(zero systematic bias, 94% byte-identical edge alpha, 56.96 dB normalized; a premult error would collapse
+25+ dB) — see `docs/wip/browser-source-perf-handoff.md` §"CEF spike — premultiplied visual diff PROVEN".
+**The WebView2 spike also passed (2026-12-28)**: same-adapter texture handoff via a classic D3D11 frame
+pool + cross-API NT-handle open on D3D12, alpha survives, and it hits **CEF parity** on the GPU copy
+(159.6 µs vs CEF's 161.4) and total (360.5 vs 353.7 µs) on an idle card, with the same premultiplied
+visual gate — see §"WebView2 spike — stage 2 PROVEN" below and
+`docs/wip/browser-source-perf-handoff.md` §"WebView2 spike — stage 2". **The owner chose WebView2 over
+CEF** (no ~288 MB bundle, same-engine as the CDP path, parity on cost); CEF is no longer the primary
+candidate. The build must respect WebView2's **interactive-session** requirement (composition fails as a
+service/SYSTEM/session-0) and the per-user **Edge version variance**; CDP remains the fallback for
+non-interactive contexts and adapter mismatches.
 
-Read with: `docs/GPU-BUDGET.md` (B6 is **needs proof**), `docs/archive/PIPELINE-REBUILD-BRIEF.md`
+Read with: `docs/GPU-BUDGET.md` (B6 is **measured 2026-12-28** on a clean box; contended unmeasured),
+`docs/archive/PIPELINE-REBUILD-BRIEF.md`
 §7 and D7, `docs/archive/WINDOWS-GPU-SCHEDULING.md` §5.
 
 ## Why this exists (the before, in one paragraph)
@@ -100,7 +126,7 @@ The safe interim work is done and stays:
 | # | Option | How it works | Cost / risk | Verdict |
 |---|---|---|---|---|
 | 1 | **CEF offscreen rendering (OSR) with accelerated paint, in a helper process** | A separate Ferrous helper hosts one CEF browser with windowless rendering (`CefWindowInfo::SetAsWindowless`), GPU compositing on. CEF paints offscreen and calls `OnAcceleratedPaint` with a shared NT texture handle (`CefAcceleratedPaintInfo::shared_texture_handle` on current CEF; `obs-browser` opens it with `gs_texture_open_nt_shared`, `browser-client.cpp:339-397`). The host copies the paint into Ferrous's own shared ring and publishes `VideoFrame::from_gpu`. | Bundles a CEF distribution (size, third-party notices, build/packaging); needs a CEF-capable helper (C++ against the official CEF binary, or the `cef` Rust bindings — check accelerated-paint support in the spike); CEF's GPU process chooses its adapter; no consumer fence from CEF (ring copy needed); premultiplied alpha. | **Recommended path** — this is what OBS does, so parity is by construction. |
-| 2 | **WebView2 composition target + a capture step** | `ICoreWebView2CompositionController` renders into a DirectComposition visual; capture it with Windows Graphics Capture or a copy from its surface. | No public "give me the surface texture" API for a scene source; a window/visual capture adds a copy and **whether alpha survives is unproven** (`PROGRESS.md:1664-1666`, `BEYOND-OBS.md:230-232`). Advantage: the WebView2 runtime is already on the machine (used by docks). | **Not recommended** unless a small spike proves same-adapter texture + alpha with no extra copy. |
+| 2 | **WebView2 composition target + a capture step** | `ICoreWebView2CompositionController` renders into a DirectComposition visual; capture it with Windows Graphics Capture or a copy from its surface. | No public "give me the surface texture" API for a scene source; a window/visual capture adds a copy and **whether alpha survives is unproven** (`PROGRESS.md:1664-1666`, `BEYOND-OBS.md:230-232`). Advantage: the WebView2 runtime is already on the machine (used by docks). | **Spike PROVEN 2026-12-28** — same-adapter texture handoff works (classic D3D11 pool + cross-API NT-handle open on D3D12), alpha survives, CEF parity on copy cost (159.6 vs 161.4 µs gpu) and total (360.5 vs 353.7 µs), premultiplied visual gate passes. No extra copy beyond the ring. See §"WebView2 spike — stage 2 PROVEN". |
 | 3 | **Stay on CDP; improve the CPU path** | Auto-size (done), row-range uploads (already in compositor), identical-frame skip, format switch, fps cap, idle stop. | CDP has no dirty rects (`browser.rs:574-580`); Chromium still encodes and sends whole-viewport images; decode/upload stay. | Safe fallback; cannot reach OBS parity for a full-size animated overlay. |
 | 4 | **Frame-paced CDP** (`HeadlessExperimental.beginFrame` with `--enable-begin-frame-control`) | Ask Chromium for a frame exactly on canvas ticks. | Changes cadence, not transport; does not work for every page (`BEYOND-OBS.md:221-232`); fragile flag. | Separate idea; not part of the texture scope. |
 
@@ -125,16 +151,20 @@ The safe interim work is done and stays:
    page, list/close stray pages, query status. DevTools is not needed for rendering; if any
    diagnostic later wants JS evaluation, `ExecuteJavaScript` covers it.
 3. **Frame transport: host-owned ring + shared fence.** The host creates a small ring (3 slots) of
-   D3D11 BGRA textures (`B8G8R8A8_UNORM`, premultiplied) created with an NT shared handle and a
-   shared D3D11 fence, exactly the primitive in `crates/ferrous-capture/src/gpu_ring.rs` /
-   `ferrous-link/src/gpu_ring.rs` (`Ring`/`HeldRing`, `SharedFence`). On each
-   `OnAcceleratedPaint` the host copies the CEF texture into a free slot with one `CopyResource`,
-   signals the fence, and sends the capture side `{slot id, seq, NT handle, fence handle + value,
-   width, height, premultiplied}`. The capture side keeps the slot's handle open (or opens it once
-   per ring generation) and publishes `VideoFrame::from_gpu(width, height, SharedFrame { id, seq,
-   handle, luid, guard, fence })`; the `guard` returns/recycles the slot once the compositor drops
-   the frame (the WGC/compositor pattern). `frame_serial` advances only when a new paint is
-   published.
+   **D3D12** BGRA textures (`B8G8R8A8_UNORM`, premultiplied) created with an NT shared handle and a
+   shared **D3D12** fence. *(Spike correction 2026-12-28: CEF's GPU process hands **D3D12** handles —
+   D3D12 `OpenSharedHandle` succeeds, D3D11 `OpenSharedResource` returns `0x80070057` E_INVALIDARG —
+   so the host must open and copy on a D3D12 device, and its ring/fence are D3D12. A D3D11 device
+   cannot open a D3D12 handle and there is no D3D11↔D3D12 `CopyResource`, so `gpu_ring.rs`'s D3D11
+   primitives cannot be reused as-is; the host needs a D3D12 ring. This is cleaner than WGC: the
+   compositor's `open_shared`/`wait_for_capture` already open on D3D12, a same-API match with no
+   cross-API fence question.)* On each `OnAcceleratedPaint` the host opens CEF's handle, copies the
+   paint into a free slot with one `CopyResource`, signals the fence, and sends the capture side
+   `{slot id, seq, NT handle, fence handle + value, width, height, premultiplied}`. The capture side
+   keeps the slot's handle open (or opens it once per ring generation) and publishes
+   `VideoFrame::from_gpu(width, height, SharedFrame { id, seq, handle, luid, guard, fence })`; the
+   `guard` returns/recycles the slot once the compositor drops the frame (the WGC/compositor pattern).
+   `frame_serial` advances only when a new paint is published.
    - **Why a copy, not CEF's handle directly:** CEF gives no "consumer is done" callback for the
      texture it hands over (OBS reopens the handle every paint and draws it later;
      `obs-browser-source.cpp`/`browser-client.cpp:339-397`; its acquire-sync call is commented out
@@ -147,8 +177,8 @@ The safe interim work is done and stays:
 4. **Same adapter, checked before opening.** Pass the compositor's LUID to the source at creation
    (`compositor.adapter_luid()`, `gpu.rs:5493-5500`; `SourceContext` today has ffmpeg/audio/fps/
    notice only, `ferrous-capture/src/lib.rs:120-130`, and `start_config_source` at
-   `ferrous-engine/src/lib.rs:12578-12613` creates browser sources). The host creates its D3D11
-   device on that LUID and must make CEF's GPU process render on it too (force D3D11/ANGLE and the
+   `ferrous-engine/src/lib.rs:12578-12613` creates browser sources). The host creates its **D3D12**
+   device on that LUID and must make CEF's GPU process render on it too (force the
    adapter through CEF settings/flags; **verify in the spike** — Chromium's adapter choice is not
    a documented contract). Only publish GPU frames whose LUID matches. If the host cannot be put
    on the compositor's adapter, it must not hand over frames: fall back to the CDP path for that
@@ -213,29 +243,99 @@ the CEF shared-handle accelerated-paint mechanism in OBS (`a76b4d8`), premultipl
 alpha, the absence of dirty rects in CDP, the current idle/format/decode behaviour, and B6's
 classification.
 
-Must be proved in a time-boxed spike **before** the full build:
+Must be proved in a time-boxed spike **before** the full build. **Status after the 2026-12-28 spike**
+(`docs/wip/browser-source-perf-handoff.md` §"CEF spike — handoff PROVEN"):
 
 1. **A minimal CEF host** (pinned CEF Windows x64 binary) renders a transparent `data:` page with
-   GPU compositing and delivers `OnAcceleratedPaint` with a shared texture handle. Confirm the
-   handle type (NT handle) and that it can be opened on a D3D11 device on the chosen LUID;
-   confirm whether a shared D3D11 fence is usable or whether the copy needs another sync (CEF
-   does not supply a fence).
+   GPU compositing and delivers `OnAcceleratedPaint` with a shared texture handle. **PROVEN**: 293–299
+   paints at 60.3 fps, 0 null handles, varying NT handles (CEF pools them → copy in-callback). Handle
+   opens on a **D3D12** device (all, S_OK); D3D11 `OpenSharedResource` fails `0x80070057` — CEF's GPU
+   process is D3D12 here, so the host opens/copies on D3D12, not D3D11. CEF supplies **no fence**; the
+   host's own D3D12 shared fence is the sync (creation is build-time; the API is now fixed).
 2. **Open the host's ring texture on the compositor's wgpu D3D12 device** (the existing
    `open_shared` path: `OpenSharedHandle` + LUID check + `wait_for_capture`) and draw it with
-   premultiplied blending. Measure the copy cost.
+   premultiplied blending. **PROVEN end-to-end (phase 2, release build)**: the spike built the full
+   host path — a 3-slot shareable D3D12 ring + D3D12 copy queue + shared D3D12 fence — and copied every
+   paint in-callback at 60.7 fps with 0 failures (296/296 opened, 296/296 copied). Copy cost (801×451):
+   open 171 µs, submit 42 µs, **GPU copy 159 µs mean / 152 p50**, total in-callback **372 µs mean /
+   511 p99** (~2.2% of the frame budget on the CEF thread). A slot→slot baseline blit costs 61.6 µs, so
+   the CEF cross-process source adds ~97 µs over a local copy. The earlier 457 µs was debug-build +
+   poll-loop + contention overhead, not the real copy. **1080p measured (phase 3)**: at the real
+   1920×1080 capture size the cross-process copy is **161.4 µs mean / 155 p50 / 204 p99** — flat vs
+   801×451 (the copy is overhead-dominated, not pixel-scaling; the phase-2 ~0.9 ms linear estimate was
+   refuted). **Cost-comparison answered** (upload-vs-copy benchmark + phase 3,
+   `docs/wip/browser-source-perf-handoff.md` §"Upload-vs-copy benchmark" and §"CEF spike phase 3"): the
+   handoff is **not dearer per frame** than the old CDP path — at 801×451 the GPU costs are equal (~157 µs
+   old `write_texture` upload vs ~159 µs handoff copy), and at 1080p the handoff is far cheaper: the
+   measured cross-process copy is 161 µs while the old path's CPU→GPU upload scales linearly with
+   resolution (157→320→665 µs). **Premultiplied visual diff PROVEN** (tensions item 6): zero systematic bias, 94% byte-identical edge alpha, normalized compare 56.96 dB at the rounding ceiling — a premult error would collapse 25+ dB.
 3. **Adapter selection**: put CEF's GPU process on a specified LUID (or prove on this machine's
    single-GPU setup and identify the flag/behaviour for dual-GPU machines), and verify the
-   mismatch fallback.
+   mismatch fallback. **Deferred**: this machine has one RTX 4070 Ti SUPER (no iGPU), so CEF and our
+   device land on it automatically and the successful open proves same-adapter affinity; `--use-
+   adapter-luid` can only be verified as *accepted*, not as selecting. Its real test needs dual-GPU
+   hardware. Keep the per-source LUID check + CDP fallback.
 4. **Exact distribution size, file list and licence/notice requirements** of the pinned CEF
    artifact (the owner's pending download-size decision makes this a gating number, not a detail).
+   Research done (official minimal 181 MB download / ~371 MB full; OBS's codec-enabled fork is a
+   separate artefact); the shipping posture is an owner decision.
 5. **Whether the `cef` Rust bindings expose accelerated paint acceptably**, or whether a small C++
-   helper is required (OBS uses C++). The helper is the lower-risk route; the Rust bindings need
-   checking before choosing.
-6. **Auto-size option (b)** parity on the existing quality page.
+   helper is required (OBS uses C++). **PROVEN usable**: the spike hosted the browser with the Rust
+   `cef` 158.1.1 bindings and received accelerated paint; do **not** enable its `accelerated_osr`
+   feature (wgpu 30 vs our 31) — copy with our own D3D12 code. A C++ helper remains the lower-API-risk
+   alternative, but the Rust route is now demonstrated.
+6. **Auto-size option (b)** parity on the existing quality page. **Raster level proven**: DSF 0.4167
+   gives an 801×451 raster from a 1920×1080 view in OSR. **Still owed**: layout/font/subpixel parity
+   against the 51.6 dB / 0.99989 SSIM gate.
 7. **Initial B6 numbers** on the test overlay: per-engine GPU + VRAM with CEF host vs the CDP
-   path (see the measurement plan).
+   path (see the measurement plan). **Partly measured (phase 2 + phase 3, release build)**: the D3D12 ring +
+   copy runs at 60.7 fps with the in-callback handoff at 372 µs mean / 511 p99 (801×451), GPU copy
+   159 µs vs a 61.6 µs local baseline — the handoff is cheap. **Cross-process 1080p copy measured (phase 3)**: 161.4 µs at 1920×1080, flat vs 801×451. **Cost-comparison answered** (upload-vs-copy
+   benchmark): the handoff is not dearer per frame than the CDP path — equal GPU cost at 801×451
+   (~157–159 µs), far cheaper at 1080p (old upload 665 µs vs measured cross-process copy 161 µs). **Still owed**: the
+   full five-state table (idle off/on, active, encoding, contended),
+   and the end-to-end CDP-vs-host run — which should also capture the old path's missing piece, the CDP
+   screencast frame's delivery latency (Chromium PNG encode + base64 wire), so the total gain is a
+   measured number rather than "at least 6×"; contended needs the wife's PC.
 
 If items 1–3 fail, the recommended path changes to option 2's spike or stops at the contained fix.
+**Items 1 and 3's affinity are proven; item 2's consumption path is proven at the open level** — the
+handoff is viable, so the recommended path stands.
+
+### WebView2 spike — stage 2 PROVEN (2026-12-28)
+
+The exploratory alternative to CEF (option 2) was spiked to answer whether WebView2 can hand the same
+GPU texture without the ~288 MB CEF bundle. **It can, and it hits CEF parity.** Full detail in
+`docs/wip/browser-source-perf-handoff.md` §"WebView2 spike — stage 2".
+
+- **Mechanism:** the frame pool runs on a **classic D3D11 device** (not D3D11On12 — see below); each
+  frame's texture is shared via `IDXGIResource1::CreateSharedHandle` (the legacy `GetSharedHandle`
+  returns E_INVALIDARG on these textures) and opened directly on the D3D12 compositor device, then
+  copied into the 3-slot ring with a shared fence — the same shape as CEF's proven path. 0 open
+  failures across 299 frames; `frame.Close()` recycles buffers.
+- **The On12 frame-pool route is a dead end (broken Windows bug).** A `Direct3D11CaptureFramePool` on a
+  `D3D11On12` device stops delivering frames after exactly `numberOfBuffers` frames and never recycles
+  them — confirmed locally (2→2 and 8→8) and matching **microsoft/D3D11On12 issue #20** (open since
+  2021, no fix). Always use a classic D3D11 pool; the spike keeps the On12 path behind
+  `SPIKE_ON12_POOL=1` for the record only.
+- **Copy cost — CEF parity on an idle card** (whole-card util 0–3%, two agreeing runs): gpu copy
+  **159.6 µs** vs CEF's **161.4**; total/frame **360.5 µs** vs CEF's **353.7** (within ~2%, inside
+  noise); 59.8 fps vs CEF's 60.7. The open step is *not* cheaper for WebView2 (156–161 vs CEF's 151) —
+  the NT-handle open carries similar overhead to CEF's cross-process open, so the same-process
+  advantage does not show up here.
+- **Premultiplied visual gate passes** (same-engine: WebView2 = Edge/Chromium 159 = the reference's
+  engine): composite-over-bg **58.67 dB / 0.999977** at bg-32, **55.03 dB / 0.999597** at bg-128;
+  normalized RGB 56.96 dB / 0.999976 SSIM; edge-only mean 0.45–0.75/255; side-by-side + amplified diff
+  visually identical, no halos or colour shift.
+- **Execution-context caveat:** WebView2 composition needs an **interactive desktop session** and fails
+  by design as a service / SYSTEM / session-0 / non-interactive context (E_UNEXPECTED at
+  `CreateCoreWebView2CompositionController`). Any automated/background run of this spike must run in the
+  signed-in user's interactive session.
+
+**Verdict:** WebView2 is a viable alternative to CEF with no bundle cost, at parity on the GPU handoff.
+CEF stays the primary candidate (OBS's shape, proven cross-process path); the helper-language / ring
+decision (Route A = Rust `cef` host + own D3D12 ring; Route B = separate C++ helper) is now an owner
+call with both spikes' clean copy costs and visual gates in.
 
 ## GPU budget (binding) and measurement plan
 
@@ -302,10 +402,10 @@ Plan, following `GPU-BUDGET.md` §1, §3 and §6:
 
 | File / area | Change |
 |---|---|
-| `tools/browser-host` (new helper crate/program) or a C++ helper under `tools/` | CEF init, windowless OSR renderer (`GetViewRect`, `OnPaint`/`OnAcceleratedPaint`, `SetWindowlessFrameRate`, `WasHidden`, resize, CSS/URL updates), D3D11 device on the requested LUID, 3-slot shared ring + fence, control IPC, page lifecycle, stray-page tidy. Mirror `tools/obs-host` for how helpers are built, located and spawned. |
+| `tools/browser-host` (new helper crate/program) or a C++ helper under `tools/` | CEF init, windowless OSR renderer (`GetViewRect`, `OnPaint`/`OnAcceleratedPaint`, `SetWindowlessFrameRate`, `WasHidden`, resize, CSS/URL updates), D3D12 device on the requested LUID, 3-slot shared ring + D3D12 fence, control IPC, page lifecycle, stray-page tidy. Mirror `tools/obs-host` for how helpers are built, located and spawned. |
 | `crates/ferrous-capture/src/browser.rs` | Route browser sources to the GPU host when available; keep the CDP implementation as the fallback; same `Source` trait and `CaptureSize` live handle; add stats/counters and an ignored benchmark comparing CDP vs host. `find_browser()`/`SharedBrowser` stay for the fallback. |
 | `crates/ferrous-capture/src/lib.rs` | Extend `SourceContext` with the compositor adapter LUID (or a browser-specific target), create the host path there and in the engine's `start_config_source` (`ferrous-engine/src/lib.rs:12578-12613`); keep `set_gpu_capture` semantics. |
-| `crates/ferrous-capture/src/gpu_ring.rs` / `ferrous-link/src/gpu_ring.rs` | Reuse the NT-handle + shared-fence `Ring`/`HeldRing` primitives for the host ring (extract/share if the helper needs the same code; both are already separate from the renderer). |
+| `crates/ferrous-capture/src/gpu_ring.rs` / `ferrous-link/src/gpu_ring.rs` | **Spike correction:** these primitives are D3D11 (`ID3D11Texture2D`, `ID3D11Fence`) and **cannot be reused as-is** for the CEF host, which must be D3D12 (CEF hands D3D12 handles; D3D11 can't open them). The host needs a D3D12 ring + D3D12 shared fence — either a new D3D12 variant of `Ring`/`HeldRing` or the host's own ring code. The `SharedFrame`/`SharedFence` shapes in `ferrous-core` are API-agnostic (NT handle as `usize`) and stay unchanged. |
 | `crates/ferrous-core/src/frame.rs` | Add the premultiplied flag (or blend hint) to `VideoFrame`; keep `SharedFrame`/`SharedFence` unchanged; make `to_bgra`/identity/`compare_with` paths carry it. |
 | `crates/ferrous-engine/src/lib.rs` | `item_frame_with` already prefers `latest_gpu_frame()` and falls back on `accepts_gpu_frame`; ensure browser GPU frames are only offered on the compositor's LUID and that CPU-fallback scenes stamp `latest_frame()` (WGC's `cpu_wanted` pattern). |
 | `crates/ferrous-render/src/gpu.rs` | Existing `open_shared`/`wait_for_capture`/ring `guard` path is reused; add the premultiplied blend pipeline/state for layers carrying the flag; consider per-frame refusal of a mismatched LUID without globally disabling `shared_ok` if the source-side guard is not enough (measure). |
@@ -335,34 +435,51 @@ Plan, following `GPU-BUDGET.md` §1, §3 and §6:
    without CEF's cooperation. If B6 shows GPU usage rising, either reduce (drop copy when the
    consumer is current? copy only dirty rects from CEF's `RectList` — OBS ignores them, we could
    use them for partial updates) or revert. **Measure first.**
-6. **Premultiplied alpha correctness.** A new blend state for CEF layers; visual diff must pass on
-   transparent edges/shadows. Also decide whether the compositor's layer cache key includes the
+6. **Premultiplied alpha correctness — PROVEN 2026-12-28.** A new blend state for CEF layers; the visual
+   diff passed on transparent edges/shadows — composite-over-bg 58.67 dB / SSIM 0.999977 at a dark
+   background, normalized direct-compare 56.96 dB (rounding ceiling), zero systematic bias, 94%
+   byte-identical edge alpha; a premult-read-as-straight error collapses 25+ dB with a −17 LSB bias, so the
+   test discriminates (residual light-bg dips are Chromium 158-vs-159 rasterization noise, not alpha
+   error; `docs/wip/browser-source-perf-handoff.md` §"CEF spike — premultiplied visual diff PROVEN"). Still
+   to decide whether the compositor's layer cache key includes the
    premultiplied flag when a source switches paths (CPU ↔ GPU).
 7. **Audio.** CEF can expose page audio (OBS `obs_source_output_audio`); Ferrous browser sources
    are muted today. Out of scope for this change; note in GUIDE/KNOWN-ISSUES only if it becomes
    user-visible.
-8. **Dual maintenance.** CDP and CEF hosts both live in the tree; the CDP path is the fallback and
-   must keep working (existing tests cover it). Decide whether the CEF host is default on Windows
-   when the spike passes, or env/opt-in until the owner has run it on her PC.
-9. **Helper language.** C++ CEF helper (OBS's shape, lower API risk) vs Rust `cef` bindings
-   (crates.io `cef` 158.1.1 exists; accelerated-paint support must be checked). Choose in the
-   spike after item 5 of the spike list.
+8. **Dual maintenance.** CDP and the WebView2 host both live in the tree; the CDP path is the fallback
+   and must keep working (existing tests cover it). Decide whether the WebView2 host is default on
+   Windows when B6 passes, or env/opt-in until the owner has run it on her PC. CEF is not built (the
+   owner chose WebView2), so there is no CEF host to maintain.
+9. **Helper shape (WebView2).** The spike hosted WebView2 in-process (Rust `webview2-com` + a classic
+   D3D11 frame pool + cross-API NT-handle open on D3D12). Decide whether the shipped host stays
+   in-process or becomes a separate process behind the job limits; the spike's in-process shape is the
+   proven baseline. No C++ helper and no CEF bundle are needed for this route.
 10. **Page parity details.** Current CDP path has a quiet-page snapshot at 3 s, a stuck page at
     30 s, and CSS/URL/size live updates; CEF's `OnPaint` (software) is not called when shared
     texture succeeds, so keep the shared path and use `Invalidate`/`SendExternalBeginFrame` only
     if needed. Verify the snapshot/quiet behaviour still produces a first frame for a still page.
 
-## Recommended resolutions (pending owner sign-off)
+## Recommended resolutions (owner chose WebView2 on 2026-12-28)
 
-1. **Do the spike first, then decide CEF vs WebView2 vs stop.** Time-box a minimal CEF OSR helper
-   that proves the same-adapter shared texture opens on the wgpu D3D12 compositor, premultiplied
-   alpha survives, and reports the exact artifact size plus an initial B6 table on the transparent
-   overlay test page. Only after those numbers should the owner commit to bundling CEF. Until
-   then, the contained fix (auto-size) is the shipped improvement, and the CDP path stays default.
-2. **If the spike passes: build the CEF helper as a separate process behind the existing job
-   limits, keep CDP as the permanent fallback, default to CEF only after B6 shows every engine and
-   VRAM flat or lower on the same scene.** That matches OBS parity without giving up the safe
-   path if a machine's adapter cannot share.
+1. **WebView2 route chosen — build it, keep CDP as the universal fallback.** Both spikes passed at
+   parity; the owner picked **WebView2** (no ~288 MB bundle, same Chromium engine as the CDP path,
+   parity on cost: gpu 159.6 vs 161.4 µs, total 360.5 vs 353.7 µs). CEF is no longer the primary
+   candidate — dropping it also drops the bundle, the licence/notice posture, and the C++/Rust helper
+   decision. **B6 is measured 2026-12-28 on a clean box** (RTX 4070 Ti SUPER): the whole-card gate
+   passes, recording saves ~half a core of CPU, preview-only is a wash; see the B6 section in
+   `docs/wip/browser-source-perf-handoff.md` and the row in `docs/GPU-BUDGET.md`. Still owed before
+   ship: the **contended** state (needs the 3900X/2070 Super box) and owner sign-off on the record.
+   The **interactive-session + Edge-version** handling is built in (per-source LUID check, CDP
+   fallback). The GPU path stays off by default; the CDP path stays default.
+2. **Build the WebView2 host behind the existing job limits, keep CDP as the permanent fallback, and
+   keep the GPU path off by default.** B6 (2026-12-28) showed a within-cap rise — util +0.2/+0.1 pp,
+   VRAM +3/+7 MiB, named `gpu busy` +2.65 ms/s while encoding — outweighed by the recording CPU win.
+   That is not "flat or lower", so the default stays off until the owner signs off on the record.
+   WebView2 composition needs an **interactive desktop session** (fails as a service/SYSTEM/session-0 by
+   design), so the GPU path runs only in the user's session; any non-interactive context, adapter
+   mismatch, or failed host falls back to CDP per source — never the compositor's global
+   `shared_ok = false` path. Edge/WebView2 version varies per user (spike proven on 159); keep the
+   per-source LUID check and the CDP fallback so a machine whose runtime misbehaves degrades safely.
 3. **Auto-size:** keep the switch working on the GPU path by proving OSR-at-capture-size with a
    layout-preserving scale in the spike; if that does not clear the existing 51.6 dB gate, keep
    the capture at page size on the GPU path and change the switch note so it no longer claims a
@@ -390,6 +507,9 @@ Plan, following `GPU-BUDGET.md` §1, §3 and §6:
   after (host), flat or within the default caps; contended state shows the game's fps/1% low and
   output frames unchanged; CPU decode/upload counters show the saving. The scheduled-time
   `GPU Engine(*)` counter is supporting evidence only (§6).
+  **Partially met 2026-12-28**: active + encoding measured on a clean box (whole-card gate passes,
+  recording CPU saving recorded, frame time better, missed 0); idle not separately run (off by
+  default, so unused = free); **contended unmeasured** — needs the 3900X/2070 Super box.
 - Spike results recorded for adapter selection, handle/fence type, artifact size/licence, CEF
   binding choice, and auto-size option.
 - `cargo test -p ferrous`, `cargo test -p ferrous-core`, `cargo test -p ferrous-capture`,

@@ -1218,8 +1218,9 @@ pub struct BrowserSource {
     last_poll: Arc<Mutex<Instant>>,
     alive: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
-    /// Keeps the shared browser running while this source exists.
-    browser: Arc<SharedBrowser>,
+    /// Keeps the shared browser running while this source exists. `None` on the GPU path, where the
+    /// page lives in the WebView2 host instead (see [`Self::gpu`]).
+    browser: Option<Arc<SharedBrowser>>,
     /// What to show, and since when.
     wanted: Arc<Mutex<(Wanted, Instant)>>,
     capture: CaptureSize,
@@ -1227,6 +1228,14 @@ pub struct BrowserSource {
     auto: bool,
     /// The canvas rate, above which pictures are wasted; 0 = unknown.
     canvas_fps: u32,
+    /// The GPU handoff host when it took over (see [`crate::webview_host`]); `None` on the CDP path.
+    /// Its frames are the source's frames, so it is dropped with the source.
+    #[cfg(windows)]
+    gpu: Option<crate::webview_host::WebViewHost>,
+    /// Whether the source asked for the GPU handoff, as it was started. A change to it restarts the
+    /// source (the host is built at start), so [`Self::update`] reports the difference.
+    #[cfg(windows)]
+    gpu_path: bool,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -1269,12 +1278,34 @@ fn every_nth_frame(fps: u32) -> u32 {
     }
 }
 
+/// The escape hatch for the GPU handoff: `FERROUS_BROWSER_GPU=0` (or `off`, `false`, `no`) forces
+/// the browser path even when the source asks for the handoff, mirroring the `FERROUS_CAPTURE_STATS`
+/// style. Unset or any other value leaves the source's own setting alone.
+#[cfg(windows)]
+fn gpu_env_forces_cdp() -> bool {
+    match std::env::var("FERROUS_BROWSER_GPU") {
+        Ok(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        ),
+        Err(_) => false,
+    }
+}
+
 impl BrowserSource {
-    pub fn start(url: &str, width: u32, height: u32, fps: u32, css: &str) -> anyhow::Result<Self> {
+    pub fn start(
+        url: &str,
+        width: u32,
+        height: u32,
+        fps: u32,
+        css: &str,
+        gpu_path: bool,
+    ) -> anyhow::Result<Self> {
         Self::start_sized(
             Wanted::new(url, width, height, fps, css),
             (width, height),
             false,
+            gpu_path,
         )
         .map(|(s, _)| s)
     }
@@ -1287,9 +1318,10 @@ impl BrowserSource {
         capture: (u32, u32),
         fps: u32,
         css: &str,
+        gpu_path: bool,
     ) -> anyhow::Result<(Self, CaptureSize)> {
         let wanted = Wanted::new(url, viewport.0, viewport.1, fps, css);
-        Self::start_sized(wanted, capture, true)
+        Self::start_sized(wanted, capture, true, gpu_path)
     }
 
     /// Tells the source the canvas rate, for settings that change while it runs.
@@ -1302,19 +1334,47 @@ impl BrowserSource {
         wanted: Wanted,
         capture: (u32, u32),
         auto: bool,
+        gpu_path: bool,
     ) -> anyhow::Result<(Self, CaptureSize)> {
         if patience::wait(&wanted.url).is_some() {
             // The same words every time: a new text would be a new message to the user.
             anyhow::bail!("The page stopped working. It is tried again, less and less often.");
         }
         let capture = CaptureSize::new(capture.0, capture.1);
-        let browser = SharedBrowser::acquire()?;
         let wanted = Arc::new(Mutex::new((wanted, Instant::now())));
         let latest: Arc<Mutex<Option<VideoFrame>>> = Arc::default();
         let serial = Arc::new(AtomicU64::new(0));
         let last_poll = Arc::new(Mutex::new(Instant::now()));
         let alive = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
+
+        // The GPU handoff, when asked for: the page renders in the WebView2 host and the picture
+        // is handed over as a GPU texture. A session that can't host a webview (service, SYSTEM,
+        // session 0) or a missing runtime fails here, and the CDP path takes over unchanged.
+        // `FERROUS_BROWSER_GPU=0` is the escape hatch that forces the CDP path even when the
+        // source asks for the handoff (see [`gpu_env_forces_cdp`]).
+        #[cfg(windows)]
+        let gpu = if gpu_path && !gpu_env_forces_cdp() {
+            let (w, h) = capture.get();
+            match crate::webview_host::WebViewHost::start(&wanted.lock().0.url, w, h) {
+                Ok(host) => {
+                    log::info!("browser source: the GPU handoff host took over");
+                    Some(host)
+                }
+                Err(e) => {
+                    log::warn!("browser source: the GPU handoff host failed ({e:#}); using the browser path");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let browser = if gpu.is_some() {
+            None
+        } else {
+            Some(SharedBrowser::acquire()?)
+        };
         let (l2, p2, a2, s2, n2, c2) = (
             latest.clone(),
             last_poll.clone(),
@@ -1323,21 +1383,26 @@ impl BrowserSource {
             serial.clone(),
             capture.clone(),
         );
-        let (b2, w2) = (browser.clone(), wanted.clone());
-        let thread = std::thread::Builder::new()
-            .name("browser-source".into())
-            .spawn(move || {
-                let started = Instant::now();
-                if let Err(e) = run(&b2, &w2, &c2, &l2, &p2, &s2, &n2) {
-                    log::warn!("browser source: {e}");
-                    if !s2.load(Ordering::Relaxed) {
-                        patience::failed(&w2.lock().0.url, started.elapsed());
-                    }
-                    #[cfg(test)]
-                    eprintln!("browser source error: {e}");
-                }
-                a2.store(false, Ordering::Relaxed);
-            })?;
+        let thread = browser
+            .as_ref()
+            .map(|b| {
+                let (b2, w2) = (b.clone(), wanted.clone());
+                std::thread::Builder::new()
+                    .name("browser-source".into())
+                    .spawn(move || {
+                        let started = Instant::now();
+                        if let Err(e) = run(&b2, &w2, &c2, &l2, &p2, &s2, &n2) {
+                            log::warn!("browser source: {e}");
+                            if !s2.load(Ordering::Relaxed) {
+                                patience::failed(&w2.lock().0.url, started.elapsed());
+                            }
+                            #[cfg(test)]
+                            eprintln!("browser source error: {e}");
+                        }
+                        a2.store(false, Ordering::Relaxed);
+                    })
+            })
+            .transpose()?;
         Ok((
             Self {
                 latest,
@@ -1350,7 +1415,11 @@ impl BrowserSource {
                 capture: capture.clone(),
                 auto,
                 canvas_fps: 0,
-                thread: Some(thread),
+                #[cfg(windows)]
+                gpu,
+                #[cfg(windows)]
+                gpu_path,
+                thread,
             },
             capture,
         ))
@@ -2017,16 +2086,25 @@ impl Source for BrowserSource {
         self.latest.lock().clone()
     }
 
-    /// Not a GPU-resident source, but asking for a GPU frame counts as sampling it too: the frame then
-    /// comes from `latest_frame`, as it did before this override existed.
+    /// The GPU handoff host's newest picture, or `None` on the CDP path (the engine then takes the
+    /// CPU frame from [`Self::latest_frame`], as it did before this override existed).
     fn latest_gpu_frame(&mut self) -> Option<VideoFrame> {
         *self.last_poll.lock() = Instant::now();
+        #[cfg(windows)]
+        if let Some(host) = &self.gpu {
+            return host.latest_gpu_frame();
+        }
         None
     }
 
     /// Decoded pictures only: Chromium sends a frame when the page repaints, and identical encoded
-    /// payloads are dropped before decode, so a still page leaves this unchanged.
+    /// payloads are dropped before decode, so a still page leaves this unchanged. On the GPU path the
+    /// host's serial counts published pictures instead (the host copies every frame the page paints).
     fn frame_serial(&self) -> Option<u64> {
+        #[cfg(windows)]
+        if let Some(host) = &self.gpu {
+            return Some(host.frame_serial());
+        }
         Some(self.serial.load(Ordering::Relaxed))
     }
 
@@ -2035,6 +2113,10 @@ impl Source for BrowserSource {
     }
 
     fn is_alive(&self) -> bool {
+        #[cfg(windows)]
+        if let Some(host) = &self.gpu {
+            return host.is_alive();
+        }
         self.alive.load(Ordering::Relaxed)
     }
 
@@ -2047,11 +2129,19 @@ impl Source for BrowserSource {
             fps,
             css,
             auto_size,
+            gpu_path,
+            ..
         } = config
         else {
             return false;
         };
         if *auto_size != self.auto || !self.is_alive() {
+            return false;
+        }
+        // The GPU handoff host is built at start, so a change to the setting restarts the source
+        // (the engine recreates it when this returns false).
+        #[cfg(windows)]
+        if *gpu_path != self.gpu_path {
             return false;
         }
         let fps = match self.canvas_fps {
@@ -2070,7 +2160,12 @@ impl Source for BrowserSource {
     }
 
     fn pids(&self) -> Vec<u32> {
-        vec![self.browser.pid]
+        match &self.browser {
+            Some(b) => vec![b.pid],
+            // The GPU path has no browser process of its own: the WebView2 host runs inside this
+            // process, so there is nothing to account for separately.
+            None => Vec::new(),
+        }
     }
 }
 
@@ -2080,6 +2175,9 @@ impl Drop for BrowserSource {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        // The GPU host ends with the source (its `Drop` stops its thread and removes the profile).
+        #[cfg(windows)]
+        drop(self.gpu.take());
         // The shared browser ends with its last source (see `SharedBrowser::drop`).
     }
 }
@@ -2350,7 +2448,8 @@ mod tests {
         let animated_page = "data:text/html,<html><body style='margin:0;background:%23001020'><script>let n=0;setInterval(()=>{document.body.style.background=`rgb(${n++%256},40,80)`},16)</script>";
         for (label, page) in [("static", static_page), ("animated", animated_page)] {
             eprintln!("--- {label} page, 1920x1080@60 for 8 s ---");
-            let mut src = BrowserSource::start(page, 1920, 1080, 60, "").expect("start browser");
+            let mut src =
+                BrowserSource::start(page, 1920, 1080, 60, "", false).expect("start browser");
             let end = Instant::now() + Duration::from_secs(8);
             while Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(100));
@@ -2408,11 +2507,11 @@ mod tests {
                 "--- auto-size {label}: 1920x1080 transparent animated page @30 fps, 12 s ---"
             );
             let mut src = if let Some(capture) = capture {
-                BrowserSource::start_auto(page, (1920, 1080), capture, 30, "")
+                BrowserSource::start_auto(page, (1920, 1080), capture, 30, "", false)
                     .expect("start browser")
                     .0
             } else {
-                BrowserSource::start(page, 1920, 1080, 30, "").expect("start browser")
+                BrowserSource::start(page, 1920, 1080, 30, "", false).expect("start browser")
             };
             let end = Instant::now() + Duration::from_secs(12);
             let mut last = (0, 0);
@@ -2628,7 +2727,7 @@ mod tests {
         }
         // A red box on an otherwise empty (transparent) page.
         let page = "data:text/html,<html><body style='margin:0'><div style='width:100px;height:50px;background:%23ff0000'></div></body></html>";
-        let mut src = BrowserSource::start(page, 320, 180, 30, "").expect("start browser");
+        let mut src = BrowserSource::start(page, 320, 180, 30, "", false).expect("start browser");
         let mut frame = None;
         for _ in 0..100 {
             std::thread::sleep(Duration::from_millis(100));
@@ -2647,6 +2746,45 @@ mod tests {
         assert_eq!(f.data[i + 3], 0, "page background is transparent");
     }
 
+    /// The GPU handoff end to end: the page renders in the WebView2 host and the picture is handed
+    /// over as a shared GPU texture (no CPU pixels). Needs an interactive session and the WebView2
+    /// runtime; the CDP fallback would leave `latest_gpu_frame` empty forever, so this proves the
+    /// host actually took over. Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "starts a WebView2 host; run with --ignored --nocapture"]
+    fn gpu_path_hands_over_a_picture() {
+        let _one = SERIAL.lock();
+        // An animation keeps painting, so the host publishes frames (a static page yields ~2).
+        let page = "data:text/html,<html><body style='margin:0'><div style='width:64px;height:64px;background:%230000ff;animation:a 1s linear infinite alternate'></div><style>@keyframes a{from{opacity:0.6}to{opacity:1}}</style></body></html>";
+        let mut src = BrowserSource::start(page, 320, 180, 30, "", true).expect("start");
+        let mut frame = None;
+        let mut polls = 0u32;
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(100));
+            polls += 1;
+            if let Some(f) = src.latest_gpu_frame() {
+                frame = Some(f);
+                break;
+            }
+        }
+        let f = frame.unwrap_or_else(|| {
+            panic!(
+                "no GPU frame in {polls} polls; the host did not take over (the session may not be able to host a webview)"
+            )
+        });
+        assert_eq!((f.width, f.height), (320, 180));
+        assert!(f.gpu.is_some(), "the picture is a shared GPU texture");
+        assert!(f.data.is_empty(), "a GPU frame carries no CPU pixels");
+        // The serial advances only on real repaints, and the source stays alive.
+        let first = src.frame_serial();
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(
+            src.frame_serial() > first,
+            "the serial advances while the page animates"
+        );
+        assert!(src.is_alive());
+    }
+
     #[test]
     fn decodes_nothing_while_nobody_polls() {
         let _one = SERIAL.lock();
@@ -2658,7 +2796,7 @@ mod tests {
         // decoding shows ticks from the whole wait, one that stops while unasked shows about a second's.
         // A CSS animation needs no script (and runs off the compositor), and red = 32 + (tenths % 200).
         let page = "data:text/html,<html><body style='margin:0'><div style='width:64px;height:64px;background:rgb(32,0,0);animation:a 20s linear infinite'></div><style>@keyframes a{from{background:rgb(32,0,0)}to{background:rgb(232,0,0)}}</style></body></html>";
-        let mut src = BrowserSource::start(page, 120, 80, 60, "").expect("start browser");
+        let mut src = BrowserSource::start(page, 120, 80, 60, "", false).expect("start browser");
         let mut first = None;
         for _ in 0..100 {
             std::thread::sleep(Duration::from_millis(100));
@@ -2729,10 +2867,16 @@ mod tests {
         let page = |c: &str| {
             format!("data:text/html,<html><body style='margin:0'><div style='width:50px;height:50px;background:{c}'></div></body></html>")
         };
-        let mut a = BrowserSource::start(&page("%23ff0000"), 200, 100, 30, "").expect("first");
-        let mut b = BrowserSource::start(&page("%2300ff00"), 300, 150, 30, "").expect("second");
-        assert_eq!(a.browser.pid, b.browser.pid, "one browser for both");
-        let pid = a.browser.pid;
+        let mut a =
+            BrowserSource::start(&page("%23ff0000"), 200, 100, 30, "", false).expect("first");
+        let mut b =
+            BrowserSource::start(&page("%2300ff00"), 300, 150, 30, "", false).expect("second");
+        assert_eq!(
+            a.browser.as_ref().unwrap().pid,
+            b.browser.as_ref().unwrap().pid,
+            "one browser for both"
+        );
+        let pid = a.browser.as_ref().unwrap().pid;
         let mut got = (None, None);
         for _ in 0..100 {
             std::thread::sleep(Duration::from_millis(100));
@@ -2817,7 +2961,8 @@ mod tests {
             return;
         }
         let page = |c: &str| format!("data:text/html,<body style='margin:0;background:{c}'>");
-        let mut src = BrowserSource::start(&page("%23ff0000"), 200, 100, 30, "").expect("start");
+        let mut src =
+            BrowserSource::start(&page("%23ff0000"), 200, 100, 30, "", false).expect("start");
         assert!(shows(&mut src, (200, 100), [0, 0, 255]), "red");
         let config = |url: String, width, css: &str| ferrous_core::SourceConfig::Browser {
             url,
@@ -2826,6 +2971,7 @@ mod tests {
             fps: 30,
             css: css.into(),
             auto_size: false,
+            gpu_path: false,
         };
         // Typed letter by letter: every step is a change, and only the last is opened.
         let last = page("%2300ff00");
@@ -2843,7 +2989,11 @@ mod tests {
         assert!(shows(&mut src, (300, 100), [255, 0, 0]), "its CSS");
         assert!(src.update(&config(last, 300, "")));
         assert!(shows(&mut src, (300, 100), [0, 255, 0]), "without it again");
-        assert_eq!(how_many_pages(&src.browser), 2, "its own and the first");
+        assert_eq!(
+            how_many_pages(src.browser.as_ref().unwrap()),
+            2,
+            "its own and the first"
+        );
     }
 
     #[test]
@@ -2854,10 +3004,10 @@ mod tests {
             return;
         }
         let red = "data:text/html,<body style='margin:0;background:%23ff0000'>";
-        let mut stays = BrowserSource::start(red, 200, 100, 30, "").expect("start");
+        let mut stays = BrowserSource::start(red, 200, 100, 30, "", false).expect("start");
         assert!(shows(&mut stays, (200, 100), [0, 0, 255]));
         let crash = "chrome://crash";
-        let mut src = BrowserSource::start(crash, 200, 100, 30, "").expect("start");
+        let mut src = BrowserSource::start(crash, 200, 100, 30, "", false).expect("start");
         for _ in 0..100 {
             let _ = src.latest_frame();
             if !src.is_alive() {
@@ -2868,10 +3018,10 @@ mod tests {
         assert!(!src.is_alive(), "nobody noticed");
         drop(src);
         assert!(
-            BrowserSource::start(crash, 200, 100, 30, "").is_err(),
+            BrowserSource::start(crash, 200, 100, 30, "", false).is_err(),
             "not at once again"
         );
-        assert_eq!(how_many_pages(&stays.browser), 2);
+        assert_eq!(how_many_pages(stays.browser.as_ref().unwrap()), 2);
         assert!(stays.is_alive(), "the others go on");
     }
 
@@ -2883,18 +3033,20 @@ mod tests {
             return;
         }
         let red = "data:text/html,<body style='margin:0;background:%23ff0000'>";
-        let mut src = BrowserSource::start(red, 200, 100, 30, "").expect("start");
+        let mut src = BrowserSource::start(red, 200, 100, 30, "", false).expect("start");
         assert!(shows(&mut src, (200, 100), [0, 0, 255]));
         for _ in 0..3 {
             src.browser
+                .as_ref()
+                .unwrap()
                 .command("Target.createTarget", json!({ "url": "about:blank" }))
                 .unwrap();
         }
         let until = Instant::now() + TIDY_EVERY * 3;
-        while how_many_pages(&src.browser) > 2 && Instant::now() < until {
+        while how_many_pages(src.browser.as_ref().unwrap()) > 2 && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(200));
         }
-        assert_eq!(how_many_pages(&src.browser), 2);
+        assert_eq!(how_many_pages(src.browser.as_ref().unwrap()), 2);
         assert!(src.is_alive());
     }
 
@@ -2907,7 +3059,7 @@ mod tests {
             .and_then(|v| v.parse().ok())
             .unwrap_or(18);
         let srcs: Vec<_> = (0..n)
-            .map(|_| BrowserSource::start(page, 1920, 1080, 60, "").expect("start"))
+            .map(|_| BrowserSource::start(page, 1920, 1080, 60, "", false).expect("start"))
             .collect();
         std::thread::sleep(Duration::from_secs(15));
         let alive = srcs.iter().filter(|s| s.is_alive()).count();
@@ -3148,7 +3300,7 @@ mod tests {
         // An animation keeps painting, so the screencast sends frames at the new size at once.
         let page = "data:text/html,<html><body style='margin:0;background:%23fff'><div style='width:64px;height:64px;background:%230000ff;animation:a 1s linear infinite alternate'></div><style>@keyframes a{from{opacity:0.6}to{opacity:1}}</style></body></html>";
         let (mut src, size) =
-            BrowserSource::start_auto(page, (640, 360), (160, 90), 60, "").expect("start");
+            BrowserSource::start_auto(page, (640, 360), (160, 90), 60, "", false).expect("start");
         // Both waits self-report the observed state on failure (run-6 follow-up): which sizes
         // actually arrived, how many frames, how long was polled - a bare "no frame" spends a
         // rerun to attribute it.
@@ -3376,7 +3528,7 @@ mod tests {
         }
         // A UI-like overlay: text at several sizes, a gradient, a rounded panel and 1px stripes.
         let page = "data:text/html,<html><body style='margin:0;background:%23ffffff;font-family:Segoe UI,Arial,sans-serif'><div style='height:140px;background:linear-gradient(90deg,%23ff0040,%2300a0ff,%23ffee00)'></div><p style='margin:10px;font-size:46px;color:%23123456'>Sharp text 12345 | UI overlay</p><p style='margin:10px;font-size:22px;color:%23333333'>Smaller labels, chat messages and counters</p><div style='margin:10px;width:340px;height:90px;background:rgba(10,200,90,0.45);border-radius:26px;box-shadow:0 4px 18px rgba(0,0,0,0.45)'></div><div style='margin:10px;border:2px solid %23d0d0d0;border-radius:10px;padding:10px'><div style='font-size:20px;color:%23222222'>User123: hello world, this is a chat message</div><div style='font-size:20px;color:%23222222'>Moderator: alert with counters 999</div><div style='font-size:18px;color:%23666666'>A smaller caption line under the chat</div></div></body></html>";
-        let mut full = BrowserSource::start(page, 1920, 1080, 30, "").expect("start full");
+        let mut full = BrowserSource::start(page, 1920, 1080, 30, "", false).expect("start full");
         // The page is static; wait for frames that have actually painted the gradient (not the
         // blank white page before it loads): BGRA, so red is data[2].
         let painted =
@@ -3400,8 +3552,9 @@ mod tests {
         for factor in [1.0f32, 1.5, 2.0] {
             let cw = ((640.0 * factor).ceil() as u32 + 1) & !1;
             let ch = ((360.0 * factor).ceil() as u32 + 1) & !1;
-            let (mut auto, size) = BrowserSource::start_auto(page, (1920, 1080), (cw, ch), 30, "")
-                .expect("start auto");
+            let (mut auto, size) =
+                BrowserSource::start_auto(page, (1920, 1080), (cw, ch), 30, "", false)
+                    .expect("start auto");
             assert_eq!(size.get(), (cw, ch));
             let mut a = None;
             for _ in 0..150 {

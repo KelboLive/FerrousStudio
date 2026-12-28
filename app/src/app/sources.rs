@@ -1365,6 +1365,7 @@ impl FerrousApp {
                     // New sources follow the size they are shown at (up to the page's own size),
                     // so a page shown small doesn't decode the whole page every frame.
                     auto_size: true,
+                    gpu_path: false,
                 },
             ),
             Kind::Scene => {

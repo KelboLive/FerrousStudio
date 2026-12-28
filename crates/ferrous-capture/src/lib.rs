@@ -25,6 +25,8 @@ mod screen;
 pub mod stuck;
 pub mod text;
 #[cfg(windows)]
+pub mod webview_host;
+#[cfg(windows)]
 mod wgc;
 #[cfg(windows)]
 pub use wgc::{close_report, open_report, CloseReport, OpenReport};
@@ -258,6 +260,7 @@ pub fn create_source(
             css,
             // `auto_size` only changes how many pixels are captured; a plain source (no engine
             // capture handle) always captures its full viewport.
+            gpu_path,
             ..
         } => Box::new(
             browser::BrowserSource::start(
@@ -270,6 +273,7 @@ pub fn create_source(
                     *fps
                 },
                 css,
+                *gpu_path,
             )?
             .on_canvas(ctx.fps),
         ),

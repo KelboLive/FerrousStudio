@@ -118,7 +118,7 @@ fn page(port: u16, path: &str) -> String {
 }
 
 fn open(url: &str) -> anyhow::Result<BrowserSource> {
-    BrowserSource::start(url, 640, 360, 30, "")
+    BrowserSource::start(url, 640, 360, 30, "", false)
 }
 
 fn shows(s: &mut BrowserSource, time: Duration) -> bool {

@@ -209,6 +209,7 @@ fn map_source(kind: &str, s: &Value, name: &str) -> Result<SourceConfig, String>
                 // and only the captured picture shrinks, and only when the item is shown at
                 // less than half that size.
                 auto_size: true,
+                gpu_path: false,
             }
         }
         "wasapi_process_output_capture" => {
@@ -967,6 +968,7 @@ mod tests {
                 fps,
                 css,
                 auto_size,
+                ..
             } => {
                 assert_eq!(url, "http://localhost:1234/");
                 assert_eq!((*width, *height, *fps), (1920, 1080, 30));

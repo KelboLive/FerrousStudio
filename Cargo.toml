@@ -79,6 +79,10 @@ rfd = "0.18"
 windows-capture = "2.0"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }
 windows-future = "0.3.2"
+# WebView2 composition host (the GPU handoff for browser sources). Same Chromium engine as the CDP
+# path, but its picture is composited on the GPU and handed over as a shared texture, not decoded
+# over a socket. No bundle: it uses the Edge runtime already on every Windows 10/11 PC.
+webview2-com = "0.39"
 wgpu = "31"
 wasapi = "0.28"
 fontdue = "0.9"

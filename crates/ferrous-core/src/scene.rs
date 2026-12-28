@@ -144,6 +144,12 @@ pub enum SourceConfig {
         /// Off by default, so existing sources keep their exact behaviour.
         #[serde(default)]
         auto_size: bool,
+        /// Render the page in an in-process WebView2 host and hand the picture over as a GPU
+        /// texture (no browser process, no CPU decode). Off by default: the CDP path stays the
+        /// default until the B6 measurement passes, and the host falls back to CDP on its own when
+        /// the session can't host a webview.
+        #[serde(default)]
+        gpu_path: bool,
     },
     /// Video/audio received from another Ferrous over Ferrous Link.
     /// `sender` is a discovered sender's name or a `host:port` address.

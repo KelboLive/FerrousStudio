@@ -5,6 +5,10 @@ Newest first. What changed for people using the app. Older entries link to work 
 
 ## Unreleased
 
+- **Browser sources** have a new **GPU handoff (experimental)** switch. When it's on, the page renders inside Ferrous
+  Studio and the picture is handed straight from the graphics card, like OBS, instead of being copied through memory
+  every frame. It falls back to the normal path on its own when the session can't host a webview. Needs a restart to
+  take effect, and it's off by default.
 - When another app keeps your sound device to itself, Ferrous Studio says so once, in plain words. It showed a Windows
   error number, three times over, and again every few seconds.
 - **GoXLR channels** that couldn't be opened stayed silent without a word. They are tried again until they work, also after

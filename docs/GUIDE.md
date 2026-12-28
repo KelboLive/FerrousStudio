@@ -72,6 +72,10 @@ another scene without capturing it twice.
 **Browser pages** share one browser, and a page keeps running while you change its settings. One that crashes is started
 again by itself, less often each time it fails.
 
+A browser source has a **GPU handoff (experimental)** switch: the page renders inside Ferrous Studio and the picture is
+handed straight from the graphics card instead of copied through memory every frame. It falls back to the normal path
+on its own when the session can't host a webview, and it needs a restart to take effect.
+
 **On the preview:** drag to move, drag the corners to resize, and hold **Alt** while dragging an edge to crop. The round
 handle turns it. Sources snap to edges and to each other.
 

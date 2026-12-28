@@ -296,7 +296,7 @@ impl FerrousApp {
                             }
                         });
                     }
-                    SourceConfig::Browser { url, width, height, fps, css, auto_size } => {
+                    SourceConfig::Browser { url, width, height, fps, css, auto_size, gpu_path } => {
                         kit::label(ui, "Address", "");
                         kit::field(ui, egui::TextEdit::singleline(url).hint_text("https://"));
                         kit::size(ui, width, height, (3840, 2160));
@@ -304,6 +304,8 @@ impl FerrousApp {
                         kit::number(ui, fps, 1..=60, "fps");
                         kit::switch(ui, auto_size, "Match capture size to canvas");
                         kit::note(ui, "Reduces browser capture and decode work when this source is shown smaller than its page size. The page layout stays at the size above.");
+                        kit::switch(ui, gpu_path, "GPU handoff (experimental)");
+                        kit::note(ui, "Renders the page inside Ferrous and draws the picture straight from the graphics card, like OBS. Falls back to the normal path when the session can't host a webview. Needs a restart to take effect.");
                         kit::label(ui, "Custom CSS", "");
                         kit::field(ui, egui::TextEdit::multiline(css).desired_rows(2).code_editor().hint_text("body { background: transparent; }"));
                         kit::note(ui, "Drawn by Microsoft Edge in the background, with a transparent page.");

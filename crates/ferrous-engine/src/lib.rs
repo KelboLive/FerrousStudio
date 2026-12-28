@@ -12587,6 +12587,7 @@ fn start_config_source(
         fps,
         css,
         auto_size: true,
+        gpu_path,
     } = config
     {
         let fps = if ctx.fps > 0 {
@@ -12601,6 +12602,7 @@ fn start_config_source(
             capture,
             fps,
             css,
+            *gpu_path,
         )?;
         return Ok(LaunchedSource {
             source: Box::new(source.on_canvas(ctx.fps)),
@@ -17150,6 +17152,7 @@ mod browser_capture_size_tests {
             fps: 30,
             css: String::new(),
             auto_size,
+            gpu_path: false,
         }
     }
 
