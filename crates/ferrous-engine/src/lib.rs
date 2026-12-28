@@ -7497,13 +7497,14 @@ fn render_loop(
         // anything else composed meanwhile goes through the waiting path.
         // The GPU's NV12 conversion (and its extra readback) only pays off when
         // something will encode this picture: skip it for a plain preview.
-        let program_pipelined = pipelined_readback
-            && transition.is_none()
-            && !studio_cpu_preview
-            && !shared.links.lock().iter().any(|l| {
-                l.sender.has_clients()
-                    && matches!(l.cfg.target, ferrous_core::LinkSourceTarget::Scene { .. })
-            });
+        let scene_link_live = shared.links.lock().iter().any(|l| {
+            l.sender.has_clients()
+                && matches!(l.cfg.target, ferrous_core::LinkSourceTarget::Scene { .. })
+        });
+        let scene_link_blocks_pipeline =
+            pipelined_readback && transition.is_none() && !studio_cpu_preview && scene_link_live;
+        let program_pipelined =
+            pipelined_readback && transition.is_none() && !studio_cpu_preview && !scene_link_live;
         // With pipelined read-back the frame returned now was drawn last time, so a preview due
         // next frame counts too.
         let preview_soon = pcfg.enabled
@@ -7668,6 +7669,16 @@ fn render_loop(
                 // A1: only while studio mode's pane is on the CPU path; a live preview ring carries
                 // the pane's picture itself.
                 || studio_cpu_preview;
+            if let Some(p) = &mut perf_log {
+                p.bgra_consumers([
+                    outputs_bgra,
+                    hardware_bgra,
+                    lossless_bgra,
+                    chosen.unserved_jpeg > 0,
+                    transition.is_some(),
+                    studio_cpu_preview,
+                ]);
+            }
             compositor.set_bgra(program_bgra);
             last_program_bgra = program_bgra;
         }
@@ -8890,6 +8901,9 @@ fn render_loop(
                         }
                     }
                 }
+            }
+            if let Some(p) = &mut perf_log {
+                p.scene_links(scene_frames.len(), scene_link_blocks_pipeline);
             }
         }
 

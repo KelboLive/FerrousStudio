@@ -38,6 +38,10 @@ pub(super) struct PerfLog {
     nv12_encode: u64,
     nv12_output: u64,
     nv12_preview: u64,
+    /// Why the program compositor was asked for CPU BGRA pixels. A frame can have several reasons.
+    bgra_reasons: [u64; 6],
+    scene_link_composes: u64,
+    scene_link_pipeline_blocks: u64,
     /// The app shell's UI-pass GPU time (microseconds) and sample count over the interval.
     ui_us: u64,
     ui_samples: u64,
@@ -71,6 +75,9 @@ impl PerfLog {
             nv12_encode: 0,
             nv12_output: 0,
             nv12_preview: 0,
+            bgra_reasons: [0; 6],
+            scene_link_composes: 0,
+            scene_link_pipeline_blocks: 0,
             ui_us: 0,
             ui_samples: 0,
         }
@@ -144,6 +151,39 @@ impl PerfLog {
         self.nv12_encode += u64::from(encode);
         self.nv12_output += u64::from(output);
         self.nv12_preview += u64::from(preview);
+    }
+
+    pub(super) fn bgra_consumers(&mut self, reasons: [bool; 6]) {
+        for (count, needed) in self.bgra_reasons.iter_mut().zip(reasons) {
+            *count += u64::from(needed);
+        }
+    }
+
+    fn bgra_consumers_line(&self, frames: f32) -> String {
+        const NAMES: [&str; 6] = [
+            "outputs/camera",
+            "hardware Link",
+            "lossless Link",
+            "unserved JPEG Link",
+            "transition",
+            "studio fallback",
+        ];
+        let active: Vec<String> = NAMES
+            .iter()
+            .zip(self.bgra_reasons)
+            .filter(|(_, count)| *count > 0)
+            .map(|(name, count)| format!("{name} {:.2}", count as f32 / frames.max(1.0)))
+            .collect();
+        if active.is_empty() {
+            " | program BGRA requests: none".into()
+        } else {
+            format!(" | program BGRA requests/frame: {}", active.join(", "))
+        }
+    }
+
+    pub(super) fn scene_links(&mut self, composes: usize, blocks_pipeline: bool) {
+        self.scene_link_composes += composes as u64;
+        self.scene_link_pipeline_blocks += u64::from(blocks_pipeline);
     }
 
     /// The per-frame consumer breakdown, for the summary line and its test.
@@ -264,6 +304,12 @@ impl PerfLog {
         });
         line.push_str(&format!(" | pipe/frame: {}", self.pipe.summary(n as u64)));
         line.push_str(&self.nv12_consumers_line(n));
+        line.push_str(&self.bgra_consumers_line(n));
+        line.push_str(&format!(
+            " | scene Link composes/frame {:.2}, pipelined readback blocked {:.0}%",
+            self.scene_link_composes as f32 / n,
+            100.0 * self.scene_link_pipeline_blocks as f32 / n,
+        ));
         log::info!("{line}");
         *self = Self::new();
     }
@@ -272,6 +318,26 @@ impl PerfLog {
 #[cfg(test)]
 mod perf_log_tests {
     use super::*;
+
+    #[test]
+    fn program_bgra_requests_name_the_consumers() {
+        let mut p = PerfLog::new();
+        p.bgra_consumers([true, false, false, true, false, false]);
+        p.bgra_consumers([true, false, false, false, false, false]);
+        let line = p.bgra_consumers_line(2.0);
+        assert!(line.contains("outputs/camera 1.00"), "{line}");
+        assert!(line.contains("unserved JPEG Link 0.50"), "{line}");
+        assert!(!line.contains("hardware Link"), "{line}");
+    }
+
+    #[test]
+    fn scene_link_metrics_count_composes_and_pipeline_blocks_separately() {
+        let mut p = PerfLog::new();
+        p.scene_links(2, true);
+        p.scene_links(0, false);
+        assert_eq!(p.scene_link_composes, 2);
+        assert_eq!(p.scene_link_pipeline_blocks, 1);
+    }
 
     #[test]
     fn perf_log_summarises_without_panicking() {
