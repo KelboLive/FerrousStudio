@@ -218,15 +218,12 @@ fn decode_frame(
             classify,
             measure,
         ),
-        image::ImageFormat::Png => png.decode(bytes, pool, classify, measure).or_else(|| {
-            decode_with(
-                image::codecs::png::PngDecoder::new(Cursor::new(bytes)).ok()?,
-                pool,
-                rgb,
-                classify,
-                measure,
-            )
-        }),
+        // The general PNG decoder wins on both mixed and sparse transparent 1080p overlays in
+        // the same-run probe. Keep the specialized reader for PNGs the general path refuses.
+        image::ImageFormat::Png => image::codecs::png::PngDecoder::new(Cursor::new(bytes))
+            .ok()
+            .and_then(|decoder| decode_with(decoder, pool, rgb, classify, measure))
+            .or_else(|| png.decode(bytes, pool, classify, measure)),
         image::ImageFormat::WebP => decode_with(
             image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).ok()?,
             pool,
@@ -2459,6 +2456,9 @@ mod tests {
                         [250, 250, 250, 255]
                     };
                 }
+                if x < BW / 4 && y < BH / 2 {
+                    px[3] = ((x + y) % 256) as u8;
+                }
                 rgba.extend_from_slice(&px);
             }
         }
@@ -2534,6 +2534,67 @@ mod tests {
                 wall_us as f64 / n as f64 / 1000.0,
                 decode_us as f64 / n as f64 / 1000.0,
                 convert_us as f64 / n as f64 / 1000.0,
+            );
+        }
+
+        // Compare both decoders on a mixed picture and on a mostly transparent alert-style page.
+        let mut sparse = vec![0u8; (BW * BH * 4) as usize];
+        for y in 120..360u32 {
+            for x in 160..960u32 {
+                let p = ((y * BW + x) * 4) as usize;
+                let stripe = (x / 7 + y / 19) % 9 == 0;
+                sparse[p..p + 4].copy_from_slice(if stripe {
+                    &[245, 245, 245, 255]
+                } else {
+                    &[28, 48, 96, 220]
+                });
+            }
+        }
+        let mut sparse_png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut sparse_png)
+            .write_image(&sparse, BW, BH, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        // Interleave the two paths on each picture, so a separate run's CPU clock or load cannot
+        // masquerade as a decoder improvement.
+        for (label, png) in [("mixed", &png), ("sparse", &sparse_png)] {
+            let mut specialized = PngReader::default();
+            let mut specialized_pool = FramePool::default();
+            let mut general_pool = FramePool::default();
+            let mut general_rgb = Vec::new();
+            let mut specialized_us = 0u128;
+            let mut general_us = 0u128;
+            for i in 0..80 {
+                let fast = |reader: &mut PngReader, pool: &mut FramePool| {
+                    let t = Instant::now();
+                    drop(reader.decode(&png, pool, true, false).unwrap());
+                    t.elapsed().as_micros()
+                };
+                let general = |pool: &mut FramePool, rgb: &mut Vec<u8>| {
+                    let t = Instant::now();
+                    drop(
+                        decode_with(
+                            image::codecs::png::PngDecoder::new(Cursor::new(&png)).unwrap(),
+                            pool,
+                            rgb,
+                            true,
+                            false,
+                        )
+                        .unwrap(),
+                    );
+                    t.elapsed().as_micros()
+                };
+                if i % 2 == 0 {
+                    specialized_us += fast(&mut specialized, &mut specialized_pool);
+                    general_us += general(&mut general_pool, &mut general_rgb);
+                } else {
+                    general_us += general(&mut general_pool, &mut general_rgb);
+                    specialized_us += fast(&mut specialized, &mut specialized_pool);
+                }
+            }
+            eprintln!(
+                "transparent png {label} same-run: specialized {:.2} ms, generic {:.2} ms/frame",
+                specialized_us as f64 / 80_000.0,
+                general_us as f64 / 80_000.0,
             );
         }
 
