@@ -266,13 +266,13 @@ impl TikTokDock {
                 note(ui, &look, "Stops the stream and closes the room on TikTok.");
             }
             LiveStatus::Starting => {
-                let what = "This usually takes a few seconds";
+                let what = "This usually takes a few seconds.";
                 working(ui, &look, "Creating your room", what);
                 if wide_button(ui, &look, "Cancel", Icon::Close, look.card, WHITE, 42.0).clicked() {
                     action = PanelAction::Cancel;
                 }
             }
-            LiveStatus::Ending => working(ui, &look, "Closing your room", "Almost done"),
+            LiveStatus::Ending => working(ui, &look, "Closing your room", "Almost done."),
             _ => {
                 ui.add_enabled_ui(!host.streaming, |ui| self.details_ui(ui, &mut settings));
                 self.trouble_ui(ui, &snapshot.status);

@@ -126,7 +126,7 @@ async fn run(user: String, sink: Sink) {
     {
         Ok(c) => c,
         Err(e) => {
-            sink.send(Event::Error(format!("network setup failed: {e}")));
+            sink.send(Event::Error(format!("Network setup failed: {e}")));
             return;
         }
     };
@@ -218,7 +218,30 @@ async fn backoff(sink: &Sink, attempt: u32) -> bool {
 
 /// The account's current room, or None if it isn't live.
 async fn room_id(http: &reqwest::Client, user: &str) -> Result<Option<String>, String> {
-    room_from_json(&account(http, user).await?, user)
+    let json = account(http, user).await?;
+    let result = room_from_json(&json, user);
+    // TikTok's usernames are case-insensitive, but its lookup wants the canonical (lowercase)
+    // form. People type the handle however they see it, so when the exact handle isn't found,
+    // try it lowercased once before giving up.
+    match retry_handle(user, is_not_found(&json)) {
+        Some(lower) => room_from_json(&account(http, &lower).await?, &lower),
+        None => result,
+    }
+}
+
+/// TikTok's "this user doesn't exist" status code.
+fn is_not_found(json: &serde_json::Value) -> bool {
+    json.get("statusCode").and_then(|v| v.as_i64()) == Some(19881007)
+}
+
+/// The lowercased handle to retry with when the exact one wasn't found, or None when there is
+/// nothing to retry (the account was found, or the handle is already lowercase).
+fn retry_handle(user: &str, not_found: bool) -> Option<String> {
+    if !not_found {
+        return None;
+    }
+    let lower = user.to_lowercase();
+    (lower != user).then_some(lower)
 }
 
 /// Where `user`'s profile picture is, for anyone to see. `None` when TikTok doesn't say.
@@ -229,7 +252,7 @@ pub(super) async fn profile_picture(user: &str) -> Result<Option<String>, String
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| format!("network setup failed: {e}"))?;
+        .map_err(|e| format!("Network setup failed: {e}"))?;
     Ok(picture_from_json(&account(&http, user).await?))
 }
 
@@ -253,22 +276,22 @@ async fn account(http: &reqwest::Client, user: &str) -> Result<serde_json::Value
         .header("Referer", WEB)
         .send()
         .await
-        .map_err(|e| format!("couldn't reach TikTok: {e}"))?;
+        .map_err(|e| format!("Couldn't reach TikTok: {e}"))?;
     let status = resp.status().as_u16();
     if status == 403 || status == 429 {
         return Err(format!("TikTok is limiting requests (HTTP {status})"));
     }
     resp.json()
         .await
-        .map_err(|e| format!("unexpected answer from TikTok: {e}"))
+        .map_err(|e| format!("Unexpected answer from TikTok: {e}"))
 }
 
 fn room_from_json(json: &serde_json::Value, user: &str) -> Result<Option<String>, String> {
     match json.get("statusCode").and_then(|v| v.as_i64()) {
         Some(0) => {}
-        Some(19881007) => return Err(format!("no TikTok account @{user}")),
+        Some(19881007) => return Err(format!("No TikTok account @{user}")),
         Some(code) => return Err(format!("TikTok answered with code {code}")),
-        None => return Err("unexpected answer from TikTok".into()),
+        None => return Err("Unexpected answer from TikTok".into()),
     }
     let room = json
         .pointer("/data/user/roomId")
@@ -288,7 +311,7 @@ async fn ttwid(http: &reqwest::Client) -> Result<String, String> {
             .get(WEB)
             .send()
             .await
-            .map_err(|e| format!("couldn't reach TikTok: {e}"))?;
+            .map_err(|e| format!("Couldn't reach TikTok: {e}"))?;
         let found = resp
             .headers()
             .get_all("set-cookie")
@@ -508,9 +531,25 @@ mod tests {
             serde_json::json!({"statusCode": 0, "data": {"user": {"roomId": "", "status": 4}}});
         assert_eq!(room_from_json(&offline, "x").unwrap(), None);
         let missing = serde_json::json!({"statusCode": 19881007});
-        assert!(room_from_json(&missing, "nobody")
-            .unwrap_err()
-            .contains("@nobody"));
+        let err = room_from_json(&missing, "nobody").unwrap_err();
+        assert!(err.starts_with("No TikTok account"));
+        assert!(err.contains("@nobody"));
+    }
+
+    #[test]
+    fn a_mixed_case_handle_is_retried_lowercased_when_it_isnt_found() {
+        // TikTok's lookup wants the canonical lowercase username; the exact handle isn't found.
+        let missing = serde_json::json!({"statusCode": 19881007});
+        assert!(is_not_found(&missing));
+        assert_eq!(
+            retry_handle("Flowerrgurl88", true).as_deref(),
+            Some("flowerrgurl88")
+        );
+        // Already lowercase: nothing to retry.
+        assert_eq!(retry_handle("flowerrgurl88", true), None);
+        // Found, or any other answer: no retry.
+        assert_eq!(retry_handle("Flowerrgurl88", false), None);
+        assert!(!is_not_found(&serde_json::json!({"statusCode": 0})));
     }
 
     #[test]
