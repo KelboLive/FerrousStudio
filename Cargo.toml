@@ -101,7 +101,11 @@ pakery-spake2 = "0.6"
 rand_core = "0.10"
 getrandom = "0.4"
 sysinfo = "0.40"
-ureq = { version = "3", features = ["json"] }
+# ureq 3's default `rustls` feature pulls in aws-lc-rs, which lands a second crypto provider on the
+# same rustls the rest of the tree gives `ring`. With both enabled rustls panics on the first
+# `CryptoProvider::default()` call — that killed the TikTok LIVE WebSocket thread and left the dock
+# stuck at "Connecting". Use `rustls-no-provider` so the ring provider above is the only one.
+ureq = { version = "3", default-features = false, features = ["json", "gzip", "rustls-no-provider", "rustls-webpki-roots"] }
 nnnoiseless = { version = "0.5", default-features = false }
 pollster = "1.0"
 bytemuck = { version = "1", features = ["derive"] }

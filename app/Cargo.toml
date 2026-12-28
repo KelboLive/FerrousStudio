@@ -45,6 +45,9 @@ ron.workspace = true
 crossbeam-channel.workspace = true
 image.workspace = true
 ureq.workspace = true
+# Installs the process-wide rustls crypto provider at startup (see main.rs). ureq reads the process
+# default and panics without one; the workspace pins ring, so ring is what we install.
+rustls.workspace = true
 zip.workspace = true
 ferrous-tiktok = { workspace = true, features = ["egui", "keyring-store", "live"] }
 tokio = { version = "1", features = ["rt"] }

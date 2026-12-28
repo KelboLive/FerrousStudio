@@ -58,6 +58,12 @@ use eframe::egui;
 
 fn main() -> eframe::Result {
     crate::startup::init();
+    // rustls needs one crypto provider for the whole process. ureq (the update check and the bench
+    // ingest) reads the process default and panics when there is none, and the TikTok LIVE
+    // WebSocket goes through rustls's legacy builder, which reads it too. Install ring — the
+    // provider the rest of the tree already compiles — so every path finds it. Ignoring the error
+    // is fine: a provider installed earlier would win, and there is none today.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     // Helper mode: list one VST3 bundle's effects as JSON and exit. The app
     // scans plugins this way so a plugin that crashes on load can't take
     // Ferrous down with it.
