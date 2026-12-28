@@ -44,5 +44,11 @@
 | [Local packages](PACKAGING.md) and [signing](SIGNING.md) | Building the zip on your own PC, and signing it |
 | [FFmpeg](FFMPEG_SOURCE.md) | The exact build that is included, and its source |
 
+**Planned work**
+
+| Page | What it covers |
+|---|---|
+| [Feature briefs](FEATURE-BRIEFS/) | Features the owner has decided on but not built yet; each records the decisions and what building it must respect |
+
 [archive/](archive/README.md) holds old plans, audits and measurements. They describe the app as it was when they were
 written, so check the code before relying on one.

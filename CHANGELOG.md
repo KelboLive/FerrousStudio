@@ -18,6 +18,12 @@ Newest first. What changed for people using the app. Older entries link to work 
 - The GPU preview draws only on the ticks the window can use. A vertical output can run with its preview hidden
   without drawing preview frames. A Ferrous Link sending a single source no longer pins the main canvas at full size.
 - Preview repaints follow the window's last present. A new frame can be shown as soon as the window has room for it.
+- The TikTok LIVE chat dock connects again. It used to sit forever on "Connecting" because two encryption libraries
+  were compiled into the app at once, which silently crashed the connection task before it could report anything.
+- The TikTok LIVE chat dock finds an account whatever case the handle is typed in. TikTok only answers for the exact
+  lowercase username, so a mixed-case handle used to say "No TikTok account"; it is now retried lowercased once.
+- The TikTok LIVE dock's error messages and status notes read the same way everywhere: they start with a capital letter
+  and end with a period, like the rest of the app.
 
 ## v1.2.0 - 2026-12-27
 
