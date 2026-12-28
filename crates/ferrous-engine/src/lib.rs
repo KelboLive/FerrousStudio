@@ -12514,28 +12514,29 @@ fn shown_scale(
 fn auto_capture_sizes(scenes: &SceneCollection, env: &SourceEnv) -> HashMap<u64, (u32, u32)> {
     let mut max_scale: HashMap<u64, (f32, f32)> = HashMap::new();
     let mut native: HashMap<u64, (u32, u32)> = HashMap::new();
+    let browsers: HashMap<u64, &SourceConfig> = scenes
+        .scenes
+        .iter()
+        .flat_map(|scene| &scene.items)
+        .filter_map(|item| {
+            matches!(
+                item.source,
+                SourceConfig::Browser {
+                    auto_size: true,
+                    ..
+                }
+            )
+            .then_some((item.id, &item.source))
+        })
+        .collect();
     for scene in &scenes.scenes {
         for (item, group) in scene.walk() {
             let (id, source) = match &item.source {
                 SourceConfig::Clone { source } => {
-                    let Some(original) = scenes
-                        .scenes
-                        .iter()
-                        .flat_map(|s| &s.items)
-                        .find(|i| i.id == *source)
-                    else {
+                    let Some(original) = browsers.get(source) else {
                         continue;
                     };
-                    if !matches!(
-                        original.source,
-                        SourceConfig::Browser {
-                            auto_size: true,
-                            ..
-                        }
-                    ) {
-                        continue;
-                    }
-                    (*source, &original.source)
+                    (*source, *original)
                 }
                 source @ SourceConfig::Browser {
                     auto_size: true, ..
