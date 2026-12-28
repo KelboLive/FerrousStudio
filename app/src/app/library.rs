@@ -82,6 +82,7 @@ impl FerrousApp {
             )
             .clicked()
         {
+            self.scene_saves.flush();
             if let Err(e) = self.library.remove(kind, &current) {
                 self.toast(e.to_string(), true);
             } else {

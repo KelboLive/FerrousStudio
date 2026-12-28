@@ -43,6 +43,7 @@ mod controls;
 mod dialogs;
 mod multiview;
 mod preview;
+mod scene_save;
 mod scenes;
 mod selection;
 mod source_rows;
@@ -124,6 +125,7 @@ pub struct FerrousApp {
     saved_settings: Option<String>,
     pub(crate) scenes: SceneCollection,
     saved_scenes: SceneCollection,
+    scene_saves: scene_save::SceneSaveWorker,
     history: crate::history::History,
     last_scene_save: Instant,
     ui_rate: Option<(Instant, u64)>,
@@ -534,6 +536,7 @@ impl FerrousApp {
             meter_moving: false,
             engine,
             saved_scenes: scenes.clone(),
+            scene_saves: scene_save::SceneSaveWorker::start(library.clone()),
             history: crate::history::History::new(&scenes),
             scenes,
             settings,
@@ -786,18 +789,28 @@ impl FerrousApp {
     }
 
     fn save_scenes_if_changed(&mut self, force: bool) {
+        if force {
+            self.scene_saves.flush();
+        }
         // Comparing a large imported collection walks every item. Autosave cannot run before the
         // debounce expires, so keep that walk off the intervening preview frames.
         if (force || self.last_scene_save.elapsed() > Duration::from_secs(2))
             && self.scenes != self.saved_scenes
         {
-            if let Err(e) = self
-                .library
-                .save_collection(&self.active.collection, &self.scenes)
+            let snapshot = self.scenes.clone();
+            if force
+                || !self
+                    .scene_saves
+                    .save(self.active.collection.clone(), snapshot.clone())
             {
-                log::warn!("saving scenes: {e}");
+                if let Err(e) = self
+                    .library
+                    .save_collection(&self.active.collection, &snapshot)
+                {
+                    log::warn!("saving scenes: {e}");
+                }
             }
-            self.saved_scenes = self.scenes.clone();
+            self.saved_scenes = snapshot;
             self.last_scene_save = Instant::now();
         }
     }

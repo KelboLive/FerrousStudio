@@ -28,6 +28,7 @@ impl Default for Active {
     }
 }
 
+#[derive(Clone)]
 pub struct Library {
     root: PathBuf,
 }
