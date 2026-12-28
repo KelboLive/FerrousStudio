@@ -561,7 +561,9 @@ fn open_with(
         // The device's own format that is closest to what was asked for (size first, then frame rate;
         // uncompressed over Motion JPEG when equal, since there is nothing to decode).
         let (want_w, want_h) = resolution.map(|[w, h]| (w, h)).unwrap_or((1920, 1080));
-        let want_fps = fps.unwrap_or(30).max(1);
+        // "Automatic" follows the canvas clock. Asking for 30 on a 60 fps canvas picked a
+        // 30 fps mode even when the same camera offered 60 fps at the chosen resolution.
+        let want_fps = fps.unwrap_or(rate).max(1);
         let mut best: Option<(u64, IMFMediaType)> = None;
         let mut i = 0;
         while let Ok(t) = reader.GetNativeMediaType(stream, i) {
@@ -590,6 +592,11 @@ fn open_with(
             }
         }
         let (_, native) = best.ok_or_else(|| anyhow!("the camera lists no formats"))?;
+        let selected_fps = native
+            .GetUINT64(&MF_MT_FRAME_RATE)
+            .map(ratio)
+            .map(|(n, d)| n as f64 / d.max(1) as f64)
+            .unwrap_or(0.0);
         reader
             .SetCurrentMediaType(stream, None, &native)
             .context("the camera refused its own format")?;
@@ -635,7 +642,7 @@ fn open_with(
         };
         let gpu_capable = gpu.is_some();
         log::info!(
-            "camera '{device}' opened in process: {w}x{h}, {}",
+            "camera '{device}' opened in process: {w}x{h} at {selected_fps:.2} fps, {}",
             if gpu_capable {
                 "pictures kept on the GPU"
             } else if manager.is_some() {
