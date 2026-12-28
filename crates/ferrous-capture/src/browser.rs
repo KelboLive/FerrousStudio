@@ -761,6 +761,17 @@ fn restart_screencast(cdp: &mut Cdp, session: &str, params: Value) -> anyhow::Re
     Ok(())
 }
 
+fn ack_screencast_frame(cdp: &mut Cdp, session: &str, ack: &mut Option<i64>) -> anyhow::Result<()> {
+    if let Some(id) = ack.take() {
+        cdp.send(
+            Some(session),
+            "Page.screencastFrameAck",
+            json!({ "sessionId": id }),
+        )?;
+    }
+    Ok(())
+}
+
 /// The one browser all browser sources share (as in OBS, where every browser source is a page in one
 /// embedded browser). Each source is a window of it, so the program runs one set of browser helper
 /// processes, one GPU process included, instead of a whole copy of Edge per source. It starts with the
@@ -1843,11 +1854,12 @@ fn run(
         }
         if v["method"] == "Page.screencastFrame" {
             let p = &v["params"];
-            if let Some(ack) = p["sessionId"].as_i64() {
-                cdp.send(s, "Page.screencastFrameAck", json!({ "sessionId": ack }))?;
-            }
+            // Chromium sends the next screencast picture after the acknowledgement. Finish this
+            // picture first so slow decodes cannot build a queue of already stale screenshots.
+            let mut ack = p["sessionId"].as_i64();
             // Nobody is sampling this source: the frame is dropped without the base64 and image decode.
             if idle {
+                ack_screencast_frame(&mut cdp, &session, &mut ack)?;
                 continue;
             }
             last_frame = Instant::now();
@@ -1870,6 +1882,7 @@ fn run(
                 }
             }
             let Some(b64) = p["data"].as_str() else {
+                ack_screencast_frame(&mut cdp, &session, &mut ack)?;
                 continue;
             };
             if stats.on {
@@ -1883,10 +1896,12 @@ fn run(
                     stats.repeats += 1;
                 }
                 stats.log(hint, format);
+                ack_screencast_frame(&mut cdp, &session, &mut ack)?;
                 continue;
             }
             reserve_scratch(&mut rgb, hint);
             let Some(n) = decode_base64(b64, &mut payload) else {
+                ack_screencast_frame(&mut cdp, &session, &mut ack)?;
                 continue;
             };
             match decode_frame(
@@ -1912,6 +1927,7 @@ fn run(
                             log::info!(
                                 "browser source: page is fully opaque; requesting JPEG frames"
                             );
+                            ack_screencast_frame(&mut cdp, &session, &mut ack)?;
                             restart_screencast(
                                 &mut cdp,
                                 &session,
@@ -1946,6 +1962,7 @@ fn run(
                             format = next;
                             opaque_frames = 0;
                             repeats.reset();
+                            ack_screencast_frame(&mut cdp, &session, &mut ack)?;
                             restart_screencast(
                                 &mut cdp,
                                 &session,
@@ -1957,6 +1974,7 @@ fn run(
                 }
             }
             stats.log(hint, format);
+            ack_screencast_frame(&mut cdp, &session, &mut ack)?;
         }
     }
     // Close this source's window; the browser itself stays for the other sources.
