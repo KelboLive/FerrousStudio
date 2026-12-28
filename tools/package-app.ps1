@@ -760,8 +760,10 @@ Assert-PathExists $vcamSource 'ferrous_vcam_source.dll (cargo build -p ferrous-v
 Assert-PathExists $examplePluginSource 'ferrous_example_plugin.dll (cargo build -p ferrous-example-plugin)'
 
 $fileVersion = (Get-Item -LiteralPath $exeSource).VersionInfo.FileVersion
+# FileVersion may report three or four parts ("1.2.0" or "1.2.0.0"); accept either form of the
+# workspace version. Stripping a trailing ".0" alone would mangle "1.2.0" into "1.2".
 $fileVersionBase = ($fileVersion -replace '\.0$', '')
-if ($fileVersionBase -ne $Version) {
+if ($fileVersion -ne $Version -and $fileVersionBase -ne $Version) {
     throw ("The built ferrous.exe reports version '$fileVersion' but Cargo.toml's workspace " +
         "version is '$Version'. Rebuild before packaging (drop -SkipBuild).")
 }
