@@ -230,11 +230,14 @@ fn dx12_adapter_available() -> bool {
     .unwrap_or(false)
 }
 
-/// The window has been shown: see [`ferrous_render::settle`].
-#[cfg(windows)]
-fn settle_window(queue: &eframe::wgpu::Queue) {
+/// Anchor preview repaints to the root window's presents, including those that skip the UI pass.
+fn after_window_present(viewport: eframe::egui::ViewportId, _queue: &eframe::wgpu::Queue) {
+    if viewport == eframe::egui::ViewportId::ROOT {
+        app::note_window_present();
+    }
     // SAFETY: only used to reach the raw queue, which is a counted reference.
-    if let Some(hal) = unsafe { queue.as_hal::<eframe::wgpu::hal::api::Dx12>() } {
+    #[cfg(windows)]
+    if let Some(hal) = unsafe { _queue.as_hal::<eframe::wgpu::hal::api::Dx12>() } {
         ferrous_render::settle::after(hal.as_raw());
     }
 }
@@ -263,8 +266,7 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
         config.surface.present_mode,
         config.surface.desired_maximum_frame_latency
     );
-    #[cfg(windows)]
-    eframe::egui_wgpu::winit::set_after_present(settle_window);
+    eframe::egui_wgpu::winit::set_after_present(after_window_present);
     if let WgpuSetup::CreateNew(create) = &mut config.wgpu_setup {
         // With *GPU preview* the compositor runs on this device too, and times its passes with these.
         let base = create.device_descriptor.clone();

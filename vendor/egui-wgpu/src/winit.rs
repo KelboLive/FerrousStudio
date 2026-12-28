@@ -20,11 +20,12 @@ cfg_select! {
 }
 
 /// Ferrous patch: see [`set_after_present`].
-static AFTER_PRESENT: std::sync::OnceLock<fn(&wgpu::Queue)> = std::sync::OnceLock::new();
+static AFTER_PRESENT: std::sync::OnceLock<fn(ViewportId, &wgpu::Queue)> =
+    std::sync::OnceLock::new();
 
-/// Ferrous patch: calls `hook` with the queue each time a window has been presented. The first hook
+/// Ferrous patch: calls `hook` with the viewport and queue after a window present. The first hook
 /// stays.
-pub fn set_after_present(hook: fn(&wgpu::Queue)) {
+pub fn set_after_present(hook: fn(ViewportId, &wgpu::Queue)) {
     _ = AFTER_PRESENT.set(hook);
 }
 
@@ -1110,7 +1111,7 @@ impl Painter {
             render_state.queue.present(output_frame);
             // Ferrous patch.
             if let Some(hook) = AFTER_PRESENT.get() {
-                hook(&render_state.queue);
+                hook(viewport_id, &render_state.queue);
             }
             vsync_sec += start.elapsed().as_secs_f32();
         }

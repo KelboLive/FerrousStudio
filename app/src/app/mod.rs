@@ -84,6 +84,7 @@ use sources::menu_text;
 
 use audio_devices::*;
 use canvas_switch::*;
+pub(crate) use frame::note_window_present;
 use frame::*;
 use shell_widgets::*;
 use toasts::*;
@@ -464,6 +465,7 @@ impl FerrousApp {
         let goxlr_misses = 0;
         let pace = Arc::new(FramePace::new());
         pace.set_max_fps(settings.ui.max_fps);
+        track_window_presents(&pace);
         let engine = Engine::start(settings.clone(), scenes.clone());
         {
             // Preview frames wake the UI through the cap instead of immediately (see `FramePace`),
@@ -1042,6 +1044,12 @@ impl FerrousApp {
         self.pace.set_preview_live(self.preview_is_live());
         self.save_scenes_if_changed(false);
 
+        // Snapshot before gathering textures and pixels. A frame published during those reads
+        // must still be able to request a repaint. A snapshot taken afterwards can acknowledge
+        // an upload or texture replacement that this UI pass never picked up.
+        let preview_publications = self.engine.preview_serial_handle();
+        let preview_serial = preview_publications.get();
+        let preview_textures = preview_publications.textures();
         // Previews are always opaque, where premultiplied == straight alpha,
         // so the cheaper constructor (no per-pixel conversion) is exact.
         // The compositor draws on this window's device: show its textures as they are.
@@ -1105,13 +1113,6 @@ impl FerrousApp {
                 }
             }
         }
-        // What this frame made available to egui (window textures + CPU uploads) is the drawn
-        // preview; the notify callback compares the engine's current serial against it before
-        // waking the window, so a still picture stops driving repaints.
-        self.pace.mark_preview_drawn(
-            self.engine.preview_serial(),
-            self.engine.preview_serial_handle().textures(),
-        );
         self.engine
             .set_studio_scene(self.studio_mode.then(|| self.edit_index()));
         // The carousel composes one scene and reads it back (RGBA, CPU) every 100 ms and wakes the
@@ -1165,6 +1166,8 @@ impl FerrousApp {
                 }
             }
         }
+        self.pace
+            .mark_preview_drawn(preview_serial, preview_textures);
         self.toasts.retain(|t| {
             let secs = match &t.action {
                 Some(ToastAction::TallLayout) => 30,
@@ -1321,6 +1324,7 @@ impl FerrousApp {
             };
             let ui_ms = UI_PASS_MS.with(|c| c.get());
             let gap_ms = self.pace.frame_gap().as_secs_f32() * 1000.0;
+            let (presents, longest_present_gap) = self.pace.present_samples();
             log::info!(
                 "UI redraws: {:.1}/s; frame {:.1} ms (ui {:.1} ms, outside {:.1} ms); window {:.0}x{:.0} points at {:.2}x; fonts atlas {:?}{causes}",
                 (passes - p0) as f32 / dt,
@@ -1333,6 +1337,11 @@ impl FerrousApp {
                 ctx.fonts(|f| f.font_image_resolution())
             );
             if perf {
+                log::info!(
+                    "Window presents: {:.1}/s; longest gap {:.1} ms (includes picture-only repaints)",
+                    presents as f32 / dt,
+                    longest_present_gap.as_secs_f32() * 1000.0,
+                );
                 // The S1 evidence: with the preview on the GPU this must stay at 0 uploads/s.
                 let (updates, bytes) = self.preview_uploads;
                 let (u0, b0) = self.preview_rate.take().unwrap_or((0, 0));

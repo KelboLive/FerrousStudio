@@ -321,6 +321,63 @@ fn vertical_demanded(output: bool, preview: bool, ring: bool) -> bool {
     output || preview || ring
 }
 
+/// Spread preview updates across canvas ticks, including when the rates do not divide evenly.
+fn preview_tick_due(tick: u64, canvas_fps: u32, max_fps: u32) -> bool {
+    if max_fps == 0 || max_fps >= canvas_fps {
+        return true;
+    }
+    // The phase repeats every canvas_fps ticks. Reduce before multiplying to avoid overflow.
+    let phase = tick % u64::from(canvas_fps);
+    (phase * u64::from(max_fps)) % u64::from(canvas_fps) < u64::from(max_fps)
+}
+
+/// A read-back can arrive one tick later. A texture on the window device is drawn and published
+/// on the current tick, so preparing it early only spends GPU time on a frame nobody displays.
+fn preview_draw_due(due: bool, next_due: bool, pipelined: bool, on_window: bool) -> bool {
+    due || (next_due && pipelined && !on_window)
+}
+
+#[test]
+fn only_pipelined_readback_prepares_the_next_preview_tick() {
+    assert!(!preview_draw_due(false, true, true, true));
+    assert!(!preview_draw_due(false, true, false, false));
+    assert!(preview_draw_due(false, true, true, false));
+    assert!(preview_draw_due(true, false, true, true));
+
+    let passes = (1..=60)
+        .filter(|&tick| {
+            preview_draw_due(
+                preview_tick_due(tick, 60, 30),
+                preview_tick_due(tick + 1, 60, 30),
+                true,
+                true,
+            )
+        })
+        .count();
+    assert_eq!(
+        passes, 30,
+        "no extra GPU preview passes between visible updates"
+    );
+}
+
+#[test]
+fn preview_ticks_keep_the_requested_rate_and_evenly_space_updates() {
+    let ticks = |fps, cap| {
+        (1..=u64::from(fps))
+            .filter(|&tick| preview_tick_due(tick, fps, cap))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ticks(60, 30), (2..=60).step_by(2).collect::<Vec<_>>());
+    assert_eq!(ticks(50, 0).len(), 50);
+    assert_eq!(ticks(50, 60).len(), 50);
+    let due = ticks(50, 30);
+    assert_eq!(due.len(), 30);
+    assert!(due
+        .windows(2)
+        .all(|pair| (1..=2).contains(&(pair[1] - pair[0]))));
+    assert_eq!(due[0] + 50 - due[29], 2);
+}
+
 #[cfg(test)]
 mod vertical_demand_tests {
     use super::vertical_demanded;
@@ -6499,7 +6556,7 @@ fn in_place_video_changes() -> bool {
 /// resized under itself — the next start reads the new settings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct VideoActions {
-    /// `fps`: the loop `period`, the preview divisor and `SourceEnv.fps`.
+    /// `fps`: the loop `period`, the preview cadence and `SourceEnv.fps`.
     fps: bool,
     /// `base_width`/`base_height`: the program canvas, in place.
     canvas: bool,
@@ -6925,9 +6982,8 @@ fn render_loop(
     };
     let mut next = Instant::now();
     let mut serial = 0u64;
-    // Previews go out every `divisor`-th rendered frame. Counting frames
-    // (not timing them) keeps the gaps even: a ">= 33 ms" timer against a
-    // 33.3 ms frame period skipped whole frames whenever one came in early.
+    // Preview cadence follows canvas ticks. A wall-clock gate can skip frames that arrive just
+    // before its deadline, and an integer divisor undershoots when the rates do not divide evenly.
     let mut frame_no: u64 = 0;
     // The transition clock: `frame_no` jumps by every missed deadline (the output timeline), this
     // one by a little at a time (see where frames are found missing).
@@ -7297,12 +7353,8 @@ fn render_loop(
             let _ = r.reply.send(res.map(|a| (a, gpu_epoch)));
         }
         let pcfg = *shared.preview_cfg.lock();
-        let divisor = if pcfg.max_fps == 0 {
-            1
-        } else {
-            u64::from(fps.div_ceil(pcfg.max_fps.max(1)))
-        };
-        let preview_due = pcfg.enabled && frame_no.is_multiple_of(divisor);
+        let preview_due = pcfg.enabled && preview_tick_due(frame_no, fps, pcfg.max_fps);
+        let preview_due_next = preview_tick_due(frame_no + 1, fps, pcfg.max_fps);
         let main_due = preview_due && pcfg.main;
         if !pcfg.enabled {
             // Re-enabling must publish at once, even for a static scene.
@@ -7541,7 +7593,12 @@ fn render_loop(
         // next frame counts too.
         let preview_soon = pcfg.enabled
             && pcfg.main
-            && (preview_due || (pipelined_readback && (frame_no + 1).is_multiple_of(divisor)));
+            && preview_draw_due(
+                preview_due,
+                preview_due_next,
+                program_pipelined,
+                compositor.on_window_device(),
+            );
         // E10: what needed an NV12 surface this frame, filled in by the GPU block below and reported
         // after `encoding` (the in-process encoder's conversion) is known.
         let (mut video_nv12, mut jfif) = (false, false);
@@ -7713,8 +7770,7 @@ fn render_loop(
             matches!(l.cfg.target, ferrous_core::LinkSourceTarget::Program)
                 && l.sender.has_clients()
         });
-        // Scene/source Links also compose through this renderer and publish whole frames; keep them
-        // on the base path in M1 rather than changing the size their consumers receive.
+        // Source Links still need fresh source frames while they have clients.
         let any_link_on = shared.links.lock().iter().any(|l| l.sender.has_clients());
         // A Scene Link (and a Program Link) composes on this compositor, so it needs the main
         // canvas; a Source link only forwards a source's own frames and needs neither.
@@ -7841,7 +7897,7 @@ fn render_loop(
         };
         let force_base = any_shared_wanted
             || (studio_on && !compositor.draws_asides())
-            || any_link_on
+            || composing_links_on
             || shared.multiview.load(Ordering::Relaxed)
             || shared.source_watch.lock().is_some()
             || vcam_on
@@ -8027,7 +8083,7 @@ fn render_loop(
                 (0, _) => 30,
                 (n, _) => n,
             };
-            max_fps == 0 || frame_no.is_multiple_of(u64::from(fps.div_ceil(max_fps.max(1))))
+            preview_tick_due(frame_no, fps, max_fps)
         };
         let program_ring_due = target_due(CanvasTarget::Program);
         // One read of the ring's shape, used by the publication gate and the compose gate below.
@@ -8479,10 +8535,6 @@ fn render_loop(
                 outs.iter().any(|x| x.needs_bgra_at(served)),
             )
         };
-        let v_preview_soon = on_gpu
-            && transition.is_none()
-            && pcfg.enabled
-            && (preview_due || (pipelined_readback && (frame_no + 1).is_multiple_of(divisor)));
         let mut v_gpu_preview = None;
         let mut v_window_preview = None;
         // Work follows demand: only a vertical output, the vertical preview dock on screen, or a
@@ -8565,7 +8617,16 @@ fn render_loop(
                 });
                 vr.set_nv12_filter(output_scale_filter(&video));
                 vr.set_bgra(v_bgra || transition.is_some());
-                vr.set_preview_width(v_preview_soon.then_some(pcfg.vertical_width));
+                let draw_preview = pcfg.enabled
+                    && pcfg.vertical
+                    && transition.is_none()
+                    && preview_draw_due(
+                        preview_due,
+                        preview_due_next,
+                        pipelined_readback,
+                        vr.on_window_device(),
+                    );
+                vr.set_preview_width(draw_preview.then_some(pcfg.vertical_width));
             }
             // GPU encoders copy the vertical picture as it is composed; during a transition the blend is
             // made on the CPU, so they get that instead (below), like the program picture.
@@ -8610,7 +8671,7 @@ fn render_loop(
                     vr.set_nv12(false);
                     vr.set_bgra(v_bgra);
                     vr.set_preview_width(
-                        (pcfg.enabled && preview_due).then_some(pcfg.vertical_width),
+                        (pcfg.vertical && preview_due).then_some(pcfg.vertical_width),
                     );
                     vr.set_shared_target_live(v_ring_due.then_some(CanvasTarget::Vertical));
                     vr.set_encode_pts(v_encoding.then_some(frame_no));
@@ -8747,7 +8808,8 @@ fn render_loop(
             last_sync = Instant::now() - Duration::from_secs(1);
         }
         laps.lap(1);
-        if let (true, Some((texture, generation))) = (preview_due, v_window_preview) {
+        let vertical_preview_due = pcfg.vertical && preview_due;
+        if let (true, Some((texture, generation))) = (vertical_preview_due, v_window_preview) {
             serial += 1;
             *shared.window_vertical_preview.lock() = Some(WindowPreview {
                 texture,
@@ -8756,7 +8818,7 @@ fn render_loop(
             });
             vpreview_src = None;
             shared.notify_frame();
-        } else if let (true, Some((w, h, rgba))) = (preview_due, v_gpu_preview) {
+        } else if let (true, Some((w, h, rgba))) = (vertical_preview_due, v_gpu_preview) {
             serial += 1;
             *shared.vertical_preview.lock() = Some(Arc::new(PreviewFrame {
                 width: w,
@@ -8767,7 +8829,7 @@ fn render_loop(
             vpreview_src = None;
             shared.notify_frame();
         } else if let Some(v) = vcanvas.as_ref().filter(|v| !v.data.is_empty()) {
-            if preview_due && !same_buffer(&vpreview_src, v) {
+            if vertical_preview_due && !same_buffer(&vpreview_src, v) {
                 vpreview_src = Some(v.data.clone());
                 serial += 1;
                 previews.submit(PreviewKind::Vertical, v, pcfg.vertical_width, serial);
@@ -14065,8 +14127,8 @@ mod preview_target_gate_tests {
 #[cfg(test)]
 mod program_ring_gate_tests {
     use super::{
-        ring_frame, ring_is_the_only_main_reason, RingFrame, RingInputs, MAIN_REASONS,
-        MAIN_REASON_RING,
+        preview_tick_due, ring_frame, ring_is_the_only_main_reason, RingFrame, RingInputs,
+        MAIN_REASONS, MAIN_REASON_RING,
     };
 
     fn only(index: usize) -> [bool; MAIN_REASONS.len()] {
@@ -14082,8 +14144,7 @@ mod program_ring_gate_tests {
         let mut skipped = 0;
         let mut composed = 0;
         for frame in 0..frames {
-            // `target_due`'s rule: `frame.is_multiple_of(fps.div_ceil(max_fps))`.
-            let due = frame.is_multiple_of(60u32.div_ceil(fps));
+            let due = preview_tick_due(u64::from(frame), 60, fps);
             let f = ring_frame(RingInputs {
                 due,
                 live: true,

@@ -190,6 +190,17 @@ fn scene_can_animate(scene: &ferrous_core::Scene, all: &[ferrous_core::Scene], d
     })
 }
 
+/// Studio Mode shows the edited scene alongside the on-air scene. Either can drive repaints.
+fn preview_scenes_can_animate(scenes: &ferrous_core::SceneCollection, edit_index: usize) -> bool {
+    let is_live = |index| {
+        scenes
+            .scenes
+            .get(index)
+            .is_some_and(|scene| scene_can_animate(scene, &scenes.scenes, 0))
+    };
+    is_live(edit_index) || (scenes.current != edit_index && is_live(scenes.current))
+}
+
 /// The canvas docks a mode change wants on screen. `None` when the mode did not move: loading a
 /// profile and re-applying an unchanged one both leave the saved layout (and a dock the user has
 /// opened or closed since) exactly as it is.
@@ -544,7 +555,7 @@ impl FerrousApp {
         if self.multiview_open || self.source_projector.is_some() {
             return true; // an explicit live view is on screen
         }
-        scene_can_animate(self.edit_scene(), &self.scenes.scenes, 0)
+        preview_scenes_can_animate(&self.scenes, self.edit_index())
     }
 
     /// The program preview to draw: the compositor's own texture when it shares this window's device,
@@ -2005,7 +2016,7 @@ mod tests {
     /// A still scene is not live; a capture is; a nested scene recurses. This is what keeps an
     /// empty/colour/text scene on the 1 Hz floor while a capture keeps the preview's rate.
     #[test]
-    fn a_still_scene_is_not_live_but_a_capture_is() {
+    fn preview_repaints_when_either_studio_scene_has_motion() {
         use ferrous_core::{Scene, SceneCollection, SourceConfig};
 
         let mut c = SceneCollection::default();
@@ -2042,6 +2053,12 @@ mod tests {
         assert!(!scene_can_animate(&c.scenes[still_scene], &c.scenes, 0));
         assert!(scene_can_animate(&c.scenes[live_scene], &c.scenes, 0));
         assert!(scene_can_animate(&c.scenes[parent_scene], &c.scenes, 0));
+
+        c.current = live_scene;
+        assert!(preview_scenes_can_animate(&c, still_scene));
+        c.current = still_scene;
+        assert!(preview_scenes_can_animate(&c, live_scene));
+        assert!(!preview_scenes_can_animate(&c, still_scene));
 
         let empty = Scene::new("Empty");
         assert!(!scene_can_animate(&empty, std::slice::from_ref(&empty), 0));

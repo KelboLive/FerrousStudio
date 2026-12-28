@@ -13,6 +13,11 @@ Newest first. What changed for people using the app. Older entries link to work 
 - No more warnings about the headphone buttons' sound device while none of them is on.
 - The picture no longer waits for the graphics card to finish the one before it when nothing needs it back. That could
   hold Ferrous Studio at 50 fps instead of 60 while another window was in front, with the card almost idle.
+- The preview follows its selected frame rate more closely when the canvas runs at a different rate. In Studio Mode,
+  the live picture keeps updating while you edit a still scene.
+- The GPU preview draws only on the ticks the window can use. A vertical output can run with its preview hidden
+  without drawing preview frames. A Ferrous Link sending a single source no longer pins the main canvas at full size.
+- Preview repaints follow the window's last present. A new frame can be shown as soon as the window has room for it.
 
 ## v1.2.0 - 2026-12-27
 

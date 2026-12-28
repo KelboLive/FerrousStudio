@@ -1,19 +1,34 @@
 // Moved verbatim from app/mod.rs (APP-SPLIT-PLAN-2, commit 3).
 use super::*;
 
+static WINDOW_PACE: std::sync::OnceLock<std::sync::Weak<FramePace>> = std::sync::OnceLock::new();
+
+pub(super) fn track_window_presents(pace: &Arc<FramePace>) {
+    let _ = WINDOW_PACE.set(Arc::downgrade(pace));
+}
+
+pub(crate) fn note_window_present() {
+    if let Some(pace) = WINDOW_PACE.get().and_then(std::sync::Weak::upgrade) {
+        pace.window_presented();
+    }
+}
+
 /// The window's frame cap, shared with the threads that wake the UI (the engine's preview
 /// frames).
 ///
 /// The cap used to be a `std::thread::sleep` on the UI thread at the start of every frame, which
 /// held input, window resizes and shutdown back by up to a frame. It is now a deadline: a frame
 /// that starts too soon asks egui to wake it again when the cap has elapsed instead of sleeping,
-/// and the preview notifier asks for that delayed repaint rather than an immediate one, so
-/// background frames can't redraw the window faster than `max_fps`.
+/// and the preview notifier asks for the time remaining on the window's frame budget.
 pub(super) struct FramePace {
     /// Nanoseconds from `base` to the last frame that started (0 until the first).
     last: AtomicU64,
     /// Nanoseconds between the last two frames, for the UI-rate log line.
     frame_gap: AtomicU64,
+    /// Actual root window presents, including picture-only repaints that skip the app's UI pass.
+    last_present: AtomicU64,
+    presents: AtomicU64,
+    longest_present_gap: AtomicU64,
     /// `ui.max_fps`; 0 = the display rate (60).
     max_fps: AtomicU32,
     /// The preview publication serial the last drawn frame made available to egui.
@@ -40,6 +55,33 @@ pub(super) struct FramePace {
 /// interval scheduled the next one "already due" and went straight back round. 4 ms keeps the clock
 /// from asking faster than 250 Hz while leaving room for a genuinely fast frame.
 pub(super) const MIN_WAKE: Duration = Duration::from_millis(4);
+
+/// A preview publisher already has its own cadence. Wait only for the remainder of the window's
+/// frame budget. A small tolerance keeps sub-millisecond jitter from missing a display refresh
+/// when the preview and the window run at the same rate.
+fn picture_delay(interval: Duration, since_present: Duration) -> Duration {
+    let remaining = interval.saturating_sub(since_present);
+    if remaining <= Duration::from_millis(1) {
+        Duration::ZERO
+    } else {
+        remaining
+    }
+}
+
+#[test]
+fn preview_repaints_are_paced_from_the_previous_window_present() {
+    let interval = Duration::from_micros(16_667);
+    assert_eq!(picture_delay(interval, Duration::MAX), Duration::ZERO);
+    assert_eq!(picture_delay(interval, interval), Duration::ZERO);
+    assert_eq!(
+        picture_delay(interval, Duration::from_micros(16_100)),
+        Duration::ZERO
+    );
+    assert_eq!(
+        picture_delay(interval, Duration::from_millis(5)),
+        Duration::from_micros(11_667)
+    );
+}
 
 /// The rate `frame_interval` describes when `max_fps` is 0 (uncapped): the display rate.
 pub(super) const UNCAPPED_FPS: u32 = 60;
@@ -126,6 +168,9 @@ impl FramePace {
         Self {
             last: AtomicU64::new(0),
             frame_gap: AtomicU64::new(0),
+            last_present: AtomicU64::new(0),
+            presents: AtomicU64::new(0),
+            longest_present_gap: AtomicU64::new(0),
             max_fps: AtomicU32::new(0),
             drawn_preview: AtomicU64::new(0),
             drawn_textures: AtomicU64::new(0),
@@ -173,6 +218,23 @@ impl FramePace {
     /// The measured gap between the last two frames, for the UI-rate log line.
     pub(super) fn frame_gap(&self) -> Duration {
         Duration::from_nanos(self.frame_gap.load(Ordering::Relaxed))
+    }
+
+    fn window_presented(&self) {
+        let now = self.now_nanos();
+        let last = self.last_present.swap(now, Ordering::Relaxed);
+        self.presents.fetch_add(1, Ordering::Relaxed);
+        if last != 0 {
+            self.longest_present_gap
+                .fetch_max(now.saturating_sub(last), Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn present_samples(&self) -> (u64, Duration) {
+        (
+            self.presents.swap(0, Ordering::Relaxed),
+            Duration::from_nanos(self.longest_present_gap.swap(0, Ordering::Relaxed)),
+        )
     }
 
     /// Time since the frame that is currently being drawn started (`Duration::MAX` before the
@@ -229,10 +291,19 @@ impl FramePace {
     /// A preview picture arrived. When it is in a texture the window already shows, painting the
     /// window again is enough; the interface around it is neither laid out nor drawn anew.
     pub(super) fn picture(&self, ctx: &egui::Context, textures: u64) {
-        if textures == self.drawn_textures.load(Ordering::Relaxed) {
-            ctx.request_picture_repaint(self.frame_interval().max(MIN_WAKE));
+        let last = self.last_present.load(Ordering::Relaxed);
+        let since_present = if last == 0 {
+            Duration::MAX
         } else {
-            self.wake(ctx);
+            Duration::from_nanos(self.now_nanos().saturating_sub(last))
+        };
+        let delay = picture_delay(self.frame_interval(), since_present);
+        if textures == self.drawn_textures.load(Ordering::Relaxed) {
+            ctx.request_picture_repaint(delay);
+        } else {
+            // A zero-delay ordinary egui request schedules a second pass too. The upload only
+            // needs one, even when it is ready to paint immediately.
+            ctx.request_repaint_after(delay.max(Duration::from_millis(1)));
         }
     }
 
