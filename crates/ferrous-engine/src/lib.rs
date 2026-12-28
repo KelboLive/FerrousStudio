@@ -8911,6 +8911,10 @@ fn render_loop(
         // Ferrous Link outputs.
         {
             let mut links = shared.links.lock();
+            // Several links can target the same scene or source. Compose/poll each target only
+            // once per render tick, then share the reference-counted picture with their encoders.
+            let mut scene_frames = HashMap::<String, VideoFrame>::new();
+            let mut source_frames = HashMap::<u64, VideoFrame>::new();
             for l in links.iter_mut() {
                 // A Link nobody is connected to needs neither composition nor encoding.
                 if !l.sender.has_clients() {
@@ -8927,17 +8931,22 @@ fn render_loop(
                 match &l.cfg.target {
                     ferrous_core::LinkSourceTarget::Program => l.sender.push_frame(&canvas),
                     ferrous_core::LinkSourceTarget::Scene { name } => {
-                        if let Some(sc) = scenes.scenes.iter().find(|s| s.name == *name) {
-                            let f = compose_nested(
-                                sc,
-                                Some(&scenes),
-                                &mut cache,
-                                &mut compositor,
-                                0,
-                                &mut Vec::new(),
-                                &mut nest_warnings,
-                                &no_overrides,
-                            );
+                        if !scene_frames.contains_key(name) {
+                            if let Some(sc) = scenes.scenes.iter().find(|s| s.name == *name) {
+                                let f = compose_nested(
+                                    sc,
+                                    Some(&scenes),
+                                    &mut cache,
+                                    &mut compositor,
+                                    0,
+                                    &mut Vec::new(),
+                                    &mut nest_warnings,
+                                    &no_overrides,
+                                );
+                                scene_frames.insert(name.clone(), f);
+                            }
+                        }
+                        if let Some(f) = scene_frames.get(name) {
                             l.sender.push_frame(&f);
                         }
                     }
@@ -8948,12 +8957,21 @@ fn render_loop(
                             .flat_map(|s| &s.items)
                             .find(|i| i.name == *name)
                             .map(|i| i.id);
-                        if let Some(f) = id
-                            .and_then(|id| cache.get_mut(&id))
-                            .and_then(|c| c.source.as_mut())
-                            .and_then(|s| s.latest_frame())
-                        {
-                            l.sender.push_frame(&f);
+                        if let Some(id) = id {
+                            if let std::collections::hash_map::Entry::Vacant(slot) =
+                                source_frames.entry(id)
+                            {
+                                if let Some(f) = cache
+                                    .get_mut(&id)
+                                    .and_then(|c| c.source.as_mut())
+                                    .and_then(|s| s.latest_frame())
+                                {
+                                    slot.insert(f);
+                                }
+                            }
+                            if let Some(f) = source_frames.get(&id) {
+                                l.sender.push_frame(f);
+                            }
                         }
                     }
                 }
