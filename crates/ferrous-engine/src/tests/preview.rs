@@ -642,3 +642,48 @@ mod cursor_overlay_tests {
         assert!(cursor_transform(&cropped, (1920, 1080), &o).is_none());
     }
 }
+
+mod preview_tick_tests {
+    use super::{preview_draw_due, preview_tick_due};
+
+    #[test]
+    fn only_pipelined_readback_prepares_the_next_preview_tick() {
+        assert!(!preview_draw_due(false, true, true, true));
+        assert!(!preview_draw_due(false, true, false, false));
+        assert!(preview_draw_due(false, true, true, false));
+        assert!(preview_draw_due(true, false, true, true));
+
+        let passes = (1..=60)
+            .filter(|&tick| {
+                preview_draw_due(
+                    preview_tick_due(tick, 60, 30),
+                    preview_tick_due(tick + 1, 60, 30),
+                    true,
+                    true,
+                )
+            })
+            .count();
+        assert_eq!(
+            passes, 30,
+            "no extra GPU preview passes between visible updates"
+        );
+    }
+
+    #[test]
+    fn preview_ticks_keep_the_requested_rate_and_evenly_space_updates() {
+        let ticks = |fps, cap| {
+            (1..=u64::from(fps))
+                .filter(|&tick| preview_tick_due(tick, fps, cap))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ticks(60, 30), (2..=60).step_by(2).collect::<Vec<_>>());
+        assert_eq!(ticks(50, 0).len(), 50);
+        assert_eq!(ticks(50, 60).len(), 50);
+        let due = ticks(50, 30);
+        assert_eq!(due.len(), 30);
+        assert!(due
+            .windows(2)
+            .all(|pair| (1..=2).contains(&(pair[1] - pair[0]))));
+        assert_eq!(due[0] + 50 - due[29], 2);
+    }
+}
