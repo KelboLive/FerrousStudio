@@ -25,29 +25,39 @@ def count_lines(path: Path) -> int:
     except Exception:
         return 0
 
+def module_doc_summary(path: Path) -> str:
+    """
+    Return the first non-empty //! module-doc line, or '-' if there is none.
+    Used as a fallback so a file with no public items still says what it is about.
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                stripped = line.strip()
+                if not stripped.startswith("//!"):
+                    break
+                text = stripped[3:].strip()
+                if text:
+                    return text
+    except Exception:
+        pass
+    return "-"
+
 def extract_public_items(path: Path, max_items: int = 10) -> str:
     """
-    Extract major public items from a Rust file.
-    Returns a comma-separated list of item names.
+    Extract major items from a Rust file.
+    Returns a comma-separated list of item names, or the module-doc summary
+    when the file defines no items (e.g. a binary-crate file of pub(super) code).
     """
-    items = []
     try:
         with open(path, encoding="utf-8") as f:
             content = f.read()
-        
-        # Match pub struct, pub enum, pub fn, pub trait, pub type
-        patterns = [
-            r'pub\s+struct\s+(\w+)',
-            r'pub\s+enum\s+(\w+)',
-            r'pub\s+fn\s+(\w+)',
-            r'pub\s+trait\s+(\w+)',
-            r'pub\s+type\s+(\w+)',
-        ]
-        
-        for pattern in patterns:
-            matches = re.findall(pattern, content)
-            items.extend(matches)
-        
+
+        # Match items with any visibility: pub, pub(super), pub(crate), pub(in path).
+        # The app/ crate is a binary, so most of its items are pub(super)/private.
+        pattern = r'\bpub(?:\([^)]*\))?\s+(?:struct|enum|fn|trait|type)\s+(\w+)'
+        items = re.findall(pattern, content)
+
         # Deduplicate while preserving order
         seen = set()
         unique_items = []
@@ -55,14 +65,15 @@ def extract_public_items(path: Path, max_items: int = 10) -> str:
             if item not in seen:
                 seen.add(item)
                 unique_items.append(item)
-        
+
         # Truncate to max_items
         if len(unique_items) > max_items:
             return ", ".join(unique_items[:max_items]) + f", +{len(unique_items) - max_items} more"
         elif unique_items:
             return ", ".join(unique_items)
         else:
-            return "-"
+            # No items: fall back to the module doc so the map still describes the file.
+            return module_doc_summary(path)
     except Exception:
         return "-"
 
