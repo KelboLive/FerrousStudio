@@ -1173,4 +1173,236 @@ mod tests {
             assert_eq!(r.first_pts, Some(0));
         }
     }
+
+    /// Gap A on hardware: the H.264 bitstream the encoder produces signals the High profile. The
+    /// session sets `profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID` (NVENC's unset default varies by
+    /// driver — measured High on this one), so the SPS must carry `profile_idc == 100` (High). Run with
+    /// `cargo test -p ferrous-nvenc hardware_probe_h264_high_profile -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs an NVIDIA GPU and a D3D12 device"]
+    fn hardware_probe_h264_high_profile() {
+        use crate::Sink;
+        use crossbeam_channel::unbounded;
+
+        install_logging();
+        let config = Config {
+            codec: Codec::H264,
+            input: (640, 360),
+            output: (640, 360),
+            fps: 60,
+            rate: Rate::Cbr(2000),
+            preset: 5,
+            keyframe_interval_frames: 120,
+            lookahead: false,
+            multipass: false,
+            bframes: 0,
+            b_ref: false,
+        }
+        .live_defaults();
+
+        // SAFETY: a D3D12 device is created below and outlives the encoder and feeder.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device).expect("a D3D12 device");
+            let device = device.expect("a D3D12 device");
+            let (tx, rx) = unbounded::<Vec<u8>>();
+            let sink: Sink = Box::new(move |p| tx.send(p.data.to_vec()).is_ok());
+            let mut encoder =
+                GpuEncoder::new(&device, config.clone(), sink, false).expect("NVENC session");
+            let mut feeder = Feeder::with(
+                &device,
+                encoder.slot_resources().to_vec(),
+                encoder.ready_fence().clone(),
+            )
+            .expect("D3D12 feeder");
+
+            // Feed enough frames that the first IDR (which carries the SPS) is collected.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut pts = 0u64;
+            while pts < 8 {
+                assert!(Instant::now() < deadline, "timed out feeding frames");
+                let Some(pending) = encoder.begin() else {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                };
+                feeder
+                    .clear(pending.slot, pending.value, pts)
+                    .expect("clear canvas slot");
+                encoder.submitted(pending, pts);
+                pts += 1;
+            }
+            encoder.stop_async();
+            let collect_until = Instant::now() + Duration::from_secs(10);
+            let mut sps_profile: Option<u8> = None;
+            while Instant::now() < collect_until {
+                match rx.try_recv() {
+                    Ok(packet) => {
+                        if sps_profile.is_none() {
+                            sps_profile = first_sps_profile_idc(&packet);
+                        }
+                    }
+                    Err(_) if !encoder.is_alive() => break,
+                    Err(_) => thread::sleep(Duration::from_millis(2)),
+                }
+            }
+            if encoder.is_alive() {
+                std::mem::forget(encoder);
+            } else {
+                encoder.shutdown();
+            }
+            let profile = sps_profile.expect("an H.264 packet carrying an SPS");
+            println!("probe: H.264 SPS profile_idc = {profile} (High = 100, Main = 77)");
+            assert_eq!(
+                profile, 100,
+                "the H.264 bitstream must signal the High profile (profile_idc 100)"
+            );
+        }
+    }
+
+    /// Finds the `profile_idc` of the first SPS NAL in an Annex B H.264 packet, or `None` when the
+    /// packet carries no SPS. The SPS is NAL unit type 7; `profile_idc` is the first byte after the
+    /// one-byte NAL header.
+    fn first_sps_profile_idc(packet: &[u8]) -> Option<u8> {
+        // Walk the start codes (00 00 01 or 00 00 00 01); each is followed by a NAL header byte.
+        let mut i = 0usize;
+        while i + 3 < packet.len() {
+            let is_start = if packet[i] == 0 && packet[i + 1] == 0 && packet[i + 2] == 1 {
+                Some(i + 3)
+            } else if i + 4 < packet.len()
+                && packet[i] == 0
+                && packet[i + 1] == 0
+                && packet[i + 2] == 0
+                && packet[i + 3] == 1
+            {
+                Some(i + 4)
+            } else {
+                None
+            };
+            let Some(nal) = is_start else {
+                i += 1;
+                continue;
+            };
+            // NAL header byte: nal_ref_idc (2 bits) + nal_unit_type (5 bits). Type 7 is the SPS.
+            if (packet[nal] & 0x1f) == 7 {
+                return packet.get(nal + 1).copied();
+            }
+            i = nal;
+        }
+        None
+    }
+
+    /// Gap B on hardware: the AV1 bitstream the encoder produces is 10-bit when the driver confirms
+    /// `NV_ENC_CAPS_SUPPORT_10BIT_ENCODE` — the session asks for `outputBitDepth = 10` from the 8-bit
+    /// NV12 input, exactly FFmpeg's `-highbitdepth 1` (NVENC does the 8→10 conversion inside the
+    /// encoder). Verified by decoding the collected bitstream with FFmpeg and reading the pixel
+    /// format it reports — a trusted decoder, not a hand-rolled sequence-header parse. Needs
+    /// `ffprobe` on PATH. Run with
+    /// `cargo test -p ferrous-nvenc hardware_probe_av1_10bit_internal -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs an NVIDIA GPU, a D3D12 device, and ffprobe on PATH"]
+    fn hardware_probe_av1_10bit_internal() {
+        use crate::Sink;
+        use crossbeam_channel::unbounded;
+        use std::process::Command;
+
+        install_logging();
+        let config = Config {
+            codec: Codec::Av1,
+            input: (640, 360),
+            output: (640, 360),
+            fps: 60,
+            rate: Rate::Cbr(2000),
+            preset: 5,
+            keyframe_interval_frames: 120,
+            lookahead: false,
+            multipass: false,
+            bframes: 0,
+            b_ref: false,
+        }
+        .live_defaults();
+
+        // SAFETY: a D3D12 device is created below and outlives the encoder and feeder.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device).expect("a D3D12 device");
+            let device = device.expect("a D3D12 device");
+            let (tx, rx) = unbounded::<Vec<u8>>();
+            let sink: Sink = Box::new(move |p| tx.send(p.data.to_vec()).is_ok());
+            let mut encoder =
+                GpuEncoder::new(&device, config.clone(), sink, false).expect("NVENC session");
+            let mut feeder = Feeder::with(
+                &device,
+                encoder.slot_resources().to_vec(),
+                encoder.ready_fence().clone(),
+            )
+            .expect("D3D12 feeder");
+
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut pts = 0u64;
+            while pts < 8 {
+                assert!(Instant::now() < deadline, "timed out feeding frames");
+                let Some(pending) = encoder.begin() else {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                };
+                feeder
+                    .clear(pending.slot, pending.value, pts)
+                    .expect("clear canvas slot");
+                encoder.submitted(pending, pts);
+                pts += 1;
+            }
+            encoder.stop_async();
+            // Collect the whole bitstream (raw OBU) so FFmpeg can decode it.
+            let collect_until = Instant::now() + Duration::from_secs(10);
+            let mut bitstream: Vec<u8> = Vec::new();
+            while Instant::now() < collect_until {
+                match rx.try_recv() {
+                    Ok(packet) => bitstream.extend_from_slice(&packet),
+                    Err(_) if !encoder.is_alive() => break,
+                    Err(_) => thread::sleep(Duration::from_millis(2)),
+                }
+            }
+            if encoder.is_alive() {
+                std::mem::forget(encoder);
+            } else {
+                encoder.shutdown();
+            }
+            assert!(
+                !bitstream.is_empty(),
+                "the encoder produced no AV1 packets to verify"
+            );
+
+            // Write the raw OBU bitstream and let FFmpeg report the pixel format it decodes.
+            let path = std::env::temp_dir().join("ferrous_nvenc_av1_10bit_probe.obu");
+            std::fs::write(&path, &bitstream).expect("write the probe bitstream");
+            let output = Command::new("ffprobe")
+                .args([
+                    "-f",
+                    "obu",
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=pix_fmt",
+                    "-of",
+                    "default=noprint_wrappers=1",
+                ])
+                .arg(&path)
+                .output()
+                .expect("run ffprobe (is it on PATH?)");
+            assert!(
+                output.status.success(),
+                "ffprobe failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let pix_fmt = String::from_utf8_lossy(&output.stdout);
+            println!("probe: AV1 decoded pixel format = {}", pix_fmt.trim());
+            assert!(
+                pix_fmt.contains("10"),
+                "the AV1 bitstream must decode as 10-bit (got {})",
+                pix_fmt.trim()
+            );
+        }
+    }
 }

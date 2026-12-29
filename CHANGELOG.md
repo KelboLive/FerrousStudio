@@ -5,6 +5,10 @@ Newest first. What changed for people using the app. Older entries link to work 
 
 ## Unreleased
 
+- **Recordings and streams keep their picture quality on NVIDIA cards.** H.264 output now always uses the High
+  profile (previously left to the driver's default, which varies), and AV1 output uses 10-bit internal precision
+  when the graphics card supports it — less banding in gradients, same settings. Measured: on an 8-bit source the
+  10-bit path costs about 0.6 % more bytes for about 0.15 dB more PSNR; the real gain is headroom, not size.
 - The hardware capability warnings (Settings → Video, and the presets) quote the current render measurements —
   1.13 ms of work per frame at 1080p60, 2.91 ms at 4K60 — instead of the older first-capture numbers. The
   warnings themselves are unchanged, and the "measure it yourself" hint now names a tool that still exists.

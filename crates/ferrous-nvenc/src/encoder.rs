@@ -112,7 +112,7 @@ use crate::share::ConfigHash;
 use crate::sys::*;
 use crate::{
     check, struct_ver, tuning_name, Api, AppliedConfig, AppliedRate, Codec, Config, DriverLimits,
-    Sink, Stats,
+    Sink, Stats, PROFILE_H264_HIGH,
 };
 
 pub use crate::fabric::Pending;
@@ -537,6 +537,12 @@ impl Session {
         let lookahead_supported = self
             .cap_opt(codec, _NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_LOOKAHEAD)
             .is_none_or(|v| v != 0);
+        // 10-bit internal precision for AV1, only where the driver confirms it (NVENC's
+        // SUPPORT_10BIT_ENCODE). An unsupported request fails initialise, so an unanswered query
+        // never raises it: this knob only ever adds quality, and only when the GPU says it can.
+        let ten_bit_encode = self
+            .cap_opt(codec, _NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_10BIT_ENCODE)
+            .is_some_and(|v| v != 0);
         // The same first pass FFmpeg's NVENC options pick. Test-only switch so the cost can be
         // measured: `FERROUS_NVENC_MULTIPASS=0`.
         let multipass =
@@ -552,14 +558,16 @@ impl Session {
             DriverLimits {
                 max_bframes,
                 lookahead: lookahead_supported,
+                ten_bit_encode,
             },
             tuning_name(),
         );
         log::debug!(
-            "NVENC caps for {:?}: max B-frames {:?}, look-ahead {}",
+            "NVENC caps for {:?}: max B-frames {:?}, look-ahead {}, 10-bit encode {}",
             cfg.codec,
             max_bframes,
-            lookahead_supported
+            lookahead_supported,
+            ten_bit_encode
         );
         let mut pc: NV_ENC_PRESET_CONFIG = std::mem::zeroed();
         pc.version = struct_ver(5) | (1 << 31);
@@ -655,6 +663,12 @@ impl Session {
         // BT.709, limited range, signalled in the stream so players show the right colours.
         match cfg.codec {
             Codec::H264 => {
+                // High profile, set explicitly. With `profileGUID` left unset NVENC picks its own
+                // default: measured on this driver (RTX 4070 Ti SUPER, 621.01) it was already High,
+                // but FFmpeg's own default flipped Main→High in libavcodec 63, so unset defaults vary.
+                // Setting it makes the bitstream deterministic, and High is what the FFmpeg path
+                // asks for (`-profile:v high`); NVIDIA cites up to 16 % BD-rate savings vs Main.
+                c.profileGUID = PROFILE_H264_HIGH;
                 let h = &mut c.encodeCodecConfig.h264Config;
                 h.idrPeriod = gop;
                 h.set_repeatSPSPPS(1);
@@ -678,6 +692,13 @@ impl Session {
                     _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
                 a.matrixCoefficients = _NV_ENC_VUI_MATRIX_COEFFS_NV_ENC_VUI_MATRIX_COEFFS_BT709;
                 a.colorRange = 0;
+                if applied.av1_10bit_internal {
+                    // 10-bit internal precision for the 8-bit NV12 input: less banding, better
+                    // compression. Exactly what FFmpeg's `-highbitdepth 1` sets (input 8, output
+                    // 10); NVENC does the 8-to-10 conversion inside the encoder.
+                    a.inputBitDepth = _NV_ENC_BIT_DEPTH_NV_ENC_BIT_DEPTH_8;
+                    a.outputBitDepth = _NV_ENC_BIT_DEPTH_NV_ENC_BIT_DEPTH_10;
+                }
             }
         }
         let (w, h) = applied.output;

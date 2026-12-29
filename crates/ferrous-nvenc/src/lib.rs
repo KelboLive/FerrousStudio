@@ -94,6 +94,16 @@ pub const CODEC_AV1: GUID = guid(
     [0x86, 0x2d, 0x5d, 0x15, 0xcd, 0x16, 0xd2, 0x54],
 );
 
+/// `NV_ENC_H264_PROFILE_HIGH_GUID`. Set explicitly rather than left to NVENC's unset default, which
+/// varies by driver (measured: High on this one). High is what the FFmpeg path asks for
+/// (`-profile:v high`, see ferrous-encode args), and NVIDIA cites up to 16 % BD-rate savings vs Main.
+pub const PROFILE_H264_HIGH: GUID = guid(
+    0xe7cbc309,
+    0x4f7a,
+    0x4b89,
+    [0xaf, 0x2a, 0xd5, 0x37, 0xc9, 0x2b, 0xe3, 0x10],
+);
+
 fn same(a: &GUID, b: &GUID) -> bool {
     a.Data1 == b.Data1 && a.Data2 == b.Data2 && a.Data3 == b.Data3 && a.Data4 == b.Data4
 }
@@ -409,6 +419,10 @@ pub struct DriverLimits {
     pub max_bframes: Option<u32>,
     /// `NV_ENC_CAPS_SUPPORT_LOOKAHEAD`; `true` when it could not be read (do not disable silently).
     pub lookahead: bool,
+    /// `NV_ENC_CAPS_SUPPORT_10BIT_ENCODE` answered yes. `false` when it could not be read or
+    /// answered no: the AV1 10-bit request is only made where the driver confirms it, because an
+    /// unsupported request fails initialise rather than degrading quietly.
+    pub ten_bit_encode: bool,
 }
 
 impl DriverLimits {
@@ -416,6 +430,7 @@ impl DriverLimits {
     pub const UNKNOWN: Self = Self {
         max_bframes: None,
         lookahead: true,
+        ten_bit_encode: false,
     };
 }
 
@@ -447,6 +462,13 @@ pub struct AppliedConfig {
     /// `hq`, `lowlatency` or `ultralowlatency`, as sent in `tuningInfo`.
     pub tuning: &'static str,
     pub b_ref: bool,
+    /// H.264 only: `profileGUID` is set to High. NVENC's unset default varies by driver (measured:
+    /// High here); setting it makes the bitstream deterministic, and High is what the FFmpeg path
+    /// asks for (`-profile:v high`).
+    pub h264_high_profile: bool,
+    /// AV1 only: 10-bit internal precision (`outputBitDepth = 10`, `inputBitDepth = 8`) for the
+    /// 8-bit NV12 input, when the driver confirms 10-bit encode. Less banding, better compression.
+    pub av1_10bit_internal: bool,
 }
 
 impl AppliedConfig {
@@ -507,6 +529,10 @@ impl AppliedConfig {
             multipass,
             tuning,
             b_ref: config.b_ref,
+            // The profile and bit depth are codec-specific: High only exists for H.264, and the
+            // 10-bit request only for AV1 and only where the driver confirmed it.
+            h264_high_profile: config.codec == Codec::H264,
+            av1_10bit_internal: config.codec == Codec::Av1 && limits.ten_bit_encode,
         }
     }
 
@@ -553,8 +579,15 @@ impl AppliedConfig {
             Some(requested) => format!(" (asked {requested}, driver max {})", self.bframes),
             None => String::new(),
         };
+        // The picture-affecting settings that are not a number the user set: the H.264 profile and
+        // the AV1 internal bit depth. Shown so the session line says what the bitstream signals.
+        let profile_note: &str = match self.codec {
+            Codec::H264 if self.h264_high_profile => ", High profile",
+            Codec::Av1 if self.av1_10bit_internal => ", 10-bit internal precision",
+            _ => "",
+        };
         format!(
-            "{rate}, p{}, keyframe {} frames = {:.2} s at {} fps, B-frames {}{capped}, \
+            "{rate}, p{}{profile_note}, keyframe {} frames = {:.2} s at {} fps, B-frames {}{capped}, \
              look-ahead {} frame(s){}, multipass {}, {} tuning, {}-texture NV12 pool",
             self.preset,
             self.gop_frames,
@@ -1614,6 +1647,7 @@ mod tests {
             DriverLimits {
                 max_bframes: Some(2),
                 lookahead: true,
+                ten_bit_encode: false,
             },
         );
         assert_eq!(capped.bframes, 2);
@@ -1629,11 +1663,49 @@ mod tests {
             DriverLimits {
                 max_bframes: None,
                 lookahead: false,
+                ten_bit_encode: false,
             },
         );
         assert_eq!(no_la.lookahead, 0);
         assert!(no_la.lookahead_limited_off);
         assert!(no_la.describe().contains("this GPU has none"));
+    }
+
+    #[test]
+    fn the_profile_and_bit_depth_follow_the_codec_and_the_driver() {
+        // H.264 always asks for the High profile (the FFmpeg path asks for the same).
+        let mut h264 = profiles()[1].1.clone();
+        h264.codec = Codec::H264;
+        let applied = apply(&h264, DriverLimits::UNKNOWN);
+        assert!(applied.h264_high_profile);
+        assert!(!applied.av1_10bit_internal);
+        assert!(applied.describe().contains("High profile"));
+
+        // HEVC keeps NVENC's default profile: no High-profile claim and no bit-depth claim.
+        let mut hevc = profiles()[1].1.clone();
+        hevc.codec = Codec::Hevc;
+        let applied = apply(&hevc, DriverLimits::UNKNOWN);
+        assert!(!applied.h264_high_profile);
+        assert!(!applied.av1_10bit_internal);
+        assert!(!applied.describe().contains("High profile"));
+        assert!(!applied.describe().contains("10-bit"));
+
+        // AV1 asks for 10-bit internal precision only where the driver confirms it supports it.
+        let mut av1 = profiles()[1].1.clone();
+        av1.codec = Codec::Av1;
+        let no_10bit = apply(&av1, DriverLimits::UNKNOWN);
+        assert!(!no_10bit.av1_10bit_internal);
+        assert!(!no_10bit.describe().contains("10-bit"));
+        let with_10bit = apply(
+            &av1,
+            DriverLimits {
+                max_bframes: None,
+                lookahead: true,
+                ten_bit_encode: true,
+            },
+        );
+        assert!(with_10bit.av1_10bit_internal);
+        assert!(with_10bit.describe().contains("10-bit internal precision"));
     }
 
     #[test]
