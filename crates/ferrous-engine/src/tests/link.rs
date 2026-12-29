@@ -525,3 +525,132 @@ mod link_encoder_trouble_tests {
         assert!(!starved_message(true).contains("go first"));
     }
 }
+
+mod nv12_plan_tests {
+    use super::*;
+
+    #[test]
+    fn a_scaled_jpeg_link_plans_jfif_at_the_link_size() {
+        let s = plan_nv12_served(
+            (1920, 1080),
+            false,
+            &[],
+            &[JpegLinkNeed {
+                size: (1280, 720),
+                full_chroma: false,
+            }],
+            true,
+        );
+        assert_eq!(
+            s.plan,
+            Nv12Plan::Scaled((1280, 720)),
+            "the pass writes the Link's size, so its NV12 is the picture the sender encodes"
+        );
+        assert!(s.jfif && !s.full_chroma);
+        assert_eq!(s.unserved_jpeg, 0);
+    }
+
+    #[test]
+    fn a_canvas_420_link_is_the_same_plan_as_before() {
+        for (canvas, size) in [((1920, 1080), (1920, 1080)), ((1280, 720), (1280, 720))] {
+            let s = plan_nv12_served(
+                canvas,
+                false,
+                &[],
+                &[JpegLinkNeed {
+                    size,
+                    full_chroma: false,
+                }],
+                true,
+            );
+            assert_eq!(s.plan, Nv12Plan::Canvas);
+            assert!(s.jfif, "the common case still takes the GPU YCbCr path");
+            assert!(!s.full_chroma);
+            assert_eq!(s.unserved_jpeg, 0);
+        }
+    }
+
+    #[test]
+    fn a_444_jpeg_link_gets_full_chroma_but_a_mixed_pair_serves_420() {
+        let all_444 = plan_nv12_served(
+            (1920, 1080),
+            false,
+            &[],
+            &[JpegLinkNeed {
+                size: (1280, 720),
+                full_chroma: true,
+            }],
+            true,
+        );
+        assert_eq!(all_444.plan, Nv12Plan::Scaled((1280, 720)));
+        assert!(all_444.jfif && all_444.full_chroma);
+
+        let mixed = plan_nv12_served(
+            (1920, 1080),
+            false,
+            &[],
+            &[
+                JpegLinkNeed {
+                    size: (1280, 720),
+                    full_chroma: true,
+                },
+                JpegLinkNeed {
+                    size: (1280, 720),
+                    full_chroma: false,
+                },
+            ],
+            true,
+        );
+        assert!(
+            mixed.jfif && !mixed.full_chroma,
+            "one pass cannot be two chroma layouts; the default format is served"
+        );
+        assert_eq!(
+            mixed.unserved_jpeg, 1,
+            "the 4:4:4 link keeps its BGRA fallback instead of an upsampled 4:2:0 picture"
+        );
+    }
+
+    #[test]
+    fn a_video_consumer_wins_the_single_pass_over_a_jpeg_link() {
+        let s = plan_nv12_served(
+            (1920, 1080),
+            false,
+            &[(1920, 1080)],
+            &[JpegLinkNeed {
+                size: (1280, 720),
+                full_chroma: false,
+            }],
+            true,
+        );
+        assert_eq!(s.plan, Nv12Plan::Canvas);
+        assert!(
+            !s.jfif,
+            "one pass, one colour formula: the encoders' NV12 wins"
+        );
+        assert_eq!(s.unserved_jpeg, 1, "the JPEG link falls back to BGRA");
+    }
+
+    #[test]
+    fn two_jpeg_links_at_different_sizes_fall_back_rather_than_guessing() {
+        let s = plan_nv12_served(
+            (1920, 1080),
+            false,
+            &[],
+            &[
+                JpegLinkNeed {
+                    size: (1280, 720),
+                    full_chroma: false,
+                },
+                JpegLinkNeed {
+                    size: (960, 540),
+                    full_chroma: false,
+                },
+            ],
+            true,
+        );
+        assert_eq!(s.plan, Nv12Plan::Off);
+        assert!(!s.jfif);
+        assert_eq!(s.unserved_jpeg, 2);
+    }
+}
