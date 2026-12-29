@@ -1,3 +1,7 @@
+//! Settings navigation rail.
+//!
+//! This module handles settings navigation rail.
+
 // Moved verbatim from settings_ui.rs (APP-SPLIT-PLAN-2, commit 1).
 use super::*;
 

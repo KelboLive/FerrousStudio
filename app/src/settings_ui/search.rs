@@ -1,3 +1,7 @@
+//! Settings search functionality.
+//!
+//! This module handles settings search functionality.
+
 // Moved verbatim from settings_ui.rs (APP-SPLIT-PLAN-2, commit 1).
 use super::*;
 

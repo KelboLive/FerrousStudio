@@ -1,3 +1,7 @@
+//! TikTok integration tick.
+//!
+//! This module handles tiktok integration tick.
+
 // Moved verbatim from app/mod.rs (APP-SPLIT-PLAN-2, commit 3).
 use super::*;
 

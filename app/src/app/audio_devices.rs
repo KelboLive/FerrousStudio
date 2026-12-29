@@ -1,3 +1,8 @@
+//! Audio device management.
+//!
+//! Maps audio device kinds to mixer slots, handles device notices and toasts,
+//! and provides device state queries for the shell.
+
 // Moved verbatim from app/mod.rs (APP-SPLIT-PLAN-2, commit 3).
 
 /// Which of the three device slots `kind` is, in `Mixer::device_states` order: the audio crate's

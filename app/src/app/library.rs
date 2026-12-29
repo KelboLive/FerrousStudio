@@ -1,3 +1,7 @@
+//! Scene library management.
+//!
+//! This module handles scene library management.
+
 // Moved verbatim from app/mod.rs (APP-SPLIT-PLAN-2, commit 3).
 use super::*;
 

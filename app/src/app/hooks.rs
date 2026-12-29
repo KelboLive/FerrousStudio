@@ -1,3 +1,7 @@
+//! Application hooks and lifecycle.
+//!
+//! This module handles application hooks and lifecycle.
+
 // Moved verbatim from app/mod.rs (APP-SPLIT-PLAN-2, commit 3).
 use super::*;
 

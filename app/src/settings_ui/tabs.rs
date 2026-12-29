@@ -1,3 +1,7 @@
+//! Settings tab management.
+//!
+//! This module handles settings tab management.
+
 // Moved verbatim from settings_ui.rs (APP-SPLIT-PLAN-2, commit 1).
 use super::*;
 

@@ -1,3 +1,7 @@
+//! ERIC shell integration.
+//!
+//! This module handles eric shell integration.
+
 // Moved verbatim from app/mod.rs (APP-SPLIT-PLAN-2, commit 3).
 use super::*;
 

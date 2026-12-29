@@ -1,3 +1,7 @@
+//! Scene edit history (undo/redo).
+//!
+//! This module handles scene edit history (undo/redo).
+
 // Moved verbatim from app/mod.rs (APP-SPLIT-PLAN-2, commit 3).
 use super::*;
 

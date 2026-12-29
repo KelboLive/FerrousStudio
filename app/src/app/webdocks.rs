@@ -1,3 +1,7 @@
+//! Web dock (browser source) management.
+//!
+//! This module handles web dock (browser source) management.
+
 // Moved verbatim from app/mod.rs (APP-SPLIT-PLAN-2, commit 4).
 use super::*;
 use crate::icons::Icon;

@@ -1,3 +1,7 @@
+//! Output settings page.
+//!
+//! This module handles output settings page.
+
 // Moved verbatim from settings_ui.rs (APP-SPLIT-PLAN-2, commit 1).
 use super::*;
 

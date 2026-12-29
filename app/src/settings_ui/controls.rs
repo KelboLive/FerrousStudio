@@ -1,3 +1,7 @@
+//! Settings UI controls and widgets.
+//!
+//! This module handles settings ui controls and widgets.
+
 // Moved verbatim from settings_ui.rs (APP-SPLIT-PLAN-2, commit 1).
 use super::*;
 

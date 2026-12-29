@@ -1,3 +1,7 @@
+//! Remote control tick handling.
+//!
+//! This module handles remote control tick handling.
+
 // Moved verbatim from app/mod.rs (APP-SPLIT-PLAN-2, commit 3).
 use super::*;
 

@@ -1,3 +1,7 @@
+//! Audio mixer state and controls.
+//!
+//! This module handles audio mixer state and controls.
+
 // Moved verbatim from app/mod.rs (APP-SPLIT-PLAN-2, commit 4).
 use super::*;
 

@@ -1,3 +1,8 @@
+//! Canvas output mode switching.
+//!
+//! Manages the output mode switch (horizontal/vertical) in the canvas dock,
+//! including mode icons and dock ownership.
+
 // Moved verbatim from app/mod.rs (APP-SPLIT-PLAN-2, commit 3).
 use super::*;
 
