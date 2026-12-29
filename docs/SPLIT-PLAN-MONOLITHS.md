@@ -5,6 +5,10 @@ this document.** It supersedes [`archive/SPLIT-PLAN-RENDER-TIMING.md`](archive/S
 which was never executed (see §1). Two surgical extractions, each pure code motion, each gated on the
 crate's tests. The full split of either monolith stays gated on evidence (§7).
 
+**2026-12-29 update:** the owner approved **tests-out first, then reassess** (§9). A fresh
+re-measurement corrects the test inventory — §7's "~3,200 tail tests" missed the large `mod tests`,
+and `gpu.rs` is in fact ~49% tests. `receiver.rs` is folded in as the third debt.
+
 Read with [`ARCHITECTURE.md`](ARCHITECTURE.md) (the parts table) and
 [`BUILD-DISCIPLINE.md`](BUILD-DISCIPLINE.md) (why these files are searched, not read).
 
@@ -193,6 +197,52 @@ allowlist carries all four honestly:
 The gate stops *new* monoliths; this plan pays off the two known ones. Verified both directions on landing:
 default run PASS (333 files checked, 4 allowlisted); threshold 5,000 fails on the first unallowlisted file
 (`crates/ferrous-output/src/lib.rs`, 5,051); threshold 20,000 fails every entry as stale.
+
+---
+
+## 9. 2026-12-29 — owner decision and corrected test inventory
+
+**Owner decision (2026-12-29):** proceed with **tests-out first, then reassess** — move the test
+modules out of the two monoliths as the first split step; decide on the struct seams and the giant
+`impl GpuCompositor` after. Nothing is pushed/tagged/merged without owner approval. This is the §7
+"owner approves a dated task" path for the tests-out work; the struct/impl split stays gated.
+
+**Corrected re-measurement (2026-12-29, `856fc4d`, all-lines unit).** §7's "~3,200 lines of tests at
+the tail" counted only the tail and **missed the large `mod tests`**. Current inventory:
+
+| file | lines | test modules | lines |
+|---|---|---|---|
+| `gpu.rs` | 19,551 | `tests` (:10047, `#[cfg(test)]`) | ~6,335 |
+| | | `shared_preview_tests` (:16388, `#[cfg(all(test, windows))]`) | ~3,040 |
+| | | `jfif_full_chroma_tests` (:19429, `#[cfg(test)]`) | ~123 |
+| | | **total** | **~9,500 (~49% of the file)** |
+| `engine/lib.rs` | 19,460 | 33 inline `mod *_tests` | ~2,000 est., measured at extraction |
+
+Scattered `#[cfg(test)]` **fields / statics / test fns** inside the main code (gpu.rs :2731, :4377,
+:4380, :4396, :6109; engine's remaining markers) are test-only items *inside* structs/impls — they
+**stay**; only whole `mod` blocks move.
+
+**Size-gate consequence (§8).** The gate fails any tracked `.rs` over **6,000 all-lines** unless
+allowlisted, and the allowlist only shrinks. So:
+
+- `shared_preview_tests` (~3,040) and `jfif_full_chroma_tests` (~123) move as **pure motion** to
+  `gpu/shared_preview_tests.rs` and `gpu/jfif_full_chroma_tests.rs` (`#[cfg(..)] mod X;`, `use
+  super::*` unchanged — still children of `gpu`). Both under the gate. Zero runtime risk.
+- `tests` (~6,335) **exceeds the gate**, so it cannot move to one file. It must be **split** into
+  coherent sub-files under `gpu/tests/`, grouped by what they exercise. Tests-only, so zero *runtime*
+  risk, but it is a grouping judgment, not pure motion.
+- engine's 33 modules are each small; they move as pure motion to sibling files, or to a grouped
+  `tests/` dir (which would need `use super::*` → `use crate::*` — a small edit). Layout decided at
+  extraction.
+
+**`receiver.rs` (7,451)** is folded into this replan as the third real debt (it had no split task).
+
+**Sequencing:** (1) gpu.rs pure-motion half (`shared_preview_tests` + `jfif_full_chroma_tests` out);
+(2) split gpu.rs `tests` under `gpu/tests/`; (3) engine's 33 modules out; (4) re-measure, then decide
+on struct seams and the giant impl. Each step keeps the §6 bar: pure motion where possible, test
+counts recorded in the commit message, perf-line diffed (`render_bench 12 gpu light`,
+`FERROUS_PERF_LOG=1`), clippy/fmt/doc-claims/links/size-gate green. GPU budget: motion must not change
+GPU use; the perf-line diff is the measured reason.
 
 ---
 
