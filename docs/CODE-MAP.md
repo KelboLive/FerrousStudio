@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 288
-**Total lines:** 239,316
+**Total lines:** 239,392
 
 ## app
 
@@ -202,7 +202,7 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-engine\src\tests\scene.rs` | 2149 | Scene engine tests. |
 | `crates\ferrous-engine\src\composition.rs` | 1696 | ActiveTransition, WipeMaps, StingerClip, FilterJob, run_filters, NestWarnings, blend_transition_cpu, SceneLayers, whole_canvas, draws_in_place, +25 more |
 | `crates\ferrous-engine\src\sources.rs` | 836 | notice_sink, SourceEnv, auto_browser_native, transform_for_frame, shown_scale, auto_capture_sizes, start_config_source, resolve_link_receiver, link_receiver_quality_of, publish_link_receiver, +9 more |
-| `crates\ferrous-engine\src\tests\output.rs` | 792 | Output engine tests. |
+| `crates\ferrous-engine\src\tests\output.rs` | 824 | Output engine tests. |
 | `crates\ferrous-engine\src\logging.rs` | 763 | log_dir, log_path, init, scrub |
 | `crates\ferrous-engine\src\tests\preview.rs` | 689 | Preview engine tests. |
 | `crates\ferrous-engine\src\tests\link.rs` | 657 | Link engine tests. |
@@ -220,7 +220,7 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-link\src\receiver.rs` | 7451 | AudioSink, LinkSession, ReceiverStats, set_timing_enabled, timing_enabled, quality_snapshot, reset_quality, begin_quality, session_state, is_live, +62 more |
+| `crates\ferrous-link\src\receiver.rs` | 7495 | AudioSink, LinkSession, ReceiverStats, set_timing_enabled, timing_enabled, quality_snapshot, reset_quality, begin_quality, session_state, is_live, +62 more |
 | `crates\ferrous-link\src\sender.rs` | 4272 | SenderConfig, ApplyField, ApplyReport, needs_rebuild, is_noop, summary, log, diff_config, adaptive_quality_floor, SocketSample, +32 more |
 | `crates\ferrous-link\src\codec.rs` | 1520 | header, frame_bytes, nv12_bytes, parse_header, scale, JpegEncoder, new, with_chroma, scratch_bytes, fresh_scratch, +14 more |
 | `crates\ferrous-link\src\mfdec.rs` | 1223 | MfDecoder, Published, new |

@@ -3787,33 +3787,9 @@ fn session(
     let _alive_guard = StopOnDrop(alive.clone());
     {
         let (tx, alive) = (tx.clone(), alive.clone());
-        let mut w = stream.try_clone()?;
+        let w = stream.try_clone()?;
         let stats = stats.clone();
-        thread::spawn(move || {
-            while alive.load(Ordering::Relaxed) {
-                // The guard is held across the write: the session thread sends `WANT_KEY` through
-                // this same cipher and socket, so the two records must not interleave.
-                let mut cipher = tx.lock();
-                let Ok(sealed) = cipher.seal(protocol::frame(
-                    kind::PING,
-                    &protocol::now_us().to_be_bytes(),
-                )) else {
-                    break;
-                };
-                if protocol::write_raw(&mut w, &sealed).is_err() {
-                    // A failed write is the earliest proof the transport is dead (the peer's socket
-                    // is gone, or TCP gave up). Shut the socket so the reader wakes now instead of
-                    // waiting out the silence deadline — the receiver can then say "stalled" and
-                    // reconnect without the app ever showing a frozen picture as live (C10).
-                    stats.mark_stalled();
-                    let _ = w.shutdown(Shutdown::Both);
-                    break;
-                }
-                drop(cipher);
-                let _ = w.flush();
-                thread::sleep(Duration::from_secs(1));
-            }
-        });
+        spawn_pinger(tx, alive, w, stats);
     }
     // C5(b): the session's own writer, for the one control message the receive loop sends
     // (`WANT_KEY`). It shares the cipher with the pinger — the mutex is what keeps the nonce counter
@@ -3892,120 +3868,19 @@ fn session(
             let recycle = body_pool.worker();
             let nv12_wanted = nv12_decode.clone();
             let chain_broke = chain_broke.clone();
-            decoders.push(
-                thread::Builder::new()
-                    .name(format!("link-decode-{i}"))
-                    .spawn(move || {
-                        // L17: decode work yields to the game and the encoder on this PC (default
-                        // below-normal; `FERROUS_LINK_DECODE_PRIORITY=normal` turns it off).
-                        apply_decode_priority();
-                        let mut jpeg = codec::JpegDecoder::new().ok();
-                        let mut lossless = LosslessDecoder::default();
-                        // This worker's contribution to the summed pool gauge. Only this thread
-                        // updates it, so a delta against the atomics is exact without a lock.
-                        let mut reported_pool = (0u32, 0u64);
-                        // Fresh allocations to charge to the resume, set when this worker releases.
-                        let mut reacquire_from: Option<u64> = None;
-                        loop {
-                            let mut job: Option<DecodeJob> = None;
-                            let mut got_release = false;
-                            let mut disconnected = false;
-                            crossbeam_channel::select! {
-                                recv(job_rx) -> msg => match msg {
-                                    Ok(j) => job = Some(j),
-                                    Err(_) => disconnected = true,
-                                },
-                                recv(release_rx) -> rel => {
-                                    if rel.is_err() {
-                                        // The session is over; do not wait on a closed channel.
-                                        disconnected = true;
-                                    } else {
-                                        got_release = true;
-                                    }
-                                }
-                            }
-                            if disconnected {
-                                break;
-                            }
-                            if got_release {
-                                // C5b: nobody is drawing the source, so give the pooled pictures
-                                // and the decode scratch back. The timeline trim above kept one
-                                // picture; these are the decoder's cold copies of six (per worker)
-                                // and its NV12 planar target. A consumer still holding a picture
-                                // keeps it alive; the pool simply forgets it. The planar buffer is
-                                // a working buffer, which is why this runs only here, between jobs.
-                                let (pictures, bytes, scratch) = jpeg
-                                    .as_mut()
-                                    .map(|d| d.release_pooled_frames())
-                                    .unwrap_or((0, 0, 0));
-                                stats.record_decoder_release(pictures, bytes);
-                                stats.record_decoder_scratch(scratch);
-                                stats.note_decoder_pool(&mut reported_pool, (0, 0));
-                                if pictures > 0 {
-                                    reacquire_from =
-                                        jpeg.as_ref().map(codec::JpegDecoder::fresh_frames);
-                                }
-                                // The lossless pair is working memory, not a pool of Arcs: only
-                                // drop it while the session is still idle. A token that arrives
-                                // after the resume (this worker was mid-decode) must not pull the
-                                // reference from under the keyframe that just rebuilt it.
-                                if idle_now.load(Ordering::Relaxed) {
-                                    let (frames, bytes) = lossless.release_scratch();
-                                    stats.record_lossless_scratch(frames, bytes);
-                                }
-                                continue;
-                            }
-                            let Some((seq, arrived, body)) = job else {
-                                break;
-                            };
-                            // Read per picture, not once per session: whoever chooses NV12 can
-                            // change its mind (a compositor losing its device) without a reconnect.
-                            let nv12 = nv12_wanted.load(Ordering::Relaxed);
-                            let (ts, frame) =
-                                decode_record(&body, codec_kind, &mut jpeg, &mut lossless, nv12);
-                            if frame.is_none() && codec_kind == CodecKind::Lossless {
-                                chain_broke.store(true, Ordering::Relaxed);
-                            }
-                            // Publish the pool gauge (and, after a release, how many pictures the
-                            // resume had to allocate fresh).
-                            if let Some(d) = jpeg.as_ref() {
-                                let (frames, bytes) = d.pooled_frames();
-                                stats.note_decoder_pool(
-                                    &mut reported_pool,
-                                    (frames as u32, bytes as u64),
-                                );
-                                if let Some(from) = reacquire_from.take() {
-                                    stats.record_decoder_reacquired(
-                                        d.fresh_frames().saturating_sub(from),
-                                    );
-                                }
-                            }
-                            // The picture's pixels live in the decoder's own frame (or a pooled
-                            // `VideoFrame`), so the record body can go straight back for reuse.
-                            recycle.send(body).ok();
-                            // Stamp decode completion here, not in the presenter: the presenter's
-                            // wait for an earlier sequence number is not decode time.
-                            let decoded_us = if stats.timing_enabled() {
-                                clock.now_us()
-                            } else {
-                                arrived
-                            };
-                            if done_tx
-                                .send(Decoded {
-                                    seq,
-                                    ts,
-                                    arrived,
-                                    decoded_us,
-                                    frame,
-                                    repeat: false,
-                                })
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    })?,
-            );
+            decoders.push(spawn_decode_worker(
+                i,
+                release_rx,
+                job_rx,
+                done_tx,
+                codec_kind,
+                stats,
+                clock,
+                idle_now,
+                recycle,
+                nv12_wanted,
+                chain_broke,
+            )?);
         }
     }
     drop((job_rx, done_tx.clone()));
@@ -4013,121 +3888,16 @@ fn session(
     // so the session ends and reconnects (the sender forces a keyframe for a joining client, which is
     // the recovery path — no wire message needed).
     let decode_stalled = Arc::new(AtomicBool::new(false));
-    let presenter = {
-        let (timeline, stats, offset, fps, pace) = (
-            timeline.clone(),
-            stats.clone(),
-            offset.clone(),
-            hello.fps,
-            pace,
-        );
-        let codec = hello.codec;
-        let stalled_flag = decode_stalled.clone();
-        thread::Builder::new()
-            .name("link-present".into())
-            .spawn(move || {
-                // L17: the orderer/presenter is decode-side work; same policy as the workers.
-                apply_decode_priority();
-                let mut pacer = Pacer::new(fps, pace);
-                let mut orderer = Orderer::new();
-                // HUNT-LOGGING #8: starts at "now", so the first stall of this session logs and the
-                // rest wait for the window; the counters keep every stall either way.
-                let mut next_stall_warn = Instant::now();
-                // One picture, from decode completion to the timeline (or the counters that say why
-                // it never got there).
-                let mut present = |d: Decoded| {
-                    if d.frame.is_none() && !d.repeat {
-                        stats.decode_errors.fetch_add(1, Ordering::Relaxed);
-                        stats.record_dropped();
-                        return;
-                    }
-                    if d.frame.is_some() {
-                        stats.record_decode(d.arrived, d.decoded_us);
-                    }
-                    let mut t = timeline.lock();
-                    let ready = t.now_us();
-                    let (due, late) = pacer.due(d.ts, d.arrived, ready);
-                    // A repeat only means something once a picture is showing.
-                    if d.repeat && t.current.is_none() && t.queue.is_empty() {
-                        return;
-                    }
-                    // Capture to on-screen: network + decode + jitter delay. The consumer takes
-                    // the picture on its next tick, so this is the *scheduled* latency; the real
-                    // hand-off is stamped by `record_displayed` (see `handoff_latency`).
-                    let shown_wall = protocol::now_us() as i64 + (due as i64 - ready as i64);
-                    let off = *offset.lock();
-                    // Before the first PONG there is no sender→local clock mapping: keep the old
-                    // `latency_ms` behaviour (offset 0) but do not put a clock-difference-sized
-                    // sample into the hand-off window, which would poison its max.
-                    let known_clock = off != NO_OFFSET;
-                    let lat = shown_wall + (if known_clock { off } else { 0 }) - d.ts as i64;
-                    let lat_us = lat.max(0) as u64;
-                    let sched_lat_us = if d.ts == 0 || !known_clock { 0 } else { lat_us };
-                    stats.latency_ms.store(
-                        (lat_us / 1000).min(u64::from(u32::MAX)) as u32,
-                        Ordering::Relaxed,
-                    );
-                    let stamp = FrameStamp {
-                        received_us: d.arrived,
-                        decoded_us: d.decoded_us,
-                        due_us: due,
-                        sched_lat_us,
-                        late,
-                        seq: 0,
-                    };
-                    t.push(due, d.frame, stamp);
-                    drop(t);
-                    stats.frames.fetch_add(1, Ordering::Relaxed);
-                };
-                loop {
-                    match done_rx.recv_timeout(ORDERER_TICK) {
-                        Ok(d) => {
-                            for d in orderer.push(d) {
-                                present(d);
-                            }
-                        }
-                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                            // L16: is a sequence number missing while newer pictures wait?
-                            let Some(waited) = orderer.stalled_for(Instant::now()) else {
-                                continue;
-                            };
-                            let (skipped, count) = orderer.skip_ahead();
-                            stats.record_orderer_stall(waited);
-                            // HUNT-LOGGING #8: the counters keep every stall; the line keeps the
-                            // window. The message still carries the cumulative stall count.
-                            if Instant::now() >= next_stall_warn {
-                                log::warn!(
-                                    "Ferrous Link: the decode orderer waited {} ms for a missing \
-                                     picture (stall {}); skipped {skipped} sequence number(s). {}",
-                                    waited.as_millis(),
-                                    count,
-                                    if codec == CodecKind::Lossless {
-                                        "Lossless deltas need a keyframe: reconnecting"
-                                    } else {
-                                        "JPEG pictures are independent: continuing with the newest"
-                                    }
-                                );
-                                next_stall_warn = Instant::now() + ORDERER_STALL_WARN;
-                            }
-                            if codec == CodecKind::Lossless {
-                                // A skipped delta would corrupt every later picture until the next
-                                // keyframe (120 frames away). Reconnect instead: the sender forces a
-                                // keyframe for a joining receiver.
-                                stalled_flag.store(true, Ordering::Relaxed);
-                                break;
-                            }
-                            // JPEG: drop the frozen picture so the consumer cannot keep showing it,
-                            // then hand over whatever is waiting (all due in the past → the newest).
-                            timeline.lock().clear();
-                            for d in orderer.drain() {
-                                present(d);
-                            }
-                        }
-                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-            })?
-    };
+    let presenter = spawn_presenter(
+        done_rx,
+        timeline.clone(),
+        stats.clone(),
+        offset.clone(),
+        hello.fps,
+        pace,
+        hello.codec,
+        decode_stalled.clone(),
+    )?;
     let mut seq = 0u64;
     let mut stream_sink: Option<StreamSink> = None;
     // In-process decoding is tried first; FERROUS_LINK_FFMPEG=1 (or any failure) keeps FFmpeg doing it.
@@ -4606,6 +4376,280 @@ fn session(
     drop(audio_delay);
     timeline.lock().clear();
     result
+}
+
+/// The session pinger (split out of [`session`]): one round trip per second for RTT and clock offset.
+fn spawn_pinger(
+    tx: Arc<Mutex<Cipher>>,
+    alive: Arc<AtomicBool>,
+    mut w: TcpStream,
+    stats: Arc<ReceiverStats>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        while alive.load(Ordering::Relaxed) {
+            // The guard is held across the write: the session thread sends `WANT_KEY` through
+            // this same cipher and socket, so the two records must not interleave.
+            let mut cipher = tx.lock();
+            let Ok(sealed) = cipher.seal(protocol::frame(
+                kind::PING,
+                &protocol::now_us().to_be_bytes(),
+            )) else {
+                break;
+            };
+            if protocol::write_raw(&mut w, &sealed).is_err() {
+                // A failed write is the earliest proof the transport is dead (the peer's socket
+                // is gone, or TCP gave up). Shut the socket so the reader wakes now instead of
+                // waiting out the silence deadline — the receiver can then say "stalled" and
+                // reconnect without the app ever showing a frozen picture as live (C10).
+                stats.mark_stalled();
+                let _ = w.shutdown(Shutdown::Both);
+                break;
+            }
+            drop(cipher);
+            let _ = w.flush();
+            thread::sleep(Duration::from_secs(1));
+        }
+    })
+}
+
+/// One decode worker (split out of [`session`]): decodes whole frames (JPEG) or ordered deltas (lossless).
+#[allow(clippy::too_many_arguments)]
+fn spawn_decode_worker(
+    i: usize,
+    release_rx: crossbeam_channel::Receiver<()>,
+    job_rx: crossbeam_channel::Receiver<DecodeJob>,
+    done_tx: crossbeam_channel::Sender<Decoded>,
+    codec_kind: CodecKind,
+    stats: Arc<ReceiverStats>,
+    clock: Clock,
+    idle_now: Arc<AtomicBool>,
+    recycle: crossbeam_channel::Sender<Vec<u8>>,
+    nv12_wanted: Arc<AtomicBool>,
+    chain_broke: Arc<AtomicBool>,
+) -> anyhow::Result<JoinHandle<()>> {
+    Ok(thread::Builder::new()
+        .name(format!("link-decode-{i}"))
+        .spawn(move || {
+            // L17: decode work yields to the game and the encoder on this PC (default
+            // below-normal; `FERROUS_LINK_DECODE_PRIORITY=normal` turns it off).
+            apply_decode_priority();
+            let mut jpeg = codec::JpegDecoder::new().ok();
+            let mut lossless = LosslessDecoder::default();
+            // This worker's contribution to the summed pool gauge. Only this thread
+            // updates it, so a delta against the atomics is exact without a lock.
+            let mut reported_pool = (0u32, 0u64);
+            // Fresh allocations to charge to the resume, set when this worker releases.
+            let mut reacquire_from: Option<u64> = None;
+            loop {
+                let mut job: Option<DecodeJob> = None;
+                let mut got_release = false;
+                let mut disconnected = false;
+                crossbeam_channel::select! {
+                    recv(job_rx) -> msg => match msg {
+                        Ok(j) => job = Some(j),
+                        Err(_) => disconnected = true,
+                    },
+                    recv(release_rx) -> rel => {
+                        if rel.is_err() {
+                            // The session is over; do not wait on a closed channel.
+                            disconnected = true;
+                        } else {
+                            got_release = true;
+                        }
+                    }
+                }
+                if disconnected {
+                    break;
+                }
+                if got_release {
+                    // C5b: nobody is drawing the source, so give the pooled pictures
+                    // and the decode scratch back. The timeline trim above kept one
+                    // picture; these are the decoder's cold copies of six (per worker)
+                    // and its NV12 planar target. A consumer still holding a picture
+                    // keeps it alive; the pool simply forgets it. The planar buffer is
+                    // a working buffer, which is why this runs only here, between jobs.
+                    let (pictures, bytes, scratch) = jpeg
+                        .as_mut()
+                        .map(|d| d.release_pooled_frames())
+                        .unwrap_or((0, 0, 0));
+                    stats.record_decoder_release(pictures, bytes);
+                    stats.record_decoder_scratch(scratch);
+                    stats.note_decoder_pool(&mut reported_pool, (0, 0));
+                    if pictures > 0 {
+                        reacquire_from = jpeg.as_ref().map(codec::JpegDecoder::fresh_frames);
+                    }
+                    // The lossless pair is working memory, not a pool of Arcs: only
+                    // drop it while the session is still idle. A token that arrives
+                    // after the resume (this worker was mid-decode) must not pull the
+                    // reference from under the keyframe that just rebuilt it.
+                    if idle_now.load(Ordering::Relaxed) {
+                        let (frames, bytes) = lossless.release_scratch();
+                        stats.record_lossless_scratch(frames, bytes);
+                    }
+                    continue;
+                }
+                let Some((seq, arrived, body)) = job else {
+                    break;
+                };
+                // Read per picture, not once per session: whoever chooses NV12 can
+                // change its mind (a compositor losing its device) without a reconnect.
+                let nv12 = nv12_wanted.load(Ordering::Relaxed);
+                let (ts, frame) = decode_record(&body, codec_kind, &mut jpeg, &mut lossless, nv12);
+                if frame.is_none() && codec_kind == CodecKind::Lossless {
+                    chain_broke.store(true, Ordering::Relaxed);
+                }
+                // Publish the pool gauge (and, after a release, how many pictures the
+                // resume had to allocate fresh).
+                if let Some(d) = jpeg.as_ref() {
+                    let (frames, bytes) = d.pooled_frames();
+                    stats.note_decoder_pool(&mut reported_pool, (frames as u32, bytes as u64));
+                    if let Some(from) = reacquire_from.take() {
+                        stats.record_decoder_reacquired(d.fresh_frames().saturating_sub(from));
+                    }
+                }
+                // The picture's pixels live in the decoder's own frame (or a pooled
+                // `VideoFrame`), so the record body can go straight back for reuse.
+                recycle.send(body).ok();
+                // Stamp decode completion here, not in the presenter: the presenter's
+                // wait for an earlier sequence number is not decode time.
+                let decoded_us = if stats.timing_enabled() {
+                    clock.now_us()
+                } else {
+                    arrived
+                };
+                if done_tx
+                    .send(Decoded {
+                        seq,
+                        ts,
+                        arrived,
+                        decoded_us,
+                        frame,
+                        repeat: false,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })?)
+}
+
+/// The presenter/orderer (split out of [`session`]): puts decode results back in order and gives each its due time.
+#[allow(clippy::too_many_arguments)]
+fn spawn_presenter(
+    done_rx: crossbeam_channel::Receiver<Decoded>,
+    timeline: Arc<Mutex<Timeline>>,
+    stats: Arc<ReceiverStats>,
+    offset: Arc<Mutex<i64>>,
+    fps: u32,
+    pace: Arc<PaceClock>,
+    codec: CodecKind,
+    stalled_flag: Arc<AtomicBool>,
+) -> anyhow::Result<JoinHandle<()>> {
+    Ok(thread::Builder::new()
+        .name("link-present".into())
+        .spawn(move || {
+            // L17: the orderer/presenter is decode-side work; same policy as the workers.
+            apply_decode_priority();
+            let mut pacer = Pacer::new(fps, pace);
+            let mut orderer = Orderer::new();
+            // HUNT-LOGGING #8: starts at "now", so the first stall of this session logs and the
+            // rest wait for the window; the counters keep every stall either way.
+            let mut next_stall_warn = Instant::now();
+            // One picture, from decode completion to the timeline (or the counters that say why
+            // it never got there).
+            let mut present = |d: Decoded| {
+                if d.frame.is_none() && !d.repeat {
+                    stats.decode_errors.fetch_add(1, Ordering::Relaxed);
+                    stats.record_dropped();
+                    return;
+                }
+                if d.frame.is_some() {
+                    stats.record_decode(d.arrived, d.decoded_us);
+                }
+                let mut t = timeline.lock();
+                let ready = t.now_us();
+                let (due, late) = pacer.due(d.ts, d.arrived, ready);
+                // A repeat only means something once a picture is showing.
+                if d.repeat && t.current.is_none() && t.queue.is_empty() {
+                    return;
+                }
+                // Capture to on-screen: network + decode + jitter delay. The consumer takes
+                // the picture on its next tick, so this is the *scheduled* latency; the real
+                // hand-off is stamped by `record_displayed` (see `handoff_latency`).
+                let shown_wall = protocol::now_us() as i64 + (due as i64 - ready as i64);
+                let off = *offset.lock();
+                // Before the first PONG there is no sender→local clock mapping: keep the old
+                // `latency_ms` behaviour (offset 0) but do not put a clock-difference-sized
+                // sample into the hand-off window, which would poison its max.
+                let known_clock = off != NO_OFFSET;
+                let lat = shown_wall + (if known_clock { off } else { 0 }) - d.ts as i64;
+                let lat_us = lat.max(0) as u64;
+                let sched_lat_us = if d.ts == 0 || !known_clock { 0 } else { lat_us };
+                stats.latency_ms.store(
+                    (lat_us / 1000).min(u64::from(u32::MAX)) as u32,
+                    Ordering::Relaxed,
+                );
+                let stamp = FrameStamp {
+                    received_us: d.arrived,
+                    decoded_us: d.decoded_us,
+                    due_us: due,
+                    sched_lat_us,
+                    late,
+                    seq: 0,
+                };
+                t.push(due, d.frame, stamp);
+                drop(t);
+                stats.frames.fetch_add(1, Ordering::Relaxed);
+            };
+            loop {
+                match done_rx.recv_timeout(ORDERER_TICK) {
+                    Ok(d) => {
+                        for d in orderer.push(d) {
+                            present(d);
+                        }
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                        // L16: is a sequence number missing while newer pictures wait?
+                        let Some(waited) = orderer.stalled_for(Instant::now()) else {
+                            continue;
+                        };
+                        let (skipped, count) = orderer.skip_ahead();
+                        stats.record_orderer_stall(waited);
+                        // HUNT-LOGGING #8: the counters keep every stall; the line keeps the
+                        // window. The message still carries the cumulative stall count.
+                        if Instant::now() >= next_stall_warn {
+                            log::warn!(
+                                "Ferrous Link: the decode orderer waited {} ms for a missing \
+                                 picture (stall {}); skipped {skipped} sequence number(s). {}",
+                                waited.as_millis(),
+                                count,
+                                if codec == CodecKind::Lossless {
+                                    "Lossless deltas need a keyframe: reconnecting"
+                                } else {
+                                    "JPEG pictures are independent: continuing with the newest"
+                                }
+                            );
+                            next_stall_warn = Instant::now() + ORDERER_STALL_WARN;
+                        }
+                        if codec == CodecKind::Lossless {
+                            // A skipped delta would corrupt every later picture until the next
+                            // keyframe (120 frames away). Reconnect instead: the sender forces a
+                            // keyframe for a joining receiver.
+                            stalled_flag.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        // JPEG: drop the frozen picture so the consumer cannot keep showing it,
+                        // then hand over whatever is waiting (all due in the past → the newest).
+                        timeline.lock().clear();
+                        for d in orderer.drain() {
+                            present(d);
+                        }
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        })?)
 }
 
 #[cfg(test)]
