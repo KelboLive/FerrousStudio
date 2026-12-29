@@ -2990,11 +2990,19 @@ mod tests {
             .count();
         assert_eq!(profiles, 1, "both hosts use one WebView2 process group");
         let before = [sources[0].frame_serial(), sources[1].frame_serial()];
-        std::thread::sleep(Duration::from_secs(1));
-        assert!(sources
-            .iter()
-            .zip(before)
-            .all(|(s, n)| s.frame_serial() > n));
+        std::thread::sleep(Duration::from_secs(5));
+        let advances = [
+            sources[0].frame_serial().unwrap() - before[0].unwrap(),
+            sources[1].frame_serial().unwrap() - before[1].unwrap(),
+        ];
+        eprintln!(
+            "two WebView2 hosts: {} and {} frames in 5 s",
+            advances[0], advances[1]
+        );
+        assert!(
+            advances.iter().all(|&frames| frames >= 225),
+            "the frame-arrival wake should sustain a 60 fps page: {advances:?}"
+        );
     }
     #[test]
     fn decodes_nothing_while_nobody_polls() {

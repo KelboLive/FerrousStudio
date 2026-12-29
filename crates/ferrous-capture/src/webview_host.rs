@@ -35,7 +35,7 @@ use windows::Graphics::Capture::{
     Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::DirectXPixelFormat;
-use windows::Win32::Foundation::{E_POINTER, RECT};
+use windows::Win32::Foundation::{E_POINTER, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
@@ -45,6 +45,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
@@ -53,9 +54,9 @@ use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer, SetTimer, ShowWindow,
-    TranslateMessage, MSG, SW_SHOWNOACTIVATE, WM_TIMER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer, PeekMessageW,
+    PostThreadMessageW, SetTimer, ShowWindow, TranslateMessage, MSG, PM_NOREMOVE,
+    SW_SHOWNOACTIVATE, WM_APP, WM_TIMER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{Compositor, Visual};
@@ -378,18 +379,35 @@ fn run(
     let mut ring = Ring::new(&d11, &d11c, item_size.Width as u32, item_size.Height as u32)
         .context("the copy ring")?;
 
-    // 11. The frame-arrival event wakes this STA through its message queue. A 16 ms timer is a
-    //     fallback for missed notifications and lets Drop stop an otherwise idle host promptly.
+    // 11. Post a message as soon as a frame arrives. The timer only recovers a missed post and
+    //     lets Drop stop an idle host; it is not the normal frame clock.
+    const WM_FRAME_ARRIVED: u32 = WM_APP + 1;
+    let thread_id = unsafe { GetCurrentThreadId() };
+    // A thread message can be posted only after Windows has created this thread's queue.
+    unsafe {
+        let mut warm = MSG::default();
+        let _ = PeekMessageW(&mut warm, None, 0, 0, PM_NOREMOVE);
+    }
     let arrived = Arc::new(AtomicBool::new(false));
     let callback_arrived = arrived.clone();
     let frame_token = pool.FrameArrived(&TypedEventHandler::<
         Direct3D11CaptureFramePool,
         windows::core::IInspectable,
     >::new(move |_, _| {
-        callback_arrived.store(true, Ordering::Release);
+        if !callback_arrived.swap(true, Ordering::AcqRel) {
+            // If posting fails, the fallback timer still drains the pool.
+            unsafe {
+                let _ = PostThreadMessageW(
+                    thread_id,
+                    WM_FRAME_ARRIVED,
+                    WPARAM::default(),
+                    LPARAM::default(),
+                );
+            }
+        }
         Ok(())
     }))?;
-    let timer = unsafe { SetTimer(None, 0, 16, None) };
+    let timer = unsafe { SetTimer(None, 0, 100, None) };
     if timer == 0 {
         let _ = pool.RemoveFrameArrived(frame_token);
         anyhow::bail!("webview host: could not create the frame fallback timer");
