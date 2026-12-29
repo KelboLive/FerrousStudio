@@ -1,3 +1,5 @@
+//! The Look (appearance) settings tab: theme palettes and high-contrast mode.
+
 use super::*;
 
 impl SettingsWindow {

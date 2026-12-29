@@ -1,3 +1,5 @@
+//! The Advanced settings tab: remote control and encoder re-probing.
+
 use super::*;
 use crate::icons::Icon;
 use crate::kit;

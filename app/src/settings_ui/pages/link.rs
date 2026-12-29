@@ -1,3 +1,5 @@
+//! The Ferrous Link settings tab: outputs that send this PC's picture and sound to another PC.
+
 use super::*;
 use crate::icons::Icon;
 use crate::kit;

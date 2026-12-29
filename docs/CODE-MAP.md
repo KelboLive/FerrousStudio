@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 288
-**Total lines:** 238,913
+**Total lines:** 238,951
 
 ## app
 
@@ -80,17 +80,17 @@ files is the most expensive thing a task can do.
 | `app\src\settings_ui\output.rs` | 296 | output_consequence, output_consequence_for, output_mode_name, output_session_count, output_sessions_text, output_apply_toast, output_sentence, output_needs_vertical |
 | `app\src\app\mixer.rs` | 295 | mixer_strip_row, channel_look, channel_monitors, set_channel_monitor, group_peak, group_header_horizontal, group_header_vertical, mute_button, monitor_button, channel_menu_button |
 | `app\src\app\canvas_switch.rs` | 292 | canvas_switch_owner, SwitchWidths, of, fit, fit_header, header_room, canvas_output_switch_ui, apply_output_pick, canvas_edit_switch_ui |
-| `app\src\settings_ui\pages\appearance.rs` | 289 | appearance |
-| `app\src\settings_ui\pages\record.rs` | 285 | record_tab |
+| `app\src\settings_ui\pages\appearance.rs` | 291 | appearance |
+| `app\src\settings_ui\pages\record.rs` | 287 | record_tab |
 | `app\src\settings_ui\tabs.rs` | 284 | Tab, tab_look, key, from_key, label, look, subtitle, index, tab_name |
 | `app\src\app\multiview.rs` | 280 | sync_multiview, multiview_window |
 | `app\src\crash.rs` | 253 | rotate_log, install_panic_hook, install_native_crash_log |
-| `app\src\settings_ui\pages\link.rs` | 243 | link_tab |
+| `app\src\settings_ui\pages\link.rs` | 245 | link_tab |
 | `app\src\clipboard_image.rs` | 240 | Image, new, ImageClipboard, paste_image_as_source, clipboard_dir, clipboard_name, clipboard_path, source_name |
 | `app\src\app\commands.rs` | 239 | palette_items, run_command |
 | `app\src\settings_ui\controls.rs` | 237 | segmented_width, segmented |
 | `app\src\settings_ui\rail.rs` | 234 | rail_item, page_header |
-| `app\src\settings_ui\pages\advanced.rs` | 208 | advanced_tab |
+| `app\src\settings_ui\pages\advanced.rs` | 210 | advanced_tab |
 | `app\src\app\wgpu_bridge.rs` | 190 | window_device_as_render, preview_texture_as_egui |
 | `app\src\help.rs` | 188 | Progress, TourEvent, tour, troubleshooting |
 | `app\src\icons.rs` | 187 | glyph, paint, tile, lead_gutter, lead_pad, lead_tile, wash_tile, hue_of, entry, entry_in, +1 more |
@@ -99,7 +99,7 @@ files is the most expensive thing a task can do.
 | `app\src\app\eric_shell.rs` | 170 | eric_status, start_eric_probes, keep_eric_current, apply_eric_fix |
 | `app\src\fonts.rs` | 169 | definitions, install, family, font |
 | `app\src\app\library.rs` | 160 | library_menu, switch_library, switch_library_unsaved |
-| `app\src\settings_ui\pages\audio.rs` | 145 | audio_tab, goxlr_section |
+| `app\src\settings_ui\pages\audio.rs` | 147 | audio_tab, goxlr_section |
 | `app\src\app\webdocks.rs` | 139 | custom_dock |
 | `app\src\covered.rs` | 134 | covered, watch |
 | `app\src\job.rs` | 127 | install_kill_on_exit |
@@ -112,11 +112,11 @@ files is the most expensive thing a task can do.
 | `app\src\app\toasts.rs` | 112 | Toast, ToastAction, toast_undo, toast_closed, toast_tall_layout, toast_open, toast |
 | `app\src\starter_stingers.rs` | 109 | StarterStinger, is_playing_from, use_in |
 | `app\src\app\remote_tick.rs` | 104 | tick_remote |
+| `app\src\app\scene_save.rs` | 75 | SceneSaveWorker, start, save, flush |
 | `app\src\app\tiktok_tick.rs` | 75 | ensure_tiktok, tiktok_tick, save_settings |
-| `app\src\app\scene_save.rs` | 71 | SceneSaveWorker, start, save, flush |
 | `app\src\app\audio_devices.rs` | 54 | audio_slot, strip_audio_slot, device_notice_toasts |
 | `app\src\brand.rs` | 36 | window_icon, logo_texture |
-| `app\src\settings_ui\pages\mod.rs` | 12 | - |
+| `app\src\settings_ui\pages\mod.rs` | 15 | The settings pages, one module per tab. Each tab is an `impl SettingsWindow` method; this module |
 
 ## ferrous-audio
 
@@ -151,7 +151,7 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-capture\src\ffsource.rs` | 1159 | Input, needs_ffmpeg_for_alpha, input_args, parse_output_size, FfmpegSource, start, list_video_devices, list_audio_devices, parse_dshow_devices |
 | `crates\ferrous-capture\src\cursor.rs` | 1122 | CursorImage, CursorOverlay, CursorSource, new, poll |
 | `crates\ferrous-capture\src\obs.rs` | 983 | ObsPluginSource, start, host |
-| `crates\ferrous-capture\src\lib.rs` | 864 | LinkSource, quality, reset_quality, PluginSource, AudioSink, SourceNotice, NoticeSink, SourceContext, set_gpu_capture, gpu_capture, +19 more |
+| `crates\ferrous-capture\src\lib.rs` | 873 | LinkSource, quality, reset_quality, PluginSource, AudioSink, SourceNotice, NoticeSink, SourceContext, set_gpu_capture, gpu_capture, +19 more |
 | `crates\ferrous-capture\src\gpu_convert.rs` | 766 | GpuPublish, sdr_709_ok, Held, HeldQueue, len, reap, push, GpuOut, new, publish, +8 more |
 | `crates\ferrous-capture\src\webview_host.rs` | 684 | WebViewHost, start, latest_gpu_frame, frame_serial, is_alive |
 | `crates\ferrous-capture\src\hdr.rs` | 671 | hdr_display, hdr_display_for, hdr_white_of, display_targets, Turn, of, size, ToneMapper, new, with_turn, +4 more |
@@ -291,7 +291,7 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-output\src\lib.rs` | 5051 | AudioChunk, AudioFeed, new, Target, OutputConfig, tracks, tracks_from_mask, stream_muxer, stream_url, recording_path, +46 more |
+| `crates\ferrous-output\src\lib.rs` | 5063 | AudioChunk, AudioFeed, new, Target, OutputConfig, tracks, tracks_from_mask, stream_muxer, stream_url, recording_path, +46 more |
 | `crates\ferrous-output\src\join.rs` | 1057 | JoinError, JoinOutcome, vertical_segments, joined_vertical_path, join_vertical_segments, recording_segments, joined_recording_path, join_recording_segments |
 | `crates\ferrous-output\src\stats.rs` | 1019 | FailureClass, as_str, OutputFailure, OutputStats, set_secrets, scrub, bitrate_kbps, muxer_bytes, record_video_pts, record_video_span, +26 more |
 | `crates\ferrous-output\src\es_mux.rs` | 988 | EsKind, from_format, ffmpeg_format, EsMux, new, frame, next |

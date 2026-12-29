@@ -1,3 +1,5 @@
+//! The Record settings tab: recording folder, format, and encoder.
+
 use super::*;
 use crate::icons::Icon;
 use crate::kit;

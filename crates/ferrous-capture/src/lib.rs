@@ -139,6 +139,7 @@ pub fn set_gpu_capture(on: bool) {
     GPU_CAPTURE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether GPU-resident capture is currently on (see [`set_gpu_capture`]). Off by default.
 pub fn gpu_capture() -> bool {
     GPU_CAPTURE.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -220,6 +221,11 @@ pub trait Source: Send {
     fn set_activity(&mut self, _activity: SourceActivity) {}
 }
 
+/// Build the source described by `config`, sharing resources through `ctx`.
+///
+/// Also reaps any capture threads that outlived their bound (a hung driver): every new source is a
+/// chance to clean them up, since this is the only process-wide trigger that exists without an
+/// engine timer (see `stuck::reap_stuck_captures`).
 pub fn create_source(
     config: &SourceConfig,
     ctx: &SourceContext,
@@ -646,6 +652,7 @@ pub struct DisplayTarget {
 /// itself takes an explicit limit.
 pub const MAX_CAPTURE_WINDOWS: usize = 400;
 
+/// The monitors available for display capture. Empty where the platform has no display enumeration.
 pub fn list_monitors() -> Vec<MonitorInfo> {
     #[cfg(windows)]
     {
@@ -684,6 +691,8 @@ pub fn list_audio_apps() -> Vec<String> {
     v
 }
 
+/// The top-level windows available for window capture. Empty where the platform has no window
+/// enumeration.
 pub fn list_windows() -> Vec<WindowInfo> {
     #[cfg(windows)]
     {

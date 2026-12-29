@@ -59,6 +59,9 @@ pub struct AudioFeed {
 }
 
 impl AudioFeed {
+    /// An [`AudioFeed`] with a drop counter, so a stall stays visible after the fact. A caller with
+    /// no counter (a test, or a mixer that does not track drops) can use the `From<Receiver>`
+    /// conversion instead, which leaves `dropped` as `None`.
     pub fn new(rx: Receiver<AudioChunk>, dropped: Arc<AtomicU64>) -> Self {
         Self {
             rx,
@@ -103,6 +106,8 @@ pub struct OutputConfig {
 }
 
 impl OutputConfig {
+    /// The mixer tracks (0-based) to include, one audio stream each. An empty `audio_tracks` means
+    /// track 0, so this always returns at least one track.
     pub fn tracks(&self) -> Vec<usize> {
         if self.audio_tracks.is_empty() {
             vec![0]
@@ -143,6 +148,9 @@ pub fn stream_url(server: &str, key: &str) -> String {
     }
 }
 
+/// The path a new recording will be written to: `folder`, a stem from `filename_format`, and the
+/// extension for `format`. If a file already exists there, a ` (n)` suffix is added until the path
+/// is free, so an existing recording is never overwritten.
 pub fn recording_path(folder: &Path, filename_format: &str, format: RecordingFormat) -> PathBuf {
     let stem = recording_stem(filename_format);
     let mut path = folder.join(format!("{stem}.{}", format.extension()));
@@ -229,6 +237,8 @@ pub fn encoder_layout(es: &ferrous_core::EncoderSettings) -> convert::YuvLayout 
 /// deliver NV12 itself, which makes converting in Ferrous the cheap choice.
 static GPU_NV12: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Set by the engine while the GPU compositor is in use, so outputs know the compositor can hand
+/// them finished NV12 and Ferrous need not convert on the CPU (see [`effective_conversion`]).
 pub fn set_gpu_nv12(on: bool) {
     GPU_NV12.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -2054,10 +2064,12 @@ impl Output {
         self.needs_base_frames
     }
 
+    /// The process id of the FFmpeg child this output drives.
     pub fn pid(&self) -> u32 {
         self.child.lock().id()
     }
 
+    /// How long this output has been running.
     pub fn elapsed(&self) -> Duration {
         self.started.elapsed()
     }

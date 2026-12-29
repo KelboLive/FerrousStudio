@@ -1,3 +1,5 @@
+//! The Audio settings tab: microphone and desktop device selection and levels.
+
 use super::*;
 use crate::icons::Icon;
 use crate::kit;

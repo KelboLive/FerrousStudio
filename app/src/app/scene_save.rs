@@ -1,3 +1,7 @@
+//! Scene autosave: a worker that keeps collection serialization and fsync off the window's paint
+//! thread. One worker preserves save order; a forced save flushes the queue before writing the final
+//! snapshot synchronously.
+
 use ferrous_core::{library::Library, SceneCollection};
 use std::sync::mpsc::{self, Sender};
 
