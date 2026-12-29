@@ -117,9 +117,9 @@ pub const EVIDENCE: &[Evidence] = &[
     Evidence {
         id: "work-1080p60-gpu",
         what: "render work per frame, 1920x1080 at 60 fps, GPU compositor",
-        value: 2.49,
+        value: 1.13,
         unit: "ms/frame",
-        source: "tools/pipeline-budget-baseline.json scene \"light\" (captured 2026-12-04, RTX 4070 Ti SUPER): workMs.mean 2.49",
+        source: "tools/pipeline-budget-baseline.json scene \"light\" (captured 2026-12-09, RTX 4070 Ti SUPER): workMs.mean 1.13",
         estimate: false,
     },
     Evidence {
@@ -133,17 +133,17 @@ pub const EVIDENCE: &[Evidence] = &[
     Evidence {
         id: "work-4k60-gpu",
         what: "render work per frame, 3840x2160 at 60 fps, GPU compositor",
-        value: 7.53,
+        value: 2.91,
         unit: "ms/frame",
-        source: "tools/pipeline-budget-baseline.json scene \"4k\" (captured 2026-12-04): workMs.mean 7.53, 17 lagged frames in 10 s",
+        source: "tools/pipeline-budget-baseline.json scene \"4k\" (captured 2026-12-09): workMs.mean 2.91, 0 lagged frames in 10 s",
         estimate: false,
     },
     Evidence {
         id: "work-1440p60-gpu",
         what: "render work per frame, 2560x1440 at 60 fps, GPU compositor",
-        value: 3.80,
+        value: 1.59,
         unit: "ms/frame",
-        source: "ESTIMATE: interpolated between the measured 1080p60 (2.49 ms) and 4K60 (7.53 ms) rows of tools/pipeline-budget-baseline.json by pixel count; no 1440p row exists yet (experiment: add a 1440p scene to tools/pipeline-budget.ps1)",
+        source: "ESTIMATE: interpolated between the measured 1080p60 (1.13 ms) and 4K60 (2.91 ms) rows of tools/pipeline-budget-baseline.json by pixel count; no 1440p row exists yet (experiment: add a 1440p scene to tools/pipeline-budget.ps1)",
         estimate: true,
     },
     Evidence {
@@ -165,9 +165,9 @@ pub const EVIDENCE: &[Evidence] = &[
     Evidence {
         id: "canvas-4k-baseline-vram",
         what: "VRAM the 4K bench scene itself holds",
-        value: 33.0,
+        value: 50.0,
         unit: "MiB",
-        source: "tools/pipeline-budget-baseline.json scene \"4k\": pipe.vramMB 33",
+        source: "tools/pipeline-budget-baseline.json scene \"4k\" (captured 2026-12-09): pipe.vramMB 50",
         estimate: false,
     },
 ];
@@ -188,7 +188,7 @@ pub const RULES: &[Evidence] = &[
         what: "a software encoder at 4K above 30 fps",
         value: 0.0,
         unit: "rule",
-        source: "ESTIMATE (a rule of thumb, not a measurement; experiment: tools/gpu-encode-budget.ps1 -Rows x264): docs/archive/APP-ERIC.md warning `4k-software`: \"4K or larger output, above 30 fps, software encoder. Most CPUs cannot encode 4K60 live; frames arrive late.\"",
+        source: "ESTIMATE (a rule of thumb, not a measurement; experiment: cargo run -p ferrous-bench --example autotune, which measures encoder candidates): docs/archive/APP-ERIC.md warning `4k-software`: \"4K or larger output, above 30 fps, software encoder. Most CPUs cannot encode 4K60 live; frames arrive late.\"",
         estimate: true,
     },
     Evidence {
@@ -375,7 +375,7 @@ fn encode_verdict(class: EncoderClass, tier: Tier, _fps: u32) -> Capability {
             Tier::Medium => Capability::Marginal(format!(
                 "x264 at 1440p60 competes with the game for the CPU: the stream is encoded on the \
                  CPU, and this is the size where the guide stops recommending it ({}). It works if \
-                 the CPU has room; measure with tools/gpu-encode-budget.ps1 -Rows x264.",
+                 the CPU has room; measure it with cargo run -p ferrous-bench --example autotune.",
                 source("rule-software-4k-live")
             )),
             Tier::High => Capability::Marginal(format!(
@@ -394,7 +394,7 @@ fn encode_verdict(class: EncoderClass, tier: Tier, _fps: u32) -> Capability {
             _ => Capability::Marginal(format!(
                 "This encoder has no zero-copy path in this build ({}), so every frame crosses the \
                  pipe as BGRA instead of NV12 ({}). It works at {} and costs more CPU and PCIe than \
-                 NVENC; measure it with tools/gpu-encode-budget.ps1.",
+                 NVENC; measure it with cargo run -p ferrous-bench --example autotune.",
                 source("rule-amf-qsv-not-zero-copy"),
                 source("rule-pipe-bytes"),
                 tier.label()
@@ -691,7 +691,7 @@ mod tests {
         let v = ge4070().capability(3840, 2160, 60, "h264_nvenc");
         let reason = v.reason().expect("4K NVENC is not Ok").to_string();
         assert!(matches!(v, Capability::Marginal(_)), "{v:?}");
-        assert!(reason.contains("7.53"), "{reason}");
+        assert!(reason.contains("2.91"), "{reason}");
         assert!(reason.contains("HARDWARE.md"), "{reason}");
         // 1080p and 1440p NVENC are inside the measured/estimated envelope.
         assert_eq!(

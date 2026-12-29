@@ -2,7 +2,7 @@
 <#
 .SYNOPSIS
     Conservative disk cleanup for this dev machine: Ferrous/cargo build output,
-    crash dumps and stale package trees.
+    crash dumps and old scratch.
 
 .DESCRIPTION
     Validation runs leave several GB of scratch under %TEMP%, and cargo test
@@ -16,10 +16,9 @@
       1  target\debug, target\ci-test           cargo dev/test profiles
                                                 (target\release only with -IncludeRelease)
       2  %LOCALAPPDATA%\CrashDumps\*.dmp *.txt  WER crash dumps, ours and others'
-      3  target\qt-package-* but the newest     stale package trees
-      4  %TEMP%\ferrous-*, %TEMP%\opencode-*    only with -OlderThanDays (default 1)
-      5  WER ReportArchive/ReportQueue folders  Windows-managed, also -OlderThanDays
-      6  cargo registry *.crate tarballs        only with -CargoRegistryCache
+      3  %TEMP%\ferrous-*, %TEMP%\opencode-*    only with -OlderThanDays (default 1)
+      4  WER ReportArchive/ReportQueue folders  Windows-managed, also -OlderThanDays
+      5  cargo registry *.crate tarballs        only with -CargoRegistryCache
 
     Age rule: an item counts as old only when nothing in it was written after the
     cutoff, so a directory with a fresh log inside is held back even if its own
@@ -40,10 +39,10 @@
 
 .PARAMETER IncludeRelease
     Also offer target\release. Off by default: it is the build used for
-    packaging, benchmarks and the packaged shell.
+    packaging and benchmarks.
 
 .PARAMETER OlderThanDays
-    Age cutoff for categories 2, 4 and 5. Default 1. Use 0 to accept everything
+    Age cutoff for categories 2, 3 and 4. Default 1. Use 0 to accept everything
     written before now.
 
 .PARAMETER CargoRegistryCache
@@ -51,7 +50,7 @@
     Off by default.
 
 .PARAMETER Force
-    Run even while a build or the Qt shell is running. Does not change the
+    Run even while a build is running. Does not change the
     safety rules above; files still in use are skipped.
 
 .PARAMETER CrashDumpDir
@@ -271,7 +270,7 @@ function Add-PathCandidate {
 $busy = @(Get-Process -Name 'cargo', 'rustc', 'ninja' -ErrorAction SilentlyContinue)
 if ($busy.Count -gt 0 -and -not $Force) {
     $names = ($busy | ForEach-Object { "$($_.ProcessName)($($_.Id))" } | Sort-Object -Unique) -join ', '
-    Write-Host "Refusing to clean while a build or the Qt shell is running: $names" -ForegroundColor Red
+    Write-Host "Refusing to clean while a build is running: $names" -ForegroundColor Red
     Write-Host 'Stop it, or pass -Force (files in use are skipped anyway).'
     exit 1
 }
@@ -370,26 +369,7 @@ if (-not (Test-Path -LiteralPath $CrashDumpDir)) {
     }
 }
 
-# 3. Stale Qt package trees, newest kept.
-Write-Section 'Qt package trees (target\qt-package*)'
-$packages = @()
-if (Test-Path -LiteralPath $TargetRoot) {
-    $packages = @(Get-ChildItem -LiteralPath $TargetRoot -Directory -Force -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -eq 'qt-package' -or $_.Name -like 'qt-package-*' } |
-        Sort-Object LastWriteTime -Descending)
-}
-if ($packages.Count -eq 0) {
-    Write-Host '  none' -ForegroundColor DarkGray
-} else {
-    Write-Host ("  keeping newest  {0}" -f $packages[0].FullName) -ForegroundColor DarkGray
-    foreach ($stale in ($packages | Select-Object -Skip 1)) {
-        Add-PathCandidate -Category 'stale package' -Path $stale.FullName -NoAgeFilter `
-            -Reason ("older package tree; newest kept ({0})" -f $packages[0].Name)
-    }
-    if ($packages.Count -eq 1) { Write-Host '  no stale trees' -ForegroundColor DarkGray }
-}
-
-# 4. Our own %TEMP% entries only.
+# 3. Our own %TEMP% entries only.
 Write-Section "Own scratch in TEMP (ferrous-*, opencode-*)"
 $tempItems = @(Get-ChildItem -LiteralPath $env:TEMP -Force -ErrorAction SilentlyContinue |
     Where-Object { $_.Name -like 'ferrous-*' -or $_.Name -like 'opencode-*' })
@@ -421,7 +401,7 @@ foreach ($entry in ($tempCandidates | Sort-Object { $_.Stats.Bytes } -Descending
         -Items @($entry.Item.FullName)
 }
 
-# 5. Windows Error Reporting folders (Windows-managed; only old ones).
+# 4. Windows Error Reporting folders (Windows-managed; only old ones).
 Write-Section 'WER ReportArchive / ReportQueue'
 $werRoots = @(
     'C:\ProgramData\Microsoft\Windows\WER\ReportArchive',
@@ -446,7 +426,7 @@ foreach ($werRoot in $werRoots) {
 }
 if ($werFound -eq 0) { Write-Host '  nothing to remove' -ForegroundColor DarkGray }
 
-# 6. Optional: cargo registry tarballs (re-downloadable).
+# 5. Optional: cargo registry tarballs (re-downloadable).
 Write-Section 'Cargo registry cache (*.crate)'
 if (-not $CargoRegistryCache) {
     $size = if ($CargoRegistryCacheDir -and (Test-Path -LiteralPath $CargoRegistryCacheDir)) {

@@ -51,16 +51,16 @@ stream, and NVENC does not make a 4K canvas free.
 
 | Tier | Work per frame used | Source | Measured? |
 |---|---|---|---|
-| `Sd` | **2.49 ms** (GPU), **2.01 ms** (CPU compositor) | hardcoded in `crates/ferrous-core/src/capability.rs` (`EVIDENCE`), taken from the 2026-12-04 capture of `tools/pipeline-budget-baseline.json` scene `light` `workMs.mean 2.49`; `docs/archive/PERFORMANCE.md` "render_bench, CPU, 1080p60 light 2.01 ms work/frame" | yes |
-| `Medium` | **3.80 ms** | interpolated between the 1080p60 (2.49) and 4K60 (7.53) rows by pixel count | **estimate** |
-| `High`/`Extreme` | **7.53 ms** | hardcoded in `capability.rs`, from the 2026-12-04 capture of scene `4k` `workMs.mean 7.53` | yes |
+| `Sd` | **1.13 ms** (GPU), **2.01 ms** (CPU compositor) | hardcoded in `crates/ferrous-core/src/capability.rs` (`EVIDENCE`), taken from the 2026-12-09 capture of `tools/pipeline-budget-baseline.json` scene `light` `workMs.mean 1.13`; `docs/archive/PERFORMANCE.md` "render_bench, CPU, 1080p60 light 2.01 ms work/frame" | yes |
+| `Medium` | **1.59 ms** | interpolated between the 1080p60 (1.13) and 4K60 (2.91) rows by pixel count | **estimate** |
+| `High`/`Extreme` | **2.91 ms** | hardcoded in `capability.rs`, from the 2026-12-09 capture of scene `4k` `workMs.mean 2.91` | yes |
 
-> **The constants are from the 2026-12-04 capture and are hardcoded in `capability.rs`.**
-> `tools/pipeline-budget-baseline.json` was re-baselined on 2026-12-09 (`7ba60cc`): `light` work mean
-> is now **1.13 ms** and `4k` **2.91 ms** (VRAM 50 MB). The code constants have **not** been updated to
-> match — that is a pending code task, not something this page should paper over. The verdicts below are
-> unchanged either way: both the old and the new numbers sit well under half the 16.67 ms frame budget on
-> the render side, so every `Marginal` here comes from the encode side, not the render side.
+> **The constants match the 2026-12-09 re-baseline of `tools/pipeline-budget-baseline.json` (`7ba60cc`):**
+> `light` work mean **1.13 ms**, `4k` **2.91 ms** (VRAM 50 MB). The first capture (2026-12-04) measured
+> 2.49 / 7.53 ms and 33 MB; the code kept those numbers after the re-baseline and was brought in line on
+> 2026-12-29. The verdicts below are unchanged either way: both the old and the new numbers sit well
+> under half the 16.67 ms frame budget on the render side, so every `Marginal` here comes from the encode
+> side, not the render side.
 
 The frame budget is 16.67 ms at 60 fps (`docs/archive/PERFORMANCE.md`). A tier is `Marginal` when its work
 is over **half** the budget (the rest is the game, the UI, capture and the encoder), which is the
@@ -111,13 +111,13 @@ that adds an uncited number, or marks a rule an estimate without saying so, fail
 
 | id | Value | Source |
 |---|---|---|
-| `work-1080p60-gpu` | 2.49 ms/frame | hardcoded in `capability.rs`; the 2026-12-04 capture of `tools/pipeline-budget-baseline.json` scene `light` on the RTX 4070 Ti SUPER had `workMs.mean 2.49` (the file was re-baselined 2026-12-09 to 1.13 — see the note in §1) |
+| `work-1080p60-gpu` | 1.13 ms/frame | hardcoded in `capability.rs`; the 2026-12-09 capture of `tools/pipeline-budget-baseline.json` scene `light` on the RTX 4070 Ti SUPER had `workMs.mean 1.13` (the first capture, 2026-12-04, had 2.49 — see the note in §1) |
 | `work-1080p60-cpu` | 2.01 ms/frame | `docs/archive/PERFORMANCE.md`: "render_bench, CPU, 1080p60 light 2.01 ms work/frame" |
-| `work-4k60-gpu` | 7.53 ms/frame | hardcoded in `capability.rs`; the 2026-12-04 capture of scene `4k` had `workMs.mean 7.53` (re-baselined 2026-12-09 to 2.91) |
-| `work-1440p60-gpu` | 3.80 ms/frame (**estimate**) | interpolation between the two rows above by pixel count — no 1440p row exists |
+| `work-4k60-gpu` | 2.91 ms/frame | hardcoded in `capability.rs`; the 2026-12-09 capture of scene `4k` had `workMs.mean 2.91` (the first capture, 2026-12-04, had 7.53) |
+| `work-1440p60-gpu` | 1.59 ms/frame (**estimate**) | interpolation between the two rows above by pixel count — no 1440p row exists |
 | `frame-budget-60` | 16.67 ms | `docs/archive/PERFORMANCE.md`: "at 60 fps a frame is 16.7 ms" |
 | `canvas-4k-shared-ring` | 94.95 MiB | `docs/archive/ENC-PROBE.md`, gate `4K vram encoder`: 94.95 MiB at 4K (3 × 3840 × 2160 × 4) |
-| `canvas-4k-baseline-vram` | 33 MiB | hardcoded in `capability.rs`; the 2026-12-04 capture of scene `4k` had `pipe.vramMB 33` (re-baselined 2026-12-09 to 50) |
+| `canvas-4k-baseline-vram` | 50 MiB | hardcoded in `capability.rs`; the 2026-12-09 capture of scene `4k` had `pipe.vramMB 50` (the first capture, 2026-12-04, had 33) |
 | `rule-4k60-output-untested` | 4K60 end to end | `docs/HARDWARE.md`: "4K60 recording and streaming, end to end \| Untested \| No 4K screen to try it on" |
 | `rule-software-4k-live` | software at 4K above 30 fps (**estimate**) | `docs/archive/APP-ERIC.md` warning `4k-software`: "Most CPUs cannot encode 4K60 live; frames arrive late." |
 | `rule-two-machines-validated` | 2 adapters | `docs/HARDWARE.md`: the GPU compositor and zero-copy NVENC are tested on the RTX 4070 Ti SUPER and the RTX 2070 SUPER only |
@@ -128,7 +128,7 @@ that adds an uncited number, or marks a rule an estimate without saying so, fail
 
 | Estimate | What is assumed | Experiment | What it would change |
 |---|---|---|---|
-| 1440p60 = 3.80 ms/frame | work scales with pixel count between the measured 1080p60 and 4K60 points | add a `1440` scene to `render_bench` (`pipeline-budget.ps1 -Update` after it) | the `Medium` render threshold; if it lands above 8.3 ms (half the 60 fps budget) 1440p60 becomes Marginal on the measured card too |
+| 1440p60 = 1.59 ms/frame | work scales with pixel count between the measured 1080p60 and 4K60 points | add a `1440` scene to `render_bench` (`pipeline-budget.ps1 -Update` after it) | the `Medium` render threshold; if it lands above 8.3 ms (half the 60 fps budget) 1440p60 becomes Marginal on the measured card too |
 | software at 1440p60/4K | "most CPUs cannot keep 4K live" (`docs/archive/APP-ERIC.md`) | the old `tools/gpu-encode-budget.ps1` was removed with the Qt cleanup (`baabbad`); re-home this experiment before running it — `cargo run -p ferrous-bench --example autotune` measures encoder candidates, or hand-run an x264 encode on the two validated hosts | whether the `Software` row at 1440p60 stays Marginal or becomes `No`, and where the 4K `No` starts |
 | 4K60 with NVENC | the canvas is measured, the *output* is not | `pwsh -File tools/encode-probe.ps1 -Keep` on a 4K display, plus `render_bench … encode4k` | whether 4K60 becomes `Ok`; today it must stay `Marginal` |
 

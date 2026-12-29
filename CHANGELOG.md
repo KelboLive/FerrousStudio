@@ -5,6 +5,9 @@ Newest first. What changed for people using the app. Older entries link to work 
 
 ## Unreleased
 
+- The hardware capability warnings (Settings → Video, and the presets) quote the current render measurements —
+  1.13 ms of work per frame at 1080p60, 2.91 ms at 4K60 — instead of the older first-capture numbers. The
+  warnings themselves are unchanged, and the "measure it yourself" hint now names a tool that still exists.
 - **Mixer meters** keep moving while levels change instead of freezing, and stay smooth whenever the window is
   visible, even if another window has focus. They still settle when levels are steady and stop while minimised or
   covered.
