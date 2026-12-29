@@ -218,15 +218,12 @@ fn decode_frame(
             classify,
             measure,
         ),
-        image::ImageFormat::Png => png.decode(bytes, pool, classify, measure).or_else(|| {
-            decode_with(
-                image::codecs::png::PngDecoder::new(Cursor::new(bytes)).ok()?,
-                pool,
-                rgb,
-                classify,
-                measure,
-            )
-        }),
+        // General PNG decode was faster on mixed and sparse transparent 1080p overlays.
+        // Keep the specialized reader for PNGs the general path refuses.
+        image::ImageFormat::Png => image::codecs::png::PngDecoder::new(Cursor::new(bytes))
+            .ok()
+            .and_then(|decoder| decode_with(decoder, pool, rgb, classify, measure))
+            .or_else(|| png.decode(bytes, pool, classify, measure)),
         image::ImageFormat::WebP => decode_with(
             image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).ok()?,
             pool,
@@ -238,9 +235,7 @@ fn decode_frame(
     }
 }
 
-/// Reads the PNGs a transparent page arrives as. Those are always whole-canvas 8-bit RGBA, so this
-/// unpacks one in a single step and then turns each row into finished BGRA in one pass, which costs
-/// about a third of what a general decoder does. Any other PNG is left to that.
+/// Fallback reader for whole-canvas 8-bit RGBA PNGs rejected by the general decoder.
 struct PngReader {
     inflate: libdeflater::Decompressor,
     /// The compressed stream, when the file has it in several pieces.
@@ -2596,6 +2591,79 @@ mod tests {
         }
     }
 
+    /// Interleaved A/B at overlay and canvas sizes, including alpha-heavy and sparse pages.
+    #[test]
+    #[ignore = "prints PNG decoder timings; run with --ignored --nocapture"]
+    fn bench_png_decoder_crossover() {
+        const ITERS: u32 = 80;
+        for (w, h) in [(801u32, 451u32), (1920, 1080)] {
+            let mut mixed = vec![0u8; (w * h * 4) as usize];
+            let mut sparse = vec![0u8; mixed.len()];
+            for y in 0..h {
+                for x in 0..w {
+                    let p = ((y * w + x) * 4) as usize;
+                    mixed[p..p + 4].copy_from_slice(&[
+                        (x * 255 / w) as u8,
+                        (y * 255 / h) as u8,
+                        ((x ^ y) & 255) as u8,
+                        if x < w / 4 && y < h / 2 {
+                            ((x + y) & 255) as u8
+                        } else {
+                            255
+                        },
+                    ]);
+                    if x > w / 12 && x < w / 2 && y > h / 8 && y < h / 3 {
+                        sparse[p..p + 4].copy_from_slice(&[28, 48, 96, 220]);
+                    }
+                }
+            }
+            for (label, rgba) in [("mixed", &mixed), ("sparse", &sparse)] {
+                let mut encoded = Vec::new();
+                image::codecs::png::PngEncoder::new(&mut encoded)
+                    .write_image(rgba, w, h, image::ExtendedColorType::Rgba8)
+                    .unwrap();
+                let mut specialized = PngReader::default();
+                let mut specialized_pool = FramePool::default();
+                let mut general_pool = FramePool::default();
+                let mut general_rgb = Vec::new();
+                let mut specialized_us = 0u128;
+                let mut general_us = 0u128;
+                for i in 0..ITERS {
+                    let fast = |reader: &mut PngReader, pool: &mut FramePool| {
+                        let t = Instant::now();
+                        drop(reader.decode(&encoded, pool, true, false).unwrap());
+                        t.elapsed().as_micros()
+                    };
+                    let general = |pool: &mut FramePool, rgb: &mut Vec<u8>| {
+                        let t = Instant::now();
+                        drop(
+                            decode_with(
+                                image::codecs::png::PngDecoder::new(Cursor::new(&encoded)).unwrap(),
+                                pool,
+                                rgb,
+                                true,
+                                false,
+                            )
+                            .unwrap(),
+                        );
+                        t.elapsed().as_micros()
+                    };
+                    if i % 2 == 0 {
+                        specialized_us += fast(&mut specialized, &mut specialized_pool);
+                        general_us += general(&mut general_pool, &mut general_rgb);
+                    } else {
+                        general_us += general(&mut general_pool, &mut general_rgb);
+                        specialized_us += fast(&mut specialized, &mut specialized_pool);
+                    }
+                }
+                eprintln!(
+                    "PNG {w}x{h} {label}: specialized {:.3} ms, general {:.3} ms",
+                    specialized_us as f64 / (ITERS as f64 * 1000.0),
+                    general_us as f64 / (ITERS as f64 * 1000.0)
+                );
+            }
+        }
+    }
     /// Diagnostic only: decode cost of the formats the screencast can deliver, on a 1080p
     /// synthetic page. Run with
     /// `cargo test -p ferrous-capture bench_decode_paths -- --ignored --nocapture`.
@@ -2785,6 +2853,43 @@ mod tests {
         assert!(src.is_alive());
     }
 
+    #[test]
+    #[ignore = "starts two WebView2 hosts; run with --ignored --nocapture"]
+    fn two_gpu_browser_sources_share_a_process_group() {
+        let _one = SERIAL.lock();
+        let page = "data:text/html,<html><body style='margin:0'><div style='width:64px;height:64px;background:%230000ff;animation:a 1s linear infinite alternate'></div><style>@keyframes a{from{opacity:0.6}to{opacity:1}}</style></body></html>";
+        let mut sources = [
+            BrowserSource::start(page, 320, 180, 60, "", true).expect("first host"),
+            BrowserSource::start(page, 320, 180, 60, "", true).expect("second host"),
+        ];
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if sources.iter_mut().all(|s| {
+                s.latest_gpu_frame()
+                    .is_some_and(|frame| frame.gpu.is_some())
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(sources.iter_mut().all(|s| {
+            s.latest_gpu_frame()
+                .is_some_and(|frame| frame.gpu.is_some())
+        }));
+        let prefix = format!("ferrous-webview2-{}-", std::process::id());
+        let profiles = std::fs::read_dir(std::env::temp_dir())
+            .expect("temp folder")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+            .count();
+        assert_eq!(profiles, 1, "both hosts use one WebView2 process group");
+        let before = [sources[0].frame_serial(), sources[1].frame_serial()];
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(sources
+            .iter()
+            .zip(before)
+            .all(|(s, n)| s.frame_serial() > n));
+    }
     #[test]
     fn decodes_nothing_while_nobody_polls() {
         let _one = SERIAL.lock();

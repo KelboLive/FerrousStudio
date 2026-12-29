@@ -14,10 +14,11 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use windows::Foundation::TypedEventHandler;
 
 use anyhow::{Context, Result};
 use ferrous_core::VideoFrame;
@@ -26,7 +27,7 @@ use webview2_com::{
     CreateCoreWebView2EnvironmentCompletedHandler,
     Microsoft::Web::WebView2::Win32::{
         CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2Controller,
-        ICoreWebView2Controller2, ICoreWebView2Environment3, COREWEBVIEW2_COLOR,
+        ICoreWebView2Controller2, ICoreWebView2Environment10, COREWEBVIEW2_COLOR,
     },
 };
 use windows::core::{w, Interface, PCWSTR};
@@ -52,8 +53,9 @@ use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, DispatchMessageW, PeekMessageW, ShowWindow, TranslateMessage,
-    MSG, PM_REMOVE, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer, SetTimer, ShowWindow,
+    TranslateMessage, MSG, SW_SHOWNOACTIVATE, WM_TIMER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_POPUP,
 };
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{Compositor, Visual};
@@ -126,6 +128,37 @@ impl Drop for WebViewHost {
     }
 }
 
+/// One user-data folder per live group of browser sources. WebView2 environments with the same
+/// folder use one browser process group, even when each source owns a separate STA and controller.
+struct SharedProfile(std::path::PathBuf);
+
+impl Drop for SharedProfile {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            log::debug!("webview host: the shared profile folder was left behind: {e}");
+        }
+    }
+}
+
+fn shared_profile() -> Result<Arc<SharedProfile>> {
+    static CURRENT: OnceLock<Mutex<Weak<SharedProfile>>> = OnceLock::new();
+    let mut current = CURRENT.get_or_init(|| Mutex::new(Weak::new())).lock();
+    if let Some(profile) = current.upgrade() {
+        return Ok(profile);
+    }
+    let path = std::env::temp_dir().join(format!(
+        "ferrous-webview2-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&path).context("create the shared WebView2 profile folder")?;
+    let profile = Arc::new(SharedProfile(path));
+    *current = Arc::downgrade(&profile);
+    Ok(profile)
+}
 /// The host thread: sets up the composition host, then polls the frame pool until stopped.
 fn run(
     url: &str,
@@ -179,18 +212,9 @@ fn run(
     let root_visual = compositor.CreateContainerVisual().context("root visual")?;
     desktop_target.SetRoot(&root_visual).context("SetRoot")?;
 
-    // 4. WebView2 environment and composition controller. The profile is a temp folder of its own,
-    //    removed on the way out (the CDP browser's profile is handled the same way).
-    let profile = std::env::temp_dir().join(format!(
-        "ferrous-webview2-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&profile).context("create the WebView2 profile folder")?;
-    let profile_str = profile.to_string_lossy().into_owned();
+    // 4. Each source keeps its own STA/controller while sharing WebView2's process group.
+    let profile = shared_profile()?;
+    let profile_str = profile.0.to_string_lossy().into_owned();
 
     let environment = {
         let (tx, rx) = mpsc::channel();
@@ -218,14 +242,23 @@ fn run(
             .context("CreateCoreWebView2Environment")?
     };
 
+    // Separate profiles preserve each source's cookies/storage while the shared user-data folder
+    // lets WebView2 reuse its browser process group. Older runtimes fall back to CDP.
+    let environment10: ICoreWebView2Environment10 = environment
+        .cast()
+        .context("WebView2 runtime does not support multiple profiles")?;
+    let options = unsafe { environment10.CreateCoreWebView2ControllerOptions() }
+        .context("CreateCoreWebView2ControllerOptions")?;
+    static NEXT_PROFILE: AtomicU64 = AtomicU64::new(1);
+    let name = format!("source-{}", NEXT_PROFILE.fetch_add(1, Ordering::Relaxed));
+    let name = CoTaskMemPWSTR::from(name.as_str());
+    unsafe { options.SetProfileName(*name.as_ref().as_pcwstr()) }.context("SetProfileName")?;
     let composition_controller = {
         let (tx, rx) = mpsc::channel();
         CreateCoreWebView2CompositionControllerCompletedHandler::wait_for_async_operation(
             Box::new(move |handler| unsafe {
-                let env3: ICoreWebView2Environment3 = environment
-                    .cast()
-                    .map_err(webview2_com::Error::WindowsError)?;
-                env3.CreateCoreWebView2CompositionController(hwnd, &handler)
+                environment10
+                    .CreateCoreWebView2CompositionControllerWithOptions(hwnd, &options, &handler)
                     .map_err(webview2_com::Error::WindowsError)
             }),
             Box::new(move |error_code, controller| {
@@ -345,58 +378,79 @@ fn run(
     let mut ring = Ring::new(&d11, &d11c, item_size.Width as u32, item_size.Height as u32)
         .context("the copy ring")?;
 
-    // 11. Poll. WebView2's compositor only produces a frame when the page repaints, so a still page
-    //     leaves the pool empty; on an empty poll the thread rests briefly and pumps messages so the
-    //     compositor can breathe. Resting (not yielding in a spin) keeps an idle source idle.
+    // 11. The frame-arrival event wakes this STA through its message queue. A 16 ms timer is a
+    //     fallback for missed notifications and lets Drop stop an otherwise idle host promptly.
+    let arrived = Arc::new(AtomicBool::new(false));
+    let callback_arrived = arrived.clone();
+    let frame_token = pool.FrameArrived(&TypedEventHandler::<
+        Direct3D11CaptureFramePool,
+        windows::core::IInspectable,
+    >::new(move |_, _| {
+        callback_arrived.store(true, Ordering::Release);
+        Ok(())
+    }))?;
+    let timer = unsafe { SetTimer(None, 0, 16, None) };
+    if timer == 0 {
+        let _ = pool.RemoveFrameArrived(frame_token);
+        anyhow::bail!("webview host: could not create the frame fallback timer");
+    }
     let stats_on = std::env::var("FERROUS_CAPTURE_STATS").is_ok_and(|v| v == "1");
     let mut stats = HostStats::new(stats_on);
+    let mut msg = MSG::default();
     while !stop.load(Ordering::Relaxed) {
-        match pool.TryGetNextFrame() {
-            Ok(frame) => {
-                let surface = frame.Surface().context("frame.Surface")?;
-                let access = surface
-                    .cast::<IDirect3DDxgiInterfaceAccess>()
-                    .context("cast to IDirect3DDxgiInterfaceAccess")?;
-                let texture = unsafe { access.GetInterface::<ID3D11Texture2D>() }
-                    .context("GetInterface<ID3D11Texture2D>")?;
-                let started = Instant::now();
-                match ring.publish(&d11c, &texture) {
-                    Ok(Some(gpu_frame)) => {
-                        stats.copied(started.elapsed());
-                        *latest.lock() = Some(gpu_frame);
-                        serial.fetch_add(1, Ordering::Relaxed);
+        let result = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if result.0 <= 0 {
+            break;
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if arrived.swap(false, Ordering::Acquire) || msg.message == WM_TIMER {
+            loop {
+                match pool.TryGetNextFrame() {
+                    Ok(frame) => {
+                        let surface = frame.Surface().context("frame.Surface")?;
+                        let access = surface
+                            .cast::<IDirect3DDxgiInterfaceAccess>()
+                            .context("cast to IDirect3DDxgiInterfaceAccess")?;
+                        let texture = unsafe { access.GetInterface::<ID3D11Texture2D>() }
+                            .context("GetInterface<ID3D11Texture2D>")?;
+                        let started = Instant::now();
+                        match ring.publish(&d11c, &texture) {
+                            Ok(Some(gpu_frame)) => {
+                                stats.copied(started.elapsed());
+                                *latest.lock() = Some(gpu_frame);
+                                serial.fetch_add(1, Ordering::Relaxed);
+                            }
+                            // Every slot still held by the compositor: drop the frame, do no GPU work.
+                            Ok(None) => stats.dropped(),
+                            Err(e) => {
+                                stats.failed();
+                                log::warn!("webview host: the copy into the ring failed: {e}");
+                            }
+                        }
+                        // Give the buffer back to WebView2's pool; without this the pool exhausts after two.
+                        if let Err(e) = frame.Close() {
+                            log::warn!("webview host: frame.Close failed: {e}");
+                        }
                     }
-                    // Every slot still held by the compositor: drop the frame, do no GPU work.
-                    Ok(None) => stats.dropped(),
-                    Err(e) => {
-                        stats.failed();
-                        log::warn!("webview host: the copy into the ring failed: {e}");
-                    }
+                    Err(_) => break,
                 }
-                // Give the buffer back to WebView2's pool; without this the pool exhausts after two.
-                if let Err(e) = frame.Close() {
-                    log::warn!("webview host: frame.Close failed: {e}");
-                }
-            }
-            Err(_) => {
-                // The pool is empty: rest briefly instead of spinning. Messages are still pumped
-                // below, so the compositor keeps breathing; a 60 fps source is picked up well
-                // inside this rest, so latency is unaffected.
-                std::thread::sleep(Duration::from_millis(2));
             }
         }
         stats.log(width, height);
-        pump_messages();
     }
+    unsafe {
+        let _ = KillTimer(None, timer);
+    }
+    let _ = pool.RemoveFrameArrived(frame_token);
 
     // 12. Clean up: stop the session, drop the COM objects (which ends the WebView2 process), destroy
     //     the window, and remove the profile folder.
     let _ = session.Close();
     unsafe {
         let _ = DestroyWindow(hwnd);
-    }
-    if let Err(e) = std::fs::remove_dir_all(&profile) {
-        log::debug!("webview host: the profile folder was left behind: {e}");
     }
     Ok(())
 }
@@ -490,17 +544,5 @@ impl HostStats {
             avg_ms,
             max_ms
         );
-    }
-}
-
-/// Pumps window messages so the WebView2 compositor keeps producing frames.
-fn pump_messages() {
-    unsafe {
-        let mut msg = std::mem::zeroed::<MSG>();
-        // PeekMessageW only drains queued messages (doesn't block).
-        if PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
     }
 }
