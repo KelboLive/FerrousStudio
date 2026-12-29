@@ -1,3 +1,9 @@
+//! Virtual camera source: exposes the composed output as a webcam device.
+//!
+//! This file implements the virtual camera source, which makes the composed
+//! output available to other applications as a webcam. Agents working on
+//! virtual camera integration should read this first.
+
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
 use std::ffi::c_void;

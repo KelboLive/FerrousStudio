@@ -1,3 +1,9 @@
+//! Update FFI tests: signature verification and update package handling.
+//!
+//! These tests verify the update system: signature verification (ed25519),
+//! update package parsing, and update application. Agents working on the
+//! update system should read this first.
+
 use std::ffi::{c_char, CStr, CString};
 use std::path::{Path, PathBuf};
 

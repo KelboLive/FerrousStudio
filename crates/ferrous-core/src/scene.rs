@@ -1,3 +1,10 @@
+//! Scene: the collection of sources, their transforms, and how they're organized.
+//!
+//! This file defines the scene graph (what sources exist, how they're arranged),
+//! scene collections (groups of sources), and scene operations (add, remove,
+//! transform). Agents working on scene editing or source management should
+//! read this first.
+
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 

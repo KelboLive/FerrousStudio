@@ -1,3 +1,10 @@
+//! Shared preview GPU tests: compose a known pattern, read it back on a second
+//! D3D11 device, and assert byte-for-byte parity (the spike's verifier shape).
+//!
+//! These tests verify that the GPU compositor produces identical output when
+//! read back on a different device (the shared preview path). This is critical
+//! for the preview feature where the UI reads back GPU output on a separate device.
+
 // ---------------------------------------------------------------------------
 // Shared preview GPU test: compose a known pattern, read it back on a second
 // D3D11 device, and assert byte-for-byte parity (the spike's verifier shape).

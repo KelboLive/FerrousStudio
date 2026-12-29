@@ -1,3 +1,9 @@
+//! Output statistics: frames, bytes, and performance metrics for recording and streaming.
+//!
+//! This file tracks output statistics (frames written, bytes written, timing)
+//! and provides metrics for the UI and logging. Agents working on output
+//! monitoring or performance reporting should read this first.
+
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;

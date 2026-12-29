@@ -1,3 +1,10 @@
+//! Settings: what the user can change, how it's stored, and how changes are detected.
+//!
+//! This file defines the settings schema (what fields exist), serialization
+//! (how they're saved to disk), and change detection (what changed between
+//! two settings snapshots). Agents working on settings UI or settings
+//! persistence should read this first.
+
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
