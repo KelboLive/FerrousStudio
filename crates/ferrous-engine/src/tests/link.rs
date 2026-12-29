@@ -3,6 +3,7 @@
 //! Tests Ferrous Link GPU paths, sync behavior, and encoder trouble handling.
 
 use super::*;
+use crate::links::{apply_link_settings, link_fps, link_sender_config};
 
 mod link_gpu_tests {
     use super::*;
