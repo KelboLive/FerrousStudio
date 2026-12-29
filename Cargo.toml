@@ -97,7 +97,7 @@ rcgen = "0.14"
 sha2 = "0.11"
 base64 = "0.23"
 libloading = "0.9"
-lz4_flex = "0.14"
+lz4_flex = "1.0"
 chacha20poly1305 = "0.11"
 pakery-core = "0.6"
 pakery-crypto = { version = "0.6", features = ["ristretto255"] }
