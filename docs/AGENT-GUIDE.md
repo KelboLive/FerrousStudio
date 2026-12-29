@@ -32,10 +32,9 @@ Reading the map first avoids scanning multiple files and grepping the whole tree
 
 ### Module-Level Docs
 
-Every major file has a `//!` doc comment at the top explaining:
-- What the file does
-- Its role in the architecture
-- Key types and functions it exports
+Most source files have a `//!` doc comment at the top explaining what the file does and its role.
+A few do not (e.g. `ferrous-nvenc/src/sys.rs` and some `settings_ui/pages` modules); for those, read
+the CODE-MAP row or the first few declarations.
 
 **Example:**
 ```rust
@@ -50,13 +49,9 @@ The doc comment tells you the file's purpose without reading the implementation.
 
 ### Rustdoc Comments
 
-All public APIs have `///` doc comments explaining:
-- What the function does
-- Arguments and their types
-- Return values
-- Usage examples (where helpful)
-
-The doc comment tells you what the function does without reading the body.
+`ferrous-engine` and `ferrous-render` public APIs are fully documented with `///` comments. Other
+crates are partially documented. A doc comment tells you what a function does without reading the
+body; where one is missing, the name and body are the guide.
 
 ## Understanding the Architecture
 
@@ -68,33 +63,32 @@ The doc comment tells you what the function does without reading the body.
 - Key design decisions
 - Performance considerations
 
-### Dependency Graph
-
-See `docs/DEPENDENCY-GRAPH.md` for:
-- Crate dependency visualization
-- Which crates depend on what
-- Ripple effects of changes
-
 ### Key Crates
 
-| Crate | Purpose | Size |
+Sizes are total `src/` lines, measured from the tree:
+
+| Crate | Purpose | Size (src lines) |
 |-------|---------|------|
-| `ferrous-core` | Settings, scene, frame types | ~2k lines |
-| `ferrous-render` | GPU/CPU compositing | ~10k lines |
-| `ferrous-engine` | Engine orchestration | ~13k lines |
-| `ferrous-capture` | Screen/window capture | ~5k lines |
-| `ferrous-output` | Recording/streaming | ~4k lines |
-| `ferrous-audio` | Audio mixing/capture | ~3k lines |
-| `app` | egui window | ~8k lines |
+| `ferrous-core` | Settings, scene, frame types | ~11k |
+| `ferrous-render` | GPU/CPU compositing | ~30k |
+| `ferrous-engine` | Engine orchestration | ~24k |
+| `ferrous-capture` | Screen/window capture | ~21k |
+| `ferrous-output` | Recording/streaming | ~10k |
+| `ferrous-audio` | Audio mixing/capture | ~7k |
+| `app` | egui window | ~66k |
+
+For how the crates fit together and the data flow from capture to output, read `docs/ARCHITECTURE.md`.
 
 ## Common Patterns and Conventions
 
 ### Naming Conventions
 
-- **Functions:** `get_*`, `set_*`, `is_*`, `start_*`, `stop_*`
-- **Types:** Descriptive nouns (`Engine`, `Compositor`, `SceneCollection`)
-- **Modules:** Single responsibility, lowercase with underscores
-- **Tests:** Descriptive sentences (`test_preview_updates_when_scene_changes`)
+- **Functions:** snake_case, descriptive verbs (`start_recording`, `compose_scene`). There is no
+  enforced `get_`/`set_`/`is_` prefix scheme; names follow the domain.
+- **Types:** PascalCase nouns (`Engine`, `Compositor`, `SceneCollection`)
+- **Modules:** lowercase with underscores, single responsibility
+- **Tests:** descriptive sentences naming the behavior, no `test_` prefix
+  (e.g. `the_mode_maps_the_primary_canvas_for_a_stream_and_a_recording`)
 
 ### Error Handling
 
@@ -151,10 +145,10 @@ See `docs/DEPENDENCY-GRAPH.md` for:
 
 ### Test Naming
 
-Use descriptive sentences:
+Use descriptive sentences that name the behavior. There is no `test_` prefix:
 ```rust
 #[test]
-fn test_preview_updates_when_scene_changes() {
+fn the_mode_maps_the_primary_canvas_for_a_stream_and_a_recording() {
     // ...
 }
 ```
@@ -164,16 +158,16 @@ fn test_preview_updates_when_scene_changes() {
 Follow Arrange-Act-Assert:
 ```rust
 #[test]
-fn test_engine_starts_with_default_settings() {
+fn the_engine_starts_not_recording() {
     // Arrange
     let settings = Settings::default();
     let scenes = SceneCollection::default();
-    
+
     // Act
     let engine = Engine::start(settings, scenes);
-    
+
     // Assert
-    assert!(engine.is_recording() == false);
+    assert!(!engine.is_recording());
 }
 ```
 
@@ -227,7 +221,7 @@ python tools/generate-code-map.py
 ### Adding a New Setting
 
 1. **Add field to `ferrous-core/src/settings.rs`**
-2. **Add UI control in `app/settings_ui/`**
+2. **Add UI control in `app/src/settings_ui/`**
 3. **Add validation in engine**
 4. **Add tests**
 5. **Update docs**
@@ -244,7 +238,7 @@ python tools/generate-code-map.py
 
 1. **Add to `ferrous-output/src/`**
 2. **Add encoder support in `ferrous-encode/`**
-3. **Add UI in `app/settings_ui/`**
+3. **Add UI in `app/src/settings_ui/`**
 4. **Add tests**
 5. **Update docs**
 
