@@ -3206,6 +3206,17 @@ fn subscribe_all(audio: &AudioEngine, cfg: &OutputConfig) -> Vec<ferrous_output:
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 
 impl Engine {
+    /// Start the engine with the given settings and scenes.
+    ///
+    /// This initializes the compositor, outputs, and all subsystems. The engine
+    /// will begin processing frames and handling events.
+    ///
+    /// # Arguments
+    /// * `settings` - The application settings
+    /// * `scenes` - The scene collection to load
+    ///
+    /// # Returns
+    /// A new `Engine` instance ready to process frames.
     pub fn start(settings: Settings, scenes: SceneCollection) -> Self {
         log::info!(
             "engine starting: {}x{} @ {} fps, encoder {}",
@@ -3343,6 +3354,9 @@ impl Engine {
         self.soundboard.clone()
     }
 
+    /// Get the current settings.
+    ///
+    /// Returns a reference to the engine's settings.
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
@@ -3524,6 +3538,14 @@ impl Engine {
         }
     }
 
+    /// Replace the scene collection.
+    ///
+    /// This performs a deep compare and deep clone outside the scenes lock, then swaps
+    /// the pointer and updates the studio index. Drag overrides are cleared when the
+    /// collection changes.
+    ///
+    /// # Arguments
+    /// * `scenes` - The new scene collection
     pub fn set_scenes(&self, scenes: &SceneCollection) {
         // R12: the deep compare and the deep clone of the whole collection happen outside the
         // `scenes` lock (the render loop reads it once a frame); the lock covers only the pointer
@@ -3943,10 +3965,16 @@ impl Engine {
         self.shared.source_view.lock().clone()
     }
 
+    /// Get the studio preview frame.
+    ///
+    /// Returns the most recent preview frame for the studio view, if one has been rendered.
     pub fn studio_preview(&self) -> Option<Arc<PreviewFrame>> {
         self.shared.studio_preview.lock().clone()
     }
 
+    /// Get the main preview frame.
+    ///
+    /// Returns the most recent preview frame, if one has been rendered.
     pub fn preview(&self) -> Option<Arc<PreviewFrame>> {
         self.shared.preview.lock().clone()
     }
@@ -4127,6 +4155,9 @@ impl Engine {
         v
     }
 
+    /// Get the audio mixer.
+    ///
+    /// Returns a reference to the audio mixer for controlling audio levels and devices.
     pub fn mixer(&self) -> Arc<Mixer> {
         self.audio.mixer.clone()
     }
@@ -4142,6 +4173,9 @@ impl Engine {
         self.audio.mixer.take_device_notices()
     }
 
+    /// Get the current engine status.
+    ///
+    /// Returns the current status including recording, streaming, and replay buffer states.
     pub fn status(&self) -> EngineStatus {
         let mut st = self.shared.status.lock().clone();
         let outs = self.shared.outputs.lock();
@@ -4214,15 +4248,26 @@ impl Engine {
         (st.pipeline, st.pipeline_frames)
     }
 
+    /// Drain all pending engine events.
+    ///
+    /// Returns all events that have been queued since the last call. Events include
+    /// recording started/stopped, streaming started/stopped, and other state changes.
     pub fn drain_events(&self) -> Vec<EngineEvent> {
         self.events.try_iter().collect()
     }
 
+    /// Check if recording is active.
+    ///
+    /// Returns true if a recording is in progress or being retried.
     pub fn is_recording(&self) -> bool {
         let o = self.shared.outputs.lock();
         o.record.is_some() || o.record_retry.is_some()
     }
 
+    /// Check if streaming is active.
+    ///
+    /// Returns true if streaming is in progress, being retried, or if there are
+    /// active extra destinations.
     pub fn is_streaming(&self) -> bool {
         let o = self.shared.outputs.lock();
         o.stream.is_some() || o.stream_retry.is_some() || !o.extras.is_empty()
@@ -4264,6 +4309,9 @@ impl Engine {
             .collect()
     }
 
+    /// Get the vertical canvas preview frame.
+    ///
+    /// Returns the most recent preview frame for the vertical (9:16) canvas, if one has been rendered.
     pub fn vertical_preview(&self) -> Option<Arc<PreviewFrame>> {
         self.shared.vertical_preview.lock().clone()
     }
@@ -4288,15 +4336,29 @@ impl Engine {
         }
     }
 
+    /// Start recording to a file.
+    ///
+    /// Returns the path to the recording file once it has been created.
     pub fn start_recording(&self) -> anyhow::Result<PathBuf> {
         self.control().start_recording()
     }
+
+    /// Stop the current recording.
+    ///
+    /// Returns a `StopCompletion` indicating whether the recording was stopped successfully.
     pub fn stop_recording(&self) -> StopCompletion {
         self.control().stop_recording()
     }
+
+    /// Start streaming to the configured destinations.
     pub fn start_streaming(&self) -> anyhow::Result<()> {
         self.control().start_streaming()
     }
+
+    /// Start streaming with specific session keys for each destination.
+    ///
+    /// # Arguments
+    /// * `session_keys` - Map of destination name to (server, key) tuple
     pub fn start_streaming_with(
         &self,
         session_keys: &HashMap<String, (String, String)>,
@@ -4312,15 +4374,26 @@ impl Engine {
     ) -> anyhow::Result<()> {
         self.control().start_streaming_as(session_keys, main)
     }
+    /// Start the virtual camera output.
+    ///
+    /// Makes the composed video available to other applications as a webcam device.
     pub fn start_virtual_camera(&self) -> anyhow::Result<()> {
         self.control().start_virtual_camera()
     }
+
+    /// Stop the virtual camera output.
     pub fn stop_virtual_camera(&self) -> StopCompletion {
         self.control().stop_virtual_camera()
     }
+
+    /// Check if the virtual camera is active.
     pub fn is_virtual_camera_active(&self) -> bool {
         self.shared.outputs.lock().vcam.is_some()
     }
+
+    /// Get virtual camera status.
+    ///
+    /// Returns `(connected, frames_delivered)` if the virtual camera is active, `None` otherwise.
     pub fn virtual_camera_status(&self) -> Option<(bool, u64)> {
         self.shared.outputs.lock().vcam.as_ref().map(|v| {
             (
@@ -4329,22 +4402,39 @@ impl Engine {
             )
         })
     }
+
+    /// Check if the replay buffer is active.
     pub fn is_replay_active(&self) -> bool {
         let o = self.shared.outputs.lock();
         o.replay.is_some() || o.replay_retry.is_some()
     }
+
+    /// Start the replay buffer.
+    ///
+    /// Begins capturing frames into a circular buffer for instant replay.
     pub fn start_replay(&self) -> anyhow::Result<()> {
         self.control().start_replay()
     }
+    /// Stop the replay buffer.
     pub fn stop_replay(&self) -> StopCompletion {
         self.control().stop_replay()
     }
+
+    /// Save the replay buffer to a file.
+    ///
+    /// Returns the path to the saved replay file.
     pub fn save_replay(&self) -> anyhow::Result<PathBuf> {
         self.control().save_replay()
     }
+
+    /// Save the replay buffer and stop it.
+    ///
+    /// Returns the path to the saved replay file and the stop completion status.
     pub fn save_replay_with_completion(&self) -> anyhow::Result<(PathBuf, StopCompletion)> {
         self.control().save_replay_with_completion()
     }
+
+    /// Stop streaming to all destinations.
     pub fn stop_streaming(&self) -> StopCompletion {
         self.control().stop_streaming()
     }
@@ -4406,6 +4496,10 @@ impl Finaliser {
 }
 
 impl Control {
+    /// Check if streaming is active.
+    ///
+    /// Returns true if streaming is in progress, being retried, or if there are
+    /// active extra destinations.
     pub fn is_streaming(&self) -> bool {
         let o = self.shared.outputs.lock();
         o.stream.is_some() || o.stream_retry.is_some() || !o.extras.is_empty()
@@ -4420,6 +4514,9 @@ impl Control {
         ferrous_encode::ffmpeg::locate(&self.settings.ffmpeg_path)
     }
 
+    /// Start recording to a file.
+    ///
+    /// Returns the path to the recording file once it has been created.
     pub fn start_recording(&self) -> anyhow::Result<PathBuf> {
         self.start_recording_cancellable(&StartCancel::new())
     }
@@ -4646,6 +4743,7 @@ impl Control {
         rx
     }
 
+    /// Start streaming to the configured destinations.
     pub fn start_streaming(&self) -> anyhow::Result<()> {
         self.start_streaming_with(&HashMap::new())
     }
@@ -4954,6 +5052,7 @@ impl Control {
         finished(Ok(()))
     }
 
+    /// Check if the virtual camera is active.
     pub fn is_virtual_camera_active(&self) -> bool {
         self.shared.outputs.lock().vcam.is_some()
     }
@@ -4968,6 +5067,7 @@ impl Control {
         })
     }
 
+    /// Check if the replay buffer is active.
     pub fn is_replay_active(&self) -> bool {
         let o = self.shared.outputs.lock();
         o.replay.is_some() || o.replay_retry.is_some()

@@ -570,6 +570,13 @@ impl Renderer {
         (Backend::Cpu(Compositor::new(width, height)), None)
     }
 
+    /// Compose the given layers into a video frame.
+    ///
+    /// # Arguments
+    /// * `layers` - The scene layers to compose, in back-to-front order
+    ///
+    /// # Returns
+    /// The composed video frame
     pub fn compose(&mut self, layers: &[Layer<'_>]) -> VideoFrame {
         self.compose_timed(layers).frame
     }
@@ -757,6 +764,10 @@ impl Renderer {
         }
     }
 
+    /// Get the number of active GPU encoders.
+    ///
+    /// Returns the count of encoders currently running on the GPU compositor.
+    /// Returns 0 if using the CPU backend.
     pub fn gpu_encoder_count(&self) -> usize {
         match &self.backend {
             Backend::Gpu(g) => g.encoder_count(),
@@ -780,6 +791,10 @@ impl Renderer {
         }
     }
 
+    /// Check if the compositor can take GPU frames directly.
+    ///
+    /// Returns true if the GPU compositor backend is ready to accept GPU frames
+    /// without CPU readback.
     pub fn takes_gpu_frames(&self) -> bool {
         matches!(&self.backend, Backend::Gpu(g) if g.shared_ok())
     }
@@ -963,6 +978,10 @@ impl Renderer {
         }
     }
 
+    /// Check if the shared preview is currently live.
+    ///
+    /// Returns true if the GPU compositor is publishing the program picture
+    /// to a shared ring for other consumers.
     pub fn shared_preview_live(&self) -> bool {
         matches!(&self.backend, Backend::Gpu(g) if g.shared_preview_live())
     }
@@ -1605,6 +1624,10 @@ impl Renderer {
         }
     }
 
+    /// Get a human-readable description of the backend.
+    ///
+    /// Returns a string describing whether the compositor is using CPU or GPU,
+    /// including adapter details for GPU.
     pub fn describe(&self) -> String {
         match &self.backend {
             Backend::Cpu(_) => "CPU".into(),
@@ -1731,6 +1754,14 @@ pub struct Compositor {
 }
 
 impl Compositor {
+    /// Create a new CPU compositor with the given dimensions.
+    ///
+    /// # Arguments
+    /// * `width` - Canvas width in pixels
+    /// * `height` - Canvas height in pixels
+    ///
+    /// # Returns
+    /// A new `Compositor` instance ready to compose frames.
     pub fn new(width: u32, height: u32) -> Self {
         Self {
             width,
@@ -1739,6 +1770,9 @@ impl Compositor {
         }
     }
 
+    /// Get the compositor's canvas dimensions.
+    ///
+    /// Returns the (width, height) of the canvas this compositor produces.
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
     }
@@ -1750,6 +1784,13 @@ impl Compositor {
         self.height = height;
     }
 
+    /// Compose the given layers into a video frame.
+    ///
+    /// # Arguments
+    /// * `layers` - The scene layers to compose, in back-to-front order
+    ///
+    /// # Returns
+    /// The composed video frame
     pub fn compose(&self, layers: &[Layer<'_>]) -> VideoFrame {
         self.compose_timed(layers).0
     }

@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 288
-**Total lines:** 238,772
+**Total lines:** 238,872
 
 ## app
 
@@ -198,7 +198,7 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-engine\src\lib.rs` | 13196 | SourcePerf, LinkReceiverQuality, LinkReceiverState, PreviewConfig, SharedPreviewConfig, SharedPreviewSupport, FilterPreview, FilterPreviewStatus, MultiviewTileRequest, MultiviewGrid, +115 more |
+| `crates\ferrous-engine\src\lib.rs` | 13296 | SourcePerf, LinkReceiverQuality, LinkReceiverState, PreviewConfig, SharedPreviewConfig, SharedPreviewSupport, FilterPreview, FilterPreviewStatus, MultiviewTileRequest, MultiviewGrid, +115 more |
 | `crates\ferrous-engine\src\tests\scene.rs` | 2149 | - |
 | `crates\ferrous-engine\src\composition.rs` | 1696 | - |
 | `crates\ferrous-engine\src\sources.rs` | 836 | - |
