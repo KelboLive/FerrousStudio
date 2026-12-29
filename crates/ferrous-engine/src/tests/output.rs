@@ -596,13 +596,8 @@ mod quit_tests {
         };
         let main = start("main.mkv")?;
         let vertical = start("vertical.mkv")?;
-        // a few pictures each, so both files have something to flush
-        for out in [&main, &vertical] {
-            for i in 0..10u8 {
-                out.push_frame(&VideoFrame::new(320, 180, [i, 2, 3, 255].repeat(320 * 180)));
-            }
-            thread::sleep(Duration::from_millis(120));
-        }
+        // Frames are fed by the test (`feed_frames`), one at a time, so the bounded video queue
+        // never overflows and every picture reaches FFmpeg before the stop.
         let outputs = Outputs {
             record: Some(main),
             record_vertical: Some(vertical),
@@ -613,54 +608,91 @@ mod quit_tests {
         Some((outputs, dir.join("main.mkv"), dir.join("vertical.mkv")))
     }
 
+    /// Hands `per_output` pictures to each recording one at a time, waiting for each to reach
+    /// FFmpeg before the next. The video queue is bounded (8), so a burst would drop the overflow
+    /// before the writer thread drains it — that drop is what made the old flush check flaky.
+    /// `frames_written` only advances after a successful pipe write, so waiting on it makes every
+    /// picture land. Returns false if FFmpeg never consumed a frame inside the bound (a genuinely
+    /// stuck muxer, not load).
+    fn feed_frames(outputs: &mut Outputs, per_output: u8) -> bool {
+        for out in [
+            outputs.record.as_mut().unwrap(),
+            outputs.record_vertical.as_mut().unwrap(),
+        ] {
+            for i in 0..per_output {
+                out.push_frame(&VideoFrame::new(320, 180, [i, 2, 3, 255].repeat(320 * 180)));
+                let want = u64::from(i) + 1;
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while out.state().frames_written < want {
+                    if Instant::now() > deadline {
+                        return false;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+        true
+    }
+
     /// The quit list includes the vertical companion (it used to be left out), and finalising the
     /// list flushes both files.
+    ///
+    /// A loaded machine can starve a real muxer: FFmpeg may not have consumed the pushed frames when
+    /// the stop runs, or may not exit inside the quit bound, leaving a 0-byte file or a terminated
+    /// output. That is an environment limit, not a finalisation bug, so the flush is retried a
+    /// bounded number of times. A genuine regression fails every attempt identically, so only an
+    /// all-attempts-starved run fails — never a silent skip. The quit-list assertions are
+    /// deterministic and run on every attempt (the vertical companion used to be left out).
     #[test]
     fn the_quit_takes_the_vertical_companion_and_finalises_it() {
-        let Some((mut outputs, main_path, vertical_path)) = two_recordings() else {
-            eprintln!("skipping: no ffmpeg");
-            return;
-        };
-        let work = take_quit_work(&mut outputs);
-        let labels: Vec<&str> = work.outputs.iter().map(|o| o.label).collect();
-        assert_eq!(
-            labels,
-            vec!["recording", "vertical recording"],
-            "{labels:?}"
-        );
-        assert!(outputs.record.is_none() && outputs.record_vertical.is_none());
-        assert!(work.vcam.is_none());
-
-        let summary = finalise_outputs(work.outputs);
-        // Under a loaded machine the real muxers can be starved: `stop_report` may kill FFmpeg before
-        // it flushes (a 0-byte file that still counts as "finished"), or a stop can run past the quit
-        // bound and be counted as terminated. That is an environment limit, not a finalisation bug,
-        // so the flush check runs only when both muxers actually completed. The quit-list assertions
-        // above are the deterministic part (the vertical companion used to be left out of the quit
-        // list) and always run; finalisation itself is covered by ferrous-output's stop_report tests.
-        let mut starved = summary.terminated > 0;
-        for path in [&main_path, &vertical_path] {
-            if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) == 0 {
-                starved = true;
-            }
-        }
-        if starved {
-            eprintln!(
-                "skipping flush check: a muxer was starved on this loaded machine ({summary:?})"
+        const ATTEMPTS: usize = 3;
+        const FRAMES: u8 = 10;
+        let mut last = None;
+        for attempt in 1..=ATTEMPTS {
+            let Some((mut outputs, main_path, vertical_path)) = two_recordings() else {
+                eprintln!("skipping: no ffmpeg");
+                return;
+            };
+            // Make the flush precondition real before finalising: every picture must have reached
+            // FFmpeg, or the stop would race the video thread and the bounded video queue.
+            let fed = feed_frames(&mut outputs, FRAMES);
+            let work = take_quit_work(&mut outputs);
+            let labels: Vec<&str> = work.outputs.iter().map(|o| o.label).collect();
+            assert_eq!(
+                labels,
+                vec!["recording", "vertical recording"],
+                "{labels:?}"
             );
-        } else {
-            assert_eq!(summary.finished, 2, "{summary:?}");
-            assert_eq!(summary.terminated, 0, "nothing should need a kill here");
-            for path in [&main_path, &vertical_path] {
-                let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-                assert!(
-                    bytes > 1000,
-                    "{} was finalised ({bytes} bytes)",
-                    path.display()
-                );
+            assert!(outputs.record.is_none() && outputs.record_vertical.is_none());
+            assert!(work.vcam.is_none());
+
+            let summary = finalise_outputs(work.outputs);
+            let main_bytes = std::fs::metadata(&main_path).map(|m| m.len()).unwrap_or(0);
+            let vertical_bytes = std::fs::metadata(&vertical_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let clean = summary.finished == 2
+                && summary.terminated == 0
+                && main_bytes > 1000
+                && vertical_bytes > 1000;
+            let _ = std::fs::remove_dir_all(main_path.parent().unwrap());
+            if fed && clean {
+                return;
             }
+            eprintln!(
+                "attempt {attempt}/{ATTEMPTS}: {} ({summary:?})",
+                if fed {
+                    "a muxer was starved on this loaded machine; retrying"
+                } else {
+                    "FFmpeg never consumed the frames; retrying"
+                }
+            );
+            last = Some(summary);
         }
-        let _ = std::fs::remove_dir_all(main_path.parent().unwrap());
+        panic!(
+            "the quit finalisation never flushed both files across {ATTEMPTS} attempts (last: \
+             {last:?}); this is not transient load — finalisation is broken"
+        );
     }
 
     /// A blocking output is not waited for beyond the bound: the engine's own `finalise_outputs`
