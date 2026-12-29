@@ -14,10 +14,11 @@ A second interface, built on Qt, was dropped on 2026-12-09. Pages about it are i
 
 ## Read next
 
-1. `docs/ARCHITECTURE.md`: how it fits together and where things are.
-2. `CONTRIBUTING.md`: the checks to run.
-3. `docs/GPU-BUDGET.md`: no change may raise the app's graphics card use without a measured reason.
-4. `docs/PLUGIN-ISOLATION.md` and `docs/DEVICE-OWNERSHIP.md`, for plugin crashes and graphics card resets.
+1. `docs/CODE-MAP.md`: **read this first** — one row per source file with its size and public items. Use it to find the right file before grepping the whole repository.
+2. `docs/ARCHITECTURE.md`: how it fits together and where things are.
+3. `CONTRIBUTING.md`: the checks to run.
+4. `docs/GPU-BUDGET.md`: no change may raise the app's graphics card use without a measured reason.
+5. `docs/PLUGIN-ISOLATION.md` and `docs/DEVICE-OWNERSHIP.md`, for plugin crashes and graphics card resets.
 
 `docs/archive/` is history. The code cites some of it, and `docs/archive/PIPELINE-REBUILD-BRIEF.md` §7 lists the rules the
 render pipeline has to keep. Check the code before relying on anything else in there. Raw output of the measuring scripts
