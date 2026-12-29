@@ -3044,19 +3044,30 @@ mod tests {
             "frames kept being decoded while nothing sampled the source ({ticks} ticks in 6 s; red went {r0} -> {last_red})"
         );
         // Sampling again restarts it, so a preview that wakes up isn't left on the old picture.
+        // The CSS animation runs on wall-clock time, so the first fresh picture can have jumped by
+        // the whole pause (60+ ticks, past a fixed window from the pre-pause picture); continued
+        // motion after that first fresh picture is what proves the source resumed.
         // The failure message carries the observed state (run-6 follow-up): a bare "didn't resume"
         // spends a rerun to attribute it; frames-arrived plus the observed red movement does not.
+        let mut fresh: Option<i32> = None;
         let mut resumed = false;
         let mut polls = 0u32;
         let mut frames = 0u32;
         let mut moved_min = i32::MAX;
         let mut moved_max = i32::MIN;
-        for _ in 0..30 {
+        for _ in 0..50 {
             std::thread::sleep(Duration::from_millis(100));
             polls += 1;
             if let Some(f) = src.latest_frame() {
                 frames += 1;
-                let moved = (f.data[2] as i32 - last.data[2] as i32).rem_euclid(200);
+                let red = f.data[2] as i32;
+                let Some(base) = fresh else {
+                    if red != last_red {
+                        fresh = Some(red);
+                    }
+                    continue;
+                };
+                let moved = (red - base).rem_euclid(200);
                 moved_min = moved_min.min(moved);
                 moved_max = moved_max.max(moved);
                 if (3..60).contains(&moved) {
@@ -3065,14 +3076,24 @@ mod tests {
                 }
             }
         }
-        let movement = match (moved_min, moved_max) {
-            (i32::MAX, i32::MIN) => "no frame arrived in any poll".to_string(),
-            (lo, hi) if lo == hi => format!("every frame's red moved {lo}"),
-            (lo, hi) => format!("red movement ranged {lo}..={hi}"),
+        let movement = if fresh.is_none() {
+            if frames == 0 {
+                "no frame arrived in any poll".to_string()
+            } else {
+                format!("every frame's red stayed at the pre-pause {last_red}")
+            }
+        } else {
+            match (moved_min, moved_max) {
+                (i32::MAX, i32::MIN) => {
+                    "no newer picture arrived after the first fresh one".to_string()
+                }
+                (lo, hi) if lo == hi => format!("every frame's red moved {lo}"),
+                (lo, hi) => format!("red movement ranged {lo}..={hi}"),
+            }
         };
         assert!(
             resumed,
-            "the picture doesn't resume once the source is sampled again ({polls} polls, {frames} frames arrived, {movement}; need a red move of 3..=59)"
+            "the picture doesn't resume once the source is sampled again ({polls} polls, {frames} frames arrived, fresh={fresh:?}, {movement}; need a red move of 3..=59 from the first fresh picture)"
         );
     }
 
