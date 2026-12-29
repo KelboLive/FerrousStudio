@@ -4,8 +4,8 @@ Generated from the current tree; one row per source file, with its size and the 
 define it. Use this to find the right file before grepping the whole repository - reading large
 files is the most expensive thing a task can do.
 
-**Total .rs files:** 290
-**Total lines:** 239,417
+**Total .rs files:** 291
+**Total lines:** 239,430
 
 ## app
 
@@ -324,7 +324,7 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-render\src\gpu.rs` | 9652 | CanvasTarget, index, as_str, MultiviewTile, PipelineCounters, nv12_filter_name, add_work, accumulate, since, summary, +85 more |
+| `crates\ferrous-render\src\gpu.rs` | 9582 | CanvasTarget, index, as_str, MultiviewTile, PipelineCounters, nv12_filter_name, add_work, accumulate, since, summary, +81 more |
 | `crates\ferrous-render\src\lib.rs` | 4637 | Composed, Renderer, Backend, new, new_with_handoff, device_handoff, device_serial, new_sharing, compose, is_gpu, +100 more |
 | `crates\ferrous-render\src\gpu\shared_preview_tests.rs` | 3030 | Shared preview GPU tests: compose a known pattern, read it back on a second |
 | `crates\ferrous-render\src\gpu\tests\compose.rs` | 1580 | Rng, below |
@@ -348,6 +348,7 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-render\src\usage.rs` | 126 | ProcessUsage, vram_mb, since, process_usage |
 | `crates\ferrous-render\src\gpu\jfif_full_chroma_tests.rs` | 125 | JFIF full chroma tests. |
 | `crates\ferrous-render\src\gpu\nv12.rs` | 97 | set_nv12_jfif, set_nv12_chroma, nv12_jfif, nv12_full_chroma, set_nv12_size, set_nv12_filter, nv12_kind, nv12_size |
+| `crates\ferrous-render\src\gpu\preview.rs` | 83 | set_preview_width, take_preview, window_preview, has_preview_width, preview_size, ensure_preview_pass |
 
 ## ferrous-sysmon
 
