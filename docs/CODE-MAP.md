@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 279
-**Total lines:** 233,002
+**Total lines:** 233,068
 
 ## app
 
@@ -77,44 +77,44 @@ files is the most expensive thing a task can do.
 | `app\src\diagnostics.rs` | 313 | Inputs, save |
 | `app\src\app\menus.rs` | 308 | - |
 | `app\src\tiktok.rs` | 306 | TikTok, saved_enabled, new, enabled, request_start, cancel_start, poll_start, watch_stream, live_since, persist, +4 more |
-| `app\src\settings_ui\output.rs` | 292 | - |
-| `app\src\app\mixer.rs` | 291 | - |
+| `app\src\settings_ui\output.rs` | 296 | - |
+| `app\src\app\mixer.rs` | 295 | - |
+| `app\src\app\canvas_switch.rs` | 292 | SwitchWidths, fit, fit_header |
 | `app\src\settings_ui\pages\appearance.rs` | 289 | - |
-| `app\src\app\canvas_switch.rs` | 287 | SwitchWidths, fit, fit_header |
 | `app\src\settings_ui\pages\record.rs` | 285 | - |
+| `app\src\settings_ui\tabs.rs` | 284 | index |
 | `app\src\app\multiview.rs` | 280 | - |
-| `app\src\settings_ui\tabs.rs` | 280 | index |
 | `app\src\crash.rs` | 253 | rotate_log, install_panic_hook, install_native_crash_log |
 | `app\src\settings_ui\pages\link.rs` | 243 | - |
 | `app\src\clipboard_image.rs` | 240 | Image, new, paste_image_as_source, clipboard_dir, clipboard_name, clipboard_path, source_name, ImageClipboard |
 | `app\src\app\commands.rs` | 239 | - |
-| `app\src\settings_ui\controls.rs` | 233 | - |
-| `app\src\settings_ui\rail.rs` | 230 | - |
+| `app\src\settings_ui\controls.rs` | 237 | - |
+| `app\src\settings_ui\rail.rs` | 234 | - |
 | `app\src\settings_ui\pages\advanced.rs` | 208 | - |
 | `app\src\app\wgpu_bridge.rs` | 190 | - |
 | `app\src\help.rs` | 188 | Progress, TourEvent, tour, troubleshooting |
 | `app\src\icons.rs` | 187 | glyph, paint, tile, lead_gutter, lead_pad, lead_tile, wash_tile, hue_of, entry, entry_in, +1 more |
-| `app\src\settings_ui\search.rs` | 180 | - |
+| `app\src\settings_ui\search.rs` | 184 | - |
 | `app\src\wizard.rs` | 178 | Wizard, Outcome, new, show |
+| `app\src\app\eric_shell.rs` | 170 | - |
 | `app\src\fonts.rs` | 169 | definitions, install, family, font |
-| `app\src\app\eric_shell.rs` | 166 | - |
-| `app\src\app\library.rs` | 156 | - |
+| `app\src\app\library.rs` | 160 | - |
 | `app\src\settings_ui\pages\audio.rs` | 145 | - |
-| `app\src\app\webdocks.rs` | 135 | - |
+| `app\src\app\webdocks.rs` | 139 | - |
 | `app\src\covered.rs` | 134 | covered, watch |
 | `app\src\job.rs` | 127 | install_kill_on_exit |
 | `app\src\icon_table.rs` | 125 | Icon |
+| `app\src\app\edit_history.rs` | 122 | - |
 | `app\src\hotkeys.rs` | 121 | Hotkeys, parse, new, sync, poll_with_release, status |
-| `app\src\app\edit_history.rs` | 118 | - |
+| `app\src\app\hooks.rs` | 119 | - |
 | `app\src\starter_sounds.rs` | 116 | seed_once |
-| `app\src\app\hooks.rs` | 115 | - |
 | `app\src\startup.rs` | 113 | init, enabled, window_shown, app_ready, begin_frame, end_frame |
+| `app\src\app\toasts.rs` | 112 | - |
 | `app\src\starter_stingers.rs` | 109 | StarterStinger, is_playing_from, use_in |
-| `app\src\app\toasts.rs` | 108 | - |
-| `app\src\app\remote_tick.rs` | 100 | - |
+| `app\src\app\remote_tick.rs` | 104 | - |
+| `app\src\app\tiktok_tick.rs` | 75 | - |
 | `app\src\app\scene_save.rs` | 71 | - |
-| `app\src\app\tiktok_tick.rs` | 71 | - |
-| `app\src\app\audio_devices.rs` | 49 | - |
+| `app\src\app\audio_devices.rs` | 54 | - |
 | `app\src\brand.rs` | 36 | window_icon, logo_texture |
 | `app\src\settings_ui\pages\mod.rs` | 12 | - |
 
