@@ -1,4 +1,4 @@
-# SPLIT-PLAN-MONOLITHS — replan of record for the two ~19,000-line files
+# SPLIT-PLAN-MONOLITHS — replan of record for the two large files
 
 Status: plan of record, 2026-12-27, measured on `ui/modern-shell` at `66caf88`. **No code is moved by
 this document.** It supersedes [`archive/SPLIT-PLAN-RENDER-TIMING.md`](archive/SPLIT-PLAN-RENDER-TIMING.md),
@@ -8,6 +8,11 @@ crate's tests. The full split of either monolith stays gated on evidence (§7).
 **2026-12-29 update:** the owner approved **tests-out first, then reassess** (§9). A fresh
 re-measurement corrects the test inventory — §7's "~3,200 tail tests" missed the large `mod tests`,
 and `gpu.rs` is in fact ~49% tests. `receiver.rs` is folded in as the third debt.
+
+**2026-12-29 execution update:** tests-out completed. `gpu.rs` 19,704 → 10,053 (tests moved to
+`gpu/tests/`); engine `lib.rs` 19,683 → 13,196 (tests moved to `src/tests/`, composition section
+split into `links.rs`, `composition.rs`, `sources.rs`). Current debt: `gpu.rs` ~10k lines,
+engine `lib.rs` ~13k lines, `receiver.rs` ~7.5k lines. Full split still gated on evidence (§7).
 
 Read with [`ARCHITECTURE.md`](ARCHITECTURE.md) (the parts table) and
 [`BUILD-DISCIPLINE.md`](BUILD-DISCIPLINE.md) (why these files are searched, not read).

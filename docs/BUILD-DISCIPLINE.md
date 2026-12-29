@@ -25,7 +25,7 @@ edit with a release build spends almost all of its time linking.
 4. **Do not touch `ferrous-core` casually.** It is a dependency of everything; one field there
    rebuilds the world. Land settings changes in one pass.
 5. **Look in `docs/ARCHITECTURE.md` before grepping.** `ferrous-render/src/gpu.rs` and
-   `ferrous-engine/src/lib.rs` have about 19,000 lines each; reading them from the top is the most
+   `ferrous-engine/src/lib.rs` have about 10,000–13,000 lines each; reading them from the top is the most
    expensive thing a task can do.
 6. **One app instance, one GPU.** Probes, screenshots and benches serialise. Take the lock, do the
    work, release it - do not run two lanes' captures at once and then wonder why the numbers moved.

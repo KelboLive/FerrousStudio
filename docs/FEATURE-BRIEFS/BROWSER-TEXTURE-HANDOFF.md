@@ -184,7 +184,7 @@ The safe interim work is done and stays:
 4. **Same adapter, checked before opening.** Pass the compositor's LUID to the source at creation
    (`compositor.adapter_luid()`, `gpu.rs:5493-5500`; `SourceContext` today has ffmpeg/audio/fps/
    notice only, `ferrous-capture/src/lib.rs:120-130`, and `start_config_source` at
-   `ferrous-engine/src/lib.rs:12578-12613` creates browser sources). The host creates its **D3D12**
+   `ferrous-engine/src/lib.rs:11763-11800` creates browser sources). The host creates its **D3D12**
    device on that LUID and must make CEF's GPU process render on it too (force the
    adapter through CEF settings/flags; **verify in the spike** — Chromium's adapter choice is not
    a documented contract). Only publish GPU frames whose LUID matches. If the host cannot be put
@@ -411,7 +411,7 @@ Plan, following `GPU-BUDGET.md` §1, §3 and §6:
 |---|---|
 | `tools/browser-host` (new helper crate/program) or a C++ helper under `tools/` | CEF init, windowless OSR renderer (`GetViewRect`, `OnPaint`/`OnAcceleratedPaint`, `SetWindowlessFrameRate`, `WasHidden`, resize, CSS/URL updates), D3D12 device on the requested LUID, 3-slot shared ring + D3D12 fence, control IPC, page lifecycle, stray-page tidy. Mirror `tools/obs-host` for how helpers are built, located and spawned. |
 | `crates/ferrous-capture/src/browser.rs` | Route browser sources to the GPU host when available; keep the CDP implementation as the fallback; same `Source` trait and `CaptureSize` live handle; add stats/counters and an ignored benchmark comparing CDP vs host. `find_browser()`/`SharedBrowser` stay for the fallback. |
-| `crates/ferrous-capture/src/lib.rs` | Extend `SourceContext` with the compositor adapter LUID (or a browser-specific target), create the host path there and in the engine's `start_config_source` (`ferrous-engine/src/lib.rs:12578-12613`); keep `set_gpu_capture` semantics. |
+| `crates/ferrous-capture/src/lib.rs` | Extend `SourceContext` with the compositor adapter LUID (or a browser-specific target), create the host path there and in the engine's `start_config_source` (`ferrous-engine/src/lib.rs:11763-11800`); keep `set_gpu_capture` semantics. |
 | `crates/ferrous-capture/src/gpu_ring.rs` / `ferrous-link/src/gpu_ring.rs` | **Spike correction:** these primitives are D3D11 (`ID3D11Texture2D`, `ID3D11Fence`) and **cannot be reused as-is** for the CEF host, which must be D3D12 (CEF hands D3D12 handles; D3D11 can't open them). The host needs a D3D12 ring + D3D12 shared fence — either a new D3D12 variant of `Ring`/`HeldRing` or the host's own ring code. The `SharedFrame`/`SharedFence` shapes in `ferrous-core` are API-agnostic (NT handle as `usize`) and stay unchanged. |
 | `crates/ferrous-core/src/frame.rs` | Add the premultiplied flag (or blend hint) to `VideoFrame`; keep `SharedFrame`/`SharedFence` unchanged; make `to_bgra`/identity/`compare_with` paths carry it. |
 | `crates/ferrous-engine/src/lib.rs` | `item_frame_with` already prefers `latest_gpu_frame()` and falls back on `accepts_gpu_frame`; ensure browser GPU frames are only offered on the compositor's LUID and that CPU-fallback scenes stamp `latest_frame()` (WGC's `cpu_wanted` pattern). |
