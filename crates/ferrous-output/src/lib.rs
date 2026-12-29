@@ -15,7 +15,7 @@ mod stats;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -1332,7 +1332,7 @@ impl Output {
             }
             anyhow::bail!("the start was cancelled");
         }
-        let mut stdin = child.stdin.take().expect("stdin piped");
+        let stdin = child.stdin.take().expect("stdin piped");
         let stderr = child.stderr.take().expect("stderr piped");
         let child = Arc::new(Mutex::new(child));
 
@@ -1379,376 +1379,47 @@ impl Output {
         } else {
             8
         });
-        let mut es = encoded
+        let es = encoded
             .and_then(es_mux::EsKind::from_format)
             .map(|k| es_mux::EsMux::new(k, cfg.video.fps, encoder_input_size(&cfg.video)));
-        let mut es_buf = Vec::new();
+        let es_buf = Vec::new();
         let video_closed = Arc::new(AtomicBool::new(false));
         let closed = video_closed.clone();
         let fps = cfg.video.fps.max(1);
 
-        let video_thread = {
-            let stats = stats.clone();
-            let life = handle.clone();
-            let started_at = started;
-            thread::Builder::new().name("output-video".into()).spawn(move || {
-                let mut yuv = Vec::new();
-                let mut converted: Option<Arc<Vec<u8>>> = None;
-                // Built from the first frame's size (the compose size); rebuilt if it changes.
-                let mut converter: Option<((u32, u32), convert::Converter)> = None;
-                let mut last_perf = Instant::now();
-                // When the first frame went into FFmpeg: the video timeline's origin for the A/V
-                // drift, so a stalled stretch counts as time instead of shortening the picture.
-                let mut first_write: Option<Instant> = None;
-                // Compressed packets (the zero-copy path) carry the encoder's own frame counter as
-                // PTS, so a stall would compress the timeline exactly as a raw pipe does. Shift the
-                // timeline after a gap by the frames the gap would have carried: same rule as the
-                // raw path's `-use_wallclock_as_timestamps`, without touching B-frame order.
-                let mut frame_shift: u64 = 0;
-                let mut last_ready: Option<Instant> = None;
-                loop {
-                    // Ends when every sender is gone, or when the output is stopping and nothing is
-                    // queued (a GPU encoder's sink may still hold a sender at that point).
-                    let input = match video_rx.recv_timeout(Duration::from_millis(50)) {
-                        Ok(i) => i,
-                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                            if closed.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            continue;
-                        }
-                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-                    };
-                    let frame = match input {
-                        VideoIn::Packet(q) => {
-                            let QueuedPacket { packet: p, ready } = q;
-                            frame_shift = frame_shift.saturating_add(gap_frames(
-                                last_ready.map(|t| ready.saturating_duration_since(t)),
-                                fps,
-                            ));
-                            last_ready = Some(ready);
-                            let pts = p.pts.saturating_add(frame_shift);
-                            let dts = p
-                                .dts
-                                .saturating_add(i64::try_from(frame_shift).unwrap_or(i64::MAX));
-                            es_buf.clear();
-                            match es.as_mut() {
-                                Some(m) => m.frame(&p.data, pts, dts, p.keyframe, &mut es_buf),
-                                None => es_buf.extend_from_slice(&p.data),
-                            }
-                            stats.write_in_flight.store(true, Ordering::Relaxed);
-                            let written = stdin.write_all(&es_buf);
-                            stats.write_in_flight.store(false, Ordering::Relaxed);
-                            if written.is_err() {
-                                stats.fail_classified(
-                                    stalled,
-                                    "FFmpeg stopped accepting video",
-                                );
-                                life.failed();
-                                break;
-                            }
-                            stats
-                                .last_write_us
-                                .store(started_at.elapsed().as_micros() as u64, Ordering::Relaxed);
-                            stats.record_mux_wait(ready.elapsed());
-                            stats.record_video_pts(pts);
-                            stats.frames_written.fetch_add(1, Ordering::Relaxed);
-                            stats.bytes_piped.fetch_add(p.data.len() as u64, Ordering::Relaxed);
-                            match first_write {
-                                Some(t) => stats.record_video_span(t.elapsed()),
-                                None => {
-                                    let now = Instant::now();
-                                    first_write = Some(now);
-                                    stats.record_first_video_offset(
-                                        now.saturating_duration_since(started_at),
-                                    );
-                                }
-                            }
-                            life.started();
-                            if perf_log && last_perf.elapsed() >= Duration::from_secs(5) {
-                                last_perf = Instant::now();
-                                stats.log_mux_wait(&label);
-                            }
-                            continue;
-                        }
-                        VideoIn::Frame(f) => f,
-                    };
-                    // The GPU's NV12 needs no BGRA (the compositor may not have read any back).
-                    let ready = if convert {
-                        let src = (frame.width, frame.height);
-                        if converter.as_ref().is_none_or(|(s, _)| *s != src) {
-                            converter = Some((
-                                src,
-                                convert::Converter::new(src, convert_size, convert_layout),
-                            ));
-                        }
-                        converter
-                            .as_ref()
-                            .and_then(|(_, c)| c.ready_made(&frame))
-                    } else {
-                        None
-                    };
-                    if ready.is_none() {
-                        // The first frame or two after an output starts can come from a GPU read-back
-                        // that was requested before this output existed (only the preview wanted it,
-                        // so it has no full picture). Nothing to write; the next frame has one.
-                        if frame.byte_len() == 0 {
-                            log::debug!("output: skipped a frame without a picture (output just started)");
-                            continue;
-                        }
-                        if convert {
-                            let expected = frame.width as usize * frame.height as usize * 4;
-                            if frame.byte_len() != expected {
-                                log::error!(
-                                    "frame size mismatch: {frame:?}, expected {expected} BGRA bytes for {}x{}",
-                                    frame.width,
-                                    frame.height
-                                );
-                                continue;
-                            }
-                        } else {
-                            let (bw, bh) = base_size;
-                            let expected = bw as usize * bh as usize * 4;
-                            if (frame.width, frame.height) != base_size || frame.byte_len() != expected
-                            {
-                                log::error!(
-                                    "frame size mismatch: {frame:?}, FFmpeg input is {bw}x{bh}"
-                                );
-                                continue;
-                            }
-                        }
-                    }
-                    let bytes: &[u8] = match (&converter, ready) {
-                        (_, Some(r)) => r,
-                        (Some((_, c)), None) => {
-                            // A static scene hands over the same buffer each
-                            // tick; its YUV from last time is still valid.
-                            if !converted.as_ref().is_some_and(|p| Arc::ptr_eq(p, &frame.data)) {
-                                c.convert(&frame.data, &mut yuv);
-                                converted = Some(frame.data.clone());
-                            }
-                            &yuv
-                        }
-                        (None, None) => &frame.data,
-                    };
-                    // Encode submission: the frame goes into FFmpeg's encoder input here, so this is
-                    // the tightest call the output owns on its per-frame path. It covers the pipe
-                    // write and FFmpeg's input back-pressure; the BGRA→YUV conversion above, and
-                    // FFmpeg's own scale/encode/mux, are not part of it (see
-                    // `OutputStats::record_encode_submit`).
-                    let submitting = Instant::now();
-                    stats.write_in_flight.store(true, Ordering::Relaxed);
-                    let written = stdin.write_all(bytes);
-                    stats.write_in_flight.store(false, Ordering::Relaxed);
-                    stats.record_encode_submit(submitting.elapsed());
-                    if written.is_err() {
-                        stats.fail_classified(stalled, "FFmpeg stopped accepting video");
-                        life.failed();
-                        break;
-                    }
-                    stats
-                        .last_write_us
-                        .store(started_at.elapsed().as_micros() as u64, Ordering::Relaxed);
-                    stats.frames_written.fetch_add(1, Ordering::Relaxed);
-                    stats.bytes_piped.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                    match first_write {
-                        Some(t) => stats.record_video_span(t.elapsed()),
-                        None => first_write = Some(Instant::now()),
-                    }
-                    life.started();
-                    // No `owed` repayment here any more: the timeline comes from when a frame
-                    // arrived (`-use_wallclock_as_timestamps`), so writing the same picture again
-                    // back-to-back cannot make the recording longer - it only stamps duplicate
-                    // timestamps that vfr/cfr then drop. A stall is already a gap, and FFmpeg
-                    // holds the last picture across it.
-                }
-                drop(stdin); // EOF -> FFmpeg finalises the file
-            })?
-        };
+        let video_thread = spawn_video_writer(
+            stats.clone(),
+            handle.clone(),
+            started,
+            video_rx,
+            closed,
+            fps,
+            es,
+            es_buf,
+            stdin,
+            convert,
+            convert_size,
+            convert_layout,
+            base_size,
+            stalled,
+            perf_log,
+            label,
+        )?;
 
         // One writer per track: FFmpeg probes input N (reading data) before it
         // listens on input N+1, so tracks must connect and send independently.
         let mut audio_threads = Vec::new();
         for (index, (port, feed)) in ports.iter().copied().zip(audio).enumerate() {
-            let AudioFeed { rx, dropped } = feed;
-            let (stop, stats) = (audio_stop.clone(), stats.clone());
-            let life = handle.clone();
-            let child = child.clone();
-            let started_at = started;
             // Every track carries the same mixer timeline; one of them is enough for A/V drift.
-            let drift_track = index == 0;
-            audio_threads.push(thread::Builder::new().name("output-audio".into()).spawn(
-                move || {
-                    // Copy the mixer's count of chunks it had to discard for this output into the
-                    // stats, so the stop report can carry it. One relaxed load per write.
-                    let sync_drops = || {
-                        if let Some(d) = &dropped {
-                            stats
-                                .audio_chunks_dropped
-                                .store(d.load(Ordering::Relaxed), Ordering::Relaxed);
-                        }
-                    };
-                    let deadline = Instant::now() + Duration::from_secs(15);
-                    // FFmpeg opens this input only after it has read the start of the video, which can take
-                    // seconds. Keep the audio from that wait (instead of letting the mixer drop it) so the
-                    // sound starts with the first picture rather than seconds ahead of it.
-                    let mut early: Vec<AudioChunk> = Vec::new();
-                    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-                    let mut give_up_at: Option<Instant> = None;
-                    let mut sock = loop {
-                        while let Ok(chunk) = rx.try_recv() {
-                            early.push(chunk);
-                        }
-                        let stopping = stop.load(Ordering::Relaxed);
-                        let retry = if stopping {
-                            // The stop arrived before FFmpeg opened this input. Keep trying for a
-                            // short window: FFmpeg may be blocked accepting it right now, and the
-                            // connection below is what releases that accept. Once the child has
-                            // exited there is nothing left to release.
-                            let give_up =
-                                *give_up_at.get_or_insert_with(|| Instant::now() + CONNECT_ON_STOP);
-                            let alive =
-                                child.lock().try_wait().is_ok_and(|status| status.is_none());
-                            alive && Instant::now() < give_up
-                        } else {
-                            Instant::now() < deadline
-                        };
-                        // A bounded connect: a port in a transitional state (after a resume, or a
-                        // listener that has just gone) can otherwise block inside the OS for many
-                        // seconds, well past Stop's grace.
-                        match TcpStream::connect_timeout(&address, Duration::from_millis(250)) {
-                            Ok(s) => break s,
-                            Err(_) if retry => thread::sleep(Duration::from_millis(20)),
-                            Err(e) => {
-                                if !stopping {
-                                    stats.fail(&format!("FFmpeg audio input never opened: {e}"));
-                                    life.failed();
-                                }
-                                sync_drops();
-                                return;
-                            }
-                        }
-                    };
-                    if stop.load(Ordering::Relaxed) {
-                        // Connect-and-close: FFmpeg was waiting for this client. The shut socket
-                        // gives it an immediate EOF, so the finalise proceeds instead of waiting.
-                        let _ = sock.shutdown(Shutdown::Both);
-                        return;
-                    }
-                    let _ = sock.set_nodelay(true);
-                    let mut bytes = Vec::with_capacity(480 * 2 * 4);
-                    let silence = vec![0u8; 480 * 2 * 4];
-                    // The audio's timeline starts where the picture's does. FFmpeg opens this input
-                    // only after it has probed the video, and under load the subscription can start
-                    // after the first frame; the sound would then begin that much later, and the
-                    // recording would be right for its length but shifted against the picture. The
-                    // writer knows the picture's first frame (`first_video_offset_us`) and how much
-                    // backlog it is about to write, so it prepends the difference as silence.
-                    let backlog = Duration::from_millis(10 * early.len() as u64);
-                    let video_at = stats.first_video_offset_us();
-                    let mut lead_chunks = 0u64;
-                    if video_at > 0 {
-                        let audio_at = started_at.elapsed().saturating_sub(backlog);
-                        let lead = audio_at.saturating_sub(Duration::from_micros(video_at));
-                        lead_chunks = (lead.as_secs_f64() * 100.0).round() as u64;
-                        lead_chunks = lead_chunks.min(1_000); // at most 10 s of leading silence
-                    }
-                    if lead_chunks > 0 {
-                        if !write_silence(&mut sock, lead_chunks, &silence) {
-                            return;
-                        }
-                        if drift_track {
-                            stats.record_audio_frames(lead_chunks * 480);
-                        }
-                    }
-                    // Chunks of silence written for spans the mixer had to drop, and the mixer's
-                    // count of them (read through `dropped`). A stall of the muxer fills this
-                    // output's subscriber queue; the mixer discards what does not fit and counts
-                    // it. Once this writer has caught up with the live edge (`rx` empty), the lost
-                    // span belongs exactly here in the timeline, so it is written as silence
-                    // instead of the track silently getting shorter.
-                    let mut filled: u64 = 0;
-                    let fill_gap = |sock: &mut TcpStream, filled: &mut u64| -> bool {
-                        let Some(d) = &dropped else {
-                            return true;
-                        };
-                        let lost = d.load(Ordering::Relaxed);
-                        if lost <= *filled {
-                            return true;
-                        }
-                        let add = lost - *filled;
-                        *filled = lost;
-                        sync_drops();
-                        if !write_silence(sock, add, &silence) {
-                            return false;
-                        }
-                        if drift_track {
-                            stats.record_audio_frames(add * 480);
-                        }
-                        true
-                    };
-                    for chunk in early.drain(..) {
-                        bytes.clear();
-                        for s in chunk.iter() {
-                            bytes.extend_from_slice(&s.to_le_bytes());
-                        }
-                        if sock.write_all(&bytes).is_err() {
-                            return;
-                        }
-                        if drift_track {
-                            stats.record_audio_frames((chunk.len() / 2) as u64);
-                        }
-                        sync_drops();
-                    }
-                    if !fill_gap(&mut sock, &mut filled) {
-                        return;
-                    }
-                    while !stop.load(Ordering::Relaxed) {
-                        let Ok(chunk) = rx.recv_timeout(Duration::from_millis(100)) else {
-                            // Nothing arrived: if the mixer dropped while this writer was blocked,
-                            // the writer has caught up with the live edge and the hole is here.
-                            if !fill_gap(&mut sock, &mut filled) {
-                                break;
-                            }
-                            continue;
-                        };
-                        bytes.clear();
-                        for s in chunk.iter() {
-                            bytes.extend_from_slice(&s.to_le_bytes());
-                        }
-                        if sock.write_all(&bytes).is_err() {
-                            break;
-                        }
-                        if drift_track {
-                            stats.record_audio_frames((chunk.len() / 2) as u64);
-                        }
-                        sync_drops();
-                        // Caught up with the live edge: a loss recorded by the mixer belongs right
-                        // here, before the next chunk, so the track keeps its length.
-                        if rx.is_empty() && !fill_gap(&mut sock, &mut filled) {
-                            break;
-                        }
-                    }
-                    // Stop: whatever is already queued belongs inside the recording, so write it,
-                    // then the silence for chunks the mixer dropped. Without this a stop that
-                    // arrives while the output is behind leaves the track short by the queue.
-                    while let Ok(chunk) = rx.try_recv() {
-                        bytes.clear();
-                        for s in chunk.iter() {
-                            bytes.extend_from_slice(&s.to_le_bytes());
-                        }
-                        if sock.write_all(&bytes).is_err() {
-                            break;
-                        }
-                        if drift_track {
-                            stats.record_audio_frames((chunk.len() / 2) as u64);
-                        }
-                        sync_drops();
-                    }
-                    let _ = fill_gap(&mut sock, &mut filled);
-                    sync_drops();
-                    let _ = sock.shutdown(Shutdown::Both);
-                },
+            audio_threads.push(spawn_audio_writer(
+                port,
+                feed,
+                audio_stop.clone(),
+                stats.clone(),
+                handle.clone(),
+                child.clone(),
+                started,
+                index == 0,
             )?);
         }
 
@@ -1757,46 +1428,13 @@ impl Output {
         // loop, and turns "blocked forever" into a failure the supervisor can act on.
         let watch_stop = Arc::new(AtomicBool::new(false));
         let watcher = if matches!(cfg.target, Target::Stream { .. }) {
-            let (stats, child, life) = (stats.clone(), child.clone(), handle.clone());
-            let stop = watch_stop.clone();
-            let started_at = started;
-            Some(
-                thread::Builder::new()
-                    .name("output-watchdog".into())
-                    .spawn(move || {
-                        loop {
-                            thread::sleep(STALL_POLL);
-                            if stop.load(Ordering::Relaxed)
-                                || !stats.running.load(Ordering::Relaxed)
-                            {
-                                break;
-                            }
-                            if !stats.write_in_flight.load(Ordering::Relaxed) {
-                                continue;
-                            }
-                            let idle = (started_at.elapsed().as_micros() as u64)
-                                .saturating_sub(stats.last_write_us.load(Ordering::Relaxed));
-                            if Duration::from_micros(idle) < STALL_BOUND {
-                                continue;
-                            }
-                            log::warn!(
-                                "output stalled: FFmpeg has taken no video for {:.0} s; treating the connection as dead",
-                                STALL_BOUND.as_secs_f64()
-                            );
-                            stats.fail_classified(
-                                FailureClass::Network,
-                                &format!(
-                                    "the stream stopped accepting data for {} s (connection lost)",
-                                    STALL_BOUND.as_secs()
-                                ),
-                            );
-                            life.failed();
-                            // The pipe write only returns once the reader is gone.
-                            let _ = child.lock().kill();
-                            break;
-                        }
-                    })?,
-            )
+            Some(spawn_stall_watchdog(
+                stats.clone(),
+                child.clone(),
+                handle.clone(),
+                watch_stop.clone(),
+                started,
+            )?)
         } else {
             None
         };
@@ -1808,78 +1446,20 @@ impl Output {
         let disk_stop = Arc::new(AtomicBool::new(false));
         let disk_guard = match &cfg.target {
             Target::File { path, .. } => {
-                let (stats, life) = (stats.clone(), handle.clone());
-                let (closed, audio, stop) =
-                    (video_closed.clone(), audio_stop.clone(), disk_stop.clone());
                 let path = path.clone();
-                Some(thread::Builder::new().name("output-disk-guard".into()).spawn(
-                    move || 'monitor: loop {
-                        // Poll free space every LOW_SPACE_POLL, but wake every 100 ms so a Stop does
-                        // not wait for the next poll before the thread can be joined.
-                        for _ in 0..(LOW_SPACE_POLL.as_millis() / 100) {
-                            thread::sleep(Duration::from_millis(100));
-                            if stop.load(Ordering::Relaxed)
-                                || !stats.running.load(Ordering::Relaxed)
-                            {
-                                break 'monitor;
-                            }
-                        }
-                        let Some(free) = free_bytes_on(&path) else {
-                            continue;
-                        };
-                        if free >= LOW_SPACE_FLOOR {
-                            continue;
-                        }
-                        log::warn!(
-                            "output: {} free on the recording volume; stopping so the file can be finalised",
-                            format_bytes(free)
-                        );
-                        stats.fail_classified(
-                            FailureClass::Disk,
-                            &format!(
-                                "not enough space on the recording volume ({} free)",
-                                format_bytes(free)
-                            ),
-                        );
-                        life.failed();
-                        closed.store(true, Ordering::Relaxed);
-                        audio.store(true, Ordering::Relaxed);
-                        break;
-                    },
+                Some(spawn_disk_guard(
+                    stats.clone(),
+                    handle.clone(),
+                    video_closed.clone(),
+                    audio_stop.clone(),
+                    disk_stop.clone(),
+                    path,
                 )?)
             }
             _ => None,
         };
 
-        let log_thread = {
-            let stats = stats.clone();
-            thread::Builder::new()
-                .name("output-log".into())
-                .spawn(move || {
-                    // FFmpeg separates progress updates with '\r', log lines with '\n'.
-                    let mut reader = BufReader::new(stderr);
-                    let mut buf = Vec::new();
-                    loop {
-                        let chunk = match reader.fill_buf() {
-                            Ok([]) | Err(_) => break,
-                            Ok(c) => c,
-                        };
-                        let n = chunk.len();
-                        for &b in chunk {
-                            if b == b'\r' || b == b'\n' {
-                                if !buf.is_empty() {
-                                    stats.ingest_line(&String::from_utf8_lossy(&buf));
-                                    buf.clear();
-                                }
-                            } else if buf.len() < MAX_LOG_LINE {
-                                buf.push(b); // a runaway line without a break is cut, not stored whole
-                            }
-                        }
-                        reader.consume(n);
-                    }
-                    let _ = reader.fill_buf();
-                })?
-        };
+        let log_thread = spawn_stderr_logger(stats.clone(), stderr)?;
 
         Ok(Self {
             video_tx: Some(video_tx),
@@ -2267,6 +1847,522 @@ impl Output {
         self.handle.finished(&report);
         report
     }
+}
+
+/// The output's video writer: BGRA frames (or encoded packets) go into FFmpeg's stdin pipe,
+/// one picture at a time, and every write is timed. Split from [`Output::start_child`] so the
+/// thread bodies are each a plain function with explicit arguments; the bodies are unchanged.
+#[allow(clippy::too_many_arguments)]
+fn spawn_video_writer(
+    stats: Arc<OutputStats>,
+    life: OutputHandle,
+    started_at: Instant,
+    video_rx: Receiver<VideoIn>,
+    closed: Arc<AtomicBool>,
+    fps: u32,
+    mut es: Option<es_mux::EsMux>,
+    mut es_buf: Vec<u8>,
+    mut stdin: ChildStdin,
+    convert: bool,
+    convert_size: (u32, u32),
+    convert_layout: convert::YuvLayout,
+    base_size: (u32, u32),
+    stalled: FailureClass,
+    perf_log: bool,
+    label: String,
+) -> std::io::Result<JoinHandle<()>> {
+    thread::Builder::new().name("output-video".into()).spawn(move || {
+        let mut yuv = Vec::new();
+        let mut converted: Option<Arc<Vec<u8>>> = None;
+        // Built from the first frame's size (the compose size); rebuilt if it changes.
+        let mut converter: Option<((u32, u32), convert::Converter)> = None;
+        let mut last_perf = Instant::now();
+        // When the first frame went into FFmpeg: the video timeline's origin for the A/V
+        // drift, so a stalled stretch counts as time instead of shortening the picture.
+        let mut first_write: Option<Instant> = None;
+        // Compressed packets (the zero-copy path) carry the encoder's own frame counter as
+        // PTS, so a stall would compress the timeline exactly as a raw pipe does. Shift the
+        // timeline after a gap by the frames the gap would have carried: same rule as the
+        // raw path's `-use_wallclock_as_timestamps`, without touching B-frame order.
+        let mut frame_shift: u64 = 0;
+        let mut last_ready: Option<Instant> = None;
+        loop {
+            // Ends when every sender is gone, or when the output is stopping and nothing is
+            // queued (a GPU encoder's sink may still hold a sender at that point).
+            let input = match video_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(i) => i,
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                    if closed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    continue;
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            };
+            let frame = match input {
+                VideoIn::Packet(q) => {
+                    let QueuedPacket { packet: p, ready } = q;
+                    frame_shift = frame_shift.saturating_add(gap_frames(
+                        last_ready.map(|t| ready.saturating_duration_since(t)),
+                        fps,
+                    ));
+                    last_ready = Some(ready);
+                    let pts = p.pts.saturating_add(frame_shift);
+                    let dts = p
+                        .dts
+                        .saturating_add(i64::try_from(frame_shift).unwrap_or(i64::MAX));
+                    es_buf.clear();
+                    match es.as_mut() {
+                        Some(m) => m.frame(&p.data, pts, dts, p.keyframe, &mut es_buf),
+                        None => es_buf.extend_from_slice(&p.data),
+                    }
+                    stats.write_in_flight.store(true, Ordering::Relaxed);
+                    let written = stdin.write_all(&es_buf);
+                    stats.write_in_flight.store(false, Ordering::Relaxed);
+                    if written.is_err() {
+                        stats.fail_classified(
+                            stalled,
+                            "FFmpeg stopped accepting video",
+                        );
+                        life.failed();
+                        break;
+                    }
+                    stats
+                        .last_write_us
+                        .store(started_at.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    stats.record_mux_wait(ready.elapsed());
+                    stats.record_video_pts(pts);
+                    stats.frames_written.fetch_add(1, Ordering::Relaxed);
+                    stats.bytes_piped.fetch_add(p.data.len() as u64, Ordering::Relaxed);
+                    match first_write {
+                        Some(t) => stats.record_video_span(t.elapsed()),
+                        None => {
+                            let now = Instant::now();
+                            first_write = Some(now);
+                            stats.record_first_video_offset(
+                                now.saturating_duration_since(started_at),
+                            );
+                        }
+                    }
+                    life.started();
+                    if perf_log && last_perf.elapsed() >= Duration::from_secs(5) {
+                        last_perf = Instant::now();
+                        stats.log_mux_wait(&label);
+                    }
+                    continue;
+                }
+                VideoIn::Frame(f) => f,
+            };
+            // The GPU's NV12 needs no BGRA (the compositor may not have read any back).
+            let ready = if convert {
+                let src = (frame.width, frame.height);
+                if converter.as_ref().is_none_or(|(s, _)| *s != src) {
+                    converter = Some((
+                        src,
+                        convert::Converter::new(src, convert_size, convert_layout),
+                    ));
+                }
+                converter
+                    .as_ref()
+                    .and_then(|(_, c)| c.ready_made(&frame))
+            } else {
+                None
+            };
+            if ready.is_none() {
+                // The first frame or two after an output starts can come from a GPU read-back
+                // that was requested before this output existed (only the preview wanted it,
+                // so it has no full picture). Nothing to write; the next frame has one.
+                if frame.byte_len() == 0 {
+                    log::debug!("output: skipped a frame without a picture (output just started)");
+                    continue;
+                }
+                if convert {
+                    let expected = frame.width as usize * frame.height as usize * 4;
+                    if frame.byte_len() != expected {
+                        log::error!(
+                            "frame size mismatch: {frame:?}, expected {expected} BGRA bytes for {}x{}",
+                            frame.width,
+                            frame.height
+                        );
+                        continue;
+                    }
+                } else {
+                    let (bw, bh) = base_size;
+                    let expected = bw as usize * bh as usize * 4;
+                    if (frame.width, frame.height) != base_size || frame.byte_len() != expected
+                    {
+                        log::error!(
+                            "frame size mismatch: {frame:?}, FFmpeg input is {bw}x{bh}"
+                        );
+                        continue;
+                    }
+                }
+            }
+            let bytes: &[u8] = match (&converter, ready) {
+                (_, Some(r)) => r,
+                (Some((_, c)), None) => {
+                    // A static scene hands over the same buffer each
+                    // tick; its YUV from last time is still valid.
+                    if !converted.as_ref().is_some_and(|p| Arc::ptr_eq(p, &frame.data)) {
+                        c.convert(&frame.data, &mut yuv);
+                        converted = Some(frame.data.clone());
+                    }
+                    &yuv
+                }
+                (None, None) => &frame.data,
+            };
+            // Encode submission: the frame goes into FFmpeg's encoder input here, so this is
+            // the tightest call the output owns on its per-frame path. It covers the pipe
+            // write and FFmpeg's input back-pressure; the BGRA→YUV conversion above, and
+            // FFmpeg's own scale/encode/mux, are not part of it (see
+            // `OutputStats::record_encode_submit`).
+            let submitting = Instant::now();
+            stats.write_in_flight.store(true, Ordering::Relaxed);
+            let written = stdin.write_all(bytes);
+            stats.write_in_flight.store(false, Ordering::Relaxed);
+            stats.record_encode_submit(submitting.elapsed());
+            if written.is_err() {
+                stats.fail_classified(stalled, "FFmpeg stopped accepting video");
+                life.failed();
+                break;
+            }
+            stats
+                .last_write_us
+                .store(started_at.elapsed().as_micros() as u64, Ordering::Relaxed);
+            stats.frames_written.fetch_add(1, Ordering::Relaxed);
+            stats.bytes_piped.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            match first_write {
+                Some(t) => stats.record_video_span(t.elapsed()),
+                None => first_write = Some(Instant::now()),
+            }
+            life.started();
+            // No `owed` repayment here any more: the timeline comes from when a frame
+            // arrived (`-use_wallclock_as_timestamps`), so writing the same picture again
+            // back-to-back cannot make the recording longer - it only stamps duplicate
+            // timestamps that vfr/cfr then drop. A stall is already a gap, and FFmpeg
+            // holds the last picture across it.
+        }
+        drop(stdin); // EOF -> FFmpeg finalises the file
+    })
+}
+
+/// One audio track's writer: connects to FFmpeg's loopback input, writes the track's chunks,
+/// and fills spans the mixer dropped with silence so the recording keeps its length. Called
+/// once per track; the first track also carries the A/V drift counter. Split from
+/// [`Output::start_child`]; the body is unchanged.
+#[allow(clippy::too_many_arguments)]
+fn spawn_audio_writer(
+    port: u16,
+    feed: AudioFeed,
+    stop: Arc<AtomicBool>,
+    stats: Arc<OutputStats>,
+    life: OutputHandle,
+    child: Arc<Mutex<Child>>,
+    started_at: Instant,
+    drift_track: bool,
+) -> std::io::Result<JoinHandle<()>> {
+    let AudioFeed { rx, dropped } = feed;
+    thread::Builder::new()
+        .name("output-audio".into())
+        .spawn(move || {
+            // Copy the mixer's count of chunks it had to discard for this output into the
+            // stats, so the stop report can carry it. One relaxed load per write.
+            let sync_drops = || {
+                if let Some(d) = &dropped {
+                    stats
+                        .audio_chunks_dropped
+                        .store(d.load(Ordering::Relaxed), Ordering::Relaxed);
+                }
+            };
+            let deadline = Instant::now() + Duration::from_secs(15);
+            // FFmpeg opens this input only after it has read the start of the video, which can take
+            // seconds. Keep the audio from that wait (instead of letting the mixer drop it) so the
+            // sound starts with the first picture rather than seconds ahead of it.
+            let mut early: Vec<AudioChunk> = Vec::new();
+            let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            let mut give_up_at: Option<Instant> = None;
+            let mut sock = loop {
+                while let Ok(chunk) = rx.try_recv() {
+                    early.push(chunk);
+                }
+                let stopping = stop.load(Ordering::Relaxed);
+                let retry = if stopping {
+                    // The stop arrived before FFmpeg opened this input. Keep trying for a
+                    // short window: FFmpeg may be blocked accepting it right now, and the
+                    // connection below is what releases that accept. Once the child has
+                    // exited there is nothing left to release.
+                    let give_up =
+                        *give_up_at.get_or_insert_with(|| Instant::now() + CONNECT_ON_STOP);
+                    let alive = child.lock().try_wait().is_ok_and(|status| status.is_none());
+                    alive && Instant::now() < give_up
+                } else {
+                    Instant::now() < deadline
+                };
+                // A bounded connect: a port in a transitional state (after a resume, or a
+                // listener that has just gone) can otherwise block inside the OS for many
+                // seconds, well past Stop's grace.
+                match TcpStream::connect_timeout(&address, Duration::from_millis(250)) {
+                    Ok(s) => break s,
+                    Err(_) if retry => thread::sleep(Duration::from_millis(20)),
+                    Err(e) => {
+                        if !stopping {
+                            stats.fail(&format!("FFmpeg audio input never opened: {e}"));
+                            life.failed();
+                        }
+                        sync_drops();
+                        return;
+                    }
+                }
+            };
+            if stop.load(Ordering::Relaxed) {
+                // Connect-and-close: FFmpeg was waiting for this client. The shut socket
+                // gives it an immediate EOF, so the finalise proceeds instead of waiting.
+                let _ = sock.shutdown(Shutdown::Both);
+                return;
+            }
+            let _ = sock.set_nodelay(true);
+            let mut bytes = Vec::with_capacity(480 * 2 * 4);
+            let silence = vec![0u8; 480 * 2 * 4];
+            // The audio's timeline starts where the picture's does. FFmpeg opens this input
+            // only after it has probed the video, and under load the subscription can start
+            // after the first frame; the sound would then begin that much later, and the
+            // recording would be right for its length but shifted against the picture. The
+            // writer knows the picture's first frame (`first_video_offset_us`) and how much
+            // backlog it is about to write, so it prepends the difference as silence.
+            let backlog = Duration::from_millis(10 * early.len() as u64);
+            let video_at = stats.first_video_offset_us();
+            let mut lead_chunks = 0u64;
+            if video_at > 0 {
+                let audio_at = started_at.elapsed().saturating_sub(backlog);
+                let lead = audio_at.saturating_sub(Duration::from_micros(video_at));
+                lead_chunks = (lead.as_secs_f64() * 100.0).round() as u64;
+                lead_chunks = lead_chunks.min(1_000); // at most 10 s of leading silence
+            }
+            if lead_chunks > 0 {
+                if !write_silence(&mut sock, lead_chunks, &silence) {
+                    return;
+                }
+                if drift_track {
+                    stats.record_audio_frames(lead_chunks * 480);
+                }
+            }
+            // Chunks of silence written for spans the mixer had to drop, and the mixer's
+            // count of them (read through `dropped`). A stall of the muxer fills this
+            // output's subscriber queue; the mixer discards what does not fit and counts
+            // it. Once this writer has caught up with the live edge (`rx` empty), the lost
+            // span belongs exactly here in the timeline, so it is written as silence
+            // instead of the track silently getting shorter.
+            let mut filled: u64 = 0;
+            let fill_gap = |sock: &mut TcpStream, filled: &mut u64| -> bool {
+                let Some(d) = &dropped else {
+                    return true;
+                };
+                let lost = d.load(Ordering::Relaxed);
+                if lost <= *filled {
+                    return true;
+                }
+                let add = lost - *filled;
+                *filled = lost;
+                sync_drops();
+                if !write_silence(sock, add, &silence) {
+                    return false;
+                }
+                if drift_track {
+                    stats.record_audio_frames(add * 480);
+                }
+                true
+            };
+            for chunk in early.drain(..) {
+                bytes.clear();
+                for s in chunk.iter() {
+                    bytes.extend_from_slice(&s.to_le_bytes());
+                }
+                if sock.write_all(&bytes).is_err() {
+                    return;
+                }
+                if drift_track {
+                    stats.record_audio_frames((chunk.len() / 2) as u64);
+                }
+                sync_drops();
+            }
+            if !fill_gap(&mut sock, &mut filled) {
+                return;
+            }
+            while !stop.load(Ordering::Relaxed) {
+                let Ok(chunk) = rx.recv_timeout(Duration::from_millis(100)) else {
+                    // Nothing arrived: if the mixer dropped while this writer was blocked,
+                    // the writer has caught up with the live edge and the hole is here.
+                    if !fill_gap(&mut sock, &mut filled) {
+                        break;
+                    }
+                    continue;
+                };
+                bytes.clear();
+                for s in chunk.iter() {
+                    bytes.extend_from_slice(&s.to_le_bytes());
+                }
+                if sock.write_all(&bytes).is_err() {
+                    break;
+                }
+                if drift_track {
+                    stats.record_audio_frames((chunk.len() / 2) as u64);
+                }
+                sync_drops();
+                // Caught up with the live edge: a loss recorded by the mixer belongs right
+                // here, before the next chunk, so the track keeps its length.
+                if rx.is_empty() && !fill_gap(&mut sock, &mut filled) {
+                    break;
+                }
+            }
+            // Stop: whatever is already queued belongs inside the recording, so write it,
+            // then the silence for chunks the mixer dropped. Without this a stop that
+            // arrives while the output is behind leaves the track short by the queue.
+            while let Ok(chunk) = rx.try_recv() {
+                bytes.clear();
+                for s in chunk.iter() {
+                    bytes.extend_from_slice(&s.to_le_bytes());
+                }
+                if sock.write_all(&bytes).is_err() {
+                    break;
+                }
+                if drift_track {
+                    stats.record_audio_frames((chunk.len() / 2) as u64);
+                }
+                sync_drops();
+            }
+            let _ = fill_gap(&mut sock, &mut filled);
+            sync_drops();
+            let _ = sock.shutdown(Shutdown::Both);
+        })
+}
+
+/// The stall watchdog: turns "FFmpeg has taken no video for [`STALL_BOUND`]" into a failure the
+/// supervisor can act on. Only a live output needs it (a file's writer is bounded by `Stop`).
+/// Split from [`Output::start_child`]; the body is unchanged.
+fn spawn_stall_watchdog(
+    stats: Arc<OutputStats>,
+    child: Arc<Mutex<Child>>,
+    life: OutputHandle,
+    stop: Arc<AtomicBool>,
+    started_at: Instant,
+) -> std::io::Result<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("output-watchdog".into())
+        .spawn(move || {
+        loop {
+            thread::sleep(STALL_POLL);
+            if stop.load(Ordering::Relaxed)
+                || !stats.running.load(Ordering::Relaxed)
+            {
+                break;
+            }
+            if !stats.write_in_flight.load(Ordering::Relaxed) {
+                continue;
+            }
+            let idle = (started_at.elapsed().as_micros() as u64)
+                .saturating_sub(stats.last_write_us.load(Ordering::Relaxed));
+            if Duration::from_micros(idle) < STALL_BOUND {
+                continue;
+            }
+            log::warn!(
+                "output stalled: FFmpeg has taken no video for {:.0} s; treating the connection as dead",
+                STALL_BOUND.as_secs_f64()
+            );
+            stats.fail_classified(
+                FailureClass::Network,
+                &format!(
+                    "the stream stopped accepting data for {} s (connection lost)",
+                    STALL_BOUND.as_secs()
+                ),
+            );
+            life.failed();
+            // The pipe write only returns once the reader is gone.
+            let _ = child.lock().kill();
+            break;
+        }
+    })
+}
+
+/// The disk guard: stops the output before the recording volume is full so FFmpeg can still
+/// write the trailer/index. Files only (a stream has no volume, a replay ring is disposable).
+/// Split from [`Output::start_child`]; the body is unchanged.
+fn spawn_disk_guard(
+    stats: Arc<OutputStats>,
+    life: OutputHandle,
+    closed: Arc<AtomicBool>,
+    audio: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    path: PathBuf,
+) -> std::io::Result<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("output-disk-guard".into())
+        .spawn(move || {
+            'monitor: loop {
+                // Poll free space every LOW_SPACE_POLL, but wake every 100 ms so a Stop does
+                // not wait for the next poll before the thread can be joined.
+                for _ in 0..(LOW_SPACE_POLL.as_millis() / 100) {
+                    thread::sleep(Duration::from_millis(100));
+                    if stop.load(Ordering::Relaxed) || !stats.running.load(Ordering::Relaxed) {
+                        break 'monitor;
+                    }
+                }
+                let Some(free) = free_bytes_on(&path) else {
+                    continue;
+                };
+                if free >= LOW_SPACE_FLOOR {
+                    continue;
+                }
+                log::warn!(
+                "output: {} free on the recording volume; stopping so the file can be finalised",
+                format_bytes(free)
+            );
+                stats.fail_classified(
+                    FailureClass::Disk,
+                    &format!(
+                        "not enough space on the recording volume ({} free)",
+                        format_bytes(free)
+                    ),
+                );
+                life.failed();
+                closed.store(true, Ordering::Relaxed);
+                audio.store(true, Ordering::Relaxed);
+                break;
+            }
+        })
+}
+
+/// Reads FFmpeg's stderr and feeds each log line to the stats, cutting runaway lines at
+/// [`MAX_LOG_LINE`]. Split from [`Output::start_child`]; the body is unchanged.
+fn spawn_stderr_logger(
+    stats: Arc<OutputStats>,
+    stderr: ChildStderr,
+) -> std::io::Result<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("output-log".into())
+        .spawn(move || {
+            // FFmpeg separates progress updates with '\r', log lines with '\n'.
+            let mut reader = BufReader::new(stderr);
+            let mut buf = Vec::new();
+            loop {
+                let chunk = match reader.fill_buf() {
+                    Ok([]) | Err(_) => break,
+                    Ok(c) => c,
+                };
+                let n = chunk.len();
+                for &b in chunk {
+                    if b == b'\r' || b == b'\n' {
+                        if !buf.is_empty() {
+                            stats.ingest_line(&String::from_utf8_lossy(&buf));
+                            buf.clear();
+                        }
+                    } else if buf.len() < MAX_LOG_LINE {
+                        buf.push(b); // a runaway line without a break is cut, not stored whole
+                    }
+                }
+                reader.consume(n);
+            }
+            let _ = reader.fill_buf();
+        })
 }
 
 impl Drop for Output {
