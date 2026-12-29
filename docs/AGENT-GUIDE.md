@@ -32,9 +32,10 @@ Reading the map first avoids scanning multiple files and grepping the whole tree
 
 ### Module-Level Docs
 
-Most source files have a `//!` doc comment at the top explaining what the file does and its role.
-A few do not (e.g. `ferrous-nvenc/src/sys.rs` and some `settings_ui/pages` modules); for those, read
-the CODE-MAP row or the first few declarations.
+Nearly every source file has a `//!` doc comment at the top explaining what the file does and its
+role. The only two without one are auto-generated and cannot be hand-documented: `ferrous-nvenc/src/sys.rs`
+(bindgen from FFmpeg's nv-codec-headers) and `app/src/icon_table.rs` (tools/build_ui_fonts.py). For
+those, read the CODE-MAP row or the first few declarations.
 
 **Example:**
 ```rust
@@ -49,9 +50,10 @@ The doc comment tells you the file's purpose without reading the implementation.
 
 ### Rustdoc Comments
 
-`ferrous-engine` and `ferrous-render` public APIs are fully documented with `///` comments. Other
-crates are partially documented. A doc comment tells you what a function does without reading the
-body; where one is missing, the name and body are the guide.
+The engine-side crates — `ferrous-render`, `ferrous-engine`, `ferrous-capture`, `ferrous-output` and
+`ferrous-link` — document every public function with `///`. The remaining crates (`ferrous-core`,
+`ferrous-audio`, `ferrous-nvenc`, `ferrous-bench`) are partially documented. A doc comment tells you
+what a function does without reading the body; where one is missing, the name and body are the guide.
 
 ## Understanding the Architecture
 
