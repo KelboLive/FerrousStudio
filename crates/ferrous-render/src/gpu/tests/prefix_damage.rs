@@ -1,3 +1,6 @@
+//! GPU prefix damage tests.
+//!
+//! Tests damage tracking and prefix-based optimization.
 use super::*;
 
 // ---- B4: static prefix ----

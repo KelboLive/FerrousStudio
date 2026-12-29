@@ -1,3 +1,6 @@
+//! GPU filter tests.
+//!
+//! Tests LUT3d, chroma key, color correction, and other GPU filters.
 use super::*;
 use crate::filters::GpuFilter;
 

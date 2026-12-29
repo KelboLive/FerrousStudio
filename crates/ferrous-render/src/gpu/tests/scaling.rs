@@ -1,3 +1,6 @@
+//! GPU scaling tests.
+//!
+//! Tests downscaling, upscaling, and scaling quality.
 use super::*;
 
 fn bgra_luma(p: &[u8]) -> f32 {

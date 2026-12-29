@@ -1,3 +1,11 @@
+//! GPU compositor tests, grouped by subject.
+//!
+//! Each file collects the test modules that exercise one area of the GPU compositor:
+//! compose, scaling, pipeline, filters, prefix damage, and encoder.
+//!
+//! This split reduces token burn for agents: instead of reading the entire
+//! 10k-line gpu.rs, agents can read just the test file for the area they're working on.
+
 use super::*;
 use ferrous_core::Transform;
 

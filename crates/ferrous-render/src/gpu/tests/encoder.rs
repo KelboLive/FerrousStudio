@@ -1,3 +1,6 @@
+//! GPU encoder tests.
+//!
+//! Tests NVENC integration and encoder group management.
 use super::*;
 
 /// Reads one group slot back (the D1-B parity check). Test-only: the production path never

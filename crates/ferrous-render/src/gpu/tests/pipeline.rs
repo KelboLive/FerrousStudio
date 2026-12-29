@@ -1,3 +1,6 @@
+//! GPU pipeline tests.
+//!
+//! Tests the render pipeline, frame scheduling, and pipeline counters.
 use super::*;
 
 #[test]

@@ -1,3 +1,6 @@
+//! GPU compose tests.
+//!
+//! Tests scene composition, layer rendering, and transform application.
 use super::*;
 
 /// A 60 fps game under a 30 fps filtered webcam: the webcam is uploaded and filtered once per
