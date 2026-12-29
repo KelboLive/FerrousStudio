@@ -1570,91 +1570,18 @@ impl LinkSender {
             // **failed** handshakes only (L4), so a receiver that reconnects quickly on a correct PIN
             // never spends its budget.
             let handshakes = Arc::new(crate::receiver::HandshakeLimiter::new());
-            threads.push(thread::Builder::new().name("link-accept".into()).spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((stream, addr)) => {
-                            // C14: this is the loopback wake `Drop` sends so a blocked accept returns
-                            // now rather than when the next receiver happens to connect. It is not a
-                            // join: close it and leave.
-                            if stop.load(Ordering::Relaxed) {
-                                let _ = stream.shutdown(Shutdown::Both);
-                                break;
-                            }
-                            stats.connections.fetch_add(1, Ordering::Relaxed);
-                            let _ = stream.set_nonblocking(false);
-                            let _ = stream.set_nodelay(true);
-                            if let Err(refused) = handshakes.check(addr.ip()) {
-                                log::warn!("Ferrous Link: {}", refused.message(addr.ip()));
-                                let _ = stream.shutdown(Shutdown::Both);
-                                continue;
-                            }
-                            // Handshakes run off the accept thread: a peer that connects and goes quiet holds
-                            // only its own (time-limited) handshake, not everyone else's. A cap keeps a flood
-                            // of such peers from piling up threads.
-                            if pending.fetch_add(1, Ordering::Relaxed) >= MAX_PENDING_HANDSHAKES {
-                                pending.fetch_sub(1, Ordering::Relaxed);
-                                continue;
-                            }
-                            let (hello, pin, clients, force_key, stats, in_thread, last_warned, limiter) =
-                                (hello.clone(), pin.clone(), clients.clone(), force_key.clone(), stats.clone(), pending.clone(), last_warned.clone(), handshakes.clone());
-                            let spawned = thread::Builder::new().name("link-handshake".into()).spawn(move || {
-                                let result = handshake(stream, &hello, &pin);
-                                in_thread.fetch_sub(1, Ordering::Relaxed);
-                                match result {
-                                    Ok((stream, rx_cipher, tx_cipher)) => {
-                                        if add_client(
-                                            &clients,
-                                            stream,
-                                            rx_cipher,
-                                            tx_cipher,
-                                            stats,
-                                            addr,
-                                            force_key.clone(),
-                                        ) {
-                                            log::info!("Ferrous Link: receiver {addr} connected");
-                                            force_key.store(true, Ordering::Relaxed);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        // A failed handshake (wrong PIN, a different build, a truncated
-                                        // record) is what spends the per-IP budget; a completed one
-                                        // above never does.
-                                        limiter.failed(addr.ip());
-                                        // A receiver that keeps retrying would log this every
-                                        // couple of seconds: once a minute per address is enough.
-                                        let now = Instant::now();
-                                        let mut seen = last_warned.lock();
-                                        seen.retain(|_, t| now - *t < Duration::from_secs(60));
-                                        if seen.insert(addr.ip(), now).is_none() {
-                                            let eof = e.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::UnexpectedEof);
-                                            if eof {
-                                                log::warn!(
-                                                    "Ferrous Link: receiver {} hung up during the handshake. It is probably running a different \
-                                                     Ferrous version; install the same build on both PCs. (Repeats are not logged for a minute.)",
-                                                    addr.ip()
-                                                );
-                                            } else {
-                                                log::warn!("Ferrous Link: receiver {addr} rejected: {e} (repeats are not logged for a minute)");
-                                            }
-                                        }
-                                    }
-                                }
-                            });
-                            if spawned.is_err() {
-                                pending.fetch_sub(1, Ordering::Relaxed);
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            // C14's mechanism counter: a blocking listener never gets here. This arm
-                            // only runs if the accept path is polling again (see `accept_polls`).
-                            stats.accept_polls.fetch_add(1, Ordering::Relaxed);
-                            thread::sleep(Duration::from_millis(30))
-                        }
-                        Err(_) => thread::sleep(Duration::from_millis(200)),
-                    }
-                }
-            })?);
+            threads.push(spawn_accept_thread(
+                listener,
+                hello,
+                pin,
+                clients.clone(),
+                stop.clone(),
+                force_key.clone(),
+                stats.clone(),
+                pending,
+                last_warned,
+                handshakes,
+            )?);
         }
 
         // Discovery beacons.
@@ -1673,21 +1600,7 @@ impl LinkSender {
                 host: String::new(),
                 computer: discovery::computer_name(),
             };
-            threads.push(
-                thread::Builder::new()
-                    .name("link-beacon".into())
-                    .spawn(move || {
-                        while !stop.load(Ordering::Relaxed) {
-                            discovery::announce(&ann);
-                            for _ in 0..10 {
-                                if stop.load(Ordering::Relaxed) {
-                                    return;
-                                }
-                                thread::sleep(Duration::from_millis(100));
-                            }
-                        }
-                    })?,
-            );
+            threads.push(spawn_beacon_thread(stop.clone(), ann)?);
         }
 
         // Encoder. A frame carries the time it was offered (see [`LinkSender::push_frame`]) so the
@@ -1738,321 +1651,47 @@ impl LinkSender {
                         done_tx.clone(),
                         stats.clone(),
                     );
-                    threads.push(thread::Builder::new().name(format!("link-jpeg-{i}")).spawn(move || {
-                        // L17: encode work stays below normal, so a game/the receiver's own encoder
-                        // keeps the cores. The receiver's decode workers mirror this only on request
-                        // (see `receiver::WorkerPriority`): the pair has to measure that trade.
-                        ferrous_core::cpu::background_thread_priority();
-                        let mut enc = match codec::JpegEncoder::with_chroma(full_chroma) {
-                            Ok(e) => e,
-                            Err(e) => return log::error!("Ferrous Link: JPEG encoder: {e}"),
-                        };
-                        // This worker's contribution to the summed scratch gauge. Only this thread
-                        // updates it, so a delta against the atomic is exact without a lock.
-                        let mut reported_scratch = 0u64;
-                        // Set when this worker released: the next encode's fresh allocations are the
-                        // cost of the resume, reported as `encoder_scratch_reacquired`.
-                        let mut reacquire_from: Option<u64> = None;
-                        loop {
-                            let mut got_job = false;
-                            let mut got_release = false;
-                            let mut disconnected = false;
-                            crossbeam_channel::select! {
-                                recv(wake_rx) -> msg => match msg {
-                                    Ok(()) => got_job = true,
-                                    Err(_) => disconnected = true,
-                                },
-                                recv(release_rx) -> rel => {
-                                    if rel.is_err() {
-                                        // The session is over; do not wait on a closed channel.
-                                        disconnected = true;
-                                    } else {
-                                        got_release = true;
-                                    }
-                                }
-                            }
-                            if disconnected {
-                                break;
-                            }
-                            if got_release {
-                                // HUNT-RSS §13: the dispatcher has had no picture for the idle
-                                // threshold, so give the encode scratch back. This runs only
-                                // between jobs, where the buffers belong to no encode. A picture
-                                // already waiting means the scene was slow, not idle: keep the
-                                // allocation instead of dropping it and re-acquiring at once.
-                                if jobs.lock().is_empty() {
-                                    let freed = enc.release_scratch();
-                                    if freed > 0 {
-                                        wstats.record_encoder_scratch_release(freed);
-                                        wstats.note_encoder_scratch(&mut reported_scratch, 0);
-                                        reacquire_from = Some(enc.fresh_scratch());
-                                    }
-                                }
-                                continue;
-                            }
-                            if !got_job {
-                                continue;
-                            }
-                            let Some(job) = jobs.lock().pop_front() else {
-                                continue;
-                            };
-                            let (seq, ts, f, q) = (job.seq, job.ts, job.frame, job.quality);
-                            // The GPU already made JPEG's YCbCr at this size (as OBS hands
-                            // obs-teleport its I420): compress that, no BGRA involved. The plane
-                            // length proves the size, so a scaled link whose canvas is larger
-                            // still takes this path, and a 4:4:4 link takes it when the pass wrote
-                            // full-resolution chroma. Otherwise (no GPU YCbCr at this size, or the
-                            // wrong chroma layout) the picture is encoded from BGRA, which for a
-                            // scaled link also means a CPU box filter — counted (L3).
-                            let r = match jpeg_source(&f, w, h, full_chroma) {
-                                JpegSource::GpuYuv(yuv) => {
-                                    static ONCE: std::sync::Once = std::sync::Once::new();
-                                    ONCE.call_once(|| log::info!("Ferrous Link: JPEG straight from the GPU's YCbCr (no BGRA read-back)"));
-                                    wstats.frames_from_gpu_yuv.fetch_add(1, Ordering::Relaxed);
-                                    if full_chroma {
-                                        enc.encode_jfif_i444(w, h, yuv, q, ts)
-                                    } else {
-                                        enc.encode_jfif_nv12(w, h, yuv, q, ts)
-                                    }
-                                }
-                                JpegSource::Empty => Err(anyhow::anyhow!("frame has no pixels")),
-                                JpegSource::Bgra => {
-                                    wstats.frames_from_bgra.fetch_add(1, Ordering::Relaxed);
-                                    enc.encode(&codec::scale(&f, w, h), q, ts)
-                                }
-                            };
-                            match r {
-                                Ok(payload) => {
-                                    let _ = done_tx.send((seq, protocol::frame(kind::VIDEO, &payload), Video::Independent));
-                                }
-                                // Keep the sequence intact: an empty entry is skipped.
-                                Err(e) => {
-                                    log::warn!("Ferrous Link: JPEG encode failed: {e}");
-                                    let _ = done_tx.send((seq, Vec::new(), Video::Independent));
-                                }
-                            }
-                            // Publish the scratch gauge (and, after a release, whether the resume had
-                            // to allocate again).
-                            wstats.note_encoder_scratch(&mut reported_scratch, enc.scratch_bytes() as u64);
-                            if let Some(from) = reacquire_from.take() {
-                                if enc.fresh_scratch() > from {
-                                    wstats.encoder_scratch_reacquired.fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
-                        }
-                    })?);
+                    threads.push(spawn_jpeg_worker(
+                        jobs.clone(),
+                        wake_rx.clone(),
+                        release_rx,
+                        done_tx.clone(),
+                        wstats.clone(),
+                        full_chroma,
+                        w,
+                        h,
+                        i,
+                    )?);
                 }
                 {
                     let (clients, stats) = (clients.clone(), stats.clone());
-                    threads.push(thread::Builder::new().name("link-order".into()).spawn(
-                        move || {
-                            let mut orderer = SenderOrderer::new();
-                            // HUNT-LOGGING #8: starts at "now", so the first stall of this thread
-                            // logs and the rest wait for the window; `orderer_stalls` keeps every
-                            // stall either way.
-                            let mut next_stall_warn = Instant::now();
-                            let send = |body: Vec<u8>, kind: Video| {
-                                if body.is_empty() {
-                                    return;
-                                }
-                                broadcast_video(&clients, &stats, body, kind);
-                                stats.frames_sent.fetch_add(1, Ordering::Relaxed);
-                            };
-                            loop {
-                                match done_rx.recv_timeout(ORDERER_TICK) {
-                                    Ok((seq, body, kind)) => {
-                                        for (body, kind) in orderer.push(seq, body, kind) {
-                                            send(body, kind);
-                                        }
-                                    }
-                                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                                        // L16: a sequence never answered would freeze every receiver
-                                        // for ever. JPEG pictures are independent: skip it.
-                                        let Some(waited) = orderer.stalled_for(Instant::now())
-                                        else {
-                                            continue;
-                                        };
-                                        let (skipped, count) = orderer.skip_ahead();
-                                        stats.orderer_stalls.store(count, Ordering::Relaxed);
-                                        // HUNT-LOGGING #8: the counter keeps every stall; the line
-                                        // keeps the window. The message still carries the
-                                        // cumulative stall count.
-                                        if Instant::now() >= next_stall_warn {
-                                            log::warn!(
-                                                "Ferrous Link: the encode orderer waited {} ms \
-                                                 for a missing picture (stall {}); skipped \
-                                                 {skipped} sequence number(s) so the picture \
-                                                 keeps moving",
-                                                waited.as_millis(),
-                                                count
-                                            );
-                                            next_stall_warn = Instant::now() + ORDERER_STALL_WARN;
-                                        }
-                                        for (body, kind) in orderer.drain() {
-                                            send(body, kind);
-                                        }
-                                    }
-                                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-                                }
-                            }
-                        },
-                    )?);
+                    threads.push(spawn_jpeg_orderer(done_rx, clients.clone(), stats.clone())?);
                 }
                 let stats = stats.clone();
                 stats
                     .quality
                     .store(qstate.effective() as u32, Ordering::Relaxed);
-                threads.push(thread::Builder::new().name("link-dispatch".into()).spawn(
-                    move || {
-                        let mut last: Option<Arc<Vec<u8>>> = None;
-                        // The idle-release policy rides on this dispatcher's own wake-ups, and
-                        // `release_txs` moves in here so the workers see the channel close when
-                        // this thread ends (teardown).
-                        let mut idle = ScratchIdle::new(Instant::now());
-                        for (seq, (f, ts)) in frames_rx.into_iter().enumerate() {
-                            let seq = seq as u64;
-                            // L11/L14: read the live quality *per picture*, so a settings apply and
-                            // the adaptive controller both take effect on the next frame instead of
-                            // needing the sender restarted (and every receiver reconnected).
-                            let q = qstate.effective();
-                            // `ts` is when the engine offered the frame (push_frame), not when it
-                            // reached this dispatcher: the receiver's `latency_ms` now includes the
-                            // one-frame queue wait here. It still cannot measure from capture - a
-                            // VideoFrame carries no capture timestamp (a `captured_us` field set by
-                            // the compositor would be needed for that).
-                            // Unchanged picture (a static scene): a tiny repeat
-                            // instead of a new JPEG. A receiver that just joined
-                            // needs a real picture first.
-                            let joined = force_key.swap(false, Ordering::Relaxed);
-                            // (A frame with only GPU-made YCbCr is identified by that buffer.)
-                            let pixels = if f.data.is_empty() {
-                                f.nv12.clone().unwrap_or_else(|| f.data.clone())
-                            } else {
-                                f.data.clone()
-                            };
-                            if !joined && last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &pixels)) {
-                                let _ = done_tx.send((
-                                    seq,
-                                    protocol::frame(kind::REPEAT, &ts.to_be_bytes()),
-                                    Video::Repeat,
-                                ));
-                                // HUNT-RSS §13: a repeat neither needs nor touches the encoder
-                                // scratch, so this is the wake that measures "no picture has been
-                                // encoded". On the idle edge, one token per worker (a bounded
-                                // policy: cooldown plus a doubling threshold, see `ScratchIdle`).
-                                if idle.poll(Instant::now()) {
-                                    for tx in &release_txs {
-                                        let _ = tx.try_send(());
-                                    }
-                                    stats.encoder_idle_releases.fetch_add(1, Ordering::Relaxed);
-                                }
-                            } else {
-                                last = Some(pixels);
-                                idle.job(Instant::now());
-                                // Never blocks (the old `job_tx.send` parked the dispatcher while
-                                // every worker was busy, which is what let the backlog age): the
-                                // queue is bounded and the oldest picture is dropped instead.
-                                let dropped = {
-                                    let mut queue = jobs.lock();
-                                    push_jpeg_job(
-                                        &mut queue,
-                                        JpegJob {
-                                            seq,
-                                            ts,
-                                            frame: f,
-                                            quality: q,
-                                            must_send: joined,
-                                        },
-                                    )
-                                };
-                                if let Some(dropped) = dropped {
-                                    // Answer the dropped sequence so `link-order` advances and the
-                                    // pictures after it stay in order; an empty body is skipped.
-                                    let _ =
-                                        done_tx.send((dropped.seq, Vec::new(), Video::Independent));
-                                    record_encode_shed(&stats);
-                                }
-                                // If this fails the channel is full, i.e. there are already more
-                                // pending tokens than queued jobs, so a worker will take this one.
-                                let _ = wake_tx.try_send(());
-                            }
-                        }
-                    },
+                threads.push(spawn_jpeg_dispatcher(
+                    frames_rx,
+                    done_tx,
+                    wake_tx,
+                    release_txs,
+                    jobs,
+                    qstate,
+                    force_key,
+                    stats,
                 )?);
             }
             LinkCodec::Lossless => {
                 let (clients, stats, force_key) = (clients.clone(), stats.clone(), force_key);
                 let (w, h) = (cfg.width, cfg.height);
-                threads.push(thread::Builder::new().name("link-encode".into()).spawn(
-                    move || {
-                        ferrous_core::cpu::background_thread_priority();
-                        let mut enc = LosslessEncoder::default();
-                        let mut last: Option<Arc<Vec<u8>>> = None;
-                        // This thread is the only owner of the chunk scratch, so the release runs
-                        // inline here (no per-worker channel): still on the idle edge, still
-                        // between frames.
-                        let mut idle = ScratchIdle::new(Instant::now());
-                        let mut reported_scratch = 0u64;
-                        let mut reacquire_from: Option<u64> = None;
-                        // `ts` is the ingest stamp from push_frame (not this encode moment), so the
-                        // receiver's `latency_ms` includes the wait for this encoder.
-                        for (f, ts) in frames_rx {
-                            let unchanged = last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &f.data));
-                            if unchanged && !force_key.load(Ordering::Relaxed) {
-                                // Unchanged picture: a repeat (which never displaces a
-                                // pending delta, so the chain stays intact).
-                                broadcast_video(
-                                    &clients,
-                                    &stats,
-                                    protocol::frame(kind::REPEAT, &ts.to_be_bytes()),
-                                    Video::Repeat,
-                                );
-                                stats.frames_sent.fetch_add(1, Ordering::Relaxed);
-                                // HUNT-RSS §13: no picture has been encoded for the idle threshold.
-                                // Dropping `prev` makes the next encode a key by construction, which
-                                // is what the receiver's gate asks for after a pause anyway.
-                                if idle.poll(Instant::now()) {
-                                    let (buffers, bytes) = enc.release_scratch();
-                                    stats.record_lossless_scratch_release(buffers, bytes);
-                                    stats.note_encoder_scratch(
-                                        &mut reported_scratch,
-                                        enc.scratch_bytes() as u64,
-                                    );
-                                    if buffers > 0 {
-                                        reacquire_from = Some(enc.fresh_scratch());
-                                    }
-                                    stats.encoder_idle_releases.fetch_add(1, Ordering::Relaxed);
-                                }
-                                continue;
-                            }
-                            last = Some(f.data.clone());
-                            idle.job(Instant::now());
-                            let f = codec::scale(&f, w, h);
-                            let want = force_key.swap(false, Ordering::Relaxed);
-                            let (payload, key) = enc.encode(&f, ts, want);
-                            let body = protocol::frame(kind::VIDEO, &payload);
-                            if broadcast_video(
-                                &clients,
-                                &stats,
-                                body,
-                                if key { Video::Key } else { Video::Delta },
-                            ) {
-                                force_key.store(true, Ordering::Relaxed);
-                            }
-                            stats.frames_sent.fetch_add(1, Ordering::Relaxed);
-                            stats.note_encoder_scratch(
-                                &mut reported_scratch,
-                                enc.scratch_bytes() as u64,
-                            );
-                            if let Some(from) = reacquire_from.take() {
-                                if enc.fresh_scratch() > from {
-                                    stats
-                                        .encoder_scratch_reacquired
-                                        .fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
-                        }
-                    },
+                threads.push(spawn_lossless_encoder(
+                    frames_rx,
+                    clients.clone(),
+                    stats.clone(),
+                    force_key,
+                    w,
+                    h,
                 )?);
             }
             LinkCodec::Hardware {
@@ -2081,7 +1720,7 @@ impl LinkSender {
                 // carries 1.5 bytes per pixel instead of 4 and FFmpeg's
                 // single-threaded converter is skipped; hardware encoders
                 // take NV12 as it is.
-                let mut stdout: Box<dyn Read + Send> = if let Some(rx) = external_rx.take() {
+                let stdout: Box<dyn Read + Send> = if let Some(rx) = external_rx.take() {
                     let _ = (&es, &frames_rx);
                     Box::new(ChanReader {
                         rx,
@@ -2169,167 +1808,21 @@ impl LinkSender {
                         .map_err(|e| {
                             anyhow::anyhow!("couldn't start FFmpeg for Ferrous Link: {e}")
                         })?;
-                    let mut stdin = child.stdin.take().unwrap();
+                    let stdin = child.stdin.take().unwrap();
                     let stdout = child.stdout.take().unwrap();
                     let child = Arc::new(Mutex::new(child));
                     encoder_proc = Some(child);
                     let stats2 = stats.clone();
-                    threads.push(thread::Builder::new().name("link-encode".into()).spawn(
-                        move || {
-                            ferrous_core::cpu::background_thread_priority();
-                            // Zero-copy was not chosen for this Hardware Link. The decision is the
-                            // engine's (zero-copy encoding off, a CPU renderer, a non-Program
-                            // target, a Link fps different from the canvas, an encoder other than
-                            // NVENC H.264/HEVC, or the in-process encoder failing to start), and
-                            // every one of those looks the same from here. Say it once on the first
-                            // frame: otherwise the only visible sign was a permanently busy
-                            // encoder, and the Link panel showed nothing.
-                            let mut said_fallback = false;
-                            let mut conv: Option<ferrous_output::convert::Converter> = None;
-                            let mut nv12 = Vec::new();
-                            let mut last: Option<Arc<Vec<u8>>> = None;
-                            let mut last_write: Option<Instant> = None;
-                            for (f, _ts) in frames_rx {
-                                if !said_fallback {
-                                    said_fallback = true;
-                                    log::warn!(
-                                        "Ferrous Link: this Hardware link is encoded by FFmpeg, not \
-                                         by the in-process zero-copy GPU encoder (the engine chose \
-                                         the FFmpeg path; zero-copy needs NVENC H.264/HEVC on the \
-                                         Program picture at the canvas frame rate). This PC \
-                                         re-encodes the Link's pictures instead of using the \
-                                         shared GPU encoder."
-                                    );
-                                }
-                                // The GPU compositor may have converted it already.
-                                let ready = f.nv12.as_ref().filter(|n| {
-                                    !f.nv12_jfif
-                                        && (f.width, f.height) == (w, h)
-                                        && n.len() == ferrous_output::convert::frame_bytes(w, h)
-                                });
-                                // A frame with only GPU-made YCbCr is identified by that buffer.
-                                let pixels = if f.data.is_empty() {
-                                    f.nv12.clone().unwrap_or_else(|| f.data.clone())
-                                } else {
-                                    f.data.clone()
-                                };
-                                // A still picture must not be re-encoded: FFmpeg runs at the rate
-                                // of the frames fed to it, so writing the same pixels 60 times a
-                                // second burned a whole hardware (or x264) encode for an image
-                                // that never changes, while the receiver only holds the last
-                                // decoded picture anyway. Feed one refresh per second - the same
-                                // cadence as the JPEG/Lossless REPEAT and the in-process encoder's
-                                // 1 s keyframe - so the stream never goes silent and a decoder that
-                                // joined at a keyframe keeps getting pictures. `nv12`/`f.nv12` must
-                                // already hold the picture; `last_write` is `None` until the first
-                                // write.
-                                let unchanged =
-                                    last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &pixels));
-                                if unchanged
-                                    && (ready.is_some() || !nv12.is_empty())
-                                    && last_write.is_some_and(|t| t.elapsed() < STATIC_REFRESH)
-                                {
-                                    stats2.frames_static_skipped.fetch_add(1, Ordering::Relaxed);
-                                    continue;
-                                }
-                                if let Some(ready) = ready {
-                                    if stdin.write_all(ready).is_err() {
-                                        break;
-                                    }
-                                    last = Some(pixels);
-                                    last_write = Some(Instant::now());
-                                    nv12.clear();
-                                    stats2.frames_sent.fetch_add(1, Ordering::Relaxed);
-                                    continue;
-                                }
-                                // An unchanged frame at the refresh still needn't be converted.
-                                if !unchanged || nv12.is_empty() {
-                                    if conv.as_ref().is_none_or(|c| {
-                                        c.output_size() != (w, h)
-                                            || c.input_size() != (f.width, f.height)
-                                    }) {
-                                        conv = Some(ferrous_output::convert::Converter::new(
-                                            (f.width, f.height),
-                                            (w, h),
-                                            ferrous_output::convert::YuvLayout::Nv12,
-                                        ));
-                                    }
-                                    conv.as_ref().unwrap().convert(&f.data, &mut nv12);
-                                    last = Some(pixels);
-                                }
-                                if stdin.write_all(&nv12).is_err() {
-                                    break;
-                                }
-                                last_write = Some(Instant::now());
-                                stats2.frames_sent.fetch_add(1, Ordering::Relaxed);
-                            }
-                        },
-                    )?);
+                    threads.push(spawn_hardware_encoder(frames_rx, stdin, stats2, w, h)?);
                     Box::new(stdout)
                 };
                 let (clients, stats) = (clients.clone(), stats.clone());
                 let budget = queue_budget.clone();
-                threads.push(thread::Builder::new().name("link-stream".into()).spawn(
-                    move || {
-                        let mut buf = vec![0u8; 64 * 1024];
-                        let mut scan = crate::ts::Scanner::default();
-                        // The join a mid-GOP receiver is served ([`JOIN_DVR`]): PAT + PMT +
-                        // every packet since the newest keyframe. Reset at each keyframe, grown
-                        // by each chunk after it, so it always ends with the newest bytes — a
-                        // joiner's next chunk continues without a gap or a duplicate.
-                        let mut dvr: Vec<u8> = Vec::new();
-                        loop {
-                            match stdout.read(&mut buf) {
-                                Ok(0) | Err(_) => break,
-                                Ok(n) => {
-                                    let packets = scan.feed(&buf[..n]);
-                                    if packets.is_empty() {
-                                        continue;
-                                    }
-                                    // Where a keyframe starts in this chunk, the DVR resets to
-                                    // it: tables first, then from there.
-                                    if let Some(at) = packets
-                                        .iter()
-                                        .position(|p| p.1 == crate::ts::Packet::Keyframe)
-                                    {
-                                        if let (Some(pat), Some(pmt)) = (scan.pat, scan.pmt) {
-                                            dvr.clear();
-                                            dvr.extend_from_slice(&pat);
-                                            dvr.extend_from_slice(&pmt);
-                                            for p in &packets[at..] {
-                                                dvr.extend_from_slice(&p.0);
-                                            }
-                                        }
-                                    } else if !dvr.is_empty() {
-                                        for p in &packets {
-                                            dvr.extend_from_slice(&p.0);
-                                        }
-                                        if dvr.len() > JOIN_DVR_MAX {
-                                            dvr.clear();
-                                        }
-                                    }
-                                    let mut all =
-                                        Vec::with_capacity(packets.len() * crate::ts::PACKET + 8);
-                                    // A chunk from FFmpeg cannot be attributed to the frame that
-                                    // produced it (the muxer splits/reorders packets), so it is
-                                    // stamped when the bytes leave the pipe. The in-process
-                                    // encoder's packets do carry a `pts`; a per-packet capture stamp
-                                    // would be needed to measure latency from capture here.
-                                    all.extend_from_slice(&protocol::now_us().to_be_bytes());
-                                    for p in &packets {
-                                        all.extend_from_slice(&p.0);
-                                    }
-                                    broadcast_stream(
-                                        &clients,
-                                        &stats,
-                                        budget.load(Ordering::Relaxed),
-                                        all,
-                                        if dvr.is_empty() { None } else { Some(&dvr) },
-                                    );
-                                }
-                            }
-                        }
-                    },
+                threads.push(spawn_stream_thread(
+                    stdout,
+                    clients.clone(),
+                    stats.clone(),
+                    budget,
                 )?);
             }
         }
@@ -2341,93 +1834,14 @@ impl LinkSender {
             let (stats, stop, queue_clients) = (stats.clone(), stop.clone(), clients.clone());
             let budget = queue_budget.clone();
             let qstate = quality_state.clone();
-            threads.push(thread::spawn(move || {
-                // Mirrors the receiver's opt-in perf line. `frames_static_skipped` is the number
-                // that shows the FFmpeg Hardware path is now skipping a still picture.
-                let perf_log =
-                    std::env::var_os("FERROUS_PERF_LOG").is_some_and(|v| !v.is_empty() && v != "0");
-                let mut last_line = Instant::now();
-                let mut last = 0u64;
-                let mut last_wire = 0u64;
-                let mut estimate = SocketEstimate::new();
-                while !stop.load(Ordering::Relaxed) {
-                    // C14: wake every 100 ms so a stop joins this thread in ~100 ms instead of up to a
-                    // full second. The sample cadence is still 1 Hz.
-                    for _ in 0..10 {
-                        if stop.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        thread::sleep(Duration::from_millis(100));
-                    }
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    // C2: the send-queue gauge shares this tick (it is already a 1 Hz sample).
-                    sample_queues(&queue_clients, &stats);
-                    let clients = stats.clients.load(Ordering::Relaxed).max(1) as f64;
-                    let sent = stats.bytes_sent.load(Ordering::Relaxed);
-                    let wire = stats.wire_bytes.load(Ordering::Relaxed);
-                    stats
-                        .kbps
-                        .store(((sent - last) * 8 / 1000) as u32, Ordering::Relaxed);
-                    stats
-                        .wire_kbps
-                        .store(((wire - last_wire) * 8 / 1000) as u32, Ordering::Relaxed);
-                    let blocked_ms = stats.max_write_us.swap(0, Ordering::Relaxed) / 1000;
-                    stats
-                        .write_stall_ms
-                        .store(blocked_ms.min(u32::MAX as u64) as u32, Ordering::Relaxed);
-                    let sample = SocketSample {
-                        // Per client: two receivers cost two writes of the same picture, and the
-                        // estimate is about the path, not the fan-out.
-                        delivered_bps: (wire - last_wire) as f64 / clients,
-                        offered_bps: (sent - last) as f64 / clients,
-                        blocked_ms,
-                        // The ordered queue only. `staged_bytes` is published for the UI/soak but
-                        // deliberately kept out here: see `SenderStats::ordered_queue_frac`.
-                        queue_frac: stats.ordered_queue_frac(budget.load(Ordering::Relaxed)),
-                        video_saturated: stats.clients.load(Ordering::Relaxed) > 0
-                            && stats.queue_frames.load(Ordering::Relaxed)
-                                >= stats
-                                    .clients
-                                    .load(Ordering::Relaxed)
-                                    .saturating_mul(VIDEO_QUEUE as u32),
-                    };
-                    last = sent;
-                    last_wire = wire;
-                    estimate.record(&sample);
-                    stats.estimate_kbps.store(
-                        (estimate.delivered_bps() * 8.0 / 1000.0) as u32,
-                        Ordering::Relaxed,
-                    );
-                    // A link with nobody watching offers nothing: no evidence for the controller to
-                    // act on, so leave the picture quality alone until a receiver is back.
-                    if let Some(q) = &qstate {
-                        if stats.clients.load(Ordering::Relaxed) > 0
-                            && (sample.offered_bps > 0.0 || sample.delivered_bps > 0.0)
-                        {
-                            q.tick(estimate.classify(&sample));
-                            stats.quality.store(q.effective() as u32, Ordering::Relaxed);
-                            stats
-                                .quality_floor
-                                .store(q.floor() as u32, Ordering::Relaxed);
-                            stats
-                                .quality_down_steps
-                                .store(q.down_steps(), Ordering::Relaxed);
-                            stats
-                                .quality_up_steps
-                                .store(q.up_steps(), Ordering::Relaxed);
-                        }
-                    }
-                    if perf_log
-                        && stats.clients.load(Ordering::Relaxed) > 0
-                        && last_line.elapsed() >= Duration::from_secs(5)
-                    {
-                        last_line = Instant::now();
-                        log::info!("perf: link sender {perf_name}: {}", stats.stats_line());
-                    }
-                }
-            }));
+            threads.push(spawn_bandwidth_meter(
+                stats.clone(),
+                stop.clone(),
+                queue_clients,
+                budget,
+                qstate,
+                perf_name,
+            ));
         }
 
         Ok(Self {
@@ -2578,6 +1992,747 @@ impl LinkSender {
             protocol::frame(kind::AUDIO, &payload),
         );
     }
+}
+
+/// Accept + handshake thread (split out of [`LinkSender::start`]): accepts receivers, runs
+/// handshakes off the accept thread, and tracks the per-IP handshake budget.
+#[allow(clippy::too_many_arguments)]
+fn spawn_accept_thread(
+    listener: TcpListener,
+    hello: Arc<Hello>,
+    pin: String,
+    clients: Clients,
+    stop: Arc<AtomicBool>,
+    force_key: Arc<AtomicBool>,
+    stats: Arc<SenderStats>,
+    pending: Arc<AtomicUsize>,
+    last_warned: Arc<Mutex<std::collections::HashMap<std::net::IpAddr, Instant>>>,
+    handshakes: Arc<crate::receiver::HandshakeLimiter>,
+) -> anyhow::Result<JoinHandle<()>> {
+    Ok(thread::Builder::new()
+        .name("link-accept".into())
+        .spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, addr)) => {
+                        // C14: this is the loopback wake `Drop` sends so a blocked accept returns
+                        // now rather than when the next receiver happens to connect. It is not a
+                        // join: close it and leave.
+                        if stop.load(Ordering::Relaxed) {
+                            let _ = stream.shutdown(Shutdown::Both);
+                            break;
+                        }
+                        stats.connections.fetch_add(1, Ordering::Relaxed);
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_nodelay(true);
+                        if let Err(refused) = handshakes.check(addr.ip()) {
+                            log::warn!("Ferrous Link: {}", refused.message(addr.ip()));
+                            let _ = stream.shutdown(Shutdown::Both);
+                            continue;
+                        }
+                        // Handshakes run off the accept thread: a peer that connects and goes quiet holds
+                        // only its own (time-limited) handshake, not everyone else's. A cap keeps a flood
+                        // of such peers from piling up threads.
+                        if pending.fetch_add(1, Ordering::Relaxed) >= MAX_PENDING_HANDSHAKES {
+                            pending.fetch_sub(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        let (hello, pin, clients, force_key, stats, in_thread, last_warned, limiter) =
+                            (hello.clone(), pin.clone(), clients.clone(), force_key.clone(), stats.clone(), pending.clone(), last_warned.clone(), handshakes.clone());
+                        let spawned = thread::Builder::new().name("link-handshake".into()).spawn(move || {
+                            let result = handshake(stream, &hello, &pin);
+                            in_thread.fetch_sub(1, Ordering::Relaxed);
+                            match result {
+                                Ok((stream, rx_cipher, tx_cipher)) => {
+                                    if add_client(
+                                        &clients,
+                                        stream,
+                                        rx_cipher,
+                                        tx_cipher,
+                                        stats,
+                                        addr,
+                                        force_key.clone(),
+                                    ) {
+                                        log::info!("Ferrous Link: receiver {addr} connected");
+                                        force_key.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                                Err(e) => {
+                                    // A failed handshake (wrong PIN, a different build, a truncated
+                                    // record) is what spends the per-IP budget; a completed one
+                                    // above never does.
+                                    limiter.failed(addr.ip());
+                                    // A receiver that keeps retrying would log this every
+                                    // couple of seconds: once a minute per address is enough.
+                                    let now = Instant::now();
+                                    let mut seen = last_warned.lock();
+                                    seen.retain(|_, t| now - *t < Duration::from_secs(60));
+                                    if seen.insert(addr.ip(), now).is_none() {
+                                        let eof = e.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::UnexpectedEof);
+                                        if eof {
+                                            log::warn!(
+                                                "Ferrous Link: receiver {} hung up during the handshake. It is probably running a different \
+                                                 Ferrous version; install the same build on both PCs. (Repeats are not logged for a minute.)",
+                                                addr.ip()
+                                            );
+                                        } else {
+                                            log::warn!("Ferrous Link: receiver {addr} rejected: {e} (repeats are not logged for a minute)");
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        if spawned.is_err() {
+                            pending.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        // C14's mechanism counter: a blocking listener never gets here. This arm
+                        // only runs if the accept path is polling again (see `accept_polls`).
+                        stats.accept_polls.fetch_add(1, Ordering::Relaxed);
+                        thread::sleep(Duration::from_millis(30))
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(200)),
+                }
+            }
+        })?)
+}
+
+/// Discovery beacon thread (split out of [`LinkSender::start`]): announces this sender on the LAN.
+fn spawn_beacon_thread(stop: Arc<AtomicBool>, ann: Announcement) -> anyhow::Result<JoinHandle<()>> {
+    Ok(thread::Builder::new()
+        .name("link-beacon".into())
+        .spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                discovery::announce(&ann);
+                for _ in 0..10 {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        })?)
+}
+
+/// One JPEG encode worker (split out of [`LinkSender::start`]): encodes whole frames and
+/// releases its scratch on the idle edge (HUNT-RSS §13).
+#[allow(clippy::too_many_arguments)]
+fn spawn_jpeg_worker(
+    jobs: Arc<Mutex<std::collections::VecDeque<JpegJob>>>,
+    wake_rx: crossbeam_channel::Receiver<()>,
+    release_rx: crossbeam_channel::Receiver<()>,
+    done_tx: crossbeam_channel::Sender<(u64, Vec<u8>, Video)>,
+    wstats: Arc<SenderStats>,
+    full_chroma: bool,
+    w: u32,
+    h: u32,
+    i: usize,
+) -> anyhow::Result<JoinHandle<()>> {
+    Ok(thread::Builder::new()
+        .name(format!("link-jpeg-{i}"))
+        .spawn(move || {
+            // L17: encode work stays below normal, so a game/the receiver's own encoder
+            // keeps the cores. The receiver's decode workers mirror this only on request
+            // (see `receiver::WorkerPriority`): the pair has to measure that trade.
+            ferrous_core::cpu::background_thread_priority();
+            let mut enc = match codec::JpegEncoder::with_chroma(full_chroma) {
+                Ok(e) => e,
+                Err(e) => return log::error!("Ferrous Link: JPEG encoder: {e}"),
+            };
+            // This worker's contribution to the summed scratch gauge. Only this thread
+            // updates it, so a delta against the atomic is exact without a lock.
+            let mut reported_scratch = 0u64;
+            // Set when this worker released: the next encode's fresh allocations are the
+            // cost of the resume, reported as `encoder_scratch_reacquired`.
+            let mut reacquire_from: Option<u64> = None;
+            loop {
+                let mut got_job = false;
+                let mut got_release = false;
+                let mut disconnected = false;
+                crossbeam_channel::select! {
+                    recv(wake_rx) -> msg => match msg {
+                        Ok(()) => got_job = true,
+                        Err(_) => disconnected = true,
+                    },
+                    recv(release_rx) -> rel => {
+                        if rel.is_err() {
+                            // The session is over; do not wait on a closed channel.
+                            disconnected = true;
+                        } else {
+                            got_release = true;
+                        }
+                    }
+                }
+                if disconnected {
+                    break;
+                }
+                if got_release {
+                    // HUNT-RSS §13: the dispatcher has had no picture for the idle
+                    // threshold, so give the encode scratch back. This runs only
+                    // between jobs, where the buffers belong to no encode. A picture
+                    // already waiting means the scene was slow, not idle: keep the
+                    // allocation instead of dropping it and re-acquiring at once.
+                    if jobs.lock().is_empty() {
+                        let freed = enc.release_scratch();
+                        if freed > 0 {
+                            wstats.record_encoder_scratch_release(freed);
+                            wstats.note_encoder_scratch(&mut reported_scratch, 0);
+                            reacquire_from = Some(enc.fresh_scratch());
+                        }
+                    }
+                    continue;
+                }
+                if !got_job {
+                    continue;
+                }
+                let Some(job) = jobs.lock().pop_front() else {
+                    continue;
+                };
+                let (seq, ts, f, q) = (job.seq, job.ts, job.frame, job.quality);
+                // The GPU already made JPEG's YCbCr at this size (as OBS hands
+                // obs-teleport its I420): compress that, no BGRA involved. The plane
+                // length proves the size, so a scaled link whose canvas is larger
+                // still takes this path, and a 4:4:4 link takes it when the pass wrote
+                // full-resolution chroma. Otherwise (no GPU YCbCr at this size, or the
+                // wrong chroma layout) the picture is encoded from BGRA, which for a
+                // scaled link also means a CPU box filter — counted (L3).
+                let r = match jpeg_source(&f, w, h, full_chroma) {
+                    JpegSource::GpuYuv(yuv) => {
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| log::info!("Ferrous Link: JPEG straight from the GPU's YCbCr (no BGRA read-back)"));
+                        wstats.frames_from_gpu_yuv.fetch_add(1, Ordering::Relaxed);
+                        if full_chroma {
+                            enc.encode_jfif_i444(w, h, yuv, q, ts)
+                        } else {
+                            enc.encode_jfif_nv12(w, h, yuv, q, ts)
+                        }
+                    }
+                    JpegSource::Empty => Err(anyhow::anyhow!("frame has no pixels")),
+                    JpegSource::Bgra => {
+                        wstats.frames_from_bgra.fetch_add(1, Ordering::Relaxed);
+                        enc.encode(&codec::scale(&f, w, h), q, ts)
+                    }
+                };
+                match r {
+                    Ok(payload) => {
+                        let _ = done_tx.send((seq, protocol::frame(kind::VIDEO, &payload), Video::Independent));
+                    }
+                    // Keep the sequence intact: an empty entry is skipped.
+                    Err(e) => {
+                        log::warn!("Ferrous Link: JPEG encode failed: {e}");
+                        let _ = done_tx.send((seq, Vec::new(), Video::Independent));
+                    }
+                }
+                // Publish the scratch gauge (and, after a release, whether the resume had
+                // to allocate again).
+                wstats.note_encoder_scratch(&mut reported_scratch, enc.scratch_bytes() as u64);
+                if let Some(from) = reacquire_from.take() {
+                    if enc.fresh_scratch() > from {
+                        wstats.encoder_scratch_reacquired.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        })?)
+}
+
+/// JPEG orderer thread (split out of [`LinkSender::start`]): sends encoded pictures strictly in order.
+fn spawn_jpeg_orderer(
+    done_rx: crossbeam_channel::Receiver<(u64, Vec<u8>, Video)>,
+    clients: Clients,
+    stats: Arc<SenderStats>,
+) -> anyhow::Result<JoinHandle<()>> {
+    Ok(thread::Builder::new()
+        .name("link-order".into())
+        .spawn(move || {
+            let mut orderer = SenderOrderer::new();
+            // HUNT-LOGGING #8: starts at "now", so the first stall of this thread
+            // logs and the rest wait for the window; `orderer_stalls` keeps every
+            // stall either way.
+            let mut next_stall_warn = Instant::now();
+            let send = |body: Vec<u8>, kind: Video| {
+                if body.is_empty() {
+                    return;
+                }
+                broadcast_video(&clients, &stats, body, kind);
+                stats.frames_sent.fetch_add(1, Ordering::Relaxed);
+            };
+            loop {
+                match done_rx.recv_timeout(ORDERER_TICK) {
+                    Ok((seq, body, kind)) => {
+                        for (body, kind) in orderer.push(seq, body, kind) {
+                            send(body, kind);
+                        }
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                        // L16: a sequence never answered would freeze every receiver
+                        // for ever. JPEG pictures are independent: skip it.
+                        let Some(waited) = orderer.stalled_for(Instant::now()) else {
+                            continue;
+                        };
+                        let (skipped, count) = orderer.skip_ahead();
+                        stats.orderer_stalls.store(count, Ordering::Relaxed);
+                        // HUNT-LOGGING #8: the counter keeps every stall; the line
+                        // keeps the window. The message still carries the
+                        // cumulative stall count.
+                        if Instant::now() >= next_stall_warn {
+                            log::warn!(
+                                "Ferrous Link: the encode orderer waited {} ms \
+                     for a missing picture (stall {}); skipped \
+                     {skipped} sequence number(s) so the picture \
+                     keeps moving",
+                                waited.as_millis(),
+                                count
+                            );
+                            next_stall_warn = Instant::now() + ORDERER_STALL_WARN;
+                        }
+                        for (body, kind) in orderer.drain() {
+                            send(body, kind);
+                        }
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        })?)
+}
+
+/// JPEG dispatcher thread (split out of [`LinkSender::start`]): reads frames, sends repeats for
+/// unchanged pictures, queues real ones, and releases encoder scratch on the idle edge.
+#[allow(clippy::too_many_arguments)]
+fn spawn_jpeg_dispatcher(
+    frames_rx: crossbeam_channel::Receiver<(VideoFrame, u64)>,
+    done_tx: crossbeam_channel::Sender<(u64, Vec<u8>, Video)>,
+    wake_tx: crossbeam_channel::Sender<()>,
+    release_txs: Vec<crossbeam_channel::Sender<()>>,
+    jobs: Arc<Mutex<std::collections::VecDeque<JpegJob>>>,
+    qstate: Arc<QualityState>,
+    force_key: Arc<AtomicBool>,
+    stats: Arc<SenderStats>,
+) -> anyhow::Result<JoinHandle<()>> {
+    Ok(thread::Builder::new()
+        .name("link-dispatch".into())
+        .spawn(move || {
+            let mut last: Option<Arc<Vec<u8>>> = None;
+            // The idle-release policy rides on this dispatcher's own wake-ups, and
+            // `release_txs` moves in here so the workers see the channel close when
+            // this thread ends (teardown).
+            let mut idle = ScratchIdle::new(Instant::now());
+            for (seq, (f, ts)) in frames_rx.into_iter().enumerate() {
+                let seq = seq as u64;
+                // L11/L14: read the live quality *per picture*, so a settings apply and
+                // the adaptive controller both take effect on the next frame instead of
+                // needing the sender restarted (and every receiver reconnected).
+                let q = qstate.effective();
+                // `ts` is when the engine offered the frame (push_frame), not when it
+                // reached this dispatcher: the receiver's `latency_ms` now includes the
+                // one-frame queue wait here. It still cannot measure from capture - a
+                // VideoFrame carries no capture timestamp (a `captured_us` field set by
+                // the compositor would be needed for that).
+                // Unchanged picture (a static scene): a tiny repeat
+                // instead of a new JPEG. A receiver that just joined
+                // needs a real picture first.
+                let joined = force_key.swap(false, Ordering::Relaxed);
+                // (A frame with only GPU-made YCbCr is identified by that buffer.)
+                let pixels = if f.data.is_empty() {
+                    f.nv12.clone().unwrap_or_else(|| f.data.clone())
+                } else {
+                    f.data.clone()
+                };
+                if !joined && last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &pixels)) {
+                    let _ = done_tx.send((
+                        seq,
+                        protocol::frame(kind::REPEAT, &ts.to_be_bytes()),
+                        Video::Repeat,
+                    ));
+                    // HUNT-RSS §13: a repeat neither needs nor touches the encoder
+                    // scratch, so this is the wake that measures "no picture has been
+                    // encoded". On the idle edge, one token per worker (a bounded
+                    // policy: cooldown plus a doubling threshold, see `ScratchIdle`).
+                    if idle.poll(Instant::now()) {
+                        for tx in &release_txs {
+                            let _ = tx.try_send(());
+                        }
+                        stats.encoder_idle_releases.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else {
+                    last = Some(pixels);
+                    idle.job(Instant::now());
+                    // Never blocks (the old `job_tx.send` parked the dispatcher while
+                    // every worker was busy, which is what let the backlog age): the
+                    // queue is bounded and the oldest picture is dropped instead.
+                    let dropped = {
+                        let mut queue = jobs.lock();
+                        push_jpeg_job(
+                            &mut queue,
+                            JpegJob {
+                                seq,
+                                ts,
+                                frame: f,
+                                quality: q,
+                                must_send: joined,
+                            },
+                        )
+                    };
+                    if let Some(dropped) = dropped {
+                        // Answer the dropped sequence so `link-order` advances and the
+                        // pictures after it stay in order; an empty body is skipped.
+                        let _ = done_tx.send((dropped.seq, Vec::new(), Video::Independent));
+                        record_encode_shed(&stats);
+                    }
+                    // If this fails the channel is full, i.e. there are already more
+                    // pending tokens than queued jobs, so a worker will take this one.
+                    let _ = wake_tx.try_send(());
+                }
+            }
+        })?)
+}
+
+/// Lossless encoder thread (split out of [`LinkSender::start`]): encodes lossless frames with repeat skipping.
+fn spawn_lossless_encoder(
+    frames_rx: crossbeam_channel::Receiver<(VideoFrame, u64)>,
+    clients: Clients,
+    stats: Arc<SenderStats>,
+    force_key: Arc<AtomicBool>,
+    w: u32,
+    h: u32,
+) -> anyhow::Result<JoinHandle<()>> {
+    Ok(thread::Builder::new()
+        .name("link-encode".into())
+        .spawn(move || {
+            ferrous_core::cpu::background_thread_priority();
+            let mut enc = LosslessEncoder::default();
+            let mut last: Option<Arc<Vec<u8>>> = None;
+            // This thread is the only owner of the chunk scratch, so the release runs
+            // inline here (no per-worker channel): still on the idle edge, still
+            // between frames.
+            let mut idle = ScratchIdle::new(Instant::now());
+            let mut reported_scratch = 0u64;
+            let mut reacquire_from: Option<u64> = None;
+            // `ts` is the ingest stamp from push_frame (not this encode moment), so the
+            // receiver's `latency_ms` includes the wait for this encoder.
+            for (f, ts) in frames_rx {
+                let unchanged = last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &f.data));
+                if unchanged && !force_key.load(Ordering::Relaxed) {
+                    // Unchanged picture: a repeat (which never displaces a
+                    // pending delta, so the chain stays intact).
+                    broadcast_video(
+                        &clients,
+                        &stats,
+                        protocol::frame(kind::REPEAT, &ts.to_be_bytes()),
+                        Video::Repeat,
+                    );
+                    stats.frames_sent.fetch_add(1, Ordering::Relaxed);
+                    // HUNT-RSS §13: no picture has been encoded for the idle threshold.
+                    // Dropping `prev` makes the next encode a key by construction, which
+                    // is what the receiver's gate asks for after a pause anyway.
+                    if idle.poll(Instant::now()) {
+                        let (buffers, bytes) = enc.release_scratch();
+                        stats.record_lossless_scratch_release(buffers, bytes);
+                        stats.note_encoder_scratch(
+                            &mut reported_scratch,
+                            enc.scratch_bytes() as u64,
+                        );
+                        if buffers > 0 {
+                            reacquire_from = Some(enc.fresh_scratch());
+                        }
+                        stats.encoder_idle_releases.fetch_add(1, Ordering::Relaxed);
+                    }
+                    continue;
+                }
+                last = Some(f.data.clone());
+                idle.job(Instant::now());
+                let f = codec::scale(&f, w, h);
+                let want = force_key.swap(false, Ordering::Relaxed);
+                let (payload, key) = enc.encode(&f, ts, want);
+                let body = protocol::frame(kind::VIDEO, &payload);
+                if broadcast_video(
+                    &clients,
+                    &stats,
+                    body,
+                    if key { Video::Key } else { Video::Delta },
+                ) {
+                    force_key.store(true, Ordering::Relaxed);
+                }
+                stats.frames_sent.fetch_add(1, Ordering::Relaxed);
+                stats.note_encoder_scratch(&mut reported_scratch, enc.scratch_bytes() as u64);
+                if let Some(from) = reacquire_from.take() {
+                    if enc.fresh_scratch() > from {
+                        stats
+                            .encoder_scratch_reacquired
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        })?)
+}
+
+/// Hardware encoder thread (split out of [`LinkSender::start`]): converts frames to NV12 and
+/// writes them to the FFmpeg child's stdin.
+fn spawn_hardware_encoder(
+    frames_rx: crossbeam_channel::Receiver<(VideoFrame, u64)>,
+    mut stdin: std::process::ChildStdin,
+    stats2: Arc<SenderStats>,
+    w: u32,
+    h: u32,
+) -> anyhow::Result<JoinHandle<()>> {
+    Ok(thread::Builder::new()
+        .name("link-encode".into())
+        .spawn(move || {
+            ferrous_core::cpu::background_thread_priority();
+            // Zero-copy was not chosen for this Hardware Link. The decision is the
+            // engine's (zero-copy encoding off, a CPU renderer, a non-Program
+            // target, a Link fps different from the canvas, an encoder other than
+            // NVENC H.264/HEVC, or the in-process encoder failing to start), and
+            // every one of those looks the same from here. Say it once on the first
+            // frame: otherwise the only visible sign was a permanently busy
+            // encoder, and the Link panel showed nothing.
+            let mut said_fallback = false;
+            let mut conv: Option<ferrous_output::convert::Converter> = None;
+            let mut nv12 = Vec::new();
+            let mut last: Option<Arc<Vec<u8>>> = None;
+            let mut last_write: Option<Instant> = None;
+            for (f, _ts) in frames_rx {
+                if !said_fallback {
+                    said_fallback = true;
+                    log::warn!(
+                        "Ferrous Link: this Hardware link is encoded by FFmpeg, not \
+             by the in-process zero-copy GPU encoder (the engine chose \
+             the FFmpeg path; zero-copy needs NVENC H.264/HEVC on the \
+             Program picture at the canvas frame rate). This PC \
+             re-encodes the Link's pictures instead of using the \
+             shared GPU encoder."
+                    );
+                }
+                // The GPU compositor may have converted it already.
+                let ready = f.nv12.as_ref().filter(|n| {
+                    !f.nv12_jfif
+                        && (f.width, f.height) == (w, h)
+                        && n.len() == ferrous_output::convert::frame_bytes(w, h)
+                });
+                // A frame with only GPU-made YCbCr is identified by that buffer.
+                let pixels = if f.data.is_empty() {
+                    f.nv12.clone().unwrap_or_else(|| f.data.clone())
+                } else {
+                    f.data.clone()
+                };
+                // A still picture must not be re-encoded: FFmpeg runs at the rate
+                // of the frames fed to it, so writing the same pixels 60 times a
+                // second burned a whole hardware (or x264) encode for an image
+                // that never changes, while the receiver only holds the last
+                // decoded picture anyway. Feed one refresh per second - the same
+                // cadence as the JPEG/Lossless REPEAT and the in-process encoder's
+                // 1 s keyframe - so the stream never goes silent and a decoder that
+                // joined at a keyframe keeps getting pictures. `nv12`/`f.nv12` must
+                // already hold the picture; `last_write` is `None` until the first
+                // write.
+                let unchanged = last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &pixels));
+                if unchanged
+                    && (ready.is_some() || !nv12.is_empty())
+                    && last_write.is_some_and(|t| t.elapsed() < STATIC_REFRESH)
+                {
+                    stats2.frames_static_skipped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                if let Some(ready) = ready {
+                    if stdin.write_all(ready).is_err() {
+                        break;
+                    }
+                    last = Some(pixels);
+                    last_write = Some(Instant::now());
+                    nv12.clear();
+                    stats2.frames_sent.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                // An unchanged frame at the refresh still needn't be converted.
+                if !unchanged || nv12.is_empty() {
+                    if conv.as_ref().is_none_or(|c| {
+                        c.output_size() != (w, h) || c.input_size() != (f.width, f.height)
+                    }) {
+                        conv = Some(ferrous_output::convert::Converter::new(
+                            (f.width, f.height),
+                            (w, h),
+                            ferrous_output::convert::YuvLayout::Nv12,
+                        ));
+                    }
+                    conv.as_ref().unwrap().convert(&f.data, &mut nv12);
+                    last = Some(pixels);
+                }
+                if stdin.write_all(&nv12).is_err() {
+                    break;
+                }
+                last_write = Some(Instant::now());
+                stats2.frames_sent.fetch_add(1, Ordering::Relaxed);
+            }
+        })?)
+}
+
+/// Hardware stream thread (split out of [`LinkSender::start`]): scans the MPEG-TS and broadcasts chunks.
+fn spawn_stream_thread(
+    mut stdout: Box<dyn Read + Send>,
+    clients: Clients,
+    stats: Arc<SenderStats>,
+    budget: Arc<AtomicU64>,
+) -> anyhow::Result<JoinHandle<()>> {
+    Ok(thread::Builder::new()
+        .name("link-stream".into())
+        .spawn(move || {
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut scan = crate::ts::Scanner::default();
+            // The join a mid-GOP receiver is served ([`JOIN_DVR`]): PAT + PMT +
+            // every packet since the newest keyframe. Reset at each keyframe, grown
+            // by each chunk after it, so it always ends with the newest bytes — a
+            // joiner's next chunk continues without a gap or a duplicate.
+            let mut dvr: Vec<u8> = Vec::new();
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let packets = scan.feed(&buf[..n]);
+                        if packets.is_empty() {
+                            continue;
+                        }
+                        // Where a keyframe starts in this chunk, the DVR resets to
+                        // it: tables first, then from there.
+                        if let Some(at) = packets
+                            .iter()
+                            .position(|p| p.1 == crate::ts::Packet::Keyframe)
+                        {
+                            if let (Some(pat), Some(pmt)) = (scan.pat, scan.pmt) {
+                                dvr.clear();
+                                dvr.extend_from_slice(&pat);
+                                dvr.extend_from_slice(&pmt);
+                                for p in &packets[at..] {
+                                    dvr.extend_from_slice(&p.0);
+                                }
+                            }
+                        } else if !dvr.is_empty() {
+                            for p in &packets {
+                                dvr.extend_from_slice(&p.0);
+                            }
+                            if dvr.len() > JOIN_DVR_MAX {
+                                dvr.clear();
+                            }
+                        }
+                        let mut all = Vec::with_capacity(packets.len() * crate::ts::PACKET + 8);
+                        // A chunk from FFmpeg cannot be attributed to the frame that
+                        // produced it (the muxer splits/reorders packets), so it is
+                        // stamped when the bytes leave the pipe. The in-process
+                        // encoder's packets do carry a `pts`; a per-packet capture stamp
+                        // would be needed to measure latency from capture here.
+                        all.extend_from_slice(&protocol::now_us().to_be_bytes());
+                        for p in &packets {
+                            all.extend_from_slice(&p.0);
+                        }
+                        broadcast_stream(
+                            &clients,
+                            &stats,
+                            budget.load(Ordering::Relaxed),
+                            all,
+                            if dvr.is_empty() { None } else { Some(&dvr) },
+                        );
+                    }
+                }
+            }
+        })?)
+}
+
+/// Bandwidth meter thread (split out of [`LinkSender::start`]): samples the send rate, the
+/// bandwidth estimate, and ticks the adaptive quality controller (AUDIT-LINK-FULL L11).
+fn spawn_bandwidth_meter(
+    stats: Arc<SenderStats>,
+    stop: Arc<AtomicBool>,
+    queue_clients: Clients,
+    budget: Arc<AtomicU64>,
+    qstate: Option<Arc<QualityState>>,
+    perf_name: String,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        // Mirrors the receiver's opt-in perf line. `frames_static_skipped` is the number
+        // that shows the FFmpeg Hardware path is now skipping a still picture.
+        let perf_log =
+            std::env::var_os("FERROUS_PERF_LOG").is_some_and(|v| !v.is_empty() && v != "0");
+        let mut last_line = Instant::now();
+        let mut last = 0u64;
+        let mut last_wire = 0u64;
+        let mut estimate = SocketEstimate::new();
+        while !stop.load(Ordering::Relaxed) {
+            // C14: wake every 100 ms so a stop joins this thread in ~100 ms instead of up to a
+            // full second. The sample cadence is still 1 Hz.
+            for _ in 0..10 {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            // C2: the send-queue gauge shares this tick (it is already a 1 Hz sample).
+            sample_queues(&queue_clients, &stats);
+            let clients = stats.clients.load(Ordering::Relaxed).max(1) as f64;
+            let sent = stats.bytes_sent.load(Ordering::Relaxed);
+            let wire = stats.wire_bytes.load(Ordering::Relaxed);
+            stats
+                .kbps
+                .store(((sent - last) * 8 / 1000) as u32, Ordering::Relaxed);
+            stats
+                .wire_kbps
+                .store(((wire - last_wire) * 8 / 1000) as u32, Ordering::Relaxed);
+            let blocked_ms = stats.max_write_us.swap(0, Ordering::Relaxed) / 1000;
+            stats
+                .write_stall_ms
+                .store(blocked_ms.min(u32::MAX as u64) as u32, Ordering::Relaxed);
+            let sample = SocketSample {
+                // Per client: two receivers cost two writes of the same picture, and the
+                // estimate is about the path, not the fan-out.
+                delivered_bps: (wire - last_wire) as f64 / clients,
+                offered_bps: (sent - last) as f64 / clients,
+                blocked_ms,
+                // The ordered queue only. `staged_bytes` is published for the UI/soak but
+                // deliberately kept out here: see `SenderStats::ordered_queue_frac`.
+                queue_frac: stats.ordered_queue_frac(budget.load(Ordering::Relaxed)),
+                video_saturated: stats.clients.load(Ordering::Relaxed) > 0
+                    && stats.queue_frames.load(Ordering::Relaxed)
+                        >= stats
+                            .clients
+                            .load(Ordering::Relaxed)
+                            .saturating_mul(VIDEO_QUEUE as u32),
+            };
+            last = sent;
+            last_wire = wire;
+            estimate.record(&sample);
+            stats.estimate_kbps.store(
+                (estimate.delivered_bps() * 8.0 / 1000.0) as u32,
+                Ordering::Relaxed,
+            );
+            // A link with nobody watching offers nothing: no evidence for the controller to
+            // act on, so leave the picture quality alone until a receiver is back.
+            if let Some(q) = &qstate {
+                if stats.clients.load(Ordering::Relaxed) > 0
+                    && (sample.offered_bps > 0.0 || sample.delivered_bps > 0.0)
+                {
+                    q.tick(estimate.classify(&sample));
+                    stats.quality.store(q.effective() as u32, Ordering::Relaxed);
+                    stats
+                        .quality_floor
+                        .store(q.floor() as u32, Ordering::Relaxed);
+                    stats
+                        .quality_down_steps
+                        .store(q.down_steps(), Ordering::Relaxed);
+                    stats
+                        .quality_up_steps
+                        .store(q.up_steps(), Ordering::Relaxed);
+                }
+            }
+            if perf_log
+                && stats.clients.load(Ordering::Relaxed) > 0
+                && last_line.elapsed() >= Duration::from_secs(5)
+            {
+                last_line = Instant::now();
+                log::info!("perf: link sender {perf_name}: {}", stats.stats_line());
+            }
+        }
+    })
 }
 
 impl Drop for LinkSender {
