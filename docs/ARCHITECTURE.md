@@ -5,6 +5,8 @@ How Ferrous Studio is put together, and where to look when you want to change so
 It is one Windows program written in Rust. The window (`app/`) shows what is happening and passes on what you click. The
 **engine** (`crates/ferrous-engine`) does the work on its own threads, so a busy window never holds up a stream.
 
+**For agents**: Read [CODE-MAP.md](CODE-MAP.md) first to find the right file. It's an auto-generated index of all source files with their sizes and public items. This saves tokens on discovery tasks.
+
 ## From source to stream
 
 ```

@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 276
-**Total lines:** 235,923
+**Total lines:** 230,711
 
 ## app
 
@@ -14,12 +14,12 @@ files is the most expensive thing a task can do.
 | `app\src\docks.rs` | 4667 | History, Smooth, RefreshGate, StatsData, StatsInput, PerfState, PerfRow, MultiviewDock, MultiviewSheetTexture, MultiviewView, +31 more |
 | `app\src\settings_diff.rs` | 3418 | FieldValue, Change, Baseline, CachedDiff, Summary, Field, Hit, SearchResults, Section, Cost, +27 more |
 | `app\src\mixer.rs` | 3302 | Strip, MeterWake, FaderResponse, LoudnessTarget, LoudnessVerdict, StripLayout, StripState, StripResponse, MeterMode, LoudnessPreset, +46 more |
-| `app\src\app\mod.rs` | 2821 | FerrousApp, new, poll_hotkeys, perform |
+| `app\src\app\mod.rs` | 2828 | FerrousApp, new, poll_hotkeys, perform |
 | `app\src\app\preview.rs` | 2153 | - |
 | `app\src\app\sources.rs` | 1960 | - |
 | `app\src\helper.rs` | 1912 | Advice, EngineStatus, SourceState, Severity, SettingsTab, Fix, Reply, label, color, key, +10 more |
 | `app\src\preflight.rs` | 1909 | Check, ItemInfo, Inputs, Probe, Job, Destination, LiveHost, Kind, Severity, Fix, +28 more |
-| `app\src\settings_ui\mod.rs` | 1787 | SettingsWindow, ProbeState, SettingsAction, start_probe, new, open_with, rebase_baseline, open_at, open_at_setting, show, +2 more |
+| `app\src\settings_ui\mod.rs` | 1793 | SettingsWindow, ProbeState, SettingsAction, start_probe, new, open_with, rebase_baseline, open_at, open_at_setting, show, +2 more |
 | `app\src\canvas_handles.rs` | 1629 | HandleHit, HandleDrag, HandleKind, HandleMode, index, fraction, is_corner, is_rotate, edges_collapsed, box_rect, +24 more |
 | `app\src\layout.rs` | 1535 | Layout, TabPainter, Dock, Preset, id, title, is_canvas, is_tall, label, build, +26 more |
 | `app\src\eric.rs` | 1330 | Prefs, Face, Pose, Eric, Mood, Eyes, Mouth, Light, React, from_settings, +12 more |
@@ -29,54 +29,54 @@ files is the most expensive thing a task can do.
 | `app\src\update.rs` | 1119 | Release, Outcome, Checker, Verification, start, check_now, poll |
 | `app\src\setup.rs` | 1061 | Setup, Around, Platform, Outcome, new, show |
 | `app\src\app\controls.rs` | 994 | - |
-| `app\src\theme.rs` | 963 | Palette, high_contrast, patterns, calm, fade_time, system_calm, sync_access, set, bg, panel, +69 more |
+| `app\src\theme.rs` | 969 | Palette, high_contrast, patterns, calm, fade_time, system_calm, sync_access, set, bg, panel, +69 more |
 | `app\src\app\canvas_edit.rs` | 935 | screen, new, lit, enabled |
 | `app\src\canvas_drag.rs` | 892 | SnapTarget, SnapSet, Guide, SnapResult, DragDelta, DragState, Axis, GuideKind, CanvasKind, canvas_threshold, +16 more |
 | `app\src\filters_ui.rs` | 865 | editor, audio_filters |
 | `app\src\docks\view.rs` | 795 | - |
-| `app\src\settings_ui\capability.rs` | 748 | recommended_diff_rows, recommended_summary, reset_changes, reset_to_recommended, reset_enabled, reset_hover, canvas_verdicts, capability_rows |
-| `app\src\settings_ui\pages\hotkeys.rs` | 730 | - |
+| `app\src\settings_ui\capability.rs` | 753 | recommended_diff_rows, recommended_summary, reset_changes, reset_to_recommended, reset_enabled, reset_hover, canvas_verdicts, capability_rows |
+| `app\src\settings_ui\pages\hotkeys.rs` | 736 | - |
 | `app\src\history.rs` | 729 | History, new, reset, note_faders, faders, undo_label, redo_label, due, observe, can_undo, +7 more |
-| `app\src\settings_ui\a11y.rs` | 651 | - |
-| `app\src\app\mixer_dock.rs` | 609 | - |
+| `app\src\settings_ui\a11y.rs` | 656 | - |
+| `app\src\app\mixer_dock.rs` | 614 | - |
 | `app\src\app\selection.rs` | 577 | - |
-| `app\src\app\dock.rs` | 558 | - |
+| `app\src\app\dock.rs` | 562 | - |
 | `app\src\presets_ui.rs` | 541 | PresetsUi, quick_row, show |
+| `app\src\app\properties.rs` | 541 | - |
 | `app\src\titlebar.rs` | 539 | Zones, Button, Part, part, wanted, buttons, publish, clear, set_zones, pointer, +1 more |
-| `app\src\app\properties.rs` | 536 | - |
 | `app\src\add_source.rs` | 532 | Existing, State, Catalog, Kind, Outcome, title, has_picture, key, of, looking_at, +2 more |
-| `app\src\widgets.rs` | 516 | Toolbar, fmt_duration, dock_title, toolbar, header_toolbar, header_fits, icon, section_title, focus_stroke, action_button_with, +3 more |
-| `app\src\app\soundboard.rs` | 503 | - |
+| `app\src\widgets.rs` | 522 | Toolbar, fmt_duration, dock_title, toolbar, header_toolbar, header_fits, icon, section_title, focus_stroke, action_button_with, +3 more |
+| `app\src\app\soundboard.rs` | 508 | - |
 | `app\src\presets.rs` | 490 | Preset, applied, warning, all, find |
 | `app\src\app\scenes.rs` | 482 | - |
-| `app\src\settings_ui\home.rs` | 473 | - |
+| `app\src\settings_ui\home.rs` | 478 | - |
 | `app\src\obs_import.rs` | 468 | Wizard, Outcome, Done, open, finish, ui |
 | `app\src\settings_ui\rows.rs` | 455 | - |
 | `app\src\remote.rs` | 449 | Remote, start, handle_remote |
-| `app\src\app\shell_widgets.rs` | 427 | - |
+| `app\src\app\shell_widgets.rs` | 432 | - |
+| `app\src\settings_ui\pages\stream.rs` | 430 | - |
+| `app\src\main.rs` | 426 | - |
+| `app\src\settings_ui\pending.rs` | 426 | - |
 | `app\src\app\status.rs` | 425 | - |
-| `app\src\settings_ui\pages\stream.rs` | 424 | - |
-| `app\src\main.rs` | 421 | - |
-| `app\src\settings_ui\pending.rs` | 421 | - |
 | `app\src\app\transitions.rs` | 405 | - |
 | `app\src\app\live_bar.rs` | 402 | - |
 | `app\src\palette.rs` | 376 | Item, Palette, Cmd, new, toggle, show, score, search |
 | `app\src\vst3_ui.rs` | 370 | search_paths, start_scan, add_menu, filter_body |
 | `app\src\sheet.rs` | 367 | Head, Tile, frame, modal, window, title_row, act, guide, tile, big_tile, +3 more |
 | `app\src\report.rs` | 366 | State, ReportAction, open, saved_path, set_saved, set_error, report_problem, report_problem_window, bundle_dir, bundle_name, +4 more |
-| `app\src\app\frame.rs` | 351 | - |
+| `app\src\app\frame.rs` | 356 | - |
 | `app\src\obs_ui.rs` | 340 | types, properties |
 | `app\src\quips.rs` | 339 | line |
 | `app\src\webdock.rs` | 337 | WebFrame, WebDocks, covered, is_sign_in_popup, open_external, normalize_url, error, reload, sync |
 | `app\src\gpu_probe.rs` | 336 | UiGpuProbe, new, set_collecting, take_sample, paint |
+| `app\src\settings_ui\pages\video.rs` | 330 | - |
 | `app\src\app\source_rows.rs` | 324 | - |
-| `app\src\settings_ui\pages\video.rs` | 324 | - |
-| `app\src\settings_ui\widgets.rs` | 318 | - |
+| `app\src\settings_ui\widgets.rs` | 323 | - |
+| `app\src\settings_ui\encoder.rs` | 318 | preset_after_switch, preset_row_hover, encoder_editor |
 | `app\src\app\transform_win.rs` | 317 | - |
 | `app\src\diagnostics.rs` | 313 | Inputs, save |
-| `app\src\settings_ui\encoder.rs` | 312 | preset_after_switch, preset_row_hover, encoder_editor |
+| `app\src\app\menus.rs` | 308 | - |
 | `app\src\tiktok.rs` | 306 | TikTok, saved_enabled, new, enabled, request_start, cancel_start, poll_start, watch_stream, live_since, persist, +4 more |
-| `app\src\app\menus.rs` | 304 | - |
 | `app\src\settings_ui\output.rs` | 292 | - |
 | `app\src\app\mixer.rs` | 291 | - |
 | `app\src\settings_ui\pages\appearance.rs` | 289 | - |
@@ -169,13 +169,13 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-core\src\settings.rs` | 3180 | EncoderSettings, PresetFamily, VideoSettings, StreamSettings, RecordSettings, AudioSettings, ExtraAudioInput, ReplaySettings, Hotkey, RecordingPreset, +59 more |
-| `crates\ferrous-core\src\scene.rs` | 2667 | Transform, SceneItem, ItemTransition, PendingLayout, Scene, VerticalPlacement, Transition, SceneCollection, SourceConfig, TextAlign, +51 more |
+| `crates\ferrous-core\src\settings.rs` | 3187 | EncoderSettings, PresetFamily, VideoSettings, StreamSettings, RecordSettings, AudioSettings, ExtraAudioInput, ReplaySettings, Hotkey, RecordingPreset, +59 more |
+| `crates\ferrous-core\src\scene.rs` | 2674 | Transform, SceneItem, ItemTransition, PendingLayout, Scene, VerticalPlacement, Transition, SceneCollection, SourceConfig, TextAlign, +51 more |
 | `crates\ferrous-core\src\groups.rs` | 1629 | GroupMap, GroupState, SceneWalk, of, compose, apply, unapply, has_groups, group_states, group_state, +16 more |
 | `crates\ferrous-core\src\import_obs.rs` | 1105 | ImportReport, ObsInstall, import_file, import_json, detect, scan, apply_profile |
 | `crates\ferrous-core\src\capability.rs` | 790 | Evidence, Capability, AdapterClass, EncoderClass, Tier, is_ok, reason, label, adapter_class, capability, +3 more |
 | `crates\ferrous-core\src\cpu.rs` | 593 | Topology, CpuMode, describe, configure, software_worker_count, background_thread_priority |
-| `crates\ferrous-core\src\frame.rs` | 462 | VideoFrame, Changes, SharedFrame, SharedFence, FramePool, since, new, solid, from_gpu, from_nv12, +13 more |
+| `crates\ferrous-core\src\frame.rs` | 467 | VideoFrame, Changes, SharedFrame, SharedFence, FramePool, since, new, solid, from_gpu, from_nv12, +13 more |
 | `crates\ferrous-core\src\library.rs` | 281 | Active, Library, Kind, sanitize, open, default_root, profile_path, collection_path, profiles, collections, +9 more |
 | `crates\ferrous-core\src\filters.rs` | 227 | Filter, AudioFilter, VideoFilter, same_instance, label, defaults, new, AudioFilters, VideoFilters |
 | `crates\ferrous-core\src\source_id.rs` | 162 | DisplayId, WindowId, is_empty, describe |
@@ -198,7 +198,7 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-engine\src\lib.rs` | 19460 | SourcePerf, LinkReceiverQuality, LinkReceiverState, PreviewConfig, SharedPreviewConfig, SharedPreviewSupport, FilterPreview, FilterPreviewStatus, MultiviewTileRequest, MultiviewGrid, +115 more |
+| `crates\ferrous-engine\src\lib.rs` | 14060 | SourcePerf, LinkReceiverQuality, LinkReceiverState, PreviewConfig, SharedPreviewConfig, SharedPreviewSupport, FilterPreview, FilterPreviewStatus, MultiviewTileRequest, MultiviewGrid, +115 more |
 | `crates\ferrous-engine\src\logging.rs` | 763 | log_dir, log_path, init, scrub |
 | `crates\ferrous-engine\src\studio.rs` | 527 | TakePlan, StudioState, StudioError, StudioChange, forced_available, program_index, enabled, preview, index_in, enable, +6 more |
 | `crates\ferrous-engine\src\perf.rs` | 371 | - |
@@ -229,7 +229,7 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-loudness-ffi\src\tests.rs` | 817 | - |
+| `crates\ferrous-loudness-ffi\src\tests.rs` | 823 | - |
 | `crates\ferrous-loudness-ffi\src\analyzer.rs` | 375 | Analyzer, Measurement, Advice, PushError, channel_weights, lufs, energy_of, to_json, new, sample_rate, +9 more |
 | `crates\ferrous-loudness-ffi\src\lib.rs` | 292 | FerrousLoudness |
 | `crates\ferrous-loudness-ffi\src\dsp.rs` | 232 | Biquad, KWeight, TruePeak, new, process, gain_at, shelf, highpass, interpolator, push, +1 more |
@@ -281,7 +281,7 @@ files is the most expensive thing a task can do.
 |---|---:|---|
 | `crates\ferrous-output\src\lib.rs` | 5051 | AudioFeed, OutputConfig, EncodedFrame, PacketSink, Output, Target, new, tracks, tracks_from_mask, stream_muxer, +46 more |
 | `crates\ferrous-output\src\join.rs` | 1057 | JoinOutcome, JoinError, vertical_segments, joined_vertical_path, join_vertical_segments, recording_segments, joined_recording_path, join_recording_segments |
-| `crates\ferrous-output\src\stats.rs` | 1013 | OutputFailure, OutputStats, FailureClass, as_str, bitrate_kbps, muxer_bytes, first_video_offset_us, av_drift_ms, speed, error, +18 more |
+| `crates\ferrous-output\src\stats.rs` | 1019 | OutputFailure, OutputStats, FailureClass, as_str, bitrate_kbps, muxer_bytes, first_video_offset_us, av_drift_ms, speed, error, +18 more |
 | `crates\ferrous-output\src\es_mux.rs` | 988 | EsMux, EsKind, from_format, ffmpeg_format, new, frame, next |
 | `crates\ferrous-output\src\convert.rs` | 849 | Converter, YuvLayout, ffmpeg_pix_fmt, frame_bytes, new, output_size, input_size, ready_made, output_bytes, convert |
 | `crates\ferrous-output\src\lifecycle.rs` | 730 | StopReport, OutputEvent, ReplayBuffer, OutputState, StartCancel, OutputHandle, OutputPhase, StopStatus, StopOutcome, as_str, +15 more |
@@ -314,20 +314,20 @@ files is the most expensive thing a task can do.
 |---|---:|---|
 | `crates\ferrous-render\src\gpu.rs` | 10053 | MultiviewTile, PipelineCounters, EncoderGroupKey, EncoderGroupOptions, EncoderAttachment, RetiredRingInfo, DeviceTeardown, DeviceHandoff, GpuCompositor, CanvasTarget, +101 more |
 | `crates\ferrous-render\src\lib.rs` | 4596 | Composed, Renderer, Layer, Sprite, Compositor, Backend, new, new_with_handoff, device_handoff, device_serial, +100 more |
-| `crates\ferrous-render\src\gpu\shared_preview_tests.rs` | 3023 | - |
-| `crates\ferrous-render\src\gpu\tests\compose.rs` | 1577 | Rng, below |
+| `crates\ferrous-render\src\gpu\shared_preview_tests.rs` | 3030 | - |
+| `crates\ferrous-render\src\gpu\tests\compose.rs` | 1580 | Rng, below |
 | `crates\ferrous-render\src\shared.rs` | 1269 | SharedPreviewLifetime, SharedPreview, SharedFence, SharedCanvas, SharedCanvasRing, SharedPreviewFormat, code, wgpu, bytes_per_pixel, label, +21 more |
-| `crates\ferrous-render\src\gpu\tests\prefix_damage.rs` | 1222 | - |
-| `crates\ferrous-render\src\gpu\tests\scaling.rs` | 1186 | - |
+| `crates\ferrous-render\src\gpu\tests\prefix_damage.rs` | 1225 | - |
+| `crates\ferrous-render\src\gpu\tests\scaling.rs` | 1189 | - |
 | `crates\ferrous-render\src\filters.rs` | 1045 | Lut3d, MatteShare, VideoFilterChain, GpuFilter, parse, load, size, entries, chroma_key, color_correction, +11 more |
 | `crates\ferrous-render\src\gpufx.rs` | 862 | - |
 | `crates\ferrous-render\src\health.rs` | 784 | LossReport, DeviceHealth, ForceLoss, LossGuard, RebuildPolicy, LossKind, ErrorAction, RebuildPlan, new, note_suppressed, +19 more |
-| `crates\ferrous-render\src\gpu\tests\filters.rs` | 768 | - |
-| `crates\ferrous-render\src\gpu\tests\pipeline.rs` | 746 | - |
+| `crates\ferrous-render\src\gpu\tests\filters.rs` | 771 | - |
+| `crates\ferrous-render\src\gpu\tests\pipeline.rs` | 749 | - |
 | `crates\ferrous-render\src\transitions.rs` | 704 | Matte, Cache, ease, apply, split_matte, matte_mix, luma_mix, find, luma_map, luma_map_versioned, +1 more |
-| `crates\ferrous-render\src\gpu\tests\encoder.rs` | 565 | - |
+| `crates\ferrous-render\src\gpu\tests\encoder.rs` | 568 | - |
 | `crates\ferrous-render\src\gpu\aside.rs` | 419 | AsidePixels, AsideKind, AsideSize, compose_aside, take_asides, keep_asides |
-| `crates\ferrous-render\src\gpu\tests\mod.rs` | 278 | - |
+| `crates\ferrous-render\src\gpu\tests\mod.rs` | 286 | - |
 | `crates\ferrous-render\src\overrides.rs` | 265 | TransformOverrides, new, generation, is_empty, len, get, set, remove, clear, prune |
 | `crates\ferrous-render\src\share.rs` | 250 | - |
 | `crates\ferrous-render\src\matte.rs` | 229 | Mask, MatteWorker, start, submit, mask, error, apply_mask |
@@ -369,7 +369,7 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-update-ffi\src\tests.rs` | 1257 | - |
+| `crates\ferrous-update-ffi\src\tests.rs` | 1263 | - |
 | `crates\ferrous-update-ffi\src\lib.rs` | 442 | - |
 | `crates\ferrous-update-ffi\src\tooling.rs` | 352 | ToolError, signature_path_for, new_key, sign_manifest, verify_manifest |
 | `crates\ferrous-update-ffi\src\manifest.rs` | 280 | Manifest, Asset, parse |
@@ -391,7 +391,7 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-vcam-source\src\source.rs` | 1007 | - |
+| `crates\ferrous-vcam-source\src\source.rs` | 1013 | - |
 | `crates\ferrous-vcam-source\src\lib.rs` | 20 | - |
 
 ## ferrous-vst3

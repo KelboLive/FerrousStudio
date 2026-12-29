@@ -4,7 +4,7 @@ Bug reports, fixes and ideas are welcome. [Report a problem](https://github.com/
 don't want to write code: **Help → Save diagnostics…** in the app makes a zip to attach.
 
 To change the code, start with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). It says what each part does and where new
-things go. For anything large, or that changes how the app looks, open an issue first so we can agree on it.
+things go. **For agents**: Read [docs/CODE-MAP.md](docs/CODE-MAP.md) first to find the right file without scanning the codebase. For anything large, or that changes how the app looks, open an issue first so we can agree on it.
 
 ## Setup
 
