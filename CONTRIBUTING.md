@@ -46,6 +46,7 @@ cargo test --workspace --doc --locked --profile ci-test
 python tools/check_links.py
 python -m unittest discover -s tools -p "test_*.py"
 pwsh -File tools/check-file-size.ps1
+python tools/generate-code-map.py  # Update CODE-MAP.md to prevent drift
 ```
 
 The documentation build is checked too:

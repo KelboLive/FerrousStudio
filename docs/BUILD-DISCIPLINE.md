@@ -31,6 +31,8 @@ edit with a release build spends almost all of its time linking.
    work, release it - do not run two lanes' captures at once and then wonder why the numbers moved.
 7. **If several lanes rebuild the same crates**, install `sccache` and set `RUSTC_WRAPPER=sccache`.
    It is not installed today; it pays off when worktrees or `cargo clean` force cold builds.
+8. **Update `docs/CODE-MAP.md` before pushing.** Run `python tools/generate-code-map.py` to keep the
+   map in sync with the code. The map prevents drift and helps agents find the right file.
 
 ## What a task should look like
 
