@@ -1,3 +1,8 @@
+//! TikTok dock tests: TikTok integration and dock behavior.
+//!
+//! These tests verify the TikTok integration: dock behavior, stream
+//! integration, and TikTok-specific features. Agents working on TikTok
+//! integration should read this first.
 #![cfg(feature = "egui")]
 
 use std::{sync::Arc, time::Duration};

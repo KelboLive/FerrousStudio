@@ -1,3 +1,8 @@
+//! Frame: the video frame representation and pixel buffer management.
+//!
+//! This file defines the video frame type: pixel buffers, frame formats,
+//! and frame operations. Agents working on video frames should read this first.
+
 use std::ops::Range;
 use std::sync::{Arc, Weak};
 

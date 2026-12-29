@@ -1,3 +1,7 @@
+//! Dock: the main window's dockable panels (preview, stats, etc.).
+//!
+//! This file implements the dock system: dockable panels, layout management,
+//! and panel visibility. Agents working on the dock UI should read this first.
 // Moved verbatim from app/mod.rs (APP-SPLIT-PLAN-2, commit 4).
 use super::*;
 

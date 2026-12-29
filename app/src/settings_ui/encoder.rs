@@ -1,3 +1,9 @@
+//! Settings UI encoder: encoder configuration and presets.
+//!
+//! This file implements encoder configuration: encoder selection, preset
+//! management, and encoder settings. Agents working on encoder settings
+//! should read this first.
+
 use super::*;
 
 /// The preset to use after the encoder changed, given the preset the profile had: kept when the new

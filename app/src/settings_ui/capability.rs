@@ -1,3 +1,8 @@
+//! Settings UI capability detection: what encoders and features are available.
+//!
+//! This file detects system capabilities (encoders, GPU features) and reports
+//! what's available. Agents working on settings UI or capability detection
+//! should read this first.
 // Moved verbatim from settings_ui.rs (APP-SPLIT-PLAN-2, commit 2).
 use super::*;
 

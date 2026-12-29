@@ -1,3 +1,8 @@
+//! Mixer dock: the audio mixer UI in the main window.
+//!
+//! This file implements the mixer dock: audio channel strips, faders,
+//! meters, and audio controls. Agents working on the mixer UI should
+//! read this first.
 // Moved verbatim from app/mod.rs (APP-SPLIT-PLAN-2, commit 4).
 use super::*;
 

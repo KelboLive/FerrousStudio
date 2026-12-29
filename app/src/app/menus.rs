@@ -1,3 +1,7 @@
+//! Menus: application menus and menu actions.
+//!
+//! This file implements the application menus: menu structure, menu actions,
+//! and menu state. Agents working on menus should read this first.
 // Moved verbatim from app/mod.rs (APP-SPLIT-PLAN-2, commit 3).
 use super::sources::SourceAction;
 use super::*;

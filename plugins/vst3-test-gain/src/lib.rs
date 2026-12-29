@@ -1,3 +1,8 @@
+//! VST3 test gain plugin: a simple gain plugin for testing.
+//!
+//! This is a test plugin that applies gain to audio. It's used to verify
+//! the VST3 host integration. Agents working on VST3 plugins should read
+//! this first as a reference implementation.
 #![allow(non_upper_case_globals, clippy::unnecessary_cast)]
 #![allow(non_camel_case_types)]
 #![allow(non_snake_case)]

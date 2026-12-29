@@ -1,3 +1,9 @@
+//! Settings UI stream page: streaming configuration.
+//!
+//! This file implements the stream settings page: stream configuration,
+//! encoder settings, and stream health. Agents working on streaming UI
+//! should read this first.
+
 use super::*;
 use crate::icons::Icon;
 use crate::kit;

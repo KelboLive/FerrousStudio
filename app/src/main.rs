@@ -1,3 +1,8 @@
+//! Main entry point: app startup and window creation.
+//!
+//! This is the main entry point: it creates the window, initializes the
+//! engine, and starts the render loop. Agents working on app startup
+//! should read this first.
 // egui 0.37 deprecates Id::new in favour of IdSalt; both work the same here.
 #![allow(deprecated)]
 // No console window in release builds on Windows.

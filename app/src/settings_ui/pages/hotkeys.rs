@@ -1,3 +1,9 @@
+//! Settings UI hotkeys page: keyboard shortcut configuration.
+//!
+//! This file implements the hotkeys settings page: listing shortcuts,
+//! editing them, and conflict detection. Agents working on hotkeys UI
+//! should read this first.
+
 use super::*;
 use crate::icons::Icon;
 use crate::kit;

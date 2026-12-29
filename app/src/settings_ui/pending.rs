@@ -1,3 +1,8 @@
+//! Settings UI pending changes: unsaved settings and change tracking.
+//!
+//! This file implements the pending changes system: tracking unsaved
+//! settings changes, applying them, and reverting. Agents working on
+//! settings persistence should read this first.
 // Moved verbatim from settings_ui.rs (APP-SPLIT-PLAN-2, commit 2).
 use super::*;
 

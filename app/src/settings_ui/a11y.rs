@@ -1,3 +1,8 @@
+//! Settings UI accessibility: screen reader support and keyboard navigation.
+//!
+//! This file implements accessibility features for the settings UI: screen
+//! reader support, keyboard navigation, and focus management. Agents working
+//! on accessibility should read this first.
 // Moved verbatim from settings_ui.rs (APP-SPLIT-PLAN-2, commit 1).
 use super::*;
 

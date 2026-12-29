@@ -1,3 +1,8 @@
+//! Soundboard: quick audio playback panel.
+//!
+//! This file implements the soundboard: quick audio playback, soundboard
+//! controls, and audio triggers. Agents working on the soundboard should
+//! read this first.
 // Moved verbatim from app/mod.rs (APP-SPLIT-PLAN-2, commit 4).
 use super::*;
 use crate::icons::{self, Icon};

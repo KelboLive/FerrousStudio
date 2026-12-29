@@ -1,3 +1,9 @@
+//! Custom widgets: reusable UI components for the egui interface.
+//!
+//! This file defines custom widgets used throughout the app: buttons,
+//! panels, and other reusable UI components. Agents working on UI
+//! components should read this first.
+
 use eframe::egui::{self, Color32, CornerRadius, Vec2};
 
 use crate::icons::{self, Icon};

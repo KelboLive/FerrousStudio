@@ -1,3 +1,9 @@
+//! Loudness FFI tests: loudness measurement and normalization.
+//!
+//! These tests verify the loudness measurement system: ITU-R BS.1770 loudness,
+//! true peak detection, and normalization. Agents working on audio loudness
+//! should read this first.
+
 use std::f64::consts::PI;
 use std::ffi::{c_char, CStr};
 

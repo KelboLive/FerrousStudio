@@ -1,3 +1,9 @@
+//! Settings UI video page: video and capture configuration.
+//!
+//! This file implements the video settings page: video configuration,
+//! capture settings, and video quality. Agents working on video settings
+//! should read this first.
+
 use super::*;
 use crate::kit;
 

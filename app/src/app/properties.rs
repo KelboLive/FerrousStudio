@@ -1,3 +1,8 @@
+//! Properties: source properties and settings panel.
+//!
+//! This file implements the source properties panel: source settings,
+//! transforms, and filters. Agents working on source properties should
+//! read this first.
 // Moved verbatim from app/mod.rs (APP-SPLIT-PLAN-2, commit 4).
 use super::*;
 use crate::icons::{self, Icon};

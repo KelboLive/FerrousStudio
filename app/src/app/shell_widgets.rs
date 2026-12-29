@@ -1,3 +1,8 @@
+//! Shell widgets: window chrome, title bar, and window controls.
+//!
+//! This file implements the shell widgets: window chrome, title bar,
+//! window controls, and the main window frame. Agents working on window
+//! chrome should read this first.
 // Moved verbatim from app/mod.rs (APP-SPLIT-PLAN-2, commit 3).
 use super::*;
 

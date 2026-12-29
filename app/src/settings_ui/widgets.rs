@@ -1,3 +1,8 @@
+//! Settings UI widgets: reusable settings UI components.
+//!
+//! This file defines reusable widgets for the settings UI: form controls,
+//! settings rows, and common UI patterns. Agents working on settings UI
+//! components should read this first.
 // Moved verbatim from settings_ui.rs (APP-SPLIT-PLAN-2, commit 1).
 use super::*;
 

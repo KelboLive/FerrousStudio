@@ -1,3 +1,8 @@
+//! Settings UI home page: the main settings landing page.
+//!
+//! This file implements the home page of the settings UI: quick links,
+//! status overview, and navigation to other settings pages. Agents working
+//! on the settings home page should read this first.
 // Moved verbatim from settings_ui.rs (APP-SPLIT-PLAN-2, commit 2).
 use super::*;
 

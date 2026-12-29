@@ -1,3 +1,8 @@
+//! Frame: the main window frame and render loop integration.
+//!
+//! This file implements the main window frame: render loop integration,
+//! frame timing, and window updates. Agents working on the render loop
+//! should read this first.
 // Moved verbatim from app/mod.rs (APP-SPLIT-PLAN-2, commit 3).
 use super::*;
 
