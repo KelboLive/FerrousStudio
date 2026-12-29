@@ -1,3 +1,8 @@
+//! Audio resampling.
+//!
+//! Streaming linear-interpolation resampler for interleaved stereo,
+//! used for device rate conversion (44.1 -> 48 kHz).
+
 /// Streaming linear-interpolation resampler for interleaved stereo.
 ///
 /// Good enough for device rate conversion (44.1 -> 48 kHz); a windowed-sinc

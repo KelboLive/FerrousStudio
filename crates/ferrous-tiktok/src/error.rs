@@ -1,3 +1,7 @@
+//! TikTok integration errors.
+//!
+//! Error types for TikTok LIVE streaming via Streamlabs API.
+
 use thiserror::Error;
 
 #[derive(Debug, Error)]

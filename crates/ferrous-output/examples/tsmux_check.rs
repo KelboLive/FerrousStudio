@@ -1,3 +1,8 @@
+//! TS mux check example.
+//!
+//! Example tool for checking TS mux output: splits on AUD start codes and
+//! validates elementary stream structure.
+
 use ferrous_output::es_mux::{EsKind, EsMux};
 fn main() {
     let a: Vec<String> = std::env::args().collect();

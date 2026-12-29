@@ -1,3 +1,7 @@
+//! JFIF full chroma tests.
+//!
+//! Tests 4:4:4 NV12 output and full chroma JFIF encoding.
+
 use super::*;
 use ferrous_core::Transform;
 

@@ -1,3 +1,8 @@
+//! Basic capture sources.
+//!
+//! Simple source implementations: color sources, image sources, and other
+//! basic capture primitives.
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;

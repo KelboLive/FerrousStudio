@@ -1,3 +1,7 @@
+//! TikTok flow tests.
+//!
+//! Tests the TikTok LIVE streaming flow: start, end, and error handling.
+
 use ferrous_tiktok::{
     api::StartRequest, Error, LiveParams, RtmpHost, StreamlabsClient, TikTokLive,
 };

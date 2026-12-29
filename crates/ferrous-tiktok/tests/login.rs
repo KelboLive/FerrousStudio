@@ -1,3 +1,7 @@
+//! TikTok login tests.
+//!
+//! Tests the TikTok login flow: OAuth, token exchange, and error handling.
+
 use std::time::Duration;
 
 use ferrous_tiktok::{Error, LoginFlow};

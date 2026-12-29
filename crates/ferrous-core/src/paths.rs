@@ -1,3 +1,7 @@
+//! File system paths.
+//!
+//! Configuration directory, settings file paths, and migration helpers.
+
 use std::path::{Path, PathBuf};
 
 /// The settings folder's name under `%APPDATA%`.
