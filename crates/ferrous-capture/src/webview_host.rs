@@ -407,35 +407,30 @@ fn run(
             DispatchMessageW(&msg);
         }
         if arrived.swap(false, Ordering::Acquire) || msg.message == WM_TIMER {
-            loop {
-                match pool.TryGetNextFrame() {
-                    Ok(frame) => {
-                        let surface = frame.Surface().context("frame.Surface")?;
-                        let access = surface
-                            .cast::<IDirect3DDxgiInterfaceAccess>()
-                            .context("cast to IDirect3DDxgiInterfaceAccess")?;
-                        let texture = unsafe { access.GetInterface::<ID3D11Texture2D>() }
-                            .context("GetInterface<ID3D11Texture2D>")?;
-                        let started = Instant::now();
-                        match ring.publish(&d11c, &texture) {
-                            Ok(Some(gpu_frame)) => {
-                                stats.copied(started.elapsed());
-                                *latest.lock() = Some(gpu_frame);
-                                serial.fetch_add(1, Ordering::Relaxed);
-                            }
-                            // Every slot still held by the compositor: drop the frame, do no GPU work.
-                            Ok(None) => stats.dropped(),
-                            Err(e) => {
-                                stats.failed();
-                                log::warn!("webview host: the copy into the ring failed: {e}");
-                            }
-                        }
-                        // Give the buffer back to WebView2's pool; without this the pool exhausts after two.
-                        if let Err(e) = frame.Close() {
-                            log::warn!("webview host: frame.Close failed: {e}");
-                        }
+            while let Ok(frame) = pool.TryGetNextFrame() {
+                let surface = frame.Surface().context("frame.Surface")?;
+                let access = surface
+                    .cast::<IDirect3DDxgiInterfaceAccess>()
+                    .context("cast to IDirect3DDxgiInterfaceAccess")?;
+                let texture = unsafe { access.GetInterface::<ID3D11Texture2D>() }
+                    .context("GetInterface<ID3D11Texture2D>")?;
+                let started = Instant::now();
+                match ring.publish(&d11c, &texture) {
+                    Ok(Some(gpu_frame)) => {
+                        stats.copied(started.elapsed());
+                        *latest.lock() = Some(gpu_frame);
+                        serial.fetch_add(1, Ordering::Relaxed);
                     }
-                    Err(_) => break,
+                    // Every slot still held by the compositor: drop the frame, do no GPU work.
+                    Ok(None) => stats.dropped(),
+                    Err(e) => {
+                        stats.failed();
+                        log::warn!("webview host: the copy into the ring failed: {e}");
+                    }
+                }
+                // Give the buffer back to WebView2's pool; without this the pool exhausts after two.
+                if let Err(e) = frame.Close() {
+                    log::warn!("webview host: frame.Close failed: {e}");
                 }
             }
         }
