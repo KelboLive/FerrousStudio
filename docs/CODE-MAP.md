@@ -4,8 +4,8 @@ Generated from the current tree; one row per source file, with its size and the 
 define it. Use this to find the right file before grepping the whole repository - reading large
 files is the most expensive thing a task can do.
 
-**Total .rs files:** 289
-**Total lines:** 239,158
+**Total .rs files:** 288
+**Total lines:** 238,913
 
 ## app
 
@@ -177,11 +177,10 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-core\src\cpu.rs` | 593 | Topology, CpuMode, describe, configure, software_worker_count, background_thread_priority |
 | `crates\ferrous-core\src\frame.rs` | 467 | VideoFrame, Changes, SharedFrame, SharedFence, FramePool, since, new, solid, from_gpu, from_nv12, +13 more |
 | `crates\ferrous-core\src\library.rs` | 281 | Active, Library, Kind, sanitize, open, default_root, profile_path, collection_path, profiles, collections, +9 more |
-| `crates\ferrous-core\src\errors.rs` | 239 | DescriptiveError, ErrorCode, description, suggestion, new, with_context, with_suggestion, format, config_error, not_found_error, +11 more |
 | `crates\ferrous-core\src\filters.rs` | 227 | Filter, AudioFilter, VideoFilter, same_instance, label, defaults, new, AudioFilters, VideoFilters |
 | `crates\ferrous-core\src\source_id.rs` | 162 | DisplayId, WindowId, is_empty, describe |
 | `crates\ferrous-core\src\paths.rs` | 154 | config_dir, write_atomic, default_recording_dir |
-| `crates\ferrous-core\src\lib.rs` | 29 | - |
+| `crates\ferrous-core\src\lib.rs` | 23 | - |
 
 ## ferrous-encode
 

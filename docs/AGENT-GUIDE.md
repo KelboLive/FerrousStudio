@@ -28,7 +28,7 @@ This guide helps AI agents (Claude, local LLMs, Codex) work effectively with the
 5. Only then read the implementation code
 ```
 
-**Token savings:** ~500-2000 tokens per discovery task (vs scanning multiple files)
+Reading the map first avoids scanning multiple files and grepping the whole tree.
 
 ### Module-Level Docs
 
@@ -46,7 +46,7 @@ Every major file has a `//!` doc comment at the top explaining:
 //! shader compilation, and frame composition.
 ```
 
-**Token savings:** ~100-500 tokens per file understanding task
+The doc comment tells you the file's purpose without reading the implementation.
 
 ### Rustdoc Comments
 
@@ -56,7 +56,7 @@ All public APIs have `///` doc comments explaining:
 - Return values
 - Usage examples (where helpful)
 
-**Token savings:** ~500-2000 tokens per API understanding task
+The doc comment tells you what the function does without reading the body.
 
 ## Understanding the Architecture
 
@@ -260,11 +260,11 @@ python tools/generate-code-map.py
 
 ## Token Optimization Tips
 
-1. **Always read CODE-MAP.md first** - saves ~500-2000 tokens
-2. **Read module-level docs** - saves ~100-500 tokens per file
-3. **Read rustdoc comments** - saves ~500-2000 tokens per API
-4. **Use grep instead of reading entire files** - saves tokens
-5. **Read only the relevant sections** - use line numbers from CODE-MAP
+1. **Always read CODE-MAP.md first** — it points you to the right file without scanning the tree.
+2. **Read module-level docs** — they tell you a file's purpose without reading the code.
+3. **Read rustdoc comments** — they tell you what a function does without reading the body.
+4. **Use grep instead of reading entire files** — narrow to the relevant lines.
+5. **Read only the relevant sections** — use line numbers from CODE-MAP.
 
 ## Getting Help
 
