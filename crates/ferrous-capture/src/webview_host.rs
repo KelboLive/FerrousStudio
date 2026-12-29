@@ -63,6 +63,9 @@ use windows::UI::Composition::{Compositor, Visual};
 
 use crate::gpu_ring::Ring;
 
+#[cfg(test)]
+pub(crate) static FAIL_START_FOR_TEST: AtomicBool = AtomicBool::new(false);
+
 /// The browser source's GPU handoff: a WebView2 composition host on its own STA thread.
 ///
 /// [`WebViewHost::start`] fails when the session can't host a webview (service, SYSTEM, session 0) or
@@ -87,14 +90,36 @@ impl WebViewHost {
         let stop = Arc::new(AtomicBool::new(false));
         let (l2, s2, a2, st2) = (latest.clone(), serial.clone(), alive.clone(), stop.clone());
         let url = url.to_string();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
             .name("webview-host".into())
             .spawn(move || {
-                if let Err(e) = run(&url, width, height, &l2, &s2, &st2) {
+                if let Err(e) = run(&url, width, height, &l2, &s2, &st2, &ready_tx) {
                     log::warn!("webview host: {e:#}");
+                    let _ = ready_tx.try_send(Err(e));
                 }
                 a2.store(false, Ordering::Relaxed);
             })?;
+        // BrowserSource::start runs on the source-start helper, never the render thread.
+        // Wait for actual capture setup so a missing runtime/session falls back to CDP now.
+        match ready_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let _ = thread.join();
+                return Err(e);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                stop.store(true, Ordering::Relaxed);
+                // Initialization can be stuck inside WebView2. Do not hang source startup
+                // by joining it; the host will exit if initialization eventually returns.
+                drop(thread);
+                anyhow::bail!("webview host startup timed out");
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = thread.join();
+                anyhow::bail!("webview host stopped during startup");
+            }
+        }
         Ok(Self {
             latest,
             serial,
@@ -168,7 +193,12 @@ fn run(
     latest: &Mutex<Option<VideoFrame>>,
     serial: &AtomicU64,
     stop: &AtomicBool,
+    ready: &mpsc::SyncSender<Result<()>>,
 ) -> Result<()> {
+    #[cfg(test)]
+    if FAIL_START_FOR_TEST.load(Ordering::Relaxed) {
+        anyhow::bail!("forced WebView2 startup failure");
+    }
     // WebView2 and composition need an STA thread with a dispatcher queue.
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok()?;
 
@@ -414,6 +444,7 @@ fn run(
     }
     let stats_on = std::env::var("FERROUS_CAPTURE_STATS").is_ok_and(|v| v == "1");
     let mut stats = HostStats::new(stats_on);
+    let _ = ready.send(Ok(()));
     let mut msg = MSG::default();
     while !stop.load(Ordering::Relaxed) {
         let result = unsafe { GetMessageW(&mut msg, None, 0, 0) };

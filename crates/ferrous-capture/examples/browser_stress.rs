@@ -225,32 +225,36 @@ fn churn(port: u16) -> Verdict {
     )
 }
 
-/// A page that crashes: the source notices and ends, so the engine can start it again.
+/// A page that crashes: notice it, then refuse an immediate retry while other pages keep running.
 fn crash(port: u16) -> Verdict {
-    let stays = one_that_stays(port)?;
+    let mut stays = one_that_stays(port)?;
     let before = held();
-    let (mut noticed, mut slowest) = (0, Duration::ZERO);
-    for _ in 0..5 {
-        let Ok(mut s) = open("chrome://crash") else {
-            continue;
-        };
-        let at = Instant::now();
-        while s.is_alive() && at.elapsed() < Duration::from_secs(12) {
-            let _ = s.latest_frame();
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        noticed += u32::from(!s.is_alive());
-        slowest = slowest.max(at.elapsed());
+    let mut source = open("chrome://crash").map_err(|e| e.to_string())?;
+    let at = Instant::now();
+    while source.is_alive() && at.elapsed() < Duration::from_secs(12) {
+        let _ = source.latest_frame();
+        std::thread::sleep(Duration::from_millis(50));
     }
-    let after = held();
+    let noticed = !source.is_alive();
+    let elapsed = at.elapsed();
+    drop(source);
+    // A crash puts this URL on backoff. Four immediate retries would test the backoff,
+    // not crash detection, and their transient renderer processes distort the count.
+    let retry_blocked = open("chrome://crash").is_err();
+    let other_alive = stays.is_alive() && stays.latest_frame().is_some();
+    let (after, settled) = settle(before);
     drop(stays);
     let left = left();
     verdict(
-        noticed >= 1
-            && slowest < Duration::from_secs(12)
+        noticed
+            && elapsed < Duration::from_secs(12)
+            && retry_blocked
+            && other_alive
             && after.processes <= before.processes + 2
             && left.processes == 0,
-        format!("{noticed}/5 noticed, the slowest in {slowest:?}; before {before:?}, after {after:?}, closed {left:?}"),
+        format!(
+            "noticed {noticed} in {elapsed:?}, retry blocked {retry_blocked}, other alive {other_alive}; before {before:?}, after {settled:.0?} {after:?}, closed {left:?}"
+        ),
     )
 }
 

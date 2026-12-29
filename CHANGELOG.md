@@ -5,6 +5,9 @@ Newest first. What changed for people using the app. Older entries link to work 
 
 ## Unreleased
 
+- **Browser sources recover when the GPU handoff cannot start.** The WebView2 host now confirms
+  capture is ready before taking over. If initialization fails or times out, the source starts
+  through the normal browser path instead of showing no picture and repeatedly restarting.
 - **Recordings and streams keep their picture quality on NVIDIA cards.** H.264 output now always uses the High
   profile (previously left to the driver's default, which varies), and AV1 output uses 10-bit internal precision
   when the graphics card supports it — less banding in gradients, same settings. Measured: on an 8-bit source the

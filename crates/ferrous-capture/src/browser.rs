@@ -2920,6 +2920,29 @@ mod tests {
         assert_eq!(f.data[i + 3], 0, "page background is transparent");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn gpu_host_start_failure_uses_cdp() {
+        let _one = SERIAL.lock();
+        if find_browser().is_none() || gpu_env_forces_cdp() {
+            eprintln!("browser unavailable or GPU path disabled; skipping");
+            return;
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::webview_host::FAIL_START_FOR_TEST.store(false, Ordering::Relaxed);
+            }
+        }
+        crate::webview_host::FAIL_START_FOR_TEST.store(true, Ordering::Relaxed);
+        let _reset = Reset;
+        let page = "data:text/html,<body style='margin:0;background:%23ff0000'>";
+        let mut src = BrowserSource::start(page, 200, 100, 30, "", true).expect("CDP fallback");
+        assert!(src.gpu.is_none(), "the failed GPU host must not take over");
+        assert!(src.browser.is_some(), "CDP must start instead");
+        assert!(shows(&mut src, (200, 100), [0, 0, 255]));
+    }
+
     /// The GPU handoff end to end: the page renders in the WebView2 host and the picture is handed
     /// over as a shared GPU texture (no CPU pixels). Needs an interactive session and the WebView2
     /// runtime; the CDP fallback would leave `latest_gpu_frame` empty forever, so this proves the
