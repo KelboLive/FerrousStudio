@@ -87,9 +87,15 @@ impl Sink {
     /// When the queue is full the new event is dropped (the dock is stalled, so the newest
     /// chat line matters least) and no repaint is requested for it.
     fn send(&self, e: Event) -> bool {
+        self.send_inner(e, true)
+    }
+
+    fn send_inner(&self, e: Event, repaint: bool) -> bool {
         match self.tx.try_send(e) {
             Ok(()) => {
-                (self.notify)();
+                if repaint {
+                    (self.notify)();
+                }
                 true
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -481,16 +487,22 @@ async fn session(room: &str, ttwid: &str, sink: &Sink) -> End {
                     let _ = write.send(Message::Binary(frame("ack", resp.internal_ext.into_bytes(), f.log_id).into())).await;
                 }
                 let mut ended = false;
+                let mut queued = false;
                 for m in &resp.messages {
                     if let Some(ev) = decode(&m.method, &m.payload) {
                         if ev == Event::LiveEnded {
                             ended = true;
-                        } else if !sink.send(ev) {
-                            return End::Gone;
+                        } else {
+                            if !sink.send_inner(ev, false) {
+                                return End::Gone;
+                            }
+                            queued = true;
                         }
                     }
                 }
-                (sink.notify)();
+                if queued {
+                    (sink.notify)();
+                }
                 if ended {
                     return End::LiveEnded;
                 }

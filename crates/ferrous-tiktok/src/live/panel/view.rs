@@ -224,7 +224,7 @@ impl LiveChat {
             }
             if foot > 0.0 {
                 let bar = Rect::from_min_max(pos2(room.left(), feed.bottom()), room.max);
-                self.joined(ui, bar, pad);
+                self.joined(ui, bar, pad, &mut m);
             }
             hearts(ui, &self.look, feed, &mut view);
         }
@@ -1220,9 +1220,9 @@ impl LiveChat {
     }
 
     /// The line at the bottom: who came in, and how fast the hearts are coming.
-    fn joined(&mut self, ui: &egui::Ui, rect: Rect, pad: f32) {
+    fn joined(&mut self, ui: &egui::Ui, rect: Rect, pad: f32, m: &mut Motion) {
         self.forget_old();
-        let p = ui.painter();
+        let mut p = ui.painter().clone();
         let (look, y) = (&self.look, rect.center().y);
         let size = 13.5 * self.settings.text_scale.min(1.2);
         p.hline(rect.x_range(), rect.top(), egui::Stroke::new(1.0, PILL));
@@ -1234,7 +1234,7 @@ impl LiveChat {
                 n => format!("{} likes a minute", compact(u64::from(n))),
             };
             let r = line(
-                p,
+                &p,
                 pos2(right, y),
                 Align2::RIGHT_CENTER,
                 &text,
@@ -1244,6 +1244,14 @@ impl LiveChat {
             );
             right = r.left() - 12.0;
         }
+        if let Some((when, _)) = self.joins.back() {
+            let age = when.elapsed().as_secs_f32();
+            if m.animate && age < 0.35 {
+                p.multiply_opacity(ease(age / 0.35));
+                m.moving = true;
+            }
+        }
+        let p = &p;
         let mut x = rect.left() + pad;
         let mut newest: Vec<&Viewer> = Vec::new();
         for (_, v) in self.joins.iter().rev() {
@@ -1796,7 +1804,7 @@ pub(super) struct Rows<'a> {
 
 impl Rows<'_> {
     /// One row of the chat.
-    pub(super) fn row(&self, ui: &mut egui::Ui, kind: &mut Kind) {
+    pub(super) fn row(&self, ui: &mut egui::Ui, kind: &mut Kind, at: &str) {
         match kind {
             Kind::Chat {
                 viewer,
@@ -1809,6 +1817,7 @@ impl Rows<'_> {
                 ui,
                 viewer,
                 text,
+                at,
                 *mention,
                 *question && !*answered,
                 *new_here,
@@ -1845,6 +1854,7 @@ impl Rows<'_> {
         ui: &mut egui::Ui,
         viewer: &Viewer,
         text: &str,
+        at: &str,
         mention: bool,
         asks: bool,
         new_here: bool,
@@ -1881,6 +1891,7 @@ impl Rows<'_> {
             pos2(r.left() + side / 2.0, y + side / 2.0 + 1.0),
             side,
         );
+        let time_width = 46.0 * k;
         let who = line(
             p,
             pos2(x, y + name / 2.0),
@@ -1888,7 +1899,16 @@ impl Rows<'_> {
             viewer.display(),
             look.strong(13.0 * k),
             SUB,
-            wide * 0.72,
+            (wide - time_width).max(20.0) * 0.72,
+        );
+        line(
+            p,
+            pos2(x + wide, y + name / 2.0),
+            Align2::RIGHT_CENTER,
+            at,
+            look.text(11.0 * k),
+            SUB,
+            time_width,
         );
         let mut bx = who.right() + 7.0 * k;
         let gifter = self.gifters.get(&viewer.id).is_some_and(|g| g.1 > 0);
@@ -1907,7 +1927,7 @@ impl Rows<'_> {
                 Color32::from_rgb(138, 240, 191),
             ),
         ] {
-            if on && bx < x + wide - 40.0 * k {
+            if on && bx < x + wide - time_width - 40.0 * k {
                 bx += badge(p, look, pos2(bx, y + name / 2.0), k, word, fill, ink) + 5.0 * k;
             }
         }

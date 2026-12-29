@@ -20,7 +20,7 @@ use view::{Rows, View};
 /// Diamonds the streamer receives per US dollar is not published; creators commonly see about half
 /// a cent per diamond. Shown only as a rough "≈" figure, and can be turned off.
 pub const USD_PER_DIAMOND: f64 = 0.005;
-const FEED_MAX: usize = 400;
+const FEED_MAX: usize = 2_000;
 /// Viewer samples kept for the graph (one every 10 s = 1 hour).
 const GRAPH_MAX: usize = 360;
 /// Gift pictures kept as textures, and failed URLs remembered, before the oldest is evicted.
@@ -155,6 +155,8 @@ enum Kind {
 
 struct Item {
     kind: Kind,
+    /// Local time when this item arrived, captured once for a stable timestamp.
+    at: String,
     /// When it arrived, for its fade-in.
     born: Instant,
     /// Height measured when this row was last laid out. Rows in the window refresh it every frame;
@@ -721,6 +723,7 @@ impl LiveChat {
         }
         self.feed.push_back(Item {
             kind,
+            at: chrono::Local::now().format("%H:%M").to_string(),
             born: Instant::now(),
             height: None,
         });
@@ -846,12 +849,16 @@ impl LiveChat {
                 self.likes.push_back((Instant::now(), count));
                 self.forget_old();
                 self.view.like(self.settings.hearts && self.animate);
-                self.push(Kind::Like { viewer, count });
+                if self.settings.show_likes {
+                    self.push(Kind::Like { viewer, count });
+                }
             }
             Event::Join { viewer } => {
                 self.joins.push_back((Instant::now(), viewer.clone()));
                 self.forget_old();
-                self.push(Kind::Join(viewer));
+                if self.settings.show_joins {
+                    self.push(Kind::Join(viewer));
+                }
             }
             Event::Follow { viewer } => {
                 self.stats.follows += 1;
@@ -1085,7 +1092,7 @@ impl LiveChat {
         let feed = &mut self.feed;
         // Only the rows around the viewport are laid out; rows above and below it become spacers
         // sized from cached/measured heights (or a rough estimate the first time). That keeps the
-        // per-frame cost flat instead of laying out all 400 rows, while the content size still
+        // per-frame cost flat instead of laying out all 2,000 rows, while the content size still
         // covers every message so the scrollbar can reach them all.
         let out = area.show_viewport(ui, |ui, viewport| {
             ui.spacing_mut().item_spacing.y = spacing;
@@ -1099,19 +1106,24 @@ impl LiveChat {
             }
             let view = ui.clip_rect();
             for &i in &visible[first..last] {
-                // Fade in as it arrives, and fade out at the top edge instead of being cut.
+                // A gentle fade and short downward slide make bursts of arrivals readable.
+                // Keep the row's layout height stable while its contents settle.
                 let born = if animate {
-                    ease((now - feed[i].born).as_secs_f32() / 0.5)
+                    ease((now - feed[i].born).as_secs_f32() / 0.8)
                 } else {
                     1.0
                 };
+                let slide = (1.0 - born) * 8.0 * k;
                 let top = ui.cursor().top();
                 let edge = ((top - view.top() + 16.0) / 28.0).clamp(0.0, 1.0);
                 let row = ui.scope(|ui| {
+                    ui.add_space(slide);
                     ui.multiply_opacity(born * (0.15 + 0.85 * ease(edge)));
-                    rows.row(ui, &mut feed[i].kind);
+                    let Item { kind, at, .. } = &mut feed[i];
+                    rows.row(ui, kind, at);
                 });
-                feed[i].height = Some(row.response.rect.height());
+                ui.add_space(-slide);
+                feed[i].height = Some((row.response.rect.height() - slide).max(0.0));
                 if born < 1.0 {
                     ui.ctx().request_repaint();
                 }
@@ -1440,6 +1452,7 @@ mod tests {
             c.feed.back().map(|i| &i.kind),
             Some(Kind::Chat { mention: true, .. })
         ));
+        c.settings.show_joins = true;
         for i in 0..(FEED_MAX + 10) {
             c.apply(Event::Join {
                 viewer: viewer(i as i64),
@@ -1447,6 +1460,34 @@ mod tests {
         }
         assert_eq!(c.feed.len(), FEED_MAX);
         assert_eq!(group(1234567), "1,234,567");
+    }
+
+    #[test]
+    fn hidden_room_activity_does_not_evict_chat() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut c = chat(&rt);
+        c.apply(Event::Chat {
+            viewer: viewer(1),
+            text: "keep this".into(),
+        });
+        for i in 0..(FEED_MAX + 10) {
+            c.apply(Event::Join {
+                viewer: viewer(i as i64),
+            });
+            c.apply(Event::Like {
+                viewer: viewer(i as i64),
+                count: 1,
+                room_total: 0,
+            });
+        }
+        assert_eq!(c.feed.len(), 1);
+        assert!(matches!(
+            c.feed.front().map(|i| &i.kind),
+            Some(Kind::Chat { .. })
+        ));
+        assert_eq!(c.feed.front().unwrap().at.len(), 5);
     }
 
     #[test]
@@ -1585,6 +1626,7 @@ mod tests {
         let mut feed = VecDeque::new();
         feed.push_back(Item {
             kind: Kind::Note("note".into()),
+            at: "12:34".into(),
             born: Instant::now(),
             height: None,
         });
@@ -1597,6 +1639,7 @@ mod tests {
                 answered: false,
                 new_here: false,
             },
+            at: "12:34".into(),
             born: Instant::now(),
             height: None,
         });
@@ -1608,6 +1651,7 @@ mod tests {
                 done: true,
                 key: (2, 3),
             },
+            at: "12:34".into(),
             born: Instant::now(),
             height: None,
         });
@@ -1624,6 +1668,7 @@ mod tests {
                 answered: false,
                 new_here: false,
             },
+            at: "12:34".into(),
             born: Instant::now(),
             height: None,
         });

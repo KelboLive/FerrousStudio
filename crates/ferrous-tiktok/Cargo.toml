@@ -12,7 +12,7 @@ keyring-store = ["dep:keyring"]
 # The ready-made egui dock (`TikTokDock`).
 egui = ["dep:egui"]
 # The LIVE room feed: chat, gifts, likes, follows and viewers (`live`), and with `egui` its dock.
-live = ["dep:tokio-tungstenite", "dep:prost", "dep:flate2", "dep:futures-util", "dep:log", "dep:image"]
+live = ["dep:tokio-tungstenite", "dep:prost", "dep:flate2", "dep:futures-util", "dep:log", "dep:image", "dep:chrono"]
 
 [dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
@@ -27,6 +27,7 @@ url = "2"
 keyring = { version = "3", optional = true, features = ["windows-native"] }
 egui = { version = "0.38", default-features = false, optional = true }
 image = { workspace = true, optional = true }
+chrono = { workspace = true, optional = true }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"], optional = true }
 prost = { version = "0.14", optional = true }
 flate2 = { version = "1", optional = true }
