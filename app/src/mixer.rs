@@ -92,8 +92,8 @@ pub struct Strip {
     pub fader: f32,
     dragging: bool,
     last: Option<Instant>,
-    /// Peak and RMS as painted by the previous draw: [`Strip::needs_frame`] compares the ballistics
-    /// against these, so a strip only asks for a frame when its pixels would actually differ.
+    /// Peak and RMS before the most recent step. A visible change asks for one more frame;
+    /// repeated changes keep the meter animating, while steady levels let it sleep.
     prev_peak: [f32; 2],
     prev_rms: [f32; 2],
     /// Painted since the last [`Strip::step`] (set by the drawing code, consumed by `step`).
@@ -132,6 +132,8 @@ impl Strip {
         let dt = dt.clamp(0.0, 0.25);
         // Was this strip drawn since the last step? Only then can it ask for the next frame.
         self.shown = std::mem::take(&mut self.painted);
+        self.prev_peak = self.peak;
+        self.prev_rms = self.rms;
         for side in 0..2 {
             let (pk, rms) = match levels {
                 Some(l) => (
@@ -170,10 +172,6 @@ impl Strip {
                 self.fader = target;
             }
         }
-        // These are what the draw after this step will paint, so the next step can compare
-        // against the pixels the user actually saw.
-        self.prev_peak = self.peak;
-        self.prev_rms = self.rms;
     }
 
     /// Advance using wall-clock time.
@@ -2671,6 +2669,30 @@ mod tests {
         // it armed a 33 ms wake for anything above -59.99 dBFS).
         let quiet = settled(0.0, 200.0);
         assert!(!quiet.needs_frame(1.0));
+    }
+
+    #[test]
+    fn a_rising_meter_requests_the_next_frame_then_stops_when_settled() {
+        let mut s = settled(0.0, 200.0);
+        s.step(
+            Some(lv(db_to_lin(-20.0), db_to_lin(-20.0)).unwrap()),
+            1.0,
+            1.0 / 60.0,
+        );
+        s.note_painted(200.0);
+        assert!(
+            s.needs_frame(1.0),
+            "a rising peak must keep the meter clock awake"
+        );
+        for _ in 0..120 {
+            s.step(
+                Some(lv(db_to_lin(-20.0), db_to_lin(-20.0)).unwrap()),
+                1.0,
+                1.0 / 60.0,
+            );
+            s.note_painted(200.0);
+        }
+        assert!(!s.needs_frame(1.0), "a steady meter may sleep");
     }
 
     #[test]
