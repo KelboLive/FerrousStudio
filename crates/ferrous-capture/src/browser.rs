@@ -218,12 +218,13 @@ fn decode_frame(
             classify,
             measure,
         ),
-        // General PNG decode was faster on mixed and sparse transparent 1080p overlays.
-        // Keep the specialized reader for PNGs the general path refuses.
-        image::ImageFormat::Png => image::codecs::png::PngDecoder::new(Cursor::new(bytes))
-            .ok()
-            .and_then(|decoder| decode_with(decoder, pool, rgb, classify, measure))
-            .or_else(|| png.decode(bytes, pool, classify, measure)),
+        // Edge screencast PNGs decode faster with the specialized reader. Other PNG
+        // layouts still use the general decoder.
+        image::ImageFormat::Png => png.decode(bytes, pool, classify, measure).or_else(|| {
+            image::codecs::png::PngDecoder::new(Cursor::new(bytes))
+                .ok()
+                .and_then(|decoder| decode_with(decoder, pool, rgb, classify, measure))
+        }),
         image::ImageFormat::WebP => decode_with(
             image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).ok()?,
             pool,
@@ -235,7 +236,7 @@ fn decode_frame(
     }
 }
 
-/// Fallback reader for whole-canvas 8-bit RGBA PNGs rejected by the general decoder.
+/// Fast reader for whole-canvas 8-bit RGBA PNGs emitted by Edge screencast.
 struct PngReader {
     inflate: libdeflater::Decompressor,
     /// The compressed stream, when the file has it in several pieces.
@@ -2663,6 +2664,111 @@ mod tests {
                 );
             }
         }
+    }
+    /// Compare both decoders on exactly the same real Edge screencast PNG.
+    #[test]
+    #[ignore = "starts Edge and prints an interleaved decoder comparison"]
+    fn bench_edge_screencast_png_decoders() {
+        let _one = SERIAL.lock();
+        let browser = SharedBrowser::acquire().expect("browser");
+        let mut cdp = Cdp::connect(&browser.ws_url).expect("CDP");
+        let target = cdp
+            .call(
+                None,
+                "Target.createTarget",
+                json!({ "url": "about:blank", "width": 801, "height": 451, "newWindow": true }),
+            )
+            .unwrap();
+        let attached = cdp
+            .call(
+                None,
+                "Target.attachToTarget",
+                json!({ "targetId": target["targetId"], "flatten": true }),
+            )
+            .unwrap();
+        let session = attached["sessionId"].as_str().unwrap().to_string();
+        let s = Some(session.as_str());
+        cdp.call(s, "Page.enable", json!({})).unwrap();
+        cdp.call(
+            s,
+            "Emulation.setDeviceMetricsOverride",
+            json!({ "width": 801, "height": 451, "deviceScaleFactor": 1, "mobile": false }),
+        )
+        .unwrap();
+        cdp.call(
+            s,
+            "Emulation.setDefaultBackgroundColorOverride",
+            json!({ "color": { "r": 0, "g": 0, "b": 0, "a": 0 } }),
+        )
+        .unwrap();
+        cdp.call(
+            s,
+            "Page.startScreencast",
+            json!({ "format": "png", "maxWidth": 801, "maxHeight": 451, "everyNthFrame": 1 }),
+        )
+        .unwrap();
+        let url = std::env::var("FERROUS_PNG_BENCH_URL").unwrap_or_else(|_| "data:text/html,<body style='margin:0;background:transparent'><div style='width:400px;height:160px;background:rgba(20,50,100,.8);animation:a 1s linear infinite alternate'></div><style>@keyframes a{from{opacity:.4}to{opacity:1}}</style>".into());
+        cdp.send(s, "Page.navigate", json!({ "url": url })).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut encoded = Vec::new();
+        while Instant::now() < deadline {
+            let Ok(Message::Text(text)) = cdp.ws.read() else {
+                continue;
+            };
+            let message: Value = serde_json::from_str(&text).unwrap();
+            if message["method"] == "Page.screencastFrame" {
+                encoded = base64::engine::general_purpose::STANDARD
+                    .decode(message["params"]["data"].as_str().unwrap())
+                    .unwrap();
+                cdp.send(
+                    s,
+                    "Page.screencastFrameAck",
+                    json!({ "sessionId": message["params"]["sessionId"] }),
+                )
+                .unwrap();
+            }
+        }
+        assert!(!encoded.is_empty(), "Edge sent no screencast PNG");
+        let mut specialized = PngReader::default();
+        let mut specialized_pool = FramePool::default();
+        let mut general_pool = FramePool::default();
+        let mut general_rgb = Vec::new();
+        let mut specialized_us = 0u128;
+        let mut general_us = 0u128;
+        for i in 0..100 {
+            let fast = |reader: &mut PngReader, pool: &mut FramePool| {
+                let t = Instant::now();
+                drop(reader.decode(&encoded, pool, true, false).unwrap());
+                t.elapsed().as_micros()
+            };
+            let general = |pool: &mut FramePool, rgb: &mut Vec<u8>| {
+                let t = Instant::now();
+                drop(
+                    decode_with(
+                        image::codecs::png::PngDecoder::new(Cursor::new(&encoded)).unwrap(),
+                        pool,
+                        rgb,
+                        true,
+                        false,
+                    )
+                    .unwrap(),
+                );
+                t.elapsed().as_micros()
+            };
+            if i % 2 == 0 {
+                specialized_us += fast(&mut specialized, &mut specialized_pool);
+                general_us += general(&mut general_pool, &mut general_rgb);
+            } else {
+                general_us += general(&mut general_pool, &mut general_rgb);
+                specialized_us += fast(&mut specialized, &mut specialized_pool);
+            }
+        }
+        eprintln!(
+            "Edge screencast PNG {} bytes: specialized {:.3} ms, general {:.3} ms",
+            encoded.len(),
+            specialized_us as f64 / 100_000.0,
+            general_us as f64 / 100_000.0
+        );
     }
     /// Diagnostic only: decode cost of the formats the screencast can deliver, on a 1080p
     /// synthetic page. Run with
