@@ -3,7 +3,7 @@
 //! Split out of gpu.rs so the NV12 configuration lives in one place. These setters drop the pass
 //! and its read-back buffers when the target changes; the compose path reads the resolved size and
 //! filter via [GpuCompositor::nv12_size] and [GpuCompositor::nv12_kind] (the latter is
-//! pub(super) because the core's nsure_nv12 calls it). Pure code motion out of gpu.rs.
+//! pub(super) because the core's ensure_nv12 calls it). Pure code motion out of gpu.rs.
 
 use super::*;
 

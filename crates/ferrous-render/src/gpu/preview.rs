@@ -4,7 +4,7 @@
 //! Split out of gpu.rs so the preview feature lives in one place. [GpuCompositor::set_preview_width]
 //! asks for a copy, [GpuCompositor::take_preview] / [GpuCompositor::window_preview] hand it back, and
 //! [GpuCompositor::ensure_preview_pass] builds the pass (its pipeline is reused across widths). The two
-//! helpers the compose path calls - preview_size and nsure_preview_pass - are pub(super); the rest
+//! helpers the compose path calls - preview_size and ensure_preview_pass - are pub(super); the rest
 //! are pub (engine-facing). Pure code motion out of gpu.rs.
 
 use super::*;

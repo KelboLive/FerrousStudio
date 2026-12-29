@@ -3,7 +3,7 @@
 //!
 //! Split out of gpu.rs so the shared-ring configuration lives in one place. These methods manage
 //! shared_rings / shared_last / shared_live / shared_retired; the compose path stages a slot
-//! with egin_shared_frame and draws into it (those stay in gpu.rs next to their callers). Every
+//! with begin_shared_frame and draws into it (those stay in gpu.rs next to their callers). Every
 //! method here is pub (engine-facing) and the intra-block calls stay within this module, so no
 //! visibility is widened. Pure code motion out of gpu.rs.
 
