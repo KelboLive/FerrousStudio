@@ -118,6 +118,7 @@ pub struct SoundboardEngine {
 }
 
 impl SoundboardEngine {
+    /// Adds the permanent "Soundboard" mixer channel and spawns the thread that runs the pad mix.
     pub fn start(mixer: Arc<Mixer>) -> Self {
         // A permanent channel, like Desktop Audio/Mic, so it's there to configure (and to persist
         // volume/mute/tracks for) even before anything has played.
@@ -151,6 +152,7 @@ impl SoundboardEngine {
         let _ = self.cmd.send(Cmd::Release(pad_id.to_string()));
     }
 
+    /// Stops every playing pad (One-shot, Loop and Hold).
     pub fn stop_all(&self) {
         let _ = self.cmd.send(Cmd::StopAll);
     }

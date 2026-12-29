@@ -15,6 +15,8 @@ pub struct LinearResampler {
 }
 
 impl LinearResampler {
+    /// A resampler converting `from_hz` to `to_hz`. When the two rates are equal it passes the
+    /// buffer through untouched.
     pub fn new(from_hz: u32, to_hz: u32) -> Self {
         Self {
             step: from_hz as f64 / to_hz as f64,
@@ -24,6 +26,7 @@ impl LinearResampler {
         }
     }
 
+    /// Resamples `input` (interleaved stereo) into `out`, appending the converted samples.
     pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
         if self.passthrough {
             out.extend_from_slice(input);

@@ -29,15 +29,15 @@
 //! programme is under an hour old; past that the interval grows with the history (the gating pass
 //! scans all of it) up to one publish every four seconds, so a long stream cannot spend a core on
 //! metering. `updated_ms` always says how old a reading is. The short-term value additionally goes
-//! through a one-pole ballistic ([`SHORT_TERM_TAU`]): the analyzer's own value only advances once
+//! through a one-pole ballistic (`SHORT_TERM_TAU`): the analyzer's own value only advances once
 //! per 100 ms hop, so there is no 10 ms jitter to remove, the smoothing just takes the edge off the
 //! hop steps at a 4 Hz poll. Poll at **1-4 Hz**: faster returns the same numbers, slower misses
 //! nothing (the windows are time based, not poll based).
 //!
 //! # Cost on the audio thread
-//! Per 10 ms tick and per fed slot: one `try_recv` from a pool of [`QUEUE`] recycled buffers, one
+//! Per 10 ms tick and per fed slot: one `try_recv` from a pool of `QUEUE` recycled buffers, one
 //! 3.84 kB `copy_from_slice` and one `try_send`. No allocation, no lock, no blocking call. If the
-//! analysis thread falls more than [`QUEUE`] chunks behind, or the meter is switched off, the chunk
+//! analysis thread falls more than `QUEUE` chunks behind, or the meter is switched off, the chunk
 //! is dropped and counted ([`Mixer::loudness_dropped_chunks`](crate::Mixer::loudness_dropped_chunks)).
 //! The K-weighting, the true-peak oversampling and the gating run on the `audio-loudness` thread,
 //! never inside the mix tick.
@@ -101,11 +101,11 @@ pub struct LoudnessSnapshot {
     /// When these numbers were computed, ms on the mixer's loudness clock; 0 = never published.
     pub updated_ms: u64,
     /// The master limiter's measured gain reduction in dB (>= 0). Filled live by
-    /// [`Mixer::master_loudness`], not by the loudness analysis thread (which publishes at 2 Hz);
-    /// track snapshots leave it 0.
+    /// [`Mixer::master_loudness`](crate::Mixer::master_loudness), not by the loudness analysis thread
+    /// (which publishes at 2 Hz); track snapshots leave it 0.
     pub limiter_reduction_db: f32,
     /// The master limiter ceiling in dBFS (fixed at `MASTER_LIMITER_THRESHOLD_DB`). Filled live by
-    /// [`Mixer::master_loudness`]; track snapshots leave it 0.
+    /// [`Mixer::master_loudness`](crate::Mixer::master_loudness); track snapshots leave it 0.
     pub limiter_threshold_db: f32,
 }
 

@@ -262,10 +262,13 @@ pub struct FilterChain {
 }
 
 impl FilterChain {
+    /// The filter configuration this chain was last built from.
     pub fn config(&self) -> &AudioFilters {
         &self.config
     }
 
+    /// Rebuilds the chain for `config`, keeping the running instances of any filter that did not
+    /// change (so editing one filter does not restart or reload the others).
     pub fn set(&mut self, config: &AudioFilters) {
         if *config == self.config {
             return;
@@ -308,6 +311,7 @@ impl FilterChain {
         }
     }
 
+    /// Runs every enabled filter in order over `buf` (interleaved stereo), in place.
     pub fn process(&mut self, buf: &mut [f32]) {
         for s in &mut self.states {
             s.process(buf);

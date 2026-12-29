@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 288
-**Total lines:** 238,951
+**Total lines:** 239,065
 
 ## app
 
@@ -122,13 +122,13 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-audio\src\lib.rs` | 4970 | Chunk, AtomicF32, new, get, set, MonitorMode, master_limiter_ceiling, MasterLimiter, gain, reset, +86 more |
+| `crates\ferrous-audio\src\lib.rs` | 4998 | Chunk, AtomicF32, new, get, set, MonitorMode, master_limiter_ceiling, MasterLimiter, gain, reset, +86 more |
 | `crates\ferrous-audio\src\loudness.rs` | 966 | LoudnessSnapshot, Loudness, slot, LoudnessTap, enabled, set_enabled, feed, report, snapshot, reset, +5 more |
-| `crates\ferrous-audio\src\soundboard.rs` | 701 | SoundboardEngine, start, play, release, stop_all, set_ducking, playing |
-| `crates\ferrous-audio\src\filters.rs` | 444 | FilterChain, config, set, vst3_mut, process |
+| `crates\ferrous-audio\src\soundboard.rs` | 703 | SoundboardEngine, start, play, release, stop_all, set_ducking, playing |
+| `crates\ferrous-audio\src\filters.rs` | 448 | FilterChain, config, set, vst3_mut, process |
 | `crates\ferrous-audio\src\device_watch.rs` | 164 | DeviceWatch, start, due, Registration, register |
 | `crates\ferrous-audio\src\goxlr.rs` | 137 | GoxlrChannel, GoxlrDevice, detect, build_channels |
-| `crates\ferrous-audio\src\resample.rs` | 83 | LinearResampler, new, process |
+| `crates\ferrous-audio\src\resample.rs` | 86 | LinearResampler, new, process |
 
 ## ferrous-bench
 
@@ -169,15 +169,15 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-core\src\settings.rs` | 3187 | RateControl, label, EncoderEffort, as_str, EncoderSettings, streaming_default, recording_default, PresetFamily, preset_family, preset_correction, +61 more |
-| `crates\ferrous-core\src\scene.rs` | 2674 | SourceConfig, kind_label, browser_capture_size, TextAlign, HandleDrag, Transform, ScaleFilter, label, from_obs, BlendMode, +53 more |
+| `crates\ferrous-core\src\settings.rs` | 3200 | RateControl, label, EncoderEffort, as_str, EncoderSettings, streaming_default, recording_default, PresetFamily, preset_family, preset_correction, +61 more |
+| `crates\ferrous-core\src\scene.rs` | 2693 | SourceConfig, kind_label, browser_capture_size, TextAlign, HandleDrag, Transform, ScaleFilter, label, from_obs, BlendMode, +53 more |
 | `crates\ferrous-core\src\groups.rs` | 1629 | schema_v1, is_v1, check_schema_version, GroupMap, of, compose, apply, unapply, GroupState, has_groups, +19 more |
-| `crates\ferrous-core\src\import_obs.rs` | 1105 | ImportReport, import_file, import_json, ObsInstall, detect, scan, apply_profile |
-| `crates\ferrous-core\src\capability.rs` | 790 | Capability, is_ok, reason, AdapterClass, EncoderClass, Tier, label, Evidence, adapter_class, capability, +3 more |
+| `crates\ferrous-core\src\import_obs.rs` | 1108 | ImportReport, import_file, import_json, ObsInstall, detect, scan, apply_profile |
+| `crates\ferrous-core\src\capability.rs` | 792 | Capability, is_ok, reason, AdapterClass, EncoderClass, Tier, label, Evidence, adapter_class, capability, +3 more |
 | `crates\ferrous-core\src\cpu.rs` | 593 | CpuMode, Topology, describe, configure, software_worker_count, background_thread_priority |
-| `crates\ferrous-core\src\frame.rs` | 467 | VideoFrame, Changes, since, SharedFrame, SharedFence, new, solid, from_gpu, from_nv12, is_gpu_only, +13 more |
-| `crates\ferrous-core\src\library.rs` | 281 | Active, Library, sanitize, open, default_root, profile_path, collection_path, profiles, collections, active, +9 more |
-| `crates\ferrous-core\src\filters.rs` | 227 | AudioFilter, same_instance, label, defaults, VideoFilter, Filter, new, AudioFilters, VideoFilters |
+| `crates\ferrous-core\src\frame.rs` | 470 | VideoFrame, Changes, since, SharedFrame, SharedFence, new, solid, from_gpu, from_nv12, is_gpu_only, +13 more |
+| `crates\ferrous-core\src\library.rs` | 296 | Active, Library, sanitize, open, default_root, profile_path, collection_path, profiles, collections, active, +9 more |
+| `crates\ferrous-core\src\filters.rs` | 231 | AudioFilter, same_instance, label, defaults, VideoFilter, Filter, new, AudioFilters, VideoFilters |
 | `crates\ferrous-core\src\source_id.rs` | 162 | DisplayId, is_empty, describe, WindowId |
 | `crates\ferrous-core\src\paths.rs` | 154 | config_dir, write_atomic, default_recording_dir |
 | `crates\ferrous-core\src\lib.rs` | 23 | Shared types for Ferrous: video frames, the scene model and user settings. |
@@ -202,7 +202,7 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-engine\src\tests\scene.rs` | 2149 | Scene engine tests. |
 | `crates\ferrous-engine\src\composition.rs` | 1696 | ActiveTransition, WipeMaps, StingerClip, FilterJob, run_filters, NestWarnings, blend_transition_cpu, SceneLayers, whole_canvas, draws_in_place, +25 more |
 | `crates\ferrous-engine\src\sources.rs` | 836 | notice_sink, SourceEnv, auto_browser_native, transform_for_frame, shown_scale, auto_capture_sizes, start_config_source, resolve_link_receiver, link_receiver_quality_of, publish_link_receiver, +9 more |
-| `crates\ferrous-engine\src\tests\output.rs` | 774 | Output engine tests. |
+| `crates\ferrous-engine\src\tests\output.rs` | 792 | Output engine tests. |
 | `crates\ferrous-engine\src\logging.rs` | 763 | log_dir, log_path, init, scrub |
 | `crates\ferrous-engine\src\tests\preview.rs` | 689 | Preview engine tests. |
 | `crates\ferrous-engine\src\tests\link.rs` | 657 | Link engine tests. |

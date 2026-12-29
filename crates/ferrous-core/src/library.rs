@@ -55,6 +55,8 @@ pub fn sanitize(name: &str) -> String {
 }
 
 impl Library {
+    /// Opens the library rooted at `root`, creating the `profiles`/`collections` folders and
+    /// migrating any pre-profile `settings.json` / `scenes.json` to "Default".
     pub fn open(root: &Path) -> Self {
         let lib = Self {
             root: root.to_path_buf(),
@@ -65,6 +67,7 @@ impl Library {
         lib
     }
 
+    /// The library in the app's config folder.
     pub fn default_root() -> Self {
         Self::open(&crate::paths::config_dir())
     }
@@ -86,11 +89,13 @@ impl Library {
         }
     }
 
+    /// The file a profile of this name is stored in (name sanitised for the file system).
     pub fn profile_path(&self, name: &str) -> PathBuf {
         self.dir("profiles")
             .join(format!("{}.json", sanitize(name)))
     }
 
+    /// The file a scene collection of this name is stored in (name sanitised for the file system).
     pub fn collection_path(&self, name: &str) -> PathBuf {
         self.dir("collections")
             .join(format!("{}.json", sanitize(name)))
@@ -115,14 +120,17 @@ impl Library {
         v
     }
 
+    /// The profile names, sorted case-insensitively.
     pub fn profiles(&self) -> Vec<String> {
         self.list("profiles")
     }
 
+    /// The scene collection names, sorted case-insensitively.
     pub fn collections(&self) -> Vec<String> {
         self.list("collections")
     }
 
+    /// Which profile and collection are in use (defaults to "Default" when unset).
     pub fn active(&self) -> Active {
         std::fs::read_to_string(self.root.join("active.json"))
             .ok()
@@ -130,6 +138,7 @@ impl Library {
             .unwrap_or_default()
     }
 
+    /// Records which profile and collection are in use.
     pub fn set_active(&self, a: &Active) -> anyhow::Result<()> {
         crate::paths::write_atomic(
             &self.root.join("active.json"),
@@ -139,14 +148,18 @@ impl Library {
         Ok(())
     }
 
+    /// Loads a profile, falling back to defaults when the file is missing or unreadable.
     pub fn load_profile(&self, name: &str) -> Settings {
         Settings::load_or_default(&self.profile_path(name))
     }
 
+    /// Saves a profile.
     pub fn save_profile(&self, name: &str, s: &Settings) -> anyhow::Result<()> {
         s.save(&self.profile_path(name))
     }
 
+    /// Loads a scene collection. A missing file is normal (first run); a damaged one is kept aside
+    /// as `.json.bad` so the next save does not destroy someone's scenes.
     pub fn load_collection(&self, name: &str) -> SceneCollection {
         let path = self.collection_path(name);
         match SceneCollection::load(&path) {
@@ -168,6 +181,7 @@ impl Library {
         }
     }
 
+    /// Saves a scene collection.
     pub fn save_collection(&self, name: &str, c: &SceneCollection) -> anyhow::Result<()> {
         c.save(&self.collection_path(name))
     }
@@ -188,6 +202,7 @@ impl Library {
             .unwrap()
     }
 
+    /// Renames a profile or collection to a non-colliding name, returning the name it landed on.
     pub fn rename(&self, kind: Kind, from: &str, to: &str) -> anyhow::Result<String> {
         let to = self.unique_name(kind, to);
         let (a, b) = match kind {

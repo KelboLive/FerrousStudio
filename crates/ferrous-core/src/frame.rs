@@ -88,6 +88,7 @@ pub struct SharedFence {
 }
 
 impl VideoFrame {
+    /// A CPU frame from `data` (BGRA, `width * height * 4` bytes).
     pub fn new(width: u32, height: u32, data: Vec<u8>) -> Self {
         debug_assert_eq!(data.len(), (width * height * 4) as usize);
         Self {
@@ -102,6 +103,7 @@ impl VideoFrame {
         }
     }
 
+    /// A CPU frame filled with one solid BGRA colour.
     pub fn solid(width: u32, height: u32, bgra: [u8; 4]) -> Self {
         let mut data = vec![0u8; (width * height * 4) as usize];
         for px in data.as_chunks_mut::<4>().0.iter_mut() {
@@ -162,6 +164,7 @@ impl VideoFrame {
         VideoFrame::new(self.width, self.height, bgra)
     }
 
+    /// The length of the CPU pixel buffer in bytes (0 for a GPU-only or NV12-only frame).
     pub fn byte_len(&self) -> usize {
         self.data.len()
     }

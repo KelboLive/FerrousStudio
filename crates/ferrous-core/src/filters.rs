@@ -64,6 +64,7 @@ impl AudioFilter {
         }
     }
 
+    /// A short display name for the filter, for the UI.
     pub fn label(&self) -> &'static str {
         match self {
             Self::Gain { .. } => "Gain",
@@ -161,6 +162,7 @@ pub enum VideoFilter {
 }
 
 impl VideoFilter {
+    /// A short display name for the filter, for the UI.
     pub fn label(&self) -> &'static str {
         match self {
             Self::ChromaKey { .. } => "Chroma Key",
@@ -172,6 +174,7 @@ impl VideoFilter {
         }
     }
 
+    /// The default video filters, matching OBS's set.
     pub fn defaults() -> Vec<VideoFilter> {
         vec![
             Self::ChromaKey {
@@ -215,6 +218,7 @@ pub struct Filter<T> {
 }
 
 impl<T> Filter<T> {
+    /// An enabled filter wrapping `filter`.
     pub fn new(filter: T) -> Self {
         Self {
             enabled: true,

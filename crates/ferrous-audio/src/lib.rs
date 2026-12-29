@@ -81,15 +81,21 @@ pub const CHUNK_FRAMES: usize = 480;
 /// Interleaved stereo f32 samples.
 pub type Chunk = Arc<Vec<f32>>;
 
+/// A lock-free `f32` shared across the mix thread and the UI, stored as its bit pattern in an
+/// `AtomicU32`. Used for the per-channel fader, balance and duck multipliers, which the callback
+/// reads every 10 ms tick while settings write them.
 #[derive(Default)]
 pub struct AtomicF32(AtomicU32);
 impl AtomicF32 {
+    /// A new cell holding `v`.
     pub fn new(v: f32) -> Self {
         Self(AtomicU32::new(v.to_bits()))
     }
+    /// The current value.
     pub fn get(&self) -> f32 {
         f32::from_bits(self.0.load(Ordering::Relaxed))
     }
+    /// Stores `v`. Relaxed: the mix only needs "a recent value", not an ordering with other writes.
     pub fn set(&self, v: f32) {
         self.0.store(v.to_bits(), Ordering::Relaxed)
     }
@@ -161,6 +167,8 @@ impl Default for MasterLimiter {
 }
 
 impl MasterLimiter {
+    /// A limiter at unity gain, with the one-pole release set from [`MASTER_LIMITER_RELEASE_MS`] at
+    /// the engine's sample rate.
     pub fn new() -> Self {
         let step = 1.0 / (MASTER_LIMITER_RELEASE_MS / 1000.0 * SAMPLE_RATE as f32);
         Self {
@@ -340,9 +348,11 @@ impl AudioChannel {
             applied_gain: AtomicF32::new(f32::NAN),
         }
     }
+    /// The fader, 0.0 (silent) to 2.0 (double).
     pub fn volume(&self) -> f32 {
         self.volume.get()
     }
+    /// Sets the fader, clamped to 0.0..=2.0.
     pub fn set_volume(&self, v: f32) {
         self.volume.set(v.clamp(0.0, 2.0))
     }
@@ -357,15 +367,21 @@ impl AudioChannel {
             self.balance.set(v.clamp(-1.0, 1.0))
         }
     }
+    /// Whether the fader is muted. A muted channel is silent in every track send and in monitoring.
     pub fn muted(&self) -> bool {
         self.muted.load(Ordering::Relaxed)
     }
+    /// Whether this channel is off-air: its source is not in the heard audio path (only lined up,
+    /// tiled or tried out), so the mix silences it. Set by the engine from the scene sync, not by
+    /// the user.
     pub fn off_air(&self) -> bool {
         self.off_air.load(Ordering::Relaxed)
     }
+    /// Marks this channel off-air or back on it. The engine drives this from the scene sync.
     pub fn set_off_air(&self, off: bool) {
         self.off_air.store(off, Ordering::Relaxed)
     }
+    /// Mutes or unmutes the channel.
     pub fn set_muted(&self, m: bool) {
         self.muted.store(m, Ordering::Relaxed)
     }
@@ -407,6 +423,7 @@ impl AudioChannel {
         self.buffer.dropped_samples()
     }
 
+    /// The audio sync offset in milliseconds (see [`Self::set_delay_ms`]).
     pub fn delay_ms(&self) -> u32 {
         self.delay_ms.load(Ordering::Relaxed)
     }
@@ -415,13 +432,16 @@ impl AudioChannel {
         self.delay_ms.store(ms.min(MAX_DELAY_MS), Ordering::Relaxed)
     }
 
+    /// Bitmask of the output tracks (of [`MAX_TRACKS`]) this channel is sent to.
     pub fn tracks(&self) -> u32 {
         self.tracks.load(Ordering::Relaxed)
     }
+    /// Sets the track-send bitmask; bits beyond [`MAX_TRACKS`] are dropped.
     pub fn set_tracks(&self, mask: u32) {
         self.tracks
             .store(mask & ((1 << MAX_TRACKS) - 1), Ordering::Relaxed)
     }
+    /// What OBS calls "Audio Monitoring": whether this channel is heard in the local monitor.
     pub fn monitor(&self) -> MonitorMode {
         match self.monitor.load(Ordering::Relaxed) {
             1 => MonitorMode::MonitorOnly,
@@ -429,6 +449,7 @@ impl AudioChannel {
             _ => MonitorMode::Off,
         }
     }
+    /// Sets the monitoring mode.
     pub fn set_monitor(&self, m: MonitorMode) {
         self.monitor.store(m as u32, Ordering::Relaxed)
     }
@@ -1157,6 +1178,7 @@ impl Mixer {
         out.clear();
         out.extend(chans.iter().cloned());
     }
+    /// The channel with this id, if it exists.
     pub fn channel(&self, id: &str) -> Option<Arc<AudioChannel>> {
         self.channels.lock().iter().find(|c| c.id == id).cloned()
     }
@@ -1719,6 +1741,9 @@ pub struct AudioEngine {
 }
 
 impl AudioEngine {
+    /// Builds the mixer with the permanent channels (Desktop Audio, Mic/Aux and any extra inputs),
+    /// publishes the device selections, and spawns the cpal device thread and the mix thread. The
+    /// returned engine owns the stop flag and join handles; dropping it stops the threads.
     pub fn start(settings: &AudioSettings) -> Self {
         let mixer = Arc::new(Mixer::default());
         let desktop = mixer.add_permanent("desktop", "Desktop Audio", settings.desktop_volume);
@@ -2617,6 +2642,8 @@ fn decay(meter: &AtomicF32, new_peak: f32) {
 // ---------------------------------------------------------------------------
 // Devices
 
+/// The human-readable name of a device, falling back to its `Debug` form when the host cannot
+/// describe it.
 pub fn device_label(d: &cpal::Device) -> String {
     d.description()
         .map(|desc| desc.name().to_string())
@@ -2642,6 +2669,7 @@ pub fn list_output_devices() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Names of input devices (the ones Mic/Aux and extra inputs can be captured from).
 pub fn list_input_devices() -> Vec<String> {
     cpal::default_host()
         .input_devices()

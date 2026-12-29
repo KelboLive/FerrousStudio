@@ -196,6 +196,7 @@ fn yes() -> bool {
 }
 
 impl SourceConfig {
+    /// A short display name for the source kind, for the UI.
     pub fn kind_label(&self) -> &'static str {
         match self {
             SourceConfig::DisplayCapture { .. } => "Display Capture",
@@ -334,6 +335,7 @@ impl ScaleFilter {
         Self::Area,
     ];
 
+    /// A short display name for the scale filter, for the UI.
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "Default",
@@ -383,6 +385,7 @@ impl BlendMode {
         Self::Darken,
     ];
 
+    /// A short display name for the blend mode, for the UI.
     pub fn label(self) -> &'static str {
         match self {
             Self::Normal => "Normal",
@@ -759,6 +762,7 @@ impl ItemTransitionKind {
         Self::Zoom,
     ];
 
+    /// A short display name for the item transition, for the UI.
     pub fn label(self) -> &'static str {
         match self {
             Self::Fade => "Fade",
@@ -969,6 +973,7 @@ impl Scene {
 }
 
 impl Scene {
+    /// An empty scene with this name.
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -1176,6 +1181,7 @@ pub enum MatteLayout {
 impl MatteLayout {
     pub const ALL: [MatteLayout; 3] = [Self::Luma, Self::Horizontal, Self::Vertical];
 
+    /// A short display name for the matte layout, for the UI.
     pub fn label(self) -> &'static str {
         match self {
             Self::Luma => "Matte only",
@@ -1186,6 +1192,7 @@ impl MatteLayout {
 }
 
 impl TransitionKind {
+    /// A short display name for the transition, for the UI.
     pub fn label(&self) -> &'static str {
         match self {
             Self::Cut => "Cut",
@@ -1199,6 +1206,7 @@ impl TransitionKind {
         }
     }
 
+    /// Every transition kind with its default parameters, for the UI's pick list.
     pub fn all() -> Vec<TransitionKind> {
         vec![
             Self::Cut,
@@ -1353,21 +1361,26 @@ impl SceneCollection {
         }
     }
 
+    /// Takes the next item id and advances the cursor, so a redo never reuses an id an older
+    /// snapshot still names.
     pub fn alloc_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         id
     }
 
+    /// The scene currently on air (clamped to the last scene when the index is stale).
     pub fn current_scene(&self) -> &Scene {
         &self.scenes[self.current.min(self.scenes.len() - 1)]
     }
 
+    /// The scene currently on air, mutably (clamped to the last scene when the index is stale).
     pub fn current_scene_mut(&mut self) -> &mut Scene {
         let i = self.current.min(self.scenes.len() - 1);
         &mut self.scenes[i]
     }
 
+    /// Appends a scene with this name and returns its index.
     pub fn add_scene(&mut self, name: impl Into<String>) -> usize {
         self.scenes.push(Scene::new(name));
         self.scenes.len() - 1
@@ -1698,11 +1711,13 @@ impl SceneCollection {
         Some(to)
     }
 
+    /// Adds an item to the scene currently on air and returns its id.
     pub fn add_item(&mut self, name: impl Into<String>, source: SourceConfig) -> u64 {
         let cur = self.current;
         self.add_item_to(cur, name, source)
     }
 
+    /// Adds an item to the scene at `scene` (clamped to the last scene) and returns its id.
     pub fn add_item_to(
         &mut self,
         scene: usize,
@@ -1737,6 +1752,8 @@ impl SceneCollection {
         id
     }
 
+    /// Loads a scene collection from a `.json` file, applying the checks and repairs
+    /// [`Self::from_json_str`] does.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)?;
         Self::from_json_str(&text)
@@ -1795,6 +1812,8 @@ impl SceneCollection {
         Ok(serde_json::to_string_pretty(&fixed)?)
     }
 
+    /// Saves the collection to `path` atomically, keeping the previous file as `.json.bak` so a bad
+    /// save is never the only copy of someone's scenes.
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         // Keep the version that was on disk as `.json.bak`: a bad save (or a load that fell back to
         // defaults) must not be the only copy of someone's scenes.

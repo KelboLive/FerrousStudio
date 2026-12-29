@@ -50,10 +50,11 @@ The doc comment tells you the file's purpose without reading the implementation.
 
 ### Rustdoc Comments
 
-The engine-side crates — `ferrous-render`, `ferrous-engine`, `ferrous-capture`, `ferrous-output` and
-`ferrous-link` — document every public function with `///`. The remaining crates (`ferrous-core`,
-`ferrous-audio`, `ferrous-nvenc`, `ferrous-bench`) are partially documented. A doc comment tells you
-what a function does without reading the body; where one is missing, the name and body are the guide.
+`ferrous-core` and `ferrous-audio` document every public function with `///`. The engine-side crates —
+`ferrous-render`, `ferrous-engine`, `ferrous-capture`, `ferrous-output` and `ferrous-link` — document
+most public functions, with some gaps. `ferrous-nvenc` is only partially documented (its `sys.rs` is
+auto-generated from FFmpeg's headers), as is `ferrous-bench`. A doc comment tells you what a function
+does without reading the body; where one is missing, the name and body are the guide.
 
 ## Understanding the Architecture
 

@@ -23,6 +23,7 @@ pub enum RateControl {
 
 impl RateControl {
     pub const ALL: [RateControl; 4] = [Self::Cbr, Self::Vbr, Self::Quality, Self::Cqp];
+    /// A short display name for the rate control, for the UI.
     pub fn label(self) -> &'static str {
         match self {
             Self::Cbr => "CBR",
@@ -50,6 +51,7 @@ pub enum EncoderEffort {
 impl EncoderEffort {
     pub const ALL: [EncoderEffort; 3] = [Self::Auto, Self::Quality, Self::Balanced];
 
+    /// The lowercase name used in the settings file.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
@@ -58,6 +60,7 @@ impl EncoderEffort {
         }
     }
 
+    /// A display name for the effort level, for the UI.
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "Auto (follows the target)",
@@ -96,6 +99,7 @@ impl Default for EncoderSettings {
 }
 
 impl EncoderSettings {
+    /// The defaults for a live stream: CBR at 6 Mbps, x264 veryfast.
     pub fn streaming_default() -> Self {
         Self {
             encoder: "libx264".into(),
@@ -110,6 +114,7 @@ impl EncoderSettings {
         }
     }
 
+    /// The defaults for a recording: constant quality at 40 Mbps, on top of the streaming defaults.
     pub fn recording_default() -> Self {
         Self {
             rate_control: RateControl::Quality,
@@ -244,6 +249,7 @@ pub enum AudioCodec {
 
 impl AudioCodec {
     pub const ALL: [AudioCodec; 4] = [Self::Aac, Self::Opus, Self::Flac, Self::Pcm];
+    /// A short display name for the codec, for the UI.
     pub fn label(self) -> &'static str {
         match self {
             Self::Aac => "AAC",
@@ -273,6 +279,7 @@ impl RecordingFormat {
         Self::MpegTs,
         Self::Flv,
     ];
+    /// A display name for the recording format, noting which are crash-safe, for the UI.
     pub fn label(self) -> &'static str {
         match self {
             Self::Mkv => "Matroska (.mkv), crash-safe",
@@ -283,6 +290,7 @@ impl RecordingFormat {
             Self::Flv => "FLV (.flv)",
         }
     }
+    /// The file extension this format is written with.
     pub fn extension(self) -> &'static str {
         match self {
             Self::Mkv => "mkv",
@@ -292,6 +300,7 @@ impl RecordingFormat {
             Self::Flv => "flv",
         }
     }
+    /// The FFmpeg muxer name this format maps to.
     pub fn ffmpeg_muxer(self) -> &'static str {
         match self {
             Self::Mkv => "matroska",
@@ -795,6 +804,7 @@ pub enum HotkeyAction {
 }
 
 impl HotkeyAction {
+    /// A display name for the action, for the UI.
     pub fn label(&self) -> &'static str {
         match self {
             Self::ToggleRecording => "Start/Stop Recording",
@@ -810,6 +820,8 @@ impl HotkeyAction {
         }
     }
 
+    /// Every hotkey action that can be bound from the general hotkeys list (Soundboard pads are
+    /// bound from the pad itself, so `PlaySound` is not here).
     pub fn all() -> Vec<HotkeyAction> {
         vec![
             Self::ToggleRecording,
@@ -1779,6 +1791,7 @@ impl Settings {
         }
     }
 
+    /// Saves the settings to `path` atomically, keeping the previous file as `.json.bak`.
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         crate::paths::write_atomic(path, serde_json::to_string_pretty(self)?, Some("json.bak"))?;
         Ok(())

@@ -29,6 +29,7 @@ pub enum Capability {
 }
 
 impl Capability {
+    /// Whether the verdict is `Ok` (inside the measured envelope for this machine).
     pub fn is_ok(&self) -> bool {
         matches!(self, Self::Ok)
     }
@@ -83,6 +84,7 @@ pub enum Tier {
 }
 
 impl Tier {
+    /// A short label for the tier's upper bound, for readouts.
     pub fn label(self) -> &'static str {
         match self {
             Self::Sd => "1080p60",

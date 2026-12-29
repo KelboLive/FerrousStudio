@@ -321,6 +321,7 @@ fn map_audio_filter(id: &str, s: &Value) -> Option<AudioFilter> {
     })
 }
 
+/// Reads and imports an OBS scene collection from a `.json` file.
 pub fn import_file(path: &Path) -> anyhow::Result<(SceneCollection, ImportReport)> {
     import_json(&std::fs::read_to_string(path)?)
 }
@@ -428,6 +429,8 @@ fn map_transition(id: &str, s: &Value, report: &mut ImportReport) -> TransitionK
     }
 }
 
+/// Imports an OBS scene collection from its JSON text, mapping the sources and scenes Ferrous
+/// understands and reporting what it could not carry over.
 pub fn import_json(text: &str) -> anyhow::Result<(SceneCollection, ImportReport)> {
     let root: Value = serde_json::from_str(text)?;
     let sources = root["sources"].as_array().cloned().unwrap_or_default();
