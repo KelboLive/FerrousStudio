@@ -5,6 +5,7 @@ Newest first. What changed for people using the app. Older entries link to work 
 
 ## Unreleased
 
+- **Browser GPU handoff handles edits and host failures.** Custom CSS applies, copies follow the source frame rate, and settled page or capture-size edits restart the host. If a running host fails, the normal browser path takes over on retry. Browser properties can enable the experimental path for all fixed-size browser sources in the collection in one step.
 - **Browser sources recover when the GPU handoff cannot start.** The WebView2 host now confirms
   capture is ready before taking over. If initialization fails or times out, the source starts
   through the normal browser path instead of showing no picture and repeatedly restarting.

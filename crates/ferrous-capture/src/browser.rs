@@ -1228,6 +1228,9 @@ pub struct BrowserSource {
     /// Its frames are the source's frames, so it is dropped with the source.
     #[cfg(windows)]
     gpu: Option<crate::webview_host::WebViewHost>,
+    /// The WebView host fixes its page and capture size at start; a settled edit recreates it.
+    #[cfg(windows)]
+    gpu_initial: Option<(Wanted, (u32, u32))>,
     /// Whether the source asked for the GPU handoff, as it was started. A change to it restarts the
     /// source (the host is built at start), so [`Self::update`] reports the difference.
     #[cfg(windows)]
@@ -1241,7 +1244,7 @@ pub struct BrowserSource {
 /// screencast is restarted with the new `maxWidth`/`maxHeight`, and no navigation happens, so the
 /// page's state survives a resize.
 #[derive(Clone)]
-pub struct CaptureSize(Arc<Mutex<(u32, u32)>>);
+pub struct CaptureSize(Arc<Mutex<((u32, u32), Instant)>>);
 
 fn even_clamp(w: u32, h: u32) -> (u32, u32) {
     let (max_w, max_h) = ferrous_core::scene::BROWSER_CAPTURE_MAX;
@@ -1251,16 +1254,29 @@ fn even_clamp(w: u32, h: u32) -> (u32, u32) {
 
 impl CaptureSize {
     fn new(width: u32, height: u32) -> Self {
-        Self(Arc::new(Mutex::new(even_clamp(width, height))))
+        Self(Arc::new(Mutex::new((
+            even_clamp(width, height),
+            Instant::now(),
+        ))))
     }
 
     /// Sets the size of the next captured frames. The page keeps its layout size.
     pub fn set(&self, width: u32, height: u32) {
-        *self.0.lock() = even_clamp(width, height);
+        let size = even_clamp(width, height);
+        let mut state = self.0.lock();
+        if state.0 != size {
+            *state = (size, Instant::now());
+        }
     }
 
     pub fn get(&self) -> (u32, u32) {
-        *self.0.lock()
+        self.0.lock().0
+    }
+
+    #[cfg(windows)]
+    fn settled_change_from(&self, initial: (u32, u32)) -> bool {
+        let state = self.0.lock();
+        state.0 != initial && state.1.elapsed() >= SETTLE
     }
 }
 
@@ -1337,6 +1353,8 @@ impl BrowserSource {
             anyhow::bail!("The page stopped working. It is tried again, less and less often.");
         }
         let capture = CaptureSize::new(capture.0, capture.1);
+        #[cfg(windows)]
+        let gpu_initial = (wanted.clone(), capture.get());
         let wanted = Arc::new(Mutex::new((wanted, Instant::now())));
         let latest: Arc<Mutex<Option<VideoFrame>>> = Arc::default();
         let serial = Arc::new(AtomicU64::new(0));
@@ -1352,7 +1370,8 @@ impl BrowserSource {
         #[cfg(windows)]
         let gpu = if gpu_path && !gpu_env_forces_cdp() {
             let (w, h) = capture.get();
-            match crate::webview_host::WebViewHost::start(&wanted.lock().0.url, w, h) {
+            let page = wanted.lock().0.clone();
+            match crate::webview_host::WebViewHost::start(&page.url, w, h, page.fps, &page.css) {
                 Ok(host) => {
                     log::info!("browser source: the GPU handoff host took over");
                     Some(host)
@@ -1411,6 +1430,8 @@ impl BrowserSource {
                 capture: capture.clone(),
                 auto,
                 canvas_fps: 0,
+                #[cfg(windows)]
+                gpu_initial: gpu.as_ref().map(|_| gpu_initial),
                 #[cfg(windows)]
                 gpu,
                 #[cfg(windows)]
@@ -2111,7 +2132,19 @@ impl Source for BrowserSource {
     fn is_alive(&self) -> bool {
         #[cfg(windows)]
         if let Some(host) = &self.gpu {
-            return host.is_alive();
+            if !host.is_alive() {
+                return false;
+            }
+            if let Some((initial, capture)) = &self.gpu_initial {
+                let wanted = self.wanted.lock();
+                if wanted.0 != *initial && wanted.1.elapsed() >= SETTLE {
+                    return false;
+                }
+                if self.auto && self.capture.settled_change_from(*capture) {
+                    return false;
+                }
+            }
+            return true;
         }
         self.alive.load(Ordering::Relaxed)
     }
@@ -2943,6 +2976,42 @@ mod tests {
         assert!(shows(&mut src, (200, 100), [0, 0, 255]));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn gpu_host_failure_after_start_uses_cdp_on_retry() {
+        let _one = SERIAL.lock();
+        if find_browser().is_none() || gpu_env_forces_cdp() {
+            eprintln!("browser unavailable or GPU path disabled; skipping");
+            return;
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::webview_host::FAIL_AFTER_READY_FOR_TEST.store(false, Ordering::Relaxed);
+            }
+        }
+        let page = "data:text/html,<body style='margin:0;background:%23ff0000'>postready-test";
+        crate::webview_host::FAIL_AFTER_READY_FOR_TEST.store(true, Ordering::Relaxed);
+        let _reset = Reset;
+        let first = BrowserSource::start(page, 200, 100, 30, "", true).expect("GPU host start");
+        for _ in 0..100 {
+            if !first.is_alive() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!first.is_alive(), "the failed host must be noticed");
+        drop(first);
+        crate::webview_host::FAIL_AFTER_READY_FOR_TEST.store(false, Ordering::Relaxed);
+        let mut retry = BrowserSource::start(page, 200, 100, 30, "", true).expect("CDP retry");
+        assert!(
+            retry.gpu.is_none(),
+            "a failed host must not restart immediately"
+        );
+        assert!(retry.browser.is_some(), "CDP must take over");
+        assert!(shows(&mut retry, (200, 100), [0, 0, 255]));
+    }
+
     /// The GPU handoff end to end: the page renders in the WebView2 host and the picture is handed
     /// over as a shared GPU texture (no CPU pixels). Needs an interactive session and the WebView2
     /// runtime; the CDP fallback would leave `latest_gpu_frame` empty forever, so this proves the
@@ -2980,6 +3049,58 @@ mod tests {
             "the serial advances while the page animates"
         );
         assert!(src.is_alive());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "starts an animated WebView2 host; run with --ignored --nocapture"]
+    fn gpu_browser_caps_fps_and_restarts_on_settled_edits() {
+        let _one = SERIAL.lock();
+        let page = "data:text/html,<html><body style='margin:0'><div style='width:64px;height:64px;background:%230000ff;animation:a 1s linear infinite alternate'></div><style>@keyframes a{from{opacity:0.6}to{opacity:1}}</style></body></html>";
+        let mut source =
+            BrowserSource::start(page, 320, 180, 30, "body{color:#00ff00}", true).expect("host");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while source.frame_serial() == Some(0) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            source.latest_gpu_frame().is_some(),
+            "the GPU host must paint"
+        );
+        let before = source.frame_serial().unwrap();
+        std::thread::sleep(Duration::from_secs(5));
+        let frames = source.frame_serial().unwrap() - before;
+        eprintln!("30 fps WebView host: {frames} frames in 5 s");
+        // A display-off desktop can throttle WebView paints even when the GPU is idle. The
+        // requested cap must hold in either state; a 30 fps minimum needs an active display.
+        assert!(frames > 0, "the host must keep painting");
+        assert!(frames <= 180, "requested 30 fps: {frames}");
+        let changed = ferrous_core::SourceConfig::Browser {
+            url: page.into(),
+            width: 320,
+            height: 180,
+            fps: 30,
+            css: "body{color:#0000ff}".into(),
+            auto_size: false,
+            gpu_path: true,
+        };
+        assert!(source.update(&changed), "the edit debounces while typing");
+        std::thread::sleep(SETTLE + Duration::from_millis(30));
+        assert!(
+            !source.is_alive(),
+            "the settled CSS edit recreates the GPU host"
+        );
+        drop(source);
+
+        let (source, capture) =
+            BrowserSource::start_auto(page, (320, 180), (320, 180), 30, "", true).expect("auto");
+        capture.set(200, 100);
+        assert!(source.is_alive(), "a live resize debounces");
+        std::thread::sleep(SETTLE + Duration::from_millis(30));
+        assert!(
+            !source.is_alive(),
+            "the settled capture size recreates the GPU host"
+        );
     }
 
     #[test]

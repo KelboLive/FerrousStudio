@@ -46,6 +46,7 @@ impl FerrousApp {
         let scene = scene_name;
         let mut open_filters = false;
         let mut open_transform = false;
+        let mut enable_browser_gpu_collection = false;
         ui.scope(|ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 7.0;
@@ -306,6 +307,10 @@ impl FerrousApp {
                         kit::note(ui, "Reduces browser capture and decode work when this source is shown smaller than its page size. The page layout stays at the size above.");
                         kit::switch(ui, gpu_path, "GPU handoff (experimental)");
                         kit::note(ui, "Renders the page inside Ferrous and draws the picture straight from the graphics card, like OBS. Falls back to the normal path when the session can't host a webview. Needs a restart to take effect.");
+                        if kit::secondary(ui, None, "Enable for fixed-size browser sources in this collection").clicked() {
+                            enable_browser_gpu_collection = true;
+                        }
+                        kit::note(ui, "Enables the experimental GPU handoff on fixed-size browser sources in every scene. Auto-sized sources keep their current setting. Undo restores the collection.");
                         kit::label(ui, "Custom CSS", "");
                         kit::field(ui, egui::TextEdit::multiline(css).desired_rows(2).code_editor().hint_text("body { background: transparent; }"));
                         kit::note(ui, "Drawn by Microsoft Edge in the background, with a transparent page.");
@@ -375,6 +380,31 @@ impl FerrousApp {
                 );
             }
         });
+        if enable_browser_gpu_collection {
+            let mut changed = 0;
+            for source in self
+                .scenes
+                .scenes
+                .iter_mut()
+                .flat_map(|scene| &mut scene.items)
+            {
+                if let SourceConfig::Browser {
+                    gpu_path,
+                    auto_size: false,
+                    ..
+                } = &mut source.source
+                {
+                    if !*gpu_path {
+                        *gpu_path = true;
+                        changed += 1;
+                    }
+                }
+            }
+            self.toast(
+                format!("Enabled GPU handoff for {changed} browser sources."),
+                false,
+            );
+        }
         if open_filters {
             self.filters_win = Some(id);
         }

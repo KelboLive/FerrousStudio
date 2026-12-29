@@ -74,7 +74,7 @@ again by itself, less often each time it fails.
 
 A browser source has a **GPU handoff (experimental)** switch: the page renders inside Ferrous Studio and the picture is
 handed straight from the graphics card instead of copied through memory every frame. It falls back to the normal path
-on its own when the session can't host a webview, and it needs a restart to take effect.
+on its own when the session can't host a webview or the host fails. In the source's properties, you can enable it for all fixed-size browser sources in the collection at once; auto-sized sources are skipped. Undo restores the collection. A settled page, CSS, frame-rate or capture-size edit restarts the GPU host, which reloads the page.
 
 **On the preview:** drag to move, drag the corners to resize, and hold **Alt** while dragging an edge to crop. The round
 handle turns it. Sources snap to edges and to each other.

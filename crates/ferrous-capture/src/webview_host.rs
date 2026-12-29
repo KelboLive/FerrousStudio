@@ -12,6 +12,7 @@
 //! composition fails as a service, as SYSTEM, or in session 0, so the caller falls back to the CDP
 //! path when [`WebViewHost::start`] fails.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, OnceLock, Weak};
@@ -23,7 +24,8 @@ use windows::Foundation::TypedEventHandler;
 use anyhow::{Context, Result};
 use ferrous_core::VideoFrame;
 use webview2_com::{
-    CoTaskMemPWSTR, CreateCoreWebView2CompositionControllerCompletedHandler,
+    AddScriptToExecuteOnDocumentCreatedCompletedHandler, CoTaskMemPWSTR,
+    CreateCoreWebView2CompositionControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler,
     Microsoft::Web::WebView2::Win32::{
         CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2Controller,
@@ -65,6 +67,38 @@ use crate::gpu_ring::Ring;
 
 #[cfg(test)]
 pub(crate) static FAIL_START_FOR_TEST: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+pub(crate) static FAIL_AFTER_READY_FOR_TEST: AtomicBool = AtomicBool::new(false);
+
+/// A host that ended unexpectedly gives the normal browser path a chance to take over when
+/// the engine recreates that source. The cooldown is per page, so another overlay keeps its GPU path.
+static FAILED_GPU: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+fn gpu_retry_blocked(url: &str) -> bool {
+    let failed = FAILED_GPU.get_or_init(|| Mutex::new(HashMap::new()));
+    failed
+        .lock()
+        .get(url)
+        .is_some_and(|until| *until > Instant::now())
+}
+
+fn cool_gpu_retry(url: &str) {
+    let failed = FAILED_GPU.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut failed = failed.lock();
+    failed.retain(|_, until| *until > Instant::now());
+    if failed.len() >= 128 {
+        failed.clear();
+    }
+    failed.insert(url.to_owned(), Instant::now() + Duration::from_secs(60));
+}
+
+struct HostConfig {
+    url: String,
+    width: u32,
+    height: u32,
+    fps: u32,
+    css: String,
+}
 
 /// The browser source's GPU handoff: a WebView2 composition host on its own STA thread.
 ///
@@ -83,18 +117,35 @@ pub struct WebViewHost {
 impl WebViewHost {
     /// Starts the host on its own STA thread. `width`×`height` is both the page's viewport and the
     /// capture size. The page is navigated to `url`; the picture is published as GPU frames.
-    pub fn start(url: &str, width: u32, height: u32) -> Result<Self> {
+    pub fn start(url: &str, width: u32, height: u32, fps: u32, css: &str) -> Result<Self> {
+        if gpu_retry_blocked(url) {
+            anyhow::bail!(
+                "the WebView host ended; using the browser path during its retry cooldown"
+            );
+        }
         let latest: Arc<Mutex<Option<VideoFrame>>> = Arc::default();
         let serial = Arc::new(AtomicU64::new(0));
         let alive = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
         let (l2, s2, a2, st2) = (latest.clone(), serial.clone(), alive.clone(), stop.clone());
-        let url = url.to_string();
+        let started = Arc::new(AtomicBool::new(false));
+        let started2 = started.clone();
+        let config = HostConfig {
+            url: url.to_string(),
+            width,
+            height,
+            fps,
+            css: css.to_string(),
+        };
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
             .name("webview-host".into())
             .spawn(move || {
-                if let Err(e) = run(&url, width, height, &l2, &s2, &st2, &ready_tx) {
+                let result = run(&config, &l2, &s2, &st2, &ready_tx, &started2);
+                if started2.load(Ordering::Relaxed) && !st2.load(Ordering::Relaxed) {
+                    cool_gpu_retry(&config.url);
+                }
+                if let Err(e) = result {
                     log::warn!("webview host: {e:#}");
                     let _ = ready_tx.try_send(Err(e));
                 }
@@ -187,14 +238,18 @@ fn shared_profile() -> Result<Arc<SharedProfile>> {
 }
 /// The host thread: sets up the composition host, then polls the frame pool until stopped.
 fn run(
-    url: &str,
-    width: u32,
-    height: u32,
+    config: &HostConfig,
     latest: &Mutex<Option<VideoFrame>>,
     serial: &AtomicU64,
     stop: &AtomicBool,
     ready: &mpsc::SyncSender<Result<()>>,
+    started: &AtomicBool,
 ) -> Result<()> {
+    let url = config.url.as_str();
+    let width = config.width;
+    let height = config.height;
+    let fps = config.fps;
+    let css = config.css.as_str();
     #[cfg(test)]
     if FAIL_START_FOR_TEST.load(Ordering::Relaxed) {
         anyhow::bail!("forced WebView2 startup failure");
@@ -351,8 +406,31 @@ fn run(
             .context("SetDefaultBackgroundColor")?;
     }
 
-    // 7. Navigate.
+    // 7. Install the same custom CSS as the CDP path before the first navigation.
     let webview = unsafe { controller.CoreWebView2() }.context("CoreWebView2")?;
+    if !css.trim().is_empty() {
+        let js = format!(
+            "(()=>{{const add=()=>{{const s=document.createElement('style');s.textContent={};(document.head||document.documentElement).appendChild(s)}};if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',add);else add();}})()",
+            serde_json::to_string(css)?
+        );
+        let script = windows::core::HSTRING::from(js);
+        let webview_for_script = webview.clone();
+        let (tx, rx) = mpsc::channel();
+        AddScriptToExecuteOnDocumentCreatedCompletedHandler::wait_for_async_operation(
+            Box::new(move |handler| unsafe {
+                webview_for_script
+                    .AddScriptToExecuteOnDocumentCreated(&script, &handler)
+                    .map_err(webview2_com::Error::WindowsError)
+            }),
+            Box::new(move |error_code, _id| {
+                error_code?;
+                tx.send(()).expect("send over the completion channel");
+                Ok(())
+            }),
+        )
+        .map_err(|e| anyhow::anyhow!("AddScriptToExecuteOnDocumentCreated: {e:?}"))?;
+        rx.recv().context("the CSS completion channel closed")?;
+    }
     let url_h = windows::core::HSTRING::from(url);
     unsafe { webview.Navigate(&url_h) }.context("Navigate")?;
 
@@ -444,8 +522,18 @@ fn run(
     }
     let stats_on = std::env::var("FERROUS_CAPTURE_STATS").is_ok_and(|v| v == "1");
     let mut stats = HostStats::new(stats_on);
+    started.store(true, Ordering::Relaxed);
     let _ = ready.send(Ok(()));
+    #[cfg(test)]
+    if FAIL_AFTER_READY_FOR_TEST.load(Ordering::Relaxed) {
+        anyhow::bail!("forced WebView2 failure after startup");
+    }
     let mut msg = MSG::default();
+    let requested_fps = if fps == 0 { 60 } else { fps.min(60) };
+    // Leave a little slack for frame-arrival jitter so a 30 fps source does not fall to 20.
+    let copy_interval = Duration::from_secs_f64(1.0 / f64::from(requested_fps))
+        .saturating_sub(Duration::from_millis(2));
+    let mut last_copy: Option<Instant> = None;
     while !stop.load(Ordering::Relaxed) {
         let result = unsafe { GetMessageW(&mut msg, None, 0, 0) };
         if result.0 <= 0 {
@@ -457,24 +545,28 @@ fn run(
         }
         if arrived.swap(false, Ordering::Acquire) || msg.message == WM_TIMER {
             while let Ok(frame) = pool.TryGetNextFrame() {
-                let surface = frame.Surface().context("frame.Surface")?;
-                let access = surface
-                    .cast::<IDirect3DDxgiInterfaceAccess>()
-                    .context("cast to IDirect3DDxgiInterfaceAccess")?;
-                let texture = unsafe { access.GetInterface::<ID3D11Texture2D>() }
-                    .context("GetInterface<ID3D11Texture2D>")?;
-                let started = Instant::now();
-                match ring.publish(&d11c, &texture) {
-                    Ok(Some(gpu_frame)) => {
-                        stats.copied(started.elapsed());
-                        *latest.lock() = Some(gpu_frame);
-                        serial.fetch_add(1, Ordering::Relaxed);
-                    }
-                    // Every slot still held by the compositor: drop the frame, do no GPU work.
-                    Ok(None) => stats.dropped(),
-                    Err(e) => {
-                        stats.failed();
-                        log::warn!("webview host: the copy into the ring failed: {e}");
+                let now = Instant::now();
+                if last_copy.is_none_or(|last| now.duration_since(last) >= copy_interval) {
+                    let surface = frame.Surface().context("frame.Surface")?;
+                    let access = surface
+                        .cast::<IDirect3DDxgiInterfaceAccess>()
+                        .context("cast to IDirect3DDxgiInterfaceAccess")?;
+                    let texture = unsafe { access.GetInterface::<ID3D11Texture2D>() }
+                        .context("GetInterface<ID3D11Texture2D>")?;
+                    let submitted = Instant::now();
+                    match ring.publish(&d11c, &texture) {
+                        Ok(Some(gpu_frame)) => {
+                            stats.copied(submitted.elapsed());
+                            *latest.lock() = Some(gpu_frame);
+                            serial.fetch_add(1, Ordering::Relaxed);
+                            last_copy = Some(now);
+                        }
+                        // Every slot still held by the compositor: drop the frame, do no GPU work.
+                        Ok(None) => stats.dropped(),
+                        Err(e) => {
+                            stats.failed();
+                            log::warn!("webview host: the copy into the ring failed: {e}");
+                        }
                     }
                 }
                 // Give the buffer back to WebView2's pool; without this the pool exhausts after two.
