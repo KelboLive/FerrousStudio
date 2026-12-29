@@ -209,7 +209,7 @@ Written and compile-checked in a Linux sandbox against wgpu 30.0.2 and the `x86_
 - **Not in stage 1:** the `GetDeviceRemovedReason` probe on stall runs (needs the D3D12 HAL on Windows),
   the NVENC error classification, the vertical compositor's own health (it is a second `Renderer`; only the
   program compositor is watched), and the FFI/stats fields (stage 4).
-- **Acceptance still to run on the PC:** `FERROUS_FORCE_DEVICE_LOSS=300 ferrous_qt.exe`: the event arrives
+- **Acceptance still to run on the PC:** `FERROUS_FORCE_DEVICE_LOSS=300 ferrous.exe`: the event arrives
   once, `gpu_device_lost` turns true, and the loop neither panics nor stalls. What wgpu reports for calls
   on a destroyed device is the open question: any error text that does not match `is_device_removal` still
   panics in the owned-device handler, which would show up as a crash here and tell us what to add.

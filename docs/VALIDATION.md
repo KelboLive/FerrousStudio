@@ -1,8 +1,5 @@
 # Validation: A/V soak and capture matrix
 
-> The measuring scripts still have options for an interface that was removed in December 2026 (`-Shell qt`,
-> `ferrous_qt.exe`, `ui-qt`). Ignore those: the app is `app/`, and the scripts pick it by default.
-
 Two repeatable checks for the hardware validation queue:
 
 | Tool | Answers |
@@ -10,7 +7,7 @@ Two repeatable checks for the hardware validation queue:
 | `tools/soak-av.ps1` | Does a long recording keep video and audio for the whole run, with no A/V drift and no missing frames? |
 | `tools/capture-matrix.ps1` | What does the Ferrous process's GPU cost look like for WGC window capture vs DXGI display capture, and how much of it is the UI pointer/drag path? |
 
-They reuse the existing diagnostics: `tools/gpu-watch.ps1`, `tools/gpu-probe.ps1`, `FERROUS_PERF_LOG`, and `FERROUS_CAPTURE_STATS`. They are not a replacement for in-game PresentMon frame-time runs or a human visual check. `tools/ui-snapshot.ps1` (see *Visual snapshots*) is the matching before/after evidence for the UI refresh.
+They reuse the existing diagnostics: `tools/gpu-watch.ps1`, `tools/gpu-probe.ps1`, `FERROUS_PERF_LOG`, and `FERROUS_CAPTURE_STATS`. They are not a replacement for in-game PresentMon frame-time runs or a human visual check.
 
 ## Workspace tests (release gate)
 
@@ -29,19 +26,17 @@ across 49 packages. The four slow ones are the e2e suites: `ferrous-engine` 189 
 
 Both scripts:
 
-- copy `-ConfigDir` (default `%APPDATA%\Ferrous Studio`) into a fresh directory under `%TEMP%` when soaking the egui shell; the source profile is never written to;
-- point `FERROUS_CONFIG_DIR`/`FERROUS_LOG_DIR` at a temp folder for the Qt shell (which reads no profile) and never write into `%APPDATA%\Ferrous\Ferrous Studio Qt Shell` (soak only);
-- replace the copied scene, recording folder, UI flags and hotkeys in the egui profile, so the test cannot stream, link, update or touch the user's real profile;
+- copy `-ConfigDir` (default `%APPDATA%\Ferrous Studio`) into a fresh directory under `%TEMP%`; the source profile is never written to;
+- replace the copied scene, recording folder, UI flags and hotkeys in the isolated profile, so the test cannot stream, link, update or touch the user's real profile;
 - refuse to run while another Ferrous is open, unless `-AllowOtherFerrous` is passed. Even then, they stop **only the pid they started**;
 - stop their own app in a `finally` path. `-Keep` on the soak keeps the temp config/artifacts; it does not leave the app running.
 
-Use a release build for evidence (`target\release\ferrous.exe`, or `dist\Ferrous Studio.exe`). A debug build logs to stderr, not `ferrous-studio.log`; the matrix supports `-RedirectStderr` for that case, but a release build is the normal path.
+Use a release build for evidence (`target\release\ferrous.exe`, or the packaged `dist\ferrous.exe`). A debug build logs to stderr, not `ferrous-studio.log`; the matrix supports `-RedirectStderr` for that case, but a release build is the normal path.
 
 Prerequisites:
 
 - Windows with a real GPU and an interactive desktop (not a service/headless session). Both tools need an interactive desktop: the soak starts/stops through a global hotkey, and the matrix injects a real pointer;
 - `ffprobe` and `ffmpeg` in `PATH` or in `dist\`;
-- for the Qt shell: its Qt runtime must be resolvable. A raw `ui-qt\build\ferrous_qt.exe` needs `D:\Qt\6.8.3\msvc2022_64\bin` on `PATH` (the QML Dialogs plugin loads `Qt6QuickDialogs2.dll` from there), or use a `windeployqt`/`package-qt.ps1` staging folder;
 - for the matrix: the primary display awake. DXGI Desktop Duplication delivers no frames while the panel is asleep; WGC does. `tools\dxgi-capture-check.ps1` wakes the display for the same reason;
 - for the 2560x1440 @ 240 Hz baseline: close games and other GPU-heavy apps, leave preview on, and do not connect Link, record or stream during the matrix.
 
@@ -59,11 +54,8 @@ pwsh -File tools/soak-av.ps1 -Exe .\target\release\ferrous.exe -Minutes 30 `
 pwsh -File tools/soak-av.ps1 -Exe .\target\release\ferrous.exe -Minutes 30 `
   -Width 2560 -Height 1440 -Fps 60 -Encoder hevc_nvenc -Preset p5
 
-# Qt shell (auto-detects ferrous_qt; -Shell qt is optional)
-pwsh -File tools/soak-av.ps1 -Shell qt -Exe .\ui-qt\build\ferrous_qt.exe -Minutes 30
-
 # Short smoke run (30 s; -Minutes accepts fractions)
-pwsh -File tools/soak-av.ps1 -Shell qt -Exe .\ui-qt\build\ferrous_qt.exe -Minutes 0.5
+pwsh -File tools/soak-av.ps1 -Minutes 0.5
 
 # Keep the temp config and logs for a failure report
 pwsh -File tools/soak-av.ps1 -Minutes 30 -Keep
@@ -73,38 +65,36 @@ pwsh -File tools/soak-av.ps1 -DryRun -Minutes 1
 
 # Check prerequisites only (no launch, no recording)
 pwsh -File tools/soak-av.ps1 -SelfTest
-pwsh -File tools/soak-av.ps1 -SelfTest -Shell qt -Exe .\ui-qt\build\ferrous_qt.exe
 ```
 
-### Shells: `-Shell auto|qt|egui`
+### Shell
 
-`-Shell auto` (default) picks `qt` when the `-Exe` name is/contains `ferrous_qt` (or a `ferrous_qt.exe` sits next to it); otherwise `egui`.
+The script drives the egui app (`app/`) only; the Qt shell and its FFI crates were removed (baabbad).
+`-Shell` is accepted for compatibility and always selects egui.
 
-The two shells do not read settings the same way:
+The app's settings are prepared the same way every run:
 
-- **egui** copies `-ConfigDir` (default `%APPDATA%\Ferrous Studio`) into `%TEMP%`, writes `profiles\Default.json` + `collections\Default.json`, and installs `-Hotkey` as the profile's `toggle_recording` binding.
-- **qt** does **not** read a profile, `active.json` or `settings.json` at startup. `EngineBridge` starts the engine with the compiled `Settings::default()` and applies `ferrous_engine_settings_json` back, so the soak uses the engine defaults: the default **Scene / Display Capture** source (desktop + mic audio), 1920x1080@60, libx264 quality 20, **MKV**, folder = the engine's default recording folder (the Windows **Videos** known folder), filename = the default `%Y-%m-%d %H-%M-%S` pattern. Nothing is written into `%APPDATA%\Ferrous\Ferrous Studio Qt Shell` (that folder holds the shell's dock layout and WebView2 profile, not recording settings). `FERROUS_CONFIG_DIR` (preset store) and `FERROUS_LOG_DIR` (engine log) point at the temp work folder instead.
-- Because the Qt file name is not predictable, the script snapshots the recording folder before launch and treats any new `*.mkv`/`*.mp4` as this run's file, then moves it to `-Output`. `-RecordFolder` overrides the folder to poll; the Qt shell itself always uses its engine default.
+- it copies `-ConfigDir` (default `%APPDATA%\Ferrous Studio`) into `%TEMP%`, writes `profiles\Default.json` + `collections\Default.json`, and installs `-Hotkey` as the profile's `toggle_recording` binding;
+- `FERROUS_CONFIG_DIR` (preset store) and `FERROUS_LOG_DIR` (engine log) point at the temp work folder instead.
 
 What it does:
 
-1. For egui: copies the config and writes a deterministic scene (generated 10 s `testsrc2` + 440 Hz Media source, or a Test Pattern and the mixer's silent audio track if `ffmpeg` is unavailable). For qt: gives the engine defaults above.
-2. Makes the recording settings shell-appropriate (egui profile copy; qt engine defaults) and uses one global hotkey (`-Hotkey`, default `Ctrl+Alt+Shift+F12`; the Qt shell registers this as its built-in `toggle_recording` chord when `settings.hotkeys` has no recording binding).
+1. Copies the config and writes a deterministic scene (generated 10 s `testsrc2` + 440 Hz Media source, or a Test Pattern and the mixer's silent audio track if `ffmpeg` is unavailable).
+2. Makes the recording settings and uses one global hotkey (`-Hotkey`, default `Ctrl+Alt+Shift+F12`, installed as the profile's `toggle_recording` binding).
 3. Launches the build, waits for its window, lets the engine/hotkeys settle, and starts recording through the same global hotkey a user would press. It does not click a UI button.
 4. Records for `-Minutes`, stops with the same hotkey, and closes the app if finalisation did not happen. If the app exits during startup or recording the run stops with status 1; if the hotkey never starts a file, or the file stays at 0 bytes, it exits 5.
 5. Probes the file with `ffprobe` and writes `<output>.report.txt`.
 
-`-Output`'s extension chooses the container: `.mkv` (default), `.mp4`, `.mov`, `.ts`, `.flv`. Existing files are refused unless `-Force` is passed. The Qt shell always writes its engine-default container (MKV); if that differs from `-Output`, the script follows the real file and reports the adjusted path. `-Minimize` starts the test window minimised (recording continues) for a shared desktop. The soak records by default at 1280x72030 (egui) or the engine defaults (qt) with `libx264 veryfast` so a half-hour run does not need a separate disk; raise `-Width/-Height/-Fps/-Encoder` for a full-quality egui soak. The point of this test is timing and muxing, not encoder quality.
+`-Output`'s extension chooses the container: `.mkv` (default), `.mp4`, `.mov`, `.ts`, `.flv`. Existing files are refused unless `-Force` is passed. `-Minimize` starts the test window minimised (recording continues) for a shared desktop. The soak records by default at 1280x72030 with `libx264 veryfast` so a half-hour run does not need a separate disk; raise `-Width/-Height/-Fps/-Encoder` for a full-quality soak. The point of this test is timing and muxing, not encoder quality.
 
 ### Self-test
 
 `-SelfTest` launches nothing and records nothing. It prints one line per prerequisite and exits 0 only when every hard check passes:
 
-- the `-Exe` exists (and prints the detected shell);
+- the `-Exe` exists;
 - `ffprobe` is in `PATH` or `dist\`;
 - `-Hotkey` parses to a supported chord (F1-F12, A-Z, 0-9 + Ctrl/Alt/Shift);
-- qt: `ferrous_ffi.dll` and `ferrous_hotkeys_ffi.dll` sit next to the exe, and the record folder resolves (exists, or its parent does);
-- egui: the source `profiles\Default.json` exists (a warning, because a fresh profile is written if it does not);
+- the source `profiles\Default.json` exists (a warning, because a fresh profile is written if it does not);
 - `-Output`'s extension is supported.
 
 `ffmpeg` and "another Ferrous is already running" are warnings, not failures.
@@ -118,8 +108,6 @@ A run passes only when all of these hold (the script exits 0 only then):
 - the video duration is within `-DurationToleranceSec` of the measured start-to-stop window;
 - `abs(video duration - audio duration)` is within `-AvDeltaSec` (a video-only file fails unless `-AllowVideoOnly`);
 - missing frames are within `-MaxMissingPct` (`-FailOnGaps` additionally rejects PTS holes).
-
-The Qt defaults exercise a real Display Capture + desktop audio path, so its numbers are the shell's defaults, not the deterministic egui test card; for a 30-minute soak the thresholds are the same.
 
 ### Thresholds and exit codes
 
@@ -174,7 +162,7 @@ pwsh -File tools/soak-av.ps1 -SelfTest -DeviceLoss "300,600"
 
 At 30 fps, `300,600` is about 10 s in and every 20 s; at 60 fps it is about 5 s and every 10 s. The mode sets `FERROUS_FORCE_DEVICE_LOSS=N[,M]` for the app and `FERROUS_REBUILD_STORM` so the designed cadence is not mistaken for a failing GPU (3 losses in 30 s would otherwise fall back to the CPU compositor). When `-Exe` is not given it uses `target\debug\ferrous.exe`; when `-Encoder` is not given it uses `h264_nvenc` with preset `p5`, because the in-process (zero-copy) path is the one that rolls a new segment per loss. `libx264` is an FFmpeg-process output: it keeps one file and repeats the last picture over the gap, so it does not produce `(recovered)` segments.
 
-The hook is `debug_assertions`-only and the mode is egui-only. There is no Debug Qt shell with staged debug `ferrous_ffi.dll`, so `-Shell qt -DeviceLoss` is refused rather than claiming coverage it cannot deliver. For the same reason a release `ferrous.exe` is refused before launch: its GUI subsystem and missing hook are detected, not assumed.
+The hook is `debug_assertions`-only. A release `ferrous.exe` is refused before launch: its GUI subsystem and missing hook are detected, not assumed.
 
 **Expected segment pattern.** The base recording is `name.mkv`. If a loss kills the in-process encoder, M3 retires that file untouched and starts the next one beside it:
 
@@ -201,7 +189,7 @@ The report gives per-segment frames, duration and worst PTS gap, the segment sum
 
 *Measurement status: pending a quiet machine; the 2-minute `240,480` run has not been taken yet.*
 
-**What it does not prove.** A forced `Device::destroy()` is not a real TDR: it exercises the lost-callback, the rebuild, the output supervisor and M3's segment naming, but not a driver timeout, a hung GPU or a reset caused by another process. It only covers the encoder that was selected (the default run proves the in-process NVENC path; `libx264` only proves the one-file FFmpeg-process bridge). It does not cover the Qt shell, AMD/Intel zero-copy, the vertical canvas, or whether audio is gap-free across the loss: the sum is a duration check, not a listen test. Windows' real device-loss behaviour still needs the manual sleep/wake and disable/enable-GPU block in the hardware validation day.
+**What it does not prove.** A forced `Device::destroy()` is not a real TDR: it exercises the lost-callback, the rebuild, the output supervisor and M3's segment naming, but not a driver timeout, a hung GPU or a reset caused by another process. It only covers the encoder that was selected (the default run proves the in-process NVENC path; `libx264` only proves the one-file FFmpeg-process bridge). It does not cover AMD/Intel zero-copy, the vertical canvas, or whether audio is gap-free across the loss: the sum is a duration check, not a listen test. Windows' real device-loss behaviour still needs the manual sleep/wake and disable/enable-GPU block in the hardware validation day.
 
 ## Capture matrix
 
@@ -298,11 +286,11 @@ These are the reference points for the fixed build, on 2560x1440 @ 240 Hz, 60 fp
 
 A capture source adds its own 3D cost (the matrix's `outside_still`), which is why the matrix compares phases and does not use the empty-scene 1 % figure as its pass line.
 
-### Latest soak on the packaged build (2026-12-04)
+### Historical: last soak before the Qt shell was removed (2026-12-04)
 
-Run with `tools/soak-av.ps1 -Shell qt -Exe target\qt-package\FerrousStudio-Qt\ferrous_qt.exe
--Minutes 30` - the shell with its own Qt runtime and the bundled `ffmpeg.exe` beside it, not a dev
-build. This is the reference result for the beta candidate:
+The last recorded soak before the Qt shell was removed: 30 minutes on the packaged Qt build with its
+bundled `ffmpeg.exe` (that package tree no longer exists; the current script drives only
+`ferrous.exe`). It was the reference result for that beta candidate:
 
 | Measurement | Result |
 |---|---|
@@ -315,73 +303,6 @@ build. This is the reference result for the beta candidate:
 
 The exe SHA-256 was `FB7C6C9511ACB5FCD70BC9CA3B8379D34855AEE79B8B426F1DFF846CC1EDCBE0`. Keep the
 `.report.txt` beside the release; do not commit the recording.
-
-## Visual snapshots
-
-`tools/ui-snapshot.ps1` is the before/after evidence for the UI refresh. It does not launch the
-shell: capture the screenshots first (the Qt shell's `--verify` mode writes
-`ui-qt\build\verify\*.png`), copy them into a labelled snapshot, then diff two snapshots. It uses
-`System.Drawing` from PowerShell, so there is no new dependency, and it writes only under
-`target\ui-snapshots\`.
-
-```powershell
-# 1. Capture an existing evidence folder (read-only) as a named snapshot
-pwsh -File tools\ui-snapshot.ps1 -Label before -From ui-qt\build\verify
-
-# 2. After the UI change, capture again. -Force replaces an old label.
-pwsh -File tools\ui-snapshot.ps1 -Label after -From ui-qt\build\verify -Force
-
-# 3. Compare. Exit 0: every screen is identical or within 0.5 % of pixels.
-pwsh -File tools\ui-snapshot.ps1 -Compare before after
-pwsh -File tools\ui-snapshot.ps1 -Compare before after -Threshold 0
-pwsh -File tools\ui-snapshot.ps1 -Compare before after -Mask "clock:0,0,320,40"
-
-# Smoke test: a snapshot against itself must report identical and exit 0.
-pwsh -File tools\ui-snapshot.ps1 -Compare before before
-```
-
-Output:
-
-- `target\ui-snapshots\<label>\` holds copies of the source images plus `manifest.json` with each
-  file's name, width, height, SHA-256 and timestamp, and the git commit/branch at capture time.
-- `target\ui-snapshots\diff-<a>-<b>\` holds `composite-<screen>.png` (before | after),
-  `diff-<screen>.png` (per-channel delta multiplied by `-Amplify`, default 4x), `summary.txt` and
-  `summary.csv`.
-
-Verdicts are heuristics; the composite and difference images are the evidence:
-
-| Verdict | Meaning |
-|---|---|
-| `identical` | No pixel differs. |
-| `colour` | Pixels differ, but the change is one solid recoloured region or the edge map stayed in place: same geometry, different palette/contrast. |
-| `layout` | The changed mask moved or split into large separate regions, the edge map shifted, or the image dimensions differ. |
-| `missing/extra` | The screenshot exists in only one snapshot, so no pixel comparison is possible. |
-
-`ChangedPct` is over compared pixels (masks excluded); `MeanDelta` is the mean max-channel delta over
-all compared pixels (0–255). `summary.csv` also gives `ChangedMeanDelta`, `MaxDelta`, the edge
-overlap and the changed-region count so a borderline verdict can be checked. `-Threshold` (default
-0.5 %) gates the exit code: a 10x10 change on a 1440x860 screen is about 0.01 % and passes at the
-default, so use `-Threshold 0` when every pixel must match.
-
-**Masks.** `-Mask x,y,w,h` (alias `-IgnoreRegion`) or `name:x,y,w,h` applies to every screen.
-Separate several rectangles with `;` (each rectangle already uses commas), for example
-`-Mask "clock:0,0,320,40;fps:1200,0,100,20"`, or pass a PowerShell array. Nothing is masked by
-default: the `--verify` screenshots contain no live clock/fps and every pixel is compared. Use a
-mask only for a known live element (for example a clock in a real capture) and record the rectangle
-and the reason in the review. Masked pixels are painted dark purple with a magenta outline in the
-difference image; the stored snapshots are never blurred or modified. There is no whole-image blur
-option.
-
-**Exit codes:** `0` all pairs identical or within `-Threshold`; `1` setup/usage error; `2` one or
-more screens changed beyond `-Threshold`; `3` one or more pairs missing/extra (no verdict can be
-trusted).
-
-**Limit.** This compares pixels, not intent. A deliberate redesign (new spacing, type, colours) is
-reported as a large diff and must be reviewed screen by screen; it cannot approve itself. It also
-cannot catch a change that leaves pixels identical (a button wired to the wrong action, a
-keyboard/focus regression), changes below `-Threshold`, screens that were not captured, or content
-outside the screenshot (native child windows, animation frames, different DPI/font rendering on
-another machine). A pass means "no unintended pixel change in the captured set", not "the UI works".
 
 ## Manual fallback
 

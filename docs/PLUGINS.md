@@ -3,7 +3,7 @@
 A plugin is a DLL that exports one function, `ferrous_plugin_module`, returning a static table of
 plugins. A DLL can provide any number of plugins of three kinds: **video sources**, **video
 filters** and **audio filters**. Put plugin DLLs in `%APPDATA%\Ferrous Studio\plugins` or in a
-`plugins` folder next to `Ferrous Studio.exe`. They're loaded at startup. Sources show up under
+`plugins` folder next to `ferrous.exe`. They're loaded at startup. Sources show up under
 **Plugins** in the Add a source window, and filters in the list of filters to add.
 
 A complete working example (Rust) is in `plugins/example`. It contains a gradient source, an invert

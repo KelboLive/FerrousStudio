@@ -1,8 +1,5 @@
 # Evidence: one command, one pinned build
 
-> The measuring scripts still have options for an interface that was removed in December 2026 (`-Shell qt`,
-> `ferrous_qt.exe`, `ui-qt`). Ignore those: the app is `app/`, and the scripts pick it by default.
-
 `tools/evidence.ps1` is the release evidence run. It refuses to start on a stale build or a busy
 machine, runs the gates and measurements in order, pins everything to one git revision and one set
 of binaries, and writes `EVIDENCE.md` + `evidence.json` with every raw artefact path.
@@ -12,7 +9,7 @@ of binaries, and writes `EVIDENCE.md` + `evidence.json` with every raw artefact 
 pwsh -NoProfile -File tools/evidence.ps1
 
 # release run, named folder
-pwsh -NoProfile -File tools/evidence.ps1 -SoakMinutes 30 -OutDir D:\perf\evidence\release-1.1.6
+pwsh -NoProfile -File tools/evidence.ps1 -SoakMinutes 30 -OutDir D:\perf\evidence\release-1.2.0
 
 # a merge: the mechanical gate plus the 1-minute Link soak (~gate + 2 min)
 pwsh -NoProfile -File tools/evidence.ps1 -Stages gate,link,summary
@@ -62,11 +59,11 @@ any fails. A refusal is not a partial evidence run; no stage has started.
 
 | Check | Refuses when | Why |
 |---|---|---|
-| another instance | `ferrous.exe` or `ferrous_qt.exe` is running when a GPU stage is selected | the single-instance lock and one global hotkey; its frames would land on the same GPU and confuse the foreground window |
+| another instance | `ferrous.exe` is running when a GPU stage is selected | the single-instance lock and one global hotkey; its frames would land on the same GPU and confuse the foreground window |
 | another encoder | `ffmpeg`, `obs64`, `obs32` or `HandBrakeCLI` is running when a GPU stage is selected | the GPU encoder/CPU must be free for the encode probe and the soaks |
 | GPU idle | `nvidia-smi` says another compute process holds memory, or `utilization.encoder > 1 %` | every GPU number in the run is invalid if another encode is active |
 | tools | a tool the selected stages use is missing (`cargo`/`git` always; `nvidia-smi` for GPU stages; `ffmpeg`/`ffprobe`/`robocopy` for probe/soak) | the stages need them; `nvidia-smi` is skipped only with `-SkipGpuCheck`, which makes the result INCOMPLETE |
-| build freshness | the classic or Qt exe is older than the newest source file | a stale tree silently proves the wrong binary |
+| build freshness | the classic exe is older than the newest source file | a stale tree silently proves the wrong binary |
 | baseline | `tools/pipeline-budget-baseline.json` is missing when the budget stage is selected | the budget gate has nothing to compare with |
 | one run | `.evidence.lock` is held by a live PID | two evidence runs cannot share the GPU/desktop |
 | output location | `-OutDir` is inside the repository | writing evidence would change the git state mid-run |
@@ -76,7 +73,7 @@ any fails. A refusal is not a partial evidence run; no stage has started.
 SKIPPED and makes the summary INCOMPLETE, never PASS.
 
 The **newest source** is computed from `app/src`, `app/build.rs`, `app/Cargo.toml`,
-`crates/*/src` and `*/build.rs`, `ui-qt` (excluding `build*`), `include`, `vendor`, and the root
+`crates/*/src` and `*/build.rs`, `include`, `vendor`, and the root
 `Cargo.toml`/`Cargo.lock`/toolchain files. `tools/` and `docs/` do not make a build stale.
 
 ---
@@ -149,7 +146,7 @@ one screenshot while it runs. The gate is the script's own header; the wrapper d
 | idle | `tools\idle-probe.ps1 -Exe <classic> -Minutes 1 -OutDir <probe>\idle` | idle-closed GPU mean ≤ 0.25 % PASS, ≤ 1.0 % WARN, > 1.0 % FAIL; idle-open and mouse-sweep deltas (POLISH-LEDGER §3) |
 | hover | `tools\hover-probe.ps1 -Exe <classic> -OutDir <probe>\hover` | informational: idle/hover means and the delta; no pass/fail gate |
 | cursor | `tools\cursor-probe.ps1 -Exe <classic> -OutDir <probe>\cursor` | pointer-only publishes > 0, published 0/s, copies 0.0/frame, no `POINTER_STALL`/`cursor:` failure |
-| encode | `tools\encode-probe.ps1 -Exe <qt> -BenchExe <render_bench> -OutDir <probe>\encode -Keep` | the encode probe's own gates (record/report facts, 4K row, encoder speed) |
+| encode | `tools\encode-probe.ps1 -Exe <classic> -BenchExe <render_bench> -OutDir <probe>\encode -Keep` | the encode probe's own gates (record/report facts, 4K row, encoder speed) |
 
 A setup failure or a refusal (exit 3/4, `RESULT=REFUSED`) is `SKIPPED (reason)` and makes the run
 INCOMPLETE. A measured gate failure (`RESULT=FAIL`) is FAIL. A WARN is not a PASS. `-Keep` on the
@@ -199,12 +196,12 @@ the stage does not re-gate it. For a memory slope or a longer Link sample, run t
 ### `soak` — the long run
 
 ```powershell
-pwsh -NoProfile -File tools\soak-app.ps1 -Exe <qt> -Minutes <SoakMinutes> -OutDir <soak>\app -Keep
+pwsh -NoProfile -File tools\soak-app.ps1 -Exe <classic> -Minutes <SoakMinutes> -OutDir <soak>\app -Keep
 cargo build --release -p ferrous-link --example link_soak
 pwsh -NoProfile -File tools\soak-link.ps1 -Minutes <SoakMinutes> -Output <soak>\link -Keep
 ```
 
-`SoakMinutes` defaults to 10; a release run uses 30. `soak-app` runs one real `ferrous_qt.exe`
+`SoakMinutes` defaults to 10; a release run uses 30. `soak-app` runs one real `ferrous.exe`
 through scene switches, transitions, record start/stop, the vertical companion and the preview,
 and gates lifecycle/recording/stream/log health. `soak-link` runs the real Link sender/receiver
 loopback and gates connection clearing, reconnect, stale frames, static/animated encode rate,
@@ -244,8 +241,8 @@ stages.
 Up front the wrapper records:
 
 - `git rev-parse HEAD`, the `git status --porcelain` text/count and a SHA-256 of that text;
-- size, LastWriteTime and SHA-256 of `target\release\ferrous.exe` and
-  `ui-qt\build\ferrous_qt.exe` (the pinned app build); the render_bench/link_soak binaries are
+- size, LastWriteTime and SHA-256 of `target\release\ferrous.exe` (the pinned app build); the
+  render_bench/link_soak binaries are
   recorded at summary time because their stages build them from the same tree;
 - the newest source file and the GPU name/driver.
 
@@ -310,9 +307,9 @@ encoders by the bench/encode rows. An invariant with no instrument is listed as 
 - **Long-duration stability.** 10 or 30 minutes is a sample, not a multi-day leak test.
 - **OBS parity and subjective quality.** Those need the OBS run and the SSIM/VMAF procedure in
   `docs/BENCHMARKS.md`; the wrapper does not run OBS.
-- **The Qt preview mask's per-phase `gpu-probe` (U14) and `STARTUP-UI-BUDGET.md` phases.** Those
+- **The per-phase `gpu-probe` (U14) and `STARTUP-UI-BUDGET.md` startup phases.** Those
   are separate `tools/gpu-probe.ps1`/startup measurements; this run's probe stage covers the
-  classic app's idle/hover/cursor and the encode path, and the soak covers Qt's steady state.
+  classic app's idle/hover/cursor and the encode path, and the soak covers the app's steady state.
 - **A WRITE-after-start claim for every failure mode.** The probes exercise the paths they know;
   a code path with no probe remains a code review/test claim, not a measured one.
 
@@ -391,7 +388,7 @@ not in a workaround from above.
 | `tools/evidence.ps1` `Get-GitState` | `git rev-parse`/`status` | **fixed**: through `Invoke-Native` |
 | `tools/link-pair.ps1` `Start-SoakProcess` | `link_soak` (sender/receiver) | **fixed**: was `Start-Process -WindowStyle Hidden`; now `CreateNoWindow` + async stdio, flushed by `Save-ChildOutput` when the child is reaped or killed |
 | `tools/soak-app.ps1` `Start-StreamListener` | ffmpeg listener | **fixed**: `-WindowStyle Hidden` (measured: handle 0, 0 new visible windows; ffmpeg is a leaf) |
-| `tools/soak-app.ps1` the app launch (splat at ~3168) | `ferrous_qt.exe` / `ferrous.exe` | unchanged on purpose: the app under test is the one window a soak is allowed to show |
+| `tools/soak-app.ps1` the app launch (splat at ~3168) | `ferrous.exe` | unchanged on purpose: the app under test is the one window a soak is allowed to show |
 | `tools/soak-link.ps1` `Start-Child` (502-506) | `link_soak` ×2 | **blocked on its owner**: `Start-Process -FilePath $FilePath -ArgumentList $argumentLine -PassThru -WorkingDirectory $RepoRoot -RedirectStandardOutput $OutPath -RedirectStandardError $ErrPath` — no window flag at all. This is the incident's two consoles |
 | `tools/link-idle-check.ps1` `Start-Child` (287-291) | `link_soak` | **blocked on its owner**: same shape |
 | `tools/link-idle-check.ps1` the soak launch (804-805) | `pwsh -File soak-app` | **blocked on its owner**: same shape |

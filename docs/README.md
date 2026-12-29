@@ -48,7 +48,7 @@
 
 | Page | What it covers |
 |---|---|
-| [Feature briefs](FEATURE-BRIEFS/) | Features the owner has decided on but not built yet; each records the decisions and what building it must respect |
+| [Feature briefs](FEATURE-BRIEFS/) | Features the owner has decided on; some are built (experimental, off by default) and some are planned. Each records the decisions and what building it must respect |
 
 [archive/](archive/README.md) holds old plans, audits and measurements. They describe the app as it was when they were
 written, so check the code before relying on one.

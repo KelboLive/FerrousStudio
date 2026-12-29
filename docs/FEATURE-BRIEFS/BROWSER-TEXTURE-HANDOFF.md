@@ -1,11 +1,11 @@
 # Feature brief: browser texture handoff (GPU frames from the browser)
 
-**Status:** scoped, spike **proven end-to-end 2026-12-28** (phase 2: D3D12 ring + copy + fence;
-phase 3: 1080p cross-process copy measured), not built. **Owner decision 2026-12-28: the WebView2 route
-is chosen** as the GPU handoff path (no CEF bundle; CDP stays the universal fallback). **Scoped
-2026-12-28** from the browser-source perf work (`docs/wip/browser-source-perf-handoff.md`, uncommitted).
-Nothing here is implemented or implied by the current code; this is the plan for the proper fix (D7's
-shared-texture browser host, B6) and what building it has to respect. It replaces the "interim" answers
+**Status:** **built** as an experimental, off-by-default per-source switch (7cd20ef, b3da707); the spike was
+**proven end-to-end 2026-12-28** (phase 2: D3D12 ring + copy + fence; phase 3: 1080p cross-process copy
+measured). **Owner decision 2026-12-28: the WebView2 route is chosen** as the GPU handoff path (no CEF
+bundle; CDP stays the universal fallback). **Scoped 2026-12-28** from the browser-source perf work. It is
+now implemented as the experimental GPU handoff (D7's shared-texture browser host, B6); this brief records
+the decisions and what the build had to respect. It replaces the "interim" answers
 (JPEG, dedup, auto-size) with the same mechanism OBS uses: the browser paints on the GPU and Ferrous draws
 that texture directly. **The CEF OSR spike proved the handoff** (60 fps, non-null varying handles, every
 handle opened in-callback via D3D12; CEF's GPU process is D3D12 on this machine) and **phase 2 proved the
@@ -31,7 +31,11 @@ candidate. The build must respect WebView2's **interactive-session** requirement
 service/SYSTEM/session-0) and the per-user **Edge version variance**; CDP remains the fallback for
 non-interactive contexts and adapter mismatches.
 
-Read with: `docs/GPU-BUDGET.md` (B6 is **measured 2026-12-28** on a clean box; contended unmeasured),
+> The spike logs cited below (`docs/wip/browser-source-perf-handoff.md`, `docs/wip/bench-auto-size-overlay.log`)
+> were uncommitted scratch under `docs/wip/` and have been cleaned from the tree; every number they held is
+> inlined in this brief, so the §-pointers are to those removed files.
+>
+> Read with: `docs/GPU-BUDGET.md` (B6 is **measured 2026-12-28** on a clean box; contended unmeasured),
 `docs/archive/PIPELINE-REBUILD-BRIEF.md`
 §7 and D7, `docs/archive/WINDOWS-GPU-SCHEDULING.md` §5.
 
@@ -46,20 +50,23 @@ and receives the browser's painted GPU texture, paying none of the encode/decode
 protocol cannot hand over a GPU texture (`docs/archive/PROGRESS.md:1664-1666`), so no CDP setting
 removes this; it needs a different browser host.
 
-Grounding for "what happens today" (all paths checked in the tree on 2026-12-28):
+Grounding for "what happens today" (all paths checked in the tree on 2026-12-28; `browser.rs` line
+numbers refreshed after the GPU-handoff build commits shifted it — where a number has drifted, the
+symbol name is the anchor):
 
 - **One shared browser**: `SharedBrowser::start` launches the installed Edge/Chrome with
-  `--headless=new --remote-debugging-port=0 --mute-audio ...` (`browser.rs:826-864`), started
-  suspended and immediately put in a Windows job object (`browser.rs:873-887`): at most 48
-  processes and `clamp(half the PC's memory, 2 GB, 8 GB)` (`browser.rs:1378-1388`). Pages are
-  opened over CDP, stray pages are closed every 5 s (`tidy`, `browser.rs:981-999`), and pages share
-  one browser/GPU process.
+  `--headless=new --remote-debugging-port=0 --mute-audio ...` (`browser.rs:823-869`), started
+  suspended and immediately put in a Windows job object (`browser.rs:869-875`, `Job::hold` at
+  `1462-1490`): at most 48 processes and `clamp(half the PC's memory, 2 GB, 8 GB)` (`browser.rs:1452`).
+  Pages are opened over CDP, stray pages are closed every 5 s (`tidy`, `browser.rs:977`), and pages
+  share one browser/GPU process.
 - **Capture path**: `Page.startScreencast` is given the capture size as `maxWidth`/`maxHeight` and
-  `everyNthFrame = 60/fps` (`browser.rs:734`, `1264`, `1767-1777`); the page viewport stays the
+  `everyNthFrame = 60/fps` (`browser.rs:744-765`, `1716`, `1840`); the page viewport stays the
   configured `width`x`height` (layout is unchanged by auto-size). Frames arrive base64-encoded;
   identical payloads are skipped before decode; a transparent page stays lossless PNG (custom
   single-pass `PngReader`), a page that proves opaque for 8 frames switches to JPEG q95
-  (`browser.rs:1-13`, `1951-1965`). Each kept frame is acknowledged after decode, so slow decode
+  (`browser.rs:1-13`, `OPAQUE_FRAMES_BEFORE_JPEG` at `138`, the switch at `2018`). Each kept frame is
+  acknowledged after decode, so slow decode
   throttles the page rather than the render thread (back-pressure).
 - **No dirty rectangles**: CDP screencast frames are whole-viewport images; the metadata carries
   viewport/scroll offsets, not a damage rectangle (`browser.rs:574-580`). Row-level upload is
@@ -339,9 +346,9 @@ call with both spikes' clean copy costs and visual gates in.
 
 ## GPU budget (binding) and measurement plan
 
-`docs/GPU-BUDGET.md` classifies **B6 browser shared texture** as **needs proof** (line 111):
-"CEF/WebView2 GPU compositing may add GPU work even as it removes CPU work. Measure; the
-JPEG/dirty-rect interim is safe." Under the **2026-12-28 revision** (real GPU cost, not a ban on
+`docs/GPU-BUDGET.md` classifies **B6 browser shared texture** as **measured 2026-12-28** (line 146): the
+clean-box A/B is in (the WebView2 host cut browser CPU, held 60 fps, zero BGRA readbacks), and contended
+and multi-source cost are still open. Under the **2026-12-28 revision** (real GPU cost, not a ban on
 CPU→GPU moves), a needs-proof item is accepted when §3's criteria are met: the idle states stay
 flat, frame time and missed frames do not get worse, whole-card load/power/VRAM stay flat or any
 rise is named by pass span, bounded and outweighed by the measured CPU/latency gain, and the

@@ -21,48 +21,43 @@ recommended  h264_nvenc, preset p5, both outputs
 
 A machine with no NVIDIA driver gets `libx264` / `veryfast` and everything else the same.
 
-## 1. The first run (planned; setup today is `app/src/setup.rs`)
+## 1. The first run (`app/src/setup.rs`)
 
-Three steps, shown only for a **new** profile (`ferrous_core::settings::profile_exists` is false and
-`ui.onboarding_done` is false) and never again after Finish or Skip. An existing profile is never
-shown it.
+Setup opens by itself while `ui.setup_done` is false — a new profile, or any profile that has not
+finished setup — and never again after Finish or Skip (`app/src/app/mod.rs`). The menu re-opens it
+("Set up again…", advanced mode). Four pages: Choose, Running, Checked, Results.
 
-**Step 1 — hardware.** What was detected (adapter, encoder) and the one question:
+**Choose — where you go.** Tiles: Twitch, TikTok LIVE, YouTube, Just recording, Somewhere else (your
+own RTMP/SRT server), plus "Bring an OBS setup over instead". Twitch asks for the stream key;
+"Somewhere else" asks for the server URLs. Recording-only skips the upload and ingest tests; TikTok
+skips the ingest test (it hands out a new server for each LIVE).
 
-> **Do you have an NVIDIA GPU?** — Yes / No / Not sure
->
-> Hardware encoding runs on the GPU instead of the CPU. Same quality at the same bitrate, a
-> fraction of the CPU, and the frame never leaves the GPU — no copy per frame, no read-back.
+**Running — the benchmark ("This takes about a minute. Nothing goes live.").** A background thread
+(`ferrous-bench`) measures the PC and the connection:
 
-Why ask when we probe: detection can be wrong (a laptop that switches GPUs, an old driver, a virtual
-machine). The answer can only *remove* the hardware encoder, never invent one:
+- the compositor draws a busy 3-layer scene at each candidate resolution (up to the display's height);
+- every usable encoder — the best hardware H.264 and HEVC/AV1, plus x264 — gets a real timed 2.5 s
+  FFmpeg encode at each candidate resolution/frame rate, and reports the frames per second it kept;
+- an 8 s upload test (streaming only);
+- ingest servers ranked by TCP latency and jitter — Twitch's published list, YouTube's
+  primary/backup, or the custom URLs — and, for Twitch with a key, a bandwidth test on the three
+  closest servers (Twitch accepts it without going live).
 
-| Answer | Detected NVENC | Encoder | Note shown |
-|---|---|---|---|
-| Yes | yes | `h264_nvenc` p5 | — |
-| Yes | no | `libx264` `veryfast` | "We could not find NVIDIA's encoder on this PC… We will use x264: it works everywhere, it just does more work on the CPU." |
-| No | any | `libx264` `veryfast` | "No problem: x264 works on every PC. It uses more CPU…" |
-| Not sure | yes | `h264_nvenc` p5 | — |
-| Not sure | no | `libx264` `veryfast` | — |
+**Checked — what this PC kept up.** The best encoder that stayed real-time, the compositor's cost per
+frame at each resolution, the upload against what the places need, and a microphone check.
 
-**Step 2 — quality.** Canvas, frame rate and bitrate, with a note per choice:
+**Results — what we set.** One summary line per place (resolution, fps, bitrate, "Made by"), the
+closest ingest server first, and the settings Apply will write. `ferrous_bench::recommend` turns the
+measurements into settings: the encoder and bitrate come from `ferrous_encode::autoconfig::recommend`,
+the resolution from what was measured to keep up, and the streaming share of the upload is split
+across the chosen places. Apply writes the stream and recording settings, sets `ui.setup_done = true`
+and saves the profile; Skip marks it done too. TikTok as the only place makes the main stream vertical
+(a 1080x1920 canvas); the other places become extra destinations.
 
-| Offer | Bitrate | Note |
-|---|---|---|
-| 1920x1080 at 60 fps | 6000 kbps | "what Twitch and most platforms expect" |
-| 2560x1440 at 60 fps | 12000 kbps | "sharper; needs a platform that allows it (YouTube)" |
-
-4K is **not** offered: there is no probe that says whether a machine can keep it up (encoder
-ceiling, texture limits, capture cost), so offering it would be a guess. It stays available in
-Settings → Video.
-
-**Step 3 — summary.** "Here is what we set": encoder, zero-copy encoding, GPU preview, preview cap,
-canvas and bitrate, each read back from the very `Settings` that will be written (so the sheet
-cannot promise a value the profile does not hold), plus "Change any of this later in Settings."
-
-Finish writes the profile with `ui.onboarding_done = true`; Skip writes the recommended profile for
-the detected hardware (same flag). The engine's `apply_settings` is the app's existing path — the
-sheet only produces a `Settings`.
+The earlier three-step sheet (detected hardware + "Do you have an NVIDIA GPU?", quality offers,
+summary) was built in `app/src/onboarding.rs` and removed in `0bcaf93`; the benchmark-driven setup
+above is the first run today. Its gating (`Settings::wants_onboarding`, `ui.onboarding_done`) remains
+in `ferrous-core`, unused.
 
 ## 2. Every field: serde default, `impl Default`, correct path
 
@@ -95,8 +90,8 @@ shell's default arrangement.
 | `conversion` | `#[serde(skip)]` | `Auto` | Not a setting any more: the engine plans NV12 itself (`plan_nv12`, brief §7.4). |
 | `gpu_priority` | `false` | `false` | **Off by default (2026-12-08):** on the machine that also plays the game it captures, Ferrous asking the driver to schedule its GPU work ahead of everything else makes the game worse. The setting stays for a user who sees dropped frames while gaming; turning it on applies immediately and cannot be lowered until restart (`GPU-BUDGET.md` lever D). |
 | `zero_copy_encoding` | `true` | `true` | In-process NVENC fed from the canvas; falls back by itself when unavailable (`HARDWARE.md`: tested H.264/HEVC/AV1). |
-| `gpu_preview` | `true` | `true` | **The bug this audit fixed:** serde said `true`, the literal said `false`, so every *new* profile was created on the read-back path (19.29 % idle vs 5.49 % shared device; `GPU-BUDGET.md` S1, `POLISH-LEDGER.md` §1). |
-| `gpu_link_frames` | `false` | `false` | Deliberate: the GPU-decode path is proven only on this box and its fallback is per-process, not per-receiver yet (`AUDIT-LINK-FULL.md` L10). Flips when that lands. |
+| `gpu_preview` | `true` | `true` | **The bug this audit fixed:** serde said `true`, the literal said `false`, so every *new* profile was created on the read-back path (19.29 % idle vs 5.49 % shared device; `GPU-BUDGET.md` S1, `docs/archive/POLISH-LEDGER.md` §1). |
+| `gpu_link_frames` | `false` | `false` | Deliberate: the GPU-decode path is proven only on this box and its fallback is per-process, not per-receiver yet (`docs/archive/wip/perf/AUDIT-LINK-FULL.md` L10). Flips when that lands. |
 
 ### `EncoderSettings` (stream and record)
 
@@ -107,7 +102,7 @@ shell's default arrangement.
 | `rate_control` | `Cbr` | `Cbr` / `Quality` | Streaming services expect CBR; a recording wants constant quality (`GUIDE.md` encoders section). |
 | `bitrate_kbps` | 6000 | 6000 / 40000 | 6000 is the platform default the guide quotes; 40 Mbps is the cap for a CRF recording. |
 | `quality` | 23 | 23 / 20 | CRF 23 for a stream is the x264 default; CRF 20 for a recording is the "visually lossless enough" point (`BENCHMARKS.md`). |
-| `keyframe_interval_secs` | 2 | 2 / 2 | Two-second GOPs are what streaming services require and what seeking/replay expect (`VALIDATION.md`, `AUDIT-ENCODE.md`). |
+| `keyframe_interval_secs` | 2 | 2 / 2 | Two-second GOPs are what streaming services require and what seeking/replay expect (`VALIDATION.md`, `docs/archive/wip/perf/AUDIT-ENCODE.md`). |
 | `b_frames` | 2 | 2 / 2 | Two B-frames is the measured quality/speed point for both x264 and NVENC. |
 | `custom_args` | `""` | `""` | Nothing appended unless the user asks. |
 | `effort` | `auto` | `auto` | NVENC effort follows the target profile (live vs record) unless overridden (`ferrous-nvenc`). |
@@ -172,7 +167,7 @@ shell's default arrangement.
 | Field | serde | impl | Correct path, and why |
 |---|---|---|---|
 | `preview_enabled` | `true` | `true` | The preview is the primary view (`GUIDE.md`). |
-| `preview_max_fps` | 30 | 30 | The preview composes/publishes at 30 fps; the canvas and the output keep `video.fps` (60 by default). Measured: 30 fps preview cut focused 3D from 13.43 % to 9.58 % (`a98b95d`, `POLISH-LEDGER.md` §1). `0` still means uncapped. |
+| `preview_max_fps` | 30 | 30 | The preview composes/publishes at 30 fps; the canvas and the output keep `video.fps` (60 by default). Measured: 30 fps preview cut focused 3D from 13.43 % to 9.58 % (`a98b95d`, `docs/archive/POLISH-LEDGER.md` §1). `0` still means uncapped. |
 | `preview_slow_when_inactive` | `true` | `true` | Nobody watches a covered window at full rate; the GPU time is the game's. |
 | `vertical_preview_detail`, `preview_detail` | 0 | 0 | 0 = as sharp as the dock shows it; the cheaper modes are opt-in. |
 | `max_fps` | 60 | 60 | The window's redraw ceiling matches the canvas rate; the preview's own cap is 30. |
@@ -183,10 +178,10 @@ shell's default arrangement.
 | `high_contrast` / `meter_patterns` | `false` | `false` | Accessibility options are opt-in. |
 | `lock_layout` / `mixer_vertical` | `false` / `true` | same | Nothing locked; the mixer in OBS's vertical strip layout. |
 | `perf_current_scene_only` | `false` | `false` | Show every source's cost until asked to filter. |
-| `setup_done` / `tour_done` / `onboarding_done` | `false` | `false` | First-run markers: the benchmark, the tour and this sheet have not been done. |
+| `setup_done` / `tour_done` / `onboarding_done` | `false` | `false` | First-run markers: the benchmark setup and the tour have not been done. `onboarding_done` is vestigial — the sheet it gated was removed in `0bcaf93`; only the unused `Settings::wants_onboarding` reads it. |
 | `preflight` | `true` | `true` | Check for the common mistakes when going live. |
 | `check_updates` | `true` | `true` | One GitHub check at startup; notify-only. |
-| `eric_animated` / `eric_quips` | `true` / `true` | same | The helper is animated and speaks unless turned off (`APP-ERIC.md`). |
+| `eric_animated` / `eric_quips` | `true` / `true` | same | The helper is animated and speaks unless turned off (`docs/archive/APP-ERIC.md`). |
 | `eric_dismissed` | `false` | `false` | His tips are visible. |
 | `layout_rev` | 0 | 0 | The **layout** migrator's counter (`app/src/layout.rs`), not a new-user value: the shell bumps it as it migrates the arrangement. |
 | `custom_docks` / `hidden_stats` / `recent_sources` / `mixer_collapsed_groups` | empty | empty | Nothing configured yet. |
@@ -196,7 +191,7 @@ shell's default arrangement.
 | Field | serde | impl | Correct path, and why |
 |---|---|---|---|
 | `enabled` | `false` | `false` | A network listener is opt-in. |
-| `port` | 4455 | 4455 | The obs-websocket port tools expect (`REMOTE-PROTOCOL.md`). |
+| `port` | 4455 | 4455 | The obs-websocket port tools expect (`REMOTE.md`). |
 | `password` / `allow_network` | "" / `false` | same | Localhost only, no password, until the user turns on network access (which needs one). |
 
 ### `SoundboardSettings`
@@ -229,7 +224,7 @@ Everything else is machine-independent **on purpose**: `renderer: Auto` and `gpu
 already fall back when the device cannot be shared, `zero_copy_encoding: true` falls back to the
 FFmpeg path, and `gpu_link_frames: false` waits for evidence (§2). AMD's AMF and Intel's Quick Sync
 are reported (`GpuVendor`) but **not** selected: this build has no zero-copy AMF/QSV path
-(`SUPPORTED-CONFIGURATIONS.md`), so the tested portable encoder is the honest default.
+(`HARDWARE.md`), so the tested portable encoder is the honest default.
 
 The facts come from the engine, never a guess:
 
@@ -245,8 +240,8 @@ pub fn Engine::hardware_facts(&self) -> HardwareFacts
   `"CPU"`), which the engine already publishes in `EngineStatus::renderer`. Vendor is classified from
   that name (`NVIDIA`/`AMD`/`Intel`/`Microsoft`/other) because the renderer exposes the name and
   backend, not wgpu's vendor id.
-* FFI: `ferrous_engine_hardware_json` → `ferrous.hardware/1`
-  (`{schema, nvenc, vendor, adapter, encoder, encoder_preset}`).
+* No FFI: the Qt shell's bridge that carried these facts (`ferrous_engine_hardware_json` →
+  `ferrous.hardware/1`) was removed with the shell (`baabbad`); the app reads them in-process.
 
 ## 4. Tying it together
 
@@ -256,7 +251,6 @@ Settings::recommended(&facts)          // default + the hardware-gated pair for 
 Settings::restore_recommended(&mut s, &facts) -> Vec<&'static str>
                                        // moves only fields still at the portable default
 Settings::encoder_for(nvenc) -> (&'static str, &'static str)
-settings.wants_onboarding(profile_existed)
 ferrous_core::settings::profile_exists(path)
 ```
 
@@ -265,7 +259,7 @@ value the user chose (a different encoder or preset), and reports the paths it m
 line. The Settings hook is one line against the draft:
 
 ```rust
-// settings_ui.rs, Video tab: the button calls exactly this and nothing else.
+// settings_ui/home.rs: the "Review" button calls exactly this and nothing else.
 self.draft.restore_recommended(&self.facts);
 ```
 
@@ -309,29 +303,34 @@ The wiring is in `app/src/settings_ui/mod.rs` (`SettingsWindow`):
   one of the four machine-dependent fields away from `Settings::recommended`; the hover lists
   `path: value (recommended value)` for each and explains that Reset only fills in defaults.
 
-### The app.rs hook (not written here: that file is another lane's)
+### The app wiring (`app/src/app/mod.rs`)
+
+The first run opens by itself while `ui.setup_done` is false, and the menu re-opens it ("Set up
+again…", advanced mode). Each frame the shell hands the setup the probe state, the display size, the
+located FFmpeg and the devices around it, and acts on the `Outcome`:
 
 ```rust
-// App fields
-onboarding: Option<crate::onboarding::Onboarding>,
-
-// In App::new, before the profile is loaded: a new profile has no file yet.
-let profile_existed = ferrous_core::settings::profile_exists(&library.profile_path(&active.profile));
-// … after the engine is running (it has the hardware facts):
-if crate::onboarding::due(profile_existed, &settings) {
-    onboarding = Some(crate::onboarding::Onboarding::new(engine.hardware_facts(), &settings));
+// app/src/app/mod.rs — first run opens automatically
+if !self.settings.ui.setup_done && self.setup.is_none() && !self.setup_dismissed {
+    self.setup = Some(crate::setup::Setup::new(&self.settings));
 }
-
-// In App::update, next to the existing first-run setup block:
-match self.onboarding.as_mut().map(|o| o.show(&ctx)) {
-    Some(crate::onboarding::Outcome::Done { settings, .. }) => {
-        self.onboarding = None;
-        let settings = *settings;
-        match self.engine.apply_settings(settings.clone()) {
+// … the outcome is then handled:
+match setup_out {
+    Some(crate::setup::Outcome::Obs) => {
+        // hand over to the OBS import wizard; setup_done is NOT set
+    }
+    Some(crate::setup::Outcome::Close { completed }) => {
+        if completed {
+            self.settings.ui.setup_done = true; // Skip is a deliberate finish
+            // save the profile
+        }
+    }
+    Some(crate::setup::Outcome::Apply(new)) => {
+        let new = self.with_mixer_state(*new); // the mixer's state rides along
+        match self.engine.apply_settings(new.clone()) {
             Ok(()) => {
-                self.adopt_settings(settings);
-                let _ = self.library.save_profile(&self.active.profile, &self.settings);
-                self.toast("First-run settings applied", false);
+                self.adopt_settings(new); // the recommended settings are in use
+                // save the profile, toast "Your new settings are in use"
             }
             Err(e) => self.toast(e.to_string(), true),
         }
@@ -339,6 +338,9 @@ match self.onboarding.as_mut().map(|o| o.show(&ctx)) {
     _ => {}
 }
 ```
+
+The OBS hand-over does not mark `setup_done`, so setup opens again next start until it is finished
+or skipped.
 
 ## 5. Proof it cannot drift
 
@@ -354,10 +356,12 @@ NVIDIA's encoder. A second test asserts `Settings::recommended(nvenc facts)` equ
 two differ **only** in the four `encoder`/`preset` fields. `Settings::recommended(HardwareFacts::unknown())`
 must equal `Settings::default()` exactly.
 
-The onboarding's own rules are pure and tested in `app/src/onboarding.rs`: the answer → encoder
-mapping (including "Yes" on a machine where the driver was not found), a fresh profile getting the
-recommended values, the sheet being due only for a new profile and only once, and the summary
-strings matching the settings actually written.
+The setup's own rules are tested in `app/src/setup.rs`: every chosen place gets its own stream
+(TikTok beside another place is a destination, never the main one), and TikTok alone makes the main
+stream tall (`every_place_gets_its_own_stream_and_tiktok_a_tall_one`,
+`tiktok_alone_makes_the_main_stream_tall`). What the benchmark recommends is tested in
+`crates/ferrous-bench`: `recommendation_respects_measured_capacity` — an encoder that cannot keep
+1440p60 is not chosen for it.
 
 ## 6. History: the default migrations (v1-v3)
 
@@ -376,12 +380,14 @@ read-back path, an uncapped preview and the GPU priority grab. `Settings::schema
   the current version keeps an explicit `true`, and the user can turn it back on in Settings (it
   applies immediately, as the hover says).
 
-A profile at the current version is never rewritten. The Qt shell's profile import carries the
-marker through and runs the same `Settings::migrate` step (`crates/ferrous-migrate-ffi`), so a
-round-trip no longer loses it.
+A profile at the current version is never rewritten. The migration lives entirely inside
+`ferrous-core`: `Settings::load_or_default` reads the profile and runs `migration::load` (the private
+module in `settings.rs`), which applies every step and writes the migrated document back atomically,
+keeping the previous save as `.json.bak`; a damaged profile falls back to that save and the damaged
+file is kept as `.json.bad`.
 
 There is no machine-independent default left after v3: `recommended`/`restore_recommended` and the
-first-run sheet are for the hardware-gated pair, which a load-time migration cannot decide.
+first-run setup are for the hardware-gated pair, which a load-time migration cannot decide.
 
 Auditing a machine's profiles:
 
@@ -395,9 +401,3 @@ it shells out to `cargo run -q -p ferrous-core --example settings_migrate`, whic
 `Settings::migrate` + `paths::write_atomic` the app uses on load. `*.json.bak*` copies are audited
 and reported but never written. `RESULT=FAIL` means a profile would be rewritten and the row does
 not say why (or a write failed).
-
-The Qt shell's profile import reads and writes the same marker: `ferrous-migrate-ffi` carries
-`schema_version` through, runs the same `Settings::migrate` step for a v0 document (so the profile
-it applies is the one the egui shell would run with), lists the moved values in the consent plan,
-never carries the session-only `Settings::migration`, and refuses a document from a newer schema
-instead of dropping its unknown fields.

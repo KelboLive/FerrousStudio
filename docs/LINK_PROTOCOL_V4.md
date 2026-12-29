@@ -1,6 +1,6 @@
 # Ferrous Link protocol v4: PAKE handshake design
 
-Status: **implemented on `main`; ships in the next release.** Protocol v4 replaces the v3
+Status: **implemented and shipped (v1.1.0 onward).** Protocol v4 replaces the v3
 PIN/SHA-256 handshake with SPAKE2, using the ristretto255 suite of `pakery-spake2` 0.6.2. Both PCs
 must run the same build; older peers get the existing "different version" message. There is
 deliberately no v3 fallback for PIN links.

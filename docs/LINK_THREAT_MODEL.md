@@ -12,7 +12,7 @@ protects, what it does not, and the attacks that were considered. It is meant to
   ┌──────────────────────┐        UDP 47777 discovery beacons        ┌──────────────────────┐
   │ Ferrous Studio       │  ───────────────────────────────────────▶ │ Ferrous Studio       │
   │ listens on TCP 47778 │                                           │ connects to the      │
-  │                      │  ◀──────── TCP + Hello/AUTH ────────────▶ │ sender               │
+  │                      │  ◀──────── TCP + SPAKE2 ────────────────▶ │ sender               │
   └──────────────────────┘                                           └──────────────────────┘
 ```
 
@@ -20,8 +20,8 @@ protects, what it does not, and the attacks that were considered. It is meant to
   on UDP 47777 (group `239.255.77.77`).
 - The receiver connects to an address it typed, or to one learned from discovery or from a previous
   session.
-- The receiver drives the handshake: it connects, reads the sender's `Hello`, and answers with an
-  `AUTH` message. The sender starts sending frames after that.
+- The receiver drives the handshake: it connects, reads the sender's `Hello`, and the two sides run a
+  SPAKE2 exchange over the pairing code. The sender starts sending frames after that.
 
 The LAN is treated as **untrusted**. Anyone on it can sniff broadcast traffic, send UDP packets,
 open TCP connections to the sender, and see their own traffic. The internet is not a trust boundary
@@ -43,14 +43,16 @@ network (some VPNs) extends the same risks.
 - Discovery beacons are **plaintext JSON** and unauthenticated. They carry an id, the sender and
   computer names, the TCP port, codec, size, frame rate, and whether a PIN is set.
 - The sender opens the connection with a **plaintext `Hello`**: protocol version, names, size, frame
-  rate, codec, audio flag, `encrypted`, and a 16-byte random **salt**.
-- If a PIN is set, both sides derive a key with
-  `SHA-256("ferrous-link-v1|" + pin + "|" + salt)` and use **ChaCha20-Poly1305** with a 12-byte nonce
-  made of a direction byte and a 64-bit counter. The counter restarts at zero for each connection;
-  the salt is fresh for each connection, so keys are per-connection.
-- The receiver answers with an `AUTH` message (the constant plaintext `[1, '{', '}']`) sealed under
-  the key. The sender proves the PIN by decrypting it. The receiver proves the PIN to itself by
-  decrypting the first frame.
+  rate, codec, audio flag, `encrypted`. The whole serialized `Hello` is the associated data for the
+  handshake, so changing an announced field fails the confirmation.
+- If a PIN is set, both sides run **SPAKE2** (ristretto255 suite of `pakery-spake2` 0.6.2) over the
+  pairing code: the sender is party A, the receiver party B, and the code is the low-entropy secret
+  shared out of band. No offline-verifiable value is sent, and the per-connection ephemeral secrets
+  give forward secrecy. Record keys derive from the PAKE session key with
+  `SHA-256("ferrous-link-v4/" + label + "|" + session)` labels, and the records use
+  **ChaCha20-Poly1305** with a 12-byte nonce made of a direction byte and a 64-bit counter. The
+  counter restarts at zero for each connection; the session key is fresh for each connection, so keys
+  are per-connection.
 - With no PIN, the messages are plaintext and anyone who can reach the port can watch.
 
 ## Findings

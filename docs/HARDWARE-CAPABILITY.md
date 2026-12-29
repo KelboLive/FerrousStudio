@@ -17,7 +17,7 @@ capability::encoder_capability(encoder, width, height, fps)             // the e
 |---|---|---|
 | `Ok` | Inside a measured envelope for this machine. | Offer it plainly. |
 | `Marginal(reason)` | It will probably work; the reason names the number and the file that make it a warning, not a promise. | Offer it, with the reason under it. |
-| `No(reason)` | The evidence says it will not keep up; the reason says what would. | Do not offer it (4K is absent from the onboarding canvas list); say what to use instead. |
+| `No(reason)` | The evidence says it will not keep up; the reason says what would. | Do not offer it; say what to use instead. |
 
 The result is the **worse** of the render side (the compositor's work per frame against the frame
 budget) and the encode side (the encoder family at that size): a fast GPU cannot save a 4K60 x264
@@ -51,9 +51,16 @@ stream, and NVENC does not make a 4K canvas free.
 
 | Tier | Work per frame used | Source | Measured? |
 |---|---|---|---|
-| `Sd` | **2.49 ms** (GPU), **2.01 ms** (CPU compositor) | `tools/pipeline-budget-baseline.json` scene `light` (2026-12-04, RTX 4070 Ti SUPER) `workMs.mean 2.49`; `docs/archive/PERFORMANCE.md` "render_bench, CPU, 1080p60 light 2.01 ms work/frame" | yes |
+| `Sd` | **2.49 ms** (GPU), **2.01 ms** (CPU compositor) | hardcoded in `crates/ferrous-core/src/capability.rs` (`EVIDENCE`), taken from the 2026-12-04 capture of `tools/pipeline-budget-baseline.json` scene `light` `workMs.mean 2.49`; `docs/archive/PERFORMANCE.md` "render_bench, CPU, 1080p60 light 2.01 ms work/frame" | yes |
 | `Medium` | **3.80 ms** | interpolated between the 1080p60 (2.49) and 4K60 (7.53) rows by pixel count | **estimate** |
-| `High`/`Extreme` | **7.53 ms** | `tools/pipeline-budget-baseline.json` scene `4k` (2026-12-04) `workMs.mean 7.53`, 17 lagged frames in 10 s | yes |
+| `High`/`Extreme` | **7.53 ms** | hardcoded in `capability.rs`, from the 2026-12-04 capture of scene `4k` `workMs.mean 7.53` | yes |
+
+> **The constants are from the 2026-12-04 capture and are hardcoded in `capability.rs`.**
+> `tools/pipeline-budget-baseline.json` was re-baselined on 2026-12-09 (`7ba60cc`): `light` work mean
+> is now **1.13 ms** and `4k` **2.91 ms** (VRAM 50 MB). The code constants have **not** been updated to
+> match — that is a pending code task, not something this page should paper over. The verdicts below are
+> unchanged either way: both the old and the new numbers sit well under half the 16.67 ms frame budget on
+> the render side, so every `Marginal` here comes from the encode side, not the render side.
 
 The frame budget is 16.67 ms at 60 fps (`docs/archive/PERFORMANCE.md`). A tier is `Marginal` when its work
 is over **half** the budget (the rest is the game, the UI, capture and the encoder), which is the
@@ -89,7 +96,8 @@ rule that makes the 4K row a warning rather than an `Ok`.
 
 ¹ A software encoder at 4K60 is `No` even on a Generic adapter (the stronger verdict wins).
 ² AMF/QSV get `Marginal` even at 1080p60 because this build has no zero-copy path for them
-(`docs/SUPPORTED-CONFIGURATIONS.md`) and no adapter-class measurement of the FFmpeg path; the reason
+(`docs/HARDWARE.md`, "AMD zero-copy encoding (AMF) / Intel zero-copy encoding (Quick Sync): Not
+implemented") and no adapter-class measurement of the FFmpeg path; the reason
 says so. On the *measured* NVIDIA card an AMF/QSV encoder is still `OtherHardware` and still
 Marginal — the model does not assume that a hardware encoder is fast just because the GPU is.
 
@@ -103,17 +111,17 @@ that adds an uncited number, or marks a rule an estimate without saying so, fail
 
 | id | Value | Source |
 |---|---|---|
-| `work-1080p60-gpu` | 2.49 ms/frame | `tools/pipeline-budget-baseline.json`, scene `light`, captured 2026-12-04 on the RTX 4070 Ti SUPER: `workMs.mean 2.49` |
+| `work-1080p60-gpu` | 2.49 ms/frame | hardcoded in `capability.rs`; the 2026-12-04 capture of `tools/pipeline-budget-baseline.json` scene `light` on the RTX 4070 Ti SUPER had `workMs.mean 2.49` (the file was re-baselined 2026-12-09 to 1.13 — see the note in §1) |
 | `work-1080p60-cpu` | 2.01 ms/frame | `docs/archive/PERFORMANCE.md`: "render_bench, CPU, 1080p60 light 2.01 ms work/frame" |
-| `work-4k60-gpu` | 7.53 ms/frame | `tools/pipeline-budget-baseline.json`, scene `4k`, captured 2026-12-04: `workMs.mean 7.53`, 17 lagged frames in 10 s |
+| `work-4k60-gpu` | 7.53 ms/frame | hardcoded in `capability.rs`; the 2026-12-04 capture of scene `4k` had `workMs.mean 7.53` (re-baselined 2026-12-09 to 2.91) |
 | `work-1440p60-gpu` | 3.80 ms/frame (**estimate**) | interpolation between the two rows above by pixel count — no 1440p row exists |
 | `frame-budget-60` | 16.67 ms | `docs/archive/PERFORMANCE.md`: "at 60 fps a frame is 16.7 ms" |
 | `canvas-4k-shared-ring` | 94.95 MiB | `docs/archive/ENC-PROBE.md`, gate `4K vram encoder`: 94.95 MiB at 4K (3 × 3840 × 2160 × 4) |
-| `canvas-4k-baseline-vram` | 33 MiB | `tools/pipeline-budget-baseline.json`, scene `4k`: `pipe.vramMB 33` |
-| `rule-4k60-output-untested` | 4K60 end to end | `docs/SUPPORTED-CONFIGURATIONS.md`: "Output \| 4K60 recording/stream end to end \| Untested (no 4K panel to validate against)" |
+| `canvas-4k-baseline-vram` | 33 MiB | hardcoded in `capability.rs`; the 2026-12-04 capture of scene `4k` had `pipe.vramMB 33` (re-baselined 2026-12-09 to 50) |
+| `rule-4k60-output-untested` | 4K60 end to end | `docs/HARDWARE.md`: "4K60 recording and streaming, end to end \| Untested \| No 4K screen to try it on" |
 | `rule-software-4k-live` | software at 4K above 30 fps (**estimate**) | `docs/archive/APP-ERIC.md` warning `4k-software`: "Most CPUs cannot encode 4K60 live; frames arrive late." |
 | `rule-two-machines-validated` | 2 adapters | `docs/HARDWARE.md`: the GPU compositor and zero-copy NVENC are tested on the RTX 4070 Ti SUPER and the RTX 2070 SUPER only |
-| `rule-amf-qsv-not-zero-copy` | 2 rows "Not implemented" | `docs/SUPPORTED-CONFIGURATIONS.md` hardware matrix |
+| `rule-amf-qsv-not-zero-copy` | 2 rows "Not implemented" | `docs/HARDWARE.md` hardware matrix (AMF / Quick Sync zero-copy: "Not implemented") |
 | `rule-pipe-bytes` | 4 vs 1.5 bytes/pixel | `docs/archive/PROGRESS.md` (BGRA over the pipe vs 1.5 bytes/pixel on the NV12 path); `docs/archive/wip/perf/AUDIT-ENCODE.md` A2 (−62 % pipe bytes with NV12) |
 
 ## 4. The estimates, and the experiments that would settle them
@@ -121,7 +129,7 @@ that adds an uncited number, or marks a rule an estimate without saying so, fail
 | Estimate | What is assumed | Experiment | What it would change |
 |---|---|---|---|
 | 1440p60 = 3.80 ms/frame | work scales with pixel count between the measured 1080p60 and 4K60 points | add a `1440` scene to `render_bench` (`pipeline-budget.ps1 -Update` after it) | the `Medium` render threshold; if it lands above 8.3 ms (half the 60 fps budget) 1440p60 becomes Marginal on the measured card too |
-| software at 1440p60/4K | "most CPUs cannot keep 4K live" (`APP-ERIC`) | `pwsh -File tools/gpu-encode-budget.ps1 -Rows x264 -Seconds 40` on the two validated hosts, recording `achieved_fps`/`speed_x` | whether the `Software` row at 1440p60 stays Marginal or becomes `No`, and where the 4K `No` starts |
+| software at 1440p60/4K | "most CPUs cannot keep 4K live" (`docs/archive/APP-ERIC.md`) | the old `tools/gpu-encode-budget.ps1` was removed with the Qt cleanup (`baabbad`); re-home this experiment before running it — `cargo run -p ferrous-bench --example autotune` measures encoder candidates, or hand-run an x264 encode on the two validated hosts | whether the `Software` row at 1440p60 stays Marginal or becomes `No`, and where the 4K `No` starts |
 | 4K60 with NVENC | the canvas is measured, the *output* is not | `pwsh -File tools/encode-probe.ps1 -Keep` on a 4K display, plus `render_bench … encode4k` | whether 4K60 becomes `Ok`; today it must stay `Marginal` |
 
 A model that guessed these would be worse than one that says what it does not know: a `Marginal` on
@@ -129,18 +137,17 @@ a 4090 is a small annoyance, an `Ok` on a machine that drops frames is a broken 
 
 ## 5. Where the verdict is used
 
-* **Onboarding, step 2** (never shipped, removed in 1.2.0): every canvas offer carries its verdict; a
-  non-`Ok` offer shows the model's reason underneath. **4K is listed only when the verdict is `Ok`**
-  — not today — and the sheet says why with the model's own words
-  (`four_k_note` → `HardwareFacts::capability(3840, 2160, 60, encoder)`). The answer to "Do you have
-  an NVIDIA GPU?" re-asks the model with the resulting encoder, so choosing x264 turns 1440p60 into
-  a warning in the same step.
-* **Presets** (`app/src/presets.rs`): the 1440p60 preset's warning is the model's verdict for the
-  encoder the profile would actually stream with (`encoder_capability`), not a hand-written
-  `starts_with("lib")` check; the two probe cases (no hardware encoder passed, probe still running)
-  keep their own sentences.
-* **Settings → Video** (not wired): a future canvas picker should show `capability(...)` for the
-  chosen size and rate the same way. The one-line hook is the same call.
+* **Presets** (`app/src/presets.rs:59`): the 1440p60 preset's warning is the model's verdict for the
+  encoder the profile would actually stream with (`ferrous_core::capability::encoder_capability`), not a
+  hand-written `starts_with("lib")` check; the two probe cases (no hardware encoder passed, probe still
+  running) keep their own sentences.
+* **Settings → Video** (`app/src/settings_ui/pages/video.rs:146` → `settings_ui/capability.rs`): the
+  canvas/output capability warning is shown for the draft, using the full `HardwareFacts::capability`
+  verdict, and links to this page (`CAPABILITY_DOC_URL`). A non-`Ok` verdict shows the model's reason.
+
+The first-run setup (`app/src/setup.rs`) and the help tour (`app/src/help.rs`) do **not** consult the
+capability model; they pick encoder and resolution from the probe and the display, not from these
+thresholds.
 
 ## 6. What this model deliberately does not do
 

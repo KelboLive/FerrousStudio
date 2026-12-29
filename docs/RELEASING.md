@@ -87,8 +87,9 @@ Pushing only documents doesn't start a build. A newer push replaces the one befo
 ## Changing pinned versions
 
 **FFmpeg** is pinned at the top of `.github/workflows/windows.yml` by tag, file name and SHA-256. To change it, pick a
-build from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases), copy its line from
-`checksums.sha256`, and update [FFMPEG_SOURCE.md](FFMPEG_SOURCE.md) too. Use the **last build of a month**: the daily ones
+build from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases), copy its line from that
+release's `checksums.sha256` asset (a file on the BtbN release, not in this repo), and update
+[FFMPEG_SOURCE.md](FFMPEG_SOURCE.md) too. Use the **last build of a month**: the daily ones
 are deleted after two weeks, and then nothing can be built.
 
 **Rust** is `RUST_VERSION` in the same file. A new version often brings new warnings, so fix those in the same change.

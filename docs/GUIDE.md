@@ -96,7 +96,7 @@ of the panel put scenes in order.
 In Advanced mode:
 
 - **Scene Transitions** sets how one scene turns into the next: cut, fade, slide, a stinger video and more. Right-click a
-  scene to give it a transition of its own.
+  scene to give it a transition of its own. Three starter stingers with sound (Molten, Burn, Forge) are ready to use.
 - **Studio Mode** gives you a second preview. Get the next scene ready there, then press **Transition** to show it.
 - **View → Program projector** shows the finished picture in a window you can put full screen on another monitor.
   **Multiview** shows every scene at once.
@@ -157,6 +157,9 @@ upright layout with the same sources.
 - The switch in the Sources panel chooses which layout you are **editing**.
 - The switch above the preview chooses what you **stream and record**: Landscape, Vertical or Both.
 - The **Vertical Canvas** panel shows the upright picture beside the normal one.
+- Each preview can be drawn at **Full**, **Half** or **Quarter** detail (**Landscape detail** and
+  **Vertical detail** in the preview settings). A lower detail costs less and looks softer; your
+  stream and recordings stay full quality.
 
 ## 9. TikTok LIVE
 
@@ -222,7 +225,8 @@ Stream Deck, Touch Portal, Streamer.bot and TikFinity work the way they do with 
 
 Hotkeys that work while you play are in **Settings → Hotkeys**.
 
-**Settings → General** has bigger sizes, a **High contrast** look and meters that don't rely on red and green. Screen
+**Settings → General** has bigger sizes, interface styles (**Ferrous**, **Nebula**, **Midnight**), a
+**High contrast** look and meters that don't rely on red and green. Screen
 readers get names for the controls. Tab moves between them, and Space or Enter presses one.
 
 ## 13. Fixing problems

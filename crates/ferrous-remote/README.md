@@ -5,7 +5,7 @@ listener, the WebSocket handshake, Hello/Identify and authentication, op 5/6/7/8
 8-client cap, and the per-client event queue. It knows nothing about scenes, inputs or outputs;
 requests are handed to the app as `RemoteCall`s and answered by whoever owns the state.
 
-The wire protocol is documented in `docs/REMOTE-PROTOCOL.md`. This crate is used through
+The wire protocol is documented in `docs/REMOTE.md`. This crate is used through
 `ferrous-remote-ffi` (the C ABI the Qt shell loads) and directly by the egui shell.
 
 ## API

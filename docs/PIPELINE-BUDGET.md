@@ -1,7 +1,8 @@
 # Pipeline budget: a repeatable render gate
 
 **Status:** active gate for D8 / P2-4.
-**Written:** 2026-12-03. **All six scenes measured:** 2026-12-04.
+**Written:** 2026-12-03. **All six scenes measured:** 2026-12-04. **Re-baselined:** 2026-12-09 (`7ba60cc`,
+release build, VRAM under the current `sources` gauge).
 **Companion to:** [`PIPELINE-REBUILD-BRIEF.md`](archive/PIPELINE-REBUILD-BRIEF.md) (P2-4) and
 [`GPU-BUDGET.md`](GPU-BUDGET.md).
 
@@ -223,9 +224,9 @@ check is reported `n/a` rather than failing.
 
 ### The VRAM gate
 
-`pipe.vramMB` is gated **per scene**, not as a total: the scenes differ by three to four times
-(`light` 25 MB, `heavy` 61 MB, `4k` 77 MB on this box after the source term landed), so a total
-would let one scene's growth hide another's.
+`pipe.vramMB` is gated **per scene**, not as a total: the scenes differ by up to five times (`light`
+16 MB, `heavy` 43 MB, `4k` 50 MB, `encode` 87 MB on this box, basis `sources`, re-baselined
+2026-12-09), so a total would let one scene's growth hide another's.
 
 The limit is `max(baseline x (1 + -VramTolerance), baseline + 2 MB)`:
 
@@ -233,7 +234,7 @@ The limit is `max(baseline x (1 + -VramTolerance), baseline + 2 MB)`:
   not a driver counter - so a same-build run on the same scenes is identical to the byte. The
   tolerance is therefore not for run-to-run noise (there is none) but for a legitimate rebalance
   (a spare-pool size change, one extra small target) while still failing for a real allocation:
-  one 1080p canvas is 8.29 MB, which is +33 % on `light`, +14 % on `heavy` and +11 % on `4k`, i.e.
+  one 1080p canvas is 8.29 MB, which is +52 % on `light`, +19 % on `heavy` and +17 % on `4k`, i.e.
   caught on every scene. A 4K canvas (33.18 MB) or a 4K source is caught everywhere.
 - **+2 MB absolute floor**, so a scene with a 0 baseline (`static`/`filters`, which report 0 while
   no canvas exists) does not fail on a few kilobytes of churn but does fail on a canvas.
@@ -243,10 +244,10 @@ A **decrease passes** (the gate is a ceiling) and the row prints
 re-baseline when convenient.` so a real saving is visible rather than silently carried.
 
 **A baseline from an older gauge basis is reported `n/a`, not failed.** Each scene row carries
-`vramBasis` (what `vram_estimate` counted when the row was measured); today that is `sources`. The
-committed rows say `pre-sources` - they were measured before AUDIT-VRAM 6.1 added the live source
-textures, which are up to 253 MB, so they are an **under-report**, and comparing against them would
-fail every scene. The row prints
+`vramBasis` (what `vram_estimate` counted when the row was measured); today that is `sources`. Before the
+2026-12-09 re-baseline the committed rows said `pre-sources` - they were measured before AUDIT-VRAM 6.1
+added the live source textures, which are up to 253 MB, so they were an **under-report**, and comparing
+against them failed every scene. Such a row prints
 
 ```
   VRAM (MB)                    base       0.0  now      16.0  limit +10% (or +2.0 MB) n/a
@@ -254,8 +255,9 @@ fail every scene. The row prints
   VRAM check is n/a for this scene. Re-baseline with -Update on a release build (docs/PIPELINE-BUDGET.md).
 ```
 
-and `-Update` stamps the current basis on every row it writes. **Re-baseline once, on a release
-build**, and say in the commit message why the rows moved (the gauge learned to count the sources).
+`-Update` stamps the current basis on every row it writes. The committed baseline **was** re-baselined on
+2026-12-09 (`7ba60cc`) on a release build, so every row now says `sources` and the VRAM gate checks for
+real; the commit message recorded why the rows moved (the gauge learned to count the sources).
 
 ### Release-only baselines
 
@@ -283,10 +285,10 @@ Only update the baseline when the measurement environment or the scene changes:
 - an OS or power-profile change that changes clocks/behaviour;
 - a change to the `render_bench` scene definitions, or to the chosen duration/scene list;
 - **the VRAM gauge changes what it counts.** AUDIT-VRAM 6.1 added the live source textures (up to
-  253 MB) to `vram_estimate`; the committed `vramMB` rows were measured before that, so they are
-  the *under-report*, not the truth. A re-baseline there is not "lowering the baseline to pass": the
-  gate reports those rows `n/a` (basis `pre-sources`) until `-Update` stamps the current
-  basis, and the commit message must say the gauge moved and why.
+  253 MB) to `vram_estimate`; rows committed before that were the *under-report*, not the truth. A
+  re-baseline there is not "lowering the baseline to pass": the gate reports those rows `n/a` (basis
+  `pre-sources`) until `-Update` stamps the current basis, and the commit message must say the gauge
+  moved and why. That is exactly what the 2026-12-09 re-baseline (`7ba60cc`) did.
 
 Do **not** update it because a code change failed the gate. If a change intentionally removes
 work, show the before/after on the four GPU-budget states, update the baseline in the same change,
@@ -297,17 +299,17 @@ and explain why. If a change intentionally adds GPU work, it violates
 `-Update -Scenes light` against the committed file unless you intentionally want a one-scene
 baseline. Run `-Update` on a quiet host. If host CPU exceeds `-MaxCpuLoad`, the script still writes the
 counters but prints a warning and stores the measured `hostCpuLoadPercent`; the work values in
-that update are not a usable timing budget. The committed baseline's `light`/`heavy`/`4k` work rows
-are the quietest observations from this shared box and therefore have `hostCpuLoadPercent: null`.
+that update are not a usable timing budget. The committed baseline was re-measured on a quiet release
+build (2026-12-09), so its rows carry measured `hostCpuLoadPercent` values (7–17 %), not `null`.
 
 `-Update` replaces the whole document, so re-measuring only some scenes means writing them to a
 scratch `-BaselinePath` and merging the rows. That is how the three pending rows were recorded on
 2026-12-04 without touching `light`/`heavy`/`4k`: `pwsh -Command` with `-Update -Scenes
 static,filters,encode -BaselinePath <temp>\pb-pending.json -Exe
 target\release\examples\render_bench.exe`, then the three rows were copied verbatim into the
-committed file and the metadata (`capturedAt`, `note`, `bench.scenes`, `selection`) updated. The
-`light`/`heavy`/`4k` rows are byte-identical to the 2026-12-03 capture. Do not edit a row by hand;
-copy it from a logged `-Update` run.
+committed file and the metadata (`capturedAt`, `note`, `bench.scenes`, `selection`) updated. (The whole
+file was then re-baselined on 2026-12-09, so no row is byte-identical to the 2026-12-03/04 captures any
+more.) Do not edit a row by hand; copy it from a logged `-Update` run.
 
 ### Pending scenes and the scene-list guard
 
@@ -361,7 +363,7 @@ The baseline is **machine-specific**. The committed file was captured on:
 | Driver | 32.0.16.2101 |
 | Backend | Dx12 |
 | OS | Windows 11 Pro 10.0.26200 |
-| Captured | 2026-12-03 (light/heavy/4k), 2026-12-04 (static/filters/encode) |
+| Captured | 2026-12-09 (all six scenes, re-baselined; first measured 2026-12-03/04) |
 
 On another machine, run `-Update -BaselinePath <local-file>` and keep that file local (or
 regenerate it for that machine); do not overwrite the committed baseline with a different GPU.
@@ -371,19 +373,19 @@ regenerate it for that machine); do not overwrite the committed baseline with a 
 
 | Scene | Work mean / p95 (ms) | Compose GPU (ms) | Passes / frame | Copies / frame | Readbacks / frame | Damage tiles | VRAM |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `light` | 2.49 / 3.30 | 0.02 | 1 | 0 | 1 | 0 % (0 tile frames) | 9 MB |
-| `heavy` | 5.51 / 7.80 | 0.02 | 2 | 0 | 3 | 66.67 % (564 tile frames) | 18 MB |
-| `4k` | 7.53 / 8.74 | 0.09 | 1 | 0 | 2 | 0 % (0 tile frames) | 33 MB |
-| `static` | 0.98 / 1.09 | 0.00 | 1 | 0 | 1 | 3.91 % (607 tile frames) | 0 MB |
-| `filters` | 1.07 / 1.22 | 0.01 | 2 | 0 | 1 | 0 % (0 tile frames) | 0 MB |
-| `encode` | 1.02 / 1.20 | 0.01 | 1 | 1 | 1 | 3.61 % (546 tile frames) | 60 MB |
+| `light` | 1.13 / 1.28 | 0.02 | 1 | 0 | 1 | 0 % (0 tile frames) | 16 MB |
+| `heavy` | 2.11 / 2.40 | 0.02 | 4 | 0 | 3 | 66.67 % (603 tile frames) | 43 MB |
+| `4k` | 2.91 / 3.15 | 0.06 | 1 | 0 | 2 | 0 % (0 tile frames) | 50 MB |
+| `static` | 1.09 / 1.25 | 0.00 | 1 | 0 | 1 | 3.91 % (604 tile frames) | 19 MB |
+| `filters` | 1.19 / 1.31 | 0.01 | 2 | 0 | 1 | 0 % (0 tile frames) | 19 MB |
+| `encode` | 1.12 / 1.30 | 0.01 | 1 | 2 | 1 | 3.62 % (606 tile frames) | 87 MB |
 
-The `light`/`heavy`/`4k` work values are the quietest observations from 2026-12-03 on this shared
-box (`hostCpuLoadPercent: null`). The `static`/`filters`/`encode` rows were captured on 2026-12-04
-at 09:37–09:39 UTC on an otherwise idle host at 10–15 % host CPU (all timing gates active), using
-the prebuilt `render_bench` from `71eb427` (P1-3 fused filter chain). A six-scene verification
-compare immediately after the update passed at exit 0 with the same host CPU range (8–16 %).
-Hardware: NVIDIA GeForce RTX 4070 Ti SUPER, driver 32.0.16.2101, Dx12; Windows 11 Pro 10.0.26200.
+The baseline was re-measured on **2026-12-09** (`7ba60cc`) on a **release** build after the merge, so
+every row carries the current `sources` VRAM basis and a measured `hostCpuLoadPercent` (7–17 % at
+capture; all timing gates active). The first measurement was 2026-12-03/04; the 2026-12-09 re-baseline
+exists because the VRAM gauge learned to count the live source textures (AUDIT-VRAM 6.1), which made the
+old `pre-sources` rows an under-report the gate could not check (see "The VRAM gate" above). Hardware:
+NVIDIA GeForce RTX 4070 Ti SUPER, driver 32.0.16.2101, Dx12; Windows 11 Pro 10.0.26200.
 
 `filters` records `filterPasses: 1.00` because the three pointwise filters (colour correction,
 chroma key, LUT) are fused into one pass by P1-3. This is the **first** recorded baseline for that
@@ -393,7 +395,7 @@ fused chain, so it is not a regression comparison against the old per-pass path 
 `prefixHits` is `1/frame` (3 layers) in `static`, `filters` and `encode`: their bottom layer is
 still, so B4 static-prefix reuse is exercised there. It is `0` in `light`, `heavy` and `4k`, whose
 full-screen test pattern moves every frame. `static` and `encode` also report B3 damage tiles
-(3.91 % and 3.61 %), so partial damage is now covered on a quiet-machine baseline.
+(3.91 % and 3.62 %), so partial damage is now covered on a quiet-machine baseline.
 
 The JSON is the authoritative record; the table is a snapshot for readers.
 
@@ -405,18 +407,18 @@ The JSON is the authoritative record; the table is a snapshot for readers.
 {
   "schema": "ferrous.pipeline-budget",
   "schemaVersion": 1,
-  "capturedAt": "2026-12-04T09:37:06Z",
+  "capturedAt": "2026-12-09T18:19:36Z",
   "machineSpecific": true,
   "host": { "machine": "...", "os": "...", "cpu": "...", "memoryGB": 31.7 },
   "gpu": { "name": "...", "driverVersion": "...", "driverDate": "...", "backend": "Dx12" },
   "bench": {
-    "command": "...", "prebuilt": true, "durationSeconds": 10, "runs": 3,
-    "selection": "quietest observed work mean (light, heavy, 4k); median work mean (static, filters, encode)",
+    "command": "...", "prebuilt": false, "durationSeconds": 10, "runs": 3,
+    "selection": "median work mean",
     "priority": "High", "retries": 1,
     "maxCpuLoadPercent": 25,
     "scenes": ["light", "heavy", "4k", "static", "filters", "encode"]
   },
-  "tolerances": { "workRelative": 0.2, "composeAbsoluteMs": 0.5, "copiesAbsolutePerFrame": 0, "passesAbsolutePerFrame": 0, "damageAbsolutePercent": 5 },
+  "tolerances": { "workRelative": 0.2, "composeAbsoluteMs": 0.5, "copiesAbsolutePerFrame": 0, "passesAbsolutePerFrame": 0, "damageAbsolutePercent": 5, "vramRelative": 0.1, "vramFloorMB": 2 },
   "accepted": [
     {
       "scene": "heavy",
@@ -430,27 +432,29 @@ The JSON is the authoritative record; the table is a snapshot for readers.
     "light": {
       "durationSeconds": 10,
       "renderer": "NVIDIA GeForce RTX 4070 Ti SUPER (Dx12)",
-      "hostCpuLoadPercent": null,
+      "vramBasis": "sources",
+      "hostCpuLoadPercent": 11.0,
       "frameIntervalMs": 16.67,
       "laggedFrames": 0,
-      "workMs": { "mean": 2.49, "p95": 3.30, "p99": 3.64, "max": 4.56 },
+      "workMs": { "mean": 1.13, "p95": 1.28, "p99": 1.35, "max": 1.53 },
       "composeGpuMs": { "mean": 0.02, "p95": 0.02, "max": 0.02 },
       "pipe": {
         "composePasses": 1.0, "filterPasses": 0.0, "nv12Passes": 0.0,
         "canvasCopies": 0.0, "slotCopies": 0.0, "readbacks": 1.0,
         "encodeSubmits": 0.0, "encoderSessions": 0,
-        "damageTilesPercent": 0.0, "vramMB": 9.0
+        "damageTilesPercent": 0.0, "vramMB": 16.0
       }
     },
     "static": {
       "durationSeconds": 10,
       "renderer": "NVIDIA GeForce RTX 4070 Ti SUPER (Dx12)",
-      "hostCpuLoadPercent": 10.0,
-      "workMs": { "mean": 0.98, "p95": 1.09, "p99": 1.24, "max": 1.34 },
+      "vramBasis": "sources",
+      "hostCpuLoadPercent": 15.0,
+      "workMs": { "mean": 1.09, "p95": 1.25, "p99": 1.35, "max": 1.58 },
       "composeGpuMs": { "mean": 0.0, "p95": 0.01, "max": 0.01 },
       "pipe": {
         "composePasses": 1.0, "filterPasses": 0.0, "prefixHits": 1.0,
-        "encoderSessions": 0, "damageTilesPercent": 3.91, "vramMB": 0.0
+        "encoderSessions": 0, "damageTilesPercent": 3.91, "vramMB": 19.0
       }
     }
   }

@@ -36,6 +36,10 @@ Newest first. What changed for people using the app. Older entries link to work 
 - **Browser sources imported from OBS** now turn **Match capture size to canvas** on by default, like new browser
   sources. Existing browser sources keep their setting; turn the switch on in the source's properties to shrink their
   capture, or import the scene again.
+- Browser sources showing a screen-sharing page use less processor: the page's pictures go through the fast decoder
+  built for them. Other pictures are unchanged.
+- Packaging a release no longer rejects a version that ends in `.0` (like 1.2.0): the version check kept the extra
+  zero and refused the correct build.
 
 ## v1.2.0 - 2026-12-27
 

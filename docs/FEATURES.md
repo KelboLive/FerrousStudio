@@ -10,6 +10,9 @@ Everything Ferrous Studio includes, by area. The [user guide](GUIDE.md) explains
 - Webcams and capture cards.
 - Pictures, colors, media files and web addresses, and text (typed or from a file).
 - Web pages, for alerts and overlays, with transparency.
+- A browser source can capture at the size the canvas shows it, so a small overlay doesn't pay for a
+  big page. There is also an experimental GPU handoff that draws the page straight from the graphics
+  card, like OBS.
 - Ferrous Link from another PC.
 - Clones of a live source, with their own crop and filters and no second capture.
 - Plugin sources, including OBS plugin sources that run on your installed OBS.
@@ -21,6 +24,7 @@ Everything Ferrous Studio includes, by area. The [user guide](GUIDE.md) explains
 - Groups, nested scenes, and undo and redo that also cover volumes and closed panels.
 - Studio mode, with a transition for each scene.
 - Cut, fade, fade to color, swipe, slide, stinger (with track matte), 27 wipes and your own wipe pictures.
+- Three starter stingers with sound (Molten, Burn, Forge), so a scene change has a look and a sound from the first run.
 - Multiview and full-screen projector windows.
 - Profiles and scene collections, and import of OBS scene collections.
 
@@ -28,6 +32,7 @@ Everything Ferrous Studio includes, by area. The [user guide](GUIDE.md) explains
 
 - A second 9:16 canvas with its own layout for every scene.
 - Stream or record the landscape picture, the vertical one, or both.
+- A detail setting for the landscape preview beside the vertical one, so the small preview stays readable.
 - Vertical replay clips, and a replay buffer that can start with your stream.
 
 ## Filters

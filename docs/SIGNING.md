@@ -2,7 +2,7 @@
 
 **Owner decision, 2026-12-07: self-sign. No CA, no paid certificate, no
 timestamp/CA account.** This supersedes the "ships unsigned" decision in
-`BETA-RELEASE.md` §4, but it does **not** supersede the honesty in that section:
+`docs/archive/BETA-RELEASE.md` §4, but it does **not** supersede the honesty in that section:
 a self-signed build still shows "Unknown publisher" on a clean machine and still
 triggers SmartScreen. Read the "what it does not buy" table before writing any
 download-page copy.
@@ -197,7 +197,7 @@ so its SHA-256 is published instead.
 pwsh -File tools/package-app.ps1 -Sign
 
 # 2. compile the installer from the signed payload
-ISCC /DAppVersion=1.1.6 installer/FerrousStudio.iss
+ISCC /DAppVersion=1.2.0 installer/FerrousStudio.iss
 
 # 3. sign the Setup AFTER ISCC (never inside it)
 pwsh -File tools/ferrous-sign.ps1 Sign -SetupOnly
@@ -230,7 +230,7 @@ show "Unknown publisher" in UAC. Covering it would need Inno's `SignTool=`
 (and a sign-tool definition), which is exactly what breaks an unsigned build.
 
 **Hashes move when a build is signed.** Sign before computing `SHA256SUMS`
-(`RELEASE-CHECKLIST.md` 7.3); a hash quoted from an unsigned build does not match
+(`docs/archive/qt/RELEASE-CHECKLIST.md` 7.3); a hash quoted from an unsigned build does not match
 the signed file. Recompute and republish.
 
 CI does not sign today (`package-app.ps1` is local).
@@ -274,7 +274,7 @@ pwsh -File tools/ferrous-sign.ps1 Trust -CerPath .\ferrous-codesign.cer
 Check it:
 
 ```powershell
-Get-AuthenticodeSignature .\FerrousStudio-Qt-1.1.6-Setup.exe |
+Get-AuthenticodeSignature .\FerrousStudio-1.2.0-Setup.exe |
   Format-List Status,@{n='Signer';e={$_.SignerCertificate.Subject}},@{n='Thumbprint';e={$_.SignerCertificate.Thumbprint}}
 ```
 
@@ -353,10 +353,12 @@ end-to-end check for a human who downloads the installer.
 ## Evidence (2026-12-07)
 
 Measured on this machine with the certificate above and copies of the staged
-payload under `%TEMP%` (the real `target\qt-package` payload was not re-signed in
-this pass, and `package-qt.ps1 -Sign` was not run end-to-end because the script
-launches `ferrous_qt.exe`, which the single-instance rule forbids in this
-session):
+payload under `%TEMP%`. **This evidence predates the Qt removal (`baabbad`,
+2026-12-09):** the binaries named below (`ferrous_qt.exe`, `ferrous_ffi.dll`,
+`target\qt-package`, `package-qt.ps1`) belonged to the Qt shell and no longer
+exist. The signing pipeline itself (`tools/ferrous-sign.ps1`) is unchanged and now
+signs the classic app's payload (`ferrous.exe`, `ferrous-obs-host.exe`, the Setup).
+The table is kept as the record that the pipeline was validated end to end:
 
 | Check | Result |
 |---|---|
@@ -369,6 +371,6 @@ session):
 | Final machine state | Certificate with private key in `Cert:\CurrentUser\My`; not in `Root` or `TrustedPublisher` (same as a clean machine) |
 
 The sample signatures above are evidence that the pipeline works, not a release
-signature: the signed copies were temporary, and the files in
-`target\qt-package` are the previous unsigned build until the next
-`package-qt.ps1 -Sign`.
+signature: the signed copies were temporary. (The Qt-era `target\qt-package`
+payload they referred to is gone with the Qt shell; the classic app's payload is
+signed by `package-app.ps1 -Sign`.)
