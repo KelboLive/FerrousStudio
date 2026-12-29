@@ -4,8 +4,8 @@ Generated from the current tree; one row per source file, with its size and the 
 define it. Use this to find the right file before grepping the whole repository - reading large
 files is the most expensive thing a task can do.
 
-**Total .rs files:** 288
-**Total lines:** 239,392
+**Total .rs files:** 289
+**Total lines:** 239,406
 
 ## app
 
@@ -324,7 +324,7 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-render\src\gpu.rs` | 10053 | CanvasTarget, index, as_str, MultiviewTile, PipelineCounters, nv12_filter_name, add_work, accumulate, since, summary, +103 more |
+| `crates\ferrous-render\src\gpu.rs` | 9738 | CanvasTarget, index, as_str, MultiviewTile, PipelineCounters, nv12_filter_name, add_work, accumulate, since, summary, +92 more |
 | `crates\ferrous-render\src\lib.rs` | 4637 | Composed, Renderer, Backend, new, new_with_handoff, device_handoff, device_serial, new_sharing, compose, is_gpu, +100 more |
 | `crates\ferrous-render\src\gpu\shared_preview_tests.rs` | 3030 | Shared preview GPU tests: compose a known pattern, read it back on a second |
 | `crates\ferrous-render\src\gpu\tests\compose.rs` | 1580 | Rng, below |
@@ -339,6 +339,7 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-render\src\transitions.rs` | 704 | ease, apply, Matte, split_matte, matte_mix, luma_mix, Cache, find, luma_map, luma_map_versioned, +1 more |
 | `crates\ferrous-render\src\gpu\tests\encoder.rs` | 568 | GPU encoder tests. |
 | `crates\ferrous-render\src\gpu\aside.rs` | 419 | AsideKind, AsideSize, AsidePixels, Asides, uses, compose_aside, take_asides, keep_asides |
+| `crates\ferrous-render\src\gpu\perf.rs` | 329 | set_timestamp_collection, timestamp_collection, timestamps_on, segment_mark, main_pass_timestamps, last_gpu_ms, take_perf_ms, take_perf_total_ms, take_perf_segments_ms, take_preview_perf_ms, +6 more |
 | `crates\ferrous-render\src\gpu\tests\mod.rs` | 286 | GPU compositor tests, grouped by subject. |
 | `crates\ferrous-render\src\overrides.rs` | 265 | TransformOverrides, new, generation, is_empty, len, get, set, remove, clear, prune |
 | `crates\ferrous-render\src\share.rs` | 250 | PictureStore, new, for_another, wrote, forget, uploaded, begin_frame, filtered, make_filtered, end_frame, +2 more |
