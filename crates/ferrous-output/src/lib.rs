@@ -363,13 +363,15 @@ impl QueueOptFingerprint {
     }
 }
 
-/// The process-wide, single-entry cache: the binary probed and the answer (1 accepted, 2 refused).
+/// The process-wide cache: each probed binary's fingerprint and its answer (1 accepted, 2 refused).
 ///
-/// One entry, like the encoder probe: this process uses one FFmpeg, and a second binary is probed
-/// (and replaces the entry) rather than growing a map. The mutex doubles as the single-flight lock:
-/// a caller that loses the race waits for the first caller's answer instead of starting a second
-/// probe process.
-static INPUT_QUEUE_CACHE: Mutex<Option<(QueueOptFingerprint, u8)>> = Mutex::new(None);
+/// A map, not a single entry: the process normally probes one FFmpeg, but a second binary (a test's
+/// fake binary, or an FFmpeg replaced in place) must not evict the first one's answer. With one entry
+/// a concurrent probe of a different binary would drop the real answer and a start racing it would
+/// build with a guess. The mutex doubles as the single-flight lock: a caller that loses the race
+/// waits for the first caller's answer instead of starting a second probe process. Entries are only
+/// ever added, so the map stays tiny (one per distinct binary probed this process).
+static INPUT_QUEUE_CACHE: Mutex<Vec<(QueueOptFingerprint, u8)>> = Mutex::new(Vec::new());
 
 /// One background probe at a time. An async kick while one is running spawns no second thread.
 static INPUT_QUEUE_PROBING: AtomicBool = AtomicBool::new(false);
@@ -406,8 +408,9 @@ fn cached_input_queue_option(ffmpeg: &Path) -> Option<u8> {
     let fingerprint = QueueOptFingerprint::of(ffmpeg);
     let cache = INPUT_QUEUE_CACHE.lock();
     cache
-        .as_ref()
-        .and_then(|(key, value)| (*key == fingerprint).then_some(*value))
+        .iter()
+        .find(|(key, _)| *key == fingerprint)
+        .map(|(_, value)| *value)
 }
 
 /// Applies the cached answer to the argument builder. **This is the output start path**: it stats
@@ -491,11 +494,9 @@ fn queue_probe_command(ffmpeg: &Path) -> std::process::Command {
 fn probe_input_queue_option(ffmpeg: &std::path::Path) {
     let fingerprint = QueueOptFingerprint::of(ffmpeg);
     let mut probed = INPUT_QUEUE_CACHE.lock();
-    if let Some((key, value)) = probed.as_ref() {
-        if *key == fingerprint {
-            INPUT_QUEUE_OPT.store(*value, Ordering::Relaxed);
-            return;
-        }
+    if let Some((_, value)) = probed.iter().find(|(key, _)| *key == fingerprint) {
+        INPUT_QUEUE_OPT.store(*value, Ordering::Relaxed);
+        return;
     }
     let ok = queue_probe_command(ffmpeg)
         .status()
@@ -506,15 +507,23 @@ fn probe_input_queue_option(ffmpeg: &std::path::Path) {
     count_probe_run(ffmpeg);
     let value = if ok { 1 } else { 2 };
     INPUT_QUEUE_OPT.store(value, Ordering::Relaxed);
-    *probed = Some((fingerprint, value));
+    probed.retain(|(key, _)| *key != fingerprint);
+    probed.push((fingerprint, value));
     drop(probed);
     if !ok {
         log::info!("this FFmpeg does not accept -thread_queue_size on inputs; leaving it out");
     }
 }
 
-fn tqs() -> &'static [&'static str] {
-    if INPUT_QUEUE_OPT.load(Ordering::Relaxed) == 2 {
+/// The `-thread_queue_size` arguments for this FFmpeg binary, resolved from the probe cache rather
+/// than the process-wide `INPUT_QUEUE_OPT`. The global is a convenience for the start path and the
+/// probe tests; reading it here would let a concurrent probe of a *different* binary clobber the
+/// answer mid-build (a fake-binary test stores `1` between this binary's store and this load), so a
+/// real start could build with the option in front of an input the binary refuses. The cache is keyed
+/// by the binary fingerprint, so this read is per-binary and race-free. A cold cache (no probe yet)
+/// keeps the historical "assume accepted" default, exactly as `INPUT_QUEUE_OPT == 0` did.
+fn tqs_for(ffmpeg: &Path) -> &'static [&'static str] {
+    if cached_input_queue_option(ffmpeg) == Some(2) {
         &[]
     } else {
         &["-thread_queue_size", "1024"]
@@ -575,13 +584,13 @@ pub fn build_args_for(
         // No wall-clock override here: it would replace the encoder's own B-frame-ordered PTS.
         let container =
             es_mux::EsKind::from_format(fmt).map_or("mpegts", es_mux::EsKind::ffmpeg_format);
-        push(&[tqs(), &["-f", container, "-i", "pipe:0"]].concat());
+        push(&[tqs_for(&cfg.ffmpeg), &["-f", container, "-i", "pipe:0"]].concat());
     } else if converted {
         let (w, h) = encoder_input_size(v);
         let size = format!("{w}x{h}");
         push(
             &[
-                tqs(),
+                tqs_for(&cfg.ffmpeg),
                 &[
                     "-use_wallclock_as_timestamps",
                     "1",
@@ -608,7 +617,7 @@ pub fn build_args_for(
         let size = format!("{}x{}", v.base_width, v.base_height);
         push(
             &[
-                tqs(),
+                tqs_for(&cfg.ffmpeg),
                 &[
                     "-use_wallclock_as_timestamps",
                     "1",
@@ -631,7 +640,7 @@ pub fn build_args_for(
         let audio_url = format!("tcp://127.0.0.1:{port}?listen=1");
         push(
             &[
-                tqs(),
+                tqs_for(&cfg.ffmpeg),
                 &["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", &audio_url],
             ]
             .concat(),
@@ -3628,7 +3637,9 @@ mod tests {
         assert_eq!(replay_keyframe_secs(0, 5), 1);
     }
 
-    /// The probe cache is process-wide and single-entry, so these tests must not interleave.
+    /// The probe cache is process-wide, so these tests must not interleave with each other's
+    /// fingerprint assertions (the map keeps distinct binaries apart, but the probe-run counters and
+    /// the global answer are still shared).
     static QUEUE_CACHE_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// The `-thread_queue_size` probe is one process for the life of the process: `prewarm_ffmpeg`
@@ -3646,10 +3657,12 @@ mod tests {
             return;
         }
         prewarm_ffmpeg(Path::new("ffmpeg"));
+        // Assert on the per-binary cache, not the shared global `INPUT_QUEUE_OPT`: a concurrent test's
+        // probe (or a cold-cache start elsewhere) can store over the global between here and the read.
         assert_ne!(
-            INPUT_QUEUE_OPT.load(Ordering::Relaxed),
-            0,
-            "a prewarmed process has an answer, so `tqs()` no longer guesses"
+            cached_input_queue_option(Path::new("ffmpeg")),
+            None,
+            "a prewarmed process has an answer, so the start path no longer guesses"
         );
         let runs = probe_runs(Path::new("ffmpeg"));
         assert!(runs >= 1, "the first prewarm probes");
@@ -3695,7 +3708,10 @@ mod tests {
         let before = probe_runs(&file);
         probe_input_queue_option(&file);
         assert_eq!(probe_runs(&file), before + 1, "the cold probe runs once");
-        let answer = INPUT_QUEUE_OPT.load(Ordering::Relaxed);
+        // Read the per-binary cache, not the process-wide `INPUT_QUEUE_OPT`: the global is shared
+        // with every other test's probe and a concurrent one can store over it between here and the
+        // next assertion. The cache is keyed by this binary's fingerprint, so it is race-free.
+        let answer = cached_input_queue_option(&file).expect("the probe cached an answer");
         assert_ne!(answer, 0, "the process now has an answer");
 
         use_cached_input_queue_option(&file);
@@ -3705,8 +3721,8 @@ mod tests {
             "a start on a cached binary spawns no probe"
         );
         assert_eq!(
-            INPUT_QUEUE_OPT.load(Ordering::Relaxed),
-            answer,
+            cached_input_queue_option(&file),
+            Some(answer),
             "the second start gets the same answer"
         );
 
@@ -3761,7 +3777,9 @@ mod tests {
         }
         let took = started.elapsed();
         assert_eq!(probe_runs(&file), runs, "a cached read starts no probe");
-        assert_eq!(INPUT_QUEUE_OPT.load(Ordering::Relaxed), answer);
+        // The start path's read is the per-binary cache; assert on that, not the shared global
+        // `INPUT_QUEUE_OPT` (a concurrent test's probe can store over it between the read and here).
+        assert_eq!(cached_input_queue_option(&file), Some(answer));
         assert!(
             took < Duration::from_millis(50),
             "100 cached reads took {took:?}; the start path must not wait"
@@ -3800,11 +3818,19 @@ mod tests {
     /// The app prewarms the `-thread_queue_size` probe at engine start; a test process does not.
     /// nextest runs each test in its own process, so on a build that refuses the option in front of
     /// an input (the pinned CI FFmpeg does: `Error opening input files: Invalid argument`) the first
-    /// start in every test would fail before the thing under test ran. Warm the cache once per
-    /// process, synchronously (~50 ms), in any test that starts a real output or builds its argv.
+    /// start in every test would fail before the thing under test ran. Warm the cache in any test that
+    /// starts a real output or builds its argv.
+    ///
+    /// The cache is keyed by binary fingerprint, so a test that probes a fake binary no longer
+    /// evicts the real answer — but a test process still starts cold, so this re-warms whenever the
+    /// real entry is missing, not only on the first call in the process: a `Once` would leave a later
+    /// real-output test with no answer and starting FFmpeg with `-thread_queue_size` in front of an
+    /// input. When the entry is present this is one `metadata` stat and a lock — no probe process.
     fn probe_queue_once() {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| prewarm_ffmpeg(Path::new("ffmpeg")));
+        let ffmpeg = Path::new("ffmpeg");
+        if cached_input_queue_option(ffmpeg).is_none() {
+            prewarm_ffmpeg(ffmpeg);
+        }
     }
 
     /// The compressed (zero-copy) path builds its own timestamps, so a stall there is compensated
