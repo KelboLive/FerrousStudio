@@ -103,18 +103,16 @@ impl FerrousApp {
                 .get(&c.id)
                 .is_some_and(|st| st.needs_frame(c.volume()))
         });
-        // Behind a game (or minimised) the meters are only glanced at, and every repaint redraws the
-        // whole window out of the game's GPU time: slow them right down. Minimised or occluded asks
-        // for nothing at all - nobody can see the bar.
+        // A visible meter stays smooth even when another window has focus; keyboard focus does not
+        // mean nobody is looking at the bars. Every repaint redraws the whole window, so a visible
+        // moving bar keeps the normal 33 ms cadence, while minimised, occluded or covered asks for
+        // nothing at all - nobody can see the bar.
         let hidden = Self::window_hidden(ui.ctx());
-        let inactive = ui.ctx().input(|i| i.viewport().focused == Some(false));
         self.meter_drawn = Some(self.frames_seen);
         self.meter_moving = moving && !hidden;
         if moving && !hidden {
-            self.pace.wake_in(
-                ui.ctx(),
-                std::time::Duration::from_millis(if inactive { 100 } else { 33 }),
-            );
+            self.pace
+                .wake_in(ui.ctx(), std::time::Duration::from_millis(33));
         }
         let vertical = self.settings.ui.mixer_vertical;
         let mut set_volume: Vec<(String, f32)> = Vec::new();

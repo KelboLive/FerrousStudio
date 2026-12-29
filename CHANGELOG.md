@@ -5,6 +5,9 @@ Newest first. What changed for people using the app. Older entries link to work 
 
 ## Unreleased
 
+- **Mixer meters** keep moving while levels change instead of freezing, and stay smooth whenever the window is
+  visible, even if another window has focus. They still settle when levels are steady and stop while minimised or
+  covered.
 - **Browser sources** have a new **GPU handoff (experimental)** switch. When it's on, the page renders inside Ferrous
   Studio and the picture is handed straight from the graphics card, like OBS, instead of being copied through memory
   every frame. It falls back to the normal path on its own when the session can't host a webview. Needs a restart to
