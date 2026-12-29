@@ -4,8 +4,8 @@ Generated from the current tree; one row per source file, with its size and the 
 define it. Use this to find the right file before grepping the whole repository - reading large
 files is the most expensive thing a task can do.
 
-**Total .rs files:** 279
-**Total lines:** 233,090
+**Total .rs files:** 288
+**Total lines:** 238,772
 
 ## app
 
@@ -199,13 +199,22 @@ files is the most expensive thing a task can do.
 | file | lines | what it holds |
 |---|---:|---|
 | `crates\ferrous-engine\src\lib.rs` | 13196 | SourcePerf, LinkReceiverQuality, LinkReceiverState, PreviewConfig, SharedPreviewConfig, SharedPreviewSupport, FilterPreview, FilterPreviewStatus, MultiviewTileRequest, MultiviewGrid, +115 more |
+| `crates\ferrous-engine\src\tests\scene.rs` | 2149 | - |
 | `crates\ferrous-engine\src\composition.rs` | 1696 | - |
 | `crates\ferrous-engine\src\sources.rs` | 836 | - |
+| `crates\ferrous-engine\src\tests\output.rs` | 774 | - |
 | `crates\ferrous-engine\src\logging.rs` | 763 | log_dir, log_path, init, scrub |
+| `crates\ferrous-engine\src\tests\preview.rs` | 689 | - |
+| `crates\ferrous-engine\src\tests\link.rs` | 657 | - |
 | `crates\ferrous-engine\src\links.rs` | 623 | - |
+| `crates\ferrous-engine\src\tests\encoder.rs` | 564 | - |
 | `crates\ferrous-engine\src\studio.rs` | 527 | TakePlan, StudioState, StudioError, StudioChange, forced_available, program_index, enabled, preview, index_in, enable, +6 more |
+| `crates\ferrous-engine\src\tests\capture.rs` | 416 | - |
 | `crates\ferrous-engine\src\perf.rs` | 371 | - |
+| `crates\ferrous-engine\src\tests\settings.rs` | 357 | - |
 | `crates\ferrous-engine\src\transition.rs` | 154 | TransitionStatus, duration_frames, progress, kind_name |
+| `crates\ferrous-engine\src\tests\misc.rs` | 58 | - |
+| `crates\ferrous-engine\src\tests\mod.rs` | 18 | - |
 
 ## ferrous-link
 

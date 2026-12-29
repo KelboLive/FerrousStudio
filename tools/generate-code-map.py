@@ -80,7 +80,11 @@ def scan_crate(crate_path: Path, crate_name: str) -> list[tuple[str, int, str]]:
         # Skip top-level tests/ and examples/ directories, but keep nested test modules
         rel_root = Path(root).relative_to(src_dir)
         if rel_root.parts and rel_root.parts[0] in ("tests", "examples"):
-            continue
+            # Skip if this is the top-level tests/ or examples/ directory
+            # But allow nested test modules (e.g., gpu/tests/, settings/tests/)
+            if len(rel_root.parts) == 1:
+                # Don't skip entirely - include the files but mark them as test files
+                pass
         
         for file in files:
             if not file.endswith(".rs"):
