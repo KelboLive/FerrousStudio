@@ -1,3 +1,9 @@
+//! Settings UI: the settings window and its pages.
+//!
+//! This file implements the settings UI: the main window, page navigation,
+//! and the settings forms. Agents working on settings UI or settings pages
+//! should read this first.
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 

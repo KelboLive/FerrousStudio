@@ -1,3 +1,9 @@
+//! Theme: colors, fonts, and visual styling for the egui UI.
+//!
+//! This file defines the app's theme: colors, fonts, visual styles, and
+//! how they're applied to egui widgets. Agents working on UI appearance
+//! or styling should read this first.
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use eframe::egui::{self, Color32, CornerRadius, Stroke, Visuals};

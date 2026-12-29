@@ -1,3 +1,10 @@
+//! The main application: window, state, and the render loop.
+//!
+//! This is the heart of the app: it owns the FerrousApp struct, manages the
+//! render loop, handles user input, and coordinates between the engine and UI.
+//! Agents working on app behavior, state management, or the render loop should
+//! read this first.
+
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
