@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 279
-**Total lines:** 233,068
+**Total lines:** 233,090
 
 ## app
 
@@ -128,7 +128,7 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-audio\src\filters.rs` | 444 | FilterChain, config, set, vst3_mut, process |
 | `crates\ferrous-audio\src\device_watch.rs` | 164 | - |
 | `crates\ferrous-audio\src\goxlr.rs` | 137 | GoxlrChannel, GoxlrDevice, detect, build_channels |
-| `crates\ferrous-audio\src\resample.rs` | 78 | LinearResampler, new, process |
+| `crates\ferrous-audio\src\resample.rs` | 83 | LinearResampler, new, process |
 
 ## ferrous-bench
 
@@ -161,7 +161,7 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-capture\src\text.rs` | 372 | TextStyleConfig, TextSource, resolve_font, render_text, new |
 | `crates\ferrous-capture\src\activity.rs` | 326 | SourceActivity, ActivityGate, new, set, matches, video, audio, resume_generation, wait_for_video |
 | `crates\ferrous-capture\src\stuck.rs` | 267 | reap_stuck_captures, stuck_captures, stuck_capture_threads |
-| `crates\ferrous-capture\src\basic.rs` | 258 | ColorSource, ImageSource, TestPatternSource, new, open, frame_at |
+| `crates\ferrous-capture\src\basic.rs` | 263 | ColorSource, ImageSource, TestPatternSource, new, open, frame_at |
 | `crates\ferrous-capture\src\appaudio.rs` | 247 | AppAudioSource, start, start_pid |
 | `crates\ferrous-capture\src\screen.rs` | 92 | - |
 
@@ -179,7 +179,7 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-core\src\library.rs` | 281 | Active, Library, Kind, sanitize, open, default_root, profile_path, collection_path, profiles, collections, +9 more |
 | `crates\ferrous-core\src\filters.rs` | 227 | Filter, AudioFilter, VideoFilter, same_instance, label, defaults, new, AudioFilters, VideoFilters |
 | `crates\ferrous-core\src\source_id.rs` | 162 | DisplayId, WindowId, is_empty, describe |
-| `crates\ferrous-core\src\paths.rs` | 150 | config_dir, write_atomic, default_recording_dir |
+| `crates\ferrous-core\src\paths.rs` | 154 | config_dir, write_atomic, default_recording_dir |
 | `crates\ferrous-core\src\lib.rs` | 23 | - |
 
 ## ferrous-encode
@@ -336,7 +336,7 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-render\src\matte.rs` | 229 | Mask, MatteWorker, start, submit, mask, error, apply_mask |
 | `crates\ferrous-render\src\gpu\timing.rs` | 229 | - |
 | `crates\ferrous-render\src\usage.rs` | 126 | ProcessUsage, vram_mb, since, process_usage |
-| `crates\ferrous-render\src\gpu\jfif_full_chroma_tests.rs` | 121 | - |
+| `crates\ferrous-render\src\gpu\jfif_full_chroma_tests.rs` | 125 | - |
 
 ## ferrous-sysmon
 
@@ -364,7 +364,7 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-tiktok\src\auth.rs` | 187 | LoginFlow |
 | `crates\ferrous-tiktok\src\live\proto.rs` | 169 | PushFrame, Heartbeat, EnterRoom, Response, Envelope, User, Identity, Chat, Like, Image, +6 more |
 | `crates\ferrous-tiktok\src\store.rs` | 69 | MemoryStore, KeyringStore, new, TokenStore |
-| `crates\ferrous-tiktok\src\error.rs` | 39 | Error, Result |
+| `crates\ferrous-tiktok\src\error.rs` | 43 | Error, Result |
 | `crates\ferrous-tiktok\src\lib.rs` | 38 | - |
 | `crates\ferrous-tiktok\src\live\mod.rs` | 18 | - |
 
