@@ -159,6 +159,8 @@ struct Item {
     at: String,
     /// When its entrance begins; a short burst is staggered so rows can be read.
     born: Instant,
+    /// A large gift enters the feed when its takeover leaves the top.
+    receipt_pending: bool,
     /// Height measured when this row was last laid out. Rows in the window refresh it every frame;
     /// rows outside it use the last value (or an estimate) instead of being laid out.
     height: Option<f32>,
@@ -729,10 +731,23 @@ impl LiveChat {
             .max(now)
             .min(now + Duration::from_millis(240));
         self.arrival_tail = born;
+        let receipt_pending = match &kind {
+            Kind::Gift {
+                viewer,
+                gift,
+                done: true,
+                ..
+            } => self
+                .big
+                .iter()
+                .any(|big| big.viewer.id == viewer.id && big.gift.id == gift.id),
+            _ => false,
+        };
         self.feed.push_back(Item {
             kind,
             at: chrono::Local::now().format("%-I:%M %p").to_string(),
             born,
+            receipt_pending,
             height: None,
         });
         self.feed_rev = self.feed_rev.wrapping_add(1);
@@ -831,6 +846,14 @@ impl LiveChat {
                             *c = count;
                             *d = streak_done;
                         }
+                        if streak_done
+                            && self
+                                .big
+                                .iter()
+                                .any(|big| big.viewer.id == viewer.id && big.gift.id == gift.id)
+                        {
+                            item.receipt_pending = true;
+                        }
                         // The line's text (count, combo suffix) changed, so its cached height is stale.
                         item.height = None;
                     }
@@ -913,8 +936,7 @@ impl LiveChat {
             self.big.push_back(t.clone());
             // Shown one after another while the panel is drawn; nothing empties it while it isn't.
             if self.big.len() > BIG_MAX {
-                self.big.pop_front();
-                self.big_since = None;
+                self.next_big();
             }
         }
         // More of the same from the same person is one thank-you.
@@ -955,7 +977,16 @@ impl LiveChat {
     }
 
     fn next_big(&mut self) {
-        self.big.pop_front();
+        if let Some(finished) = self.big.pop_front() {
+            if let Some(item) = self.feed.iter_mut().find(|item| {
+                item.receipt_pending
+                    && matches!(&item.kind, Kind::Gift { viewer, gift, .. }
+                        if viewer.id == finished.viewer.id && gift.id == finished.gift.id)
+            }) {
+                item.receipt_pending = false;
+                item.born = Instant::now();
+            }
+        }
         self.big_since = None;
     }
 
@@ -1074,8 +1105,12 @@ impl LiveChat {
             let full = item
                 .height
                 .unwrap_or_else(|| estimate_row_height(&item.kind, k, width));
-            let progress = entrance(item.born, now, animate);
-            revealing |= progress < 1.0;
+            let progress = if item.receipt_pending {
+                0.0
+            } else {
+                entrance(item.born, now, animate)
+            };
+            revealing |= !item.receipt_pending && progress < 1.0;
             let gap = if position == 0 { 0.0 } else { spacing };
             self.row_heights.push((full + gap) * progress);
         }
@@ -1083,11 +1118,21 @@ impl LiveChat {
             ui.ctx().request_repaint();
         }
 
+        // A wheel gesture takes control immediately. Otherwise the automatic follow offset can
+        // override the same gesture before the scroll area reports its new position.
+        let manual_scroll = ui.input(|input| {
+            input.pointer.hover_pos().is_some_and(|p| rect.contains(p))
+                && input.smooth_scroll_delta.y.abs() > 0.0
+        });
+        if manual_scroll {
+            self.follow = false;
+            self.velocity = 0.0;
+        }
         // The top opening or closing moves the chat's upper edge: what is being read stays put.
-        if !self.follow && view.grew != 0.0 {
+        if !self.follow && !manual_scroll && view.grew != 0.0 {
             self.shown_offset = (self.shown_offset + view.grew).max(0.0);
         }
-        let hold = self.follow || view.grew != 0.0;
+        let hold = !manual_scroll && (self.follow || view.grew != 0.0);
         let mut area = egui::ScrollArea::vertical()
             .id_salt("tiktok-feed")
             .auto_shrink([false, false])
@@ -1120,7 +1165,11 @@ impl LiveChat {
             }
             for (offset, &i) in visible[first..last].iter().enumerate() {
                 let position = first + offset;
-                let progress = entrance(feed[i].born, now, animate);
+                let progress = if feed[i].receipt_pending {
+                    0.0
+                } else {
+                    entrance(feed[i].born, now, animate)
+                };
                 let full = feed[i]
                     .height
                     .unwrap_or_else(|| estimate_row_height(&feed[i].kind, k, width));
@@ -1173,7 +1222,7 @@ impl LiveChat {
             {
                 self.follow = false;
             }
-        } else if out.state.clamped_offset().y >= max - 4.0 {
+        } else if !manual_scroll && out.state.clamped_offset().y >= max - 4.0 {
             self.follow = true;
             self.unseen = 0;
             self.shown_offset = out.state.clamped_offset().y;
@@ -1443,6 +1492,32 @@ mod tests {
     }
 
     #[test]
+    fn large_gift_receipt_enters_after_its_takeover() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut c = chat(&rt);
+        let gift = GiftInfo {
+            id: 8,
+            name: "Star Fall".into(),
+            image_url: String::new(),
+            diamonds: 1_000,
+        };
+        c.apply(Event::Gift {
+            viewer: viewer(1),
+            gift,
+            count: 1,
+            streak_done: true,
+            group_id: 1,
+        });
+        assert_eq!(c.big.len(), 1);
+        assert!(c.feed[0].receipt_pending);
+        c.next_big();
+        assert!(!c.feed[0].receipt_pending);
+        assert!(c.feed[0].born.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
     fn counters_follow_the_room() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -1663,6 +1738,7 @@ mod tests {
             kind: Kind::Note("note".into()),
             at: "12:34".into(),
             born: Instant::now(),
+            receipt_pending: false,
             height: None,
         });
         feed.push_back(Item {
@@ -1676,6 +1752,7 @@ mod tests {
             },
             at: "12:34".into(),
             born: Instant::now(),
+            receipt_pending: false,
             height: None,
         });
         feed.push_back(Item {
@@ -1688,6 +1765,7 @@ mod tests {
             },
             at: "12:34".into(),
             born: Instant::now(),
+            receipt_pending: false,
             height: None,
         });
         let mut visible = VisibleFeed::default();
@@ -1705,6 +1783,7 @@ mod tests {
             },
             at: "12:34".into(),
             born: Instant::now(),
+            receipt_pending: false,
             height: None,
         });
         visible.refresh(&feed, &settings, 0);

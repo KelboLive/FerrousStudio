@@ -5,6 +5,7 @@ Newest first. What changed for people using the app. Older entries link to work 
 
 ## Unreleased
 
+- Large TikTok gifts now hold their chat receipt until the top celebration finishes, then the receipt grows and fades into the feed. Gift surfaces use a deeper violet palette, and wheel scrolling takes control of the chat immediately.
 - **TikTok LIVE chat arrives smoothly.** New messages and gift cards expand and fade into the feed; join summaries ease in; the large gift takeover fades and settles into place. The dock follows Ferrous's Animations switch even when Windows effects are off, and chat timestamps use 12-hour time.
 - **Browser GPU handoff handles edits and host failures.** Custom CSS applies, copies follow the source frame rate, and settled page or capture-size edits restart the host. If a running host fails, the normal browser path takes over on retry. Browser properties can enable the experimental path for all fixed-size browser sources in the collection in one step.
 - **Browser sources recover when the GPU handoff cannot start.** The WebView2 host now confirms

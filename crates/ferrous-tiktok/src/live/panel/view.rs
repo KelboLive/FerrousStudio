@@ -932,9 +932,9 @@ impl LiveChat {
         let look = &self.look;
         let s = (rect.width() / 430.0).clamp(0.78, 1.1) * self.settings.tile_scale.min(1.2);
         let [a, b, c] = [
-            Color32::from_rgb(74, 34, 184),
-            Color32::from_rgb(164, 54, 168),
-            Color32::from_rgb(255, 106, 120),
+            Color32::from_rgb(27, 21, 65),
+            Color32::from_rgb(67, 31, 94),
+            Color32::from_rgb(139, 43, 111),
         ];
         wash(p, rect, 6, 10, |u, v| {
             let d = (u * 0.3 + v * 0.82).min(1.0);
@@ -1997,9 +1997,9 @@ impl Rows<'_> {
                 card,
                 17.0 * k,
                 [
-                    Color32::from_rgb(106, 53, 216),
-                    Color32::from_rgb(179, 63, 174),
-                    Color32::from_rgb(255, 111, 125),
+                    Color32::from_rgb(57, 27, 91),
+                    Color32::from_rgb(121, 41, 119),
+                    Color32::from_rgb(207, 68, 130),
                 ],
             );
             // The picture is taller than its card, so it reads as something that landed on it.
