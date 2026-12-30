@@ -83,6 +83,8 @@ impl View {
 /// What the dock has room for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Level {
+    /// Compact live header and three rolling counters.
+    Compact,
     /// The numbers on one line.
     Line,
     /// The numbers over a low graph, and who to thank.
@@ -122,6 +124,7 @@ impl Plan {
     fn new(level: Level, width: f32, k: f32, supporters: usize, thanks: bool) -> Self {
         let s = k * (width / 430.0).clamp(0.76, 1.0);
         let head = match level {
+            Level::Compact => 116.0 * s,
             Level::Full => 246.0 * s,
             Level::Short => 168.0 * s,
             Level::Line => 58.0 * s,
@@ -287,16 +290,22 @@ impl LiveChat {
     ) -> f32 {
         let k = self.settings.tile_scale;
         let on_top = self.on_top();
-        let level = level_for(spare / k.max(0.85));
+        let level = if self.settings.show_details {
+            level_for(spare / k.max(0.85))
+        } else if spare >= 300.0 {
+            Level::Compact
+        } else {
+            Level::Line
+        };
         let plan = Plan::new(
             level,
             room.width(),
             k,
             self.stats.gifters.values().filter(|g| g.1 > 0).count(),
-            level != Level::Line && !self.thanks.is_empty(),
+            !matches!(level, Level::Line | Level::Compact) && !self.thanks.is_empty(),
         );
         let small = 58.0 * plan.s;
-        let shrink = level != Level::Line && !self.follow && view.long;
+        let shrink = !matches!(level, Level::Line | Level::Compact) && !self.follow && view.long;
         let open = view.open.go(if shrink { 0.0 } else { 1.0 }, 11.0, m);
         let big = view.big.go(f32::from(u8::from(on_top.is_some())), 8.0, m);
         let tall = (448.0 * plan.s).min(spare * 0.6).max(216.0);
@@ -512,6 +521,82 @@ impl LiveChat {
             return;
         }
         let p = faded(full);
+        if plan.level == Level::Compact {
+            let y = rect.top() + 23.0 * s;
+            p.circle_filled(pos2(left + 4.0 * s, y), 4.5 * s, PINK);
+            let status = self.trouble().unwrap_or_else(|| {
+                format!(
+                    "Live {}",
+                    self.live_since
+                        .map(|t| clock(t.elapsed()))
+                        .unwrap_or_default()
+                )
+            });
+            line(
+                &p,
+                pos2(left + 16.0 * s, y),
+                Align2::LEFT_CENTER,
+                &status,
+                look.strong(14.0 * s),
+                WHITE,
+                (menu.left() - left - 25.0 * s).max(1.0),
+            );
+            let tray = Rect::from_min_max(
+                pos2(left, rect.top() + 45.0 * s),
+                pos2(right, rect.top() + 111.0 * s),
+            );
+            p.rect_filled(tray, 12.0 * s, Color32::from_rgb(30, 34, 48));
+            p.rect_stroke(
+                tray,
+                12.0 * s,
+                egui::Stroke::new(1.0, PILL),
+                egui::StrokeKind::Inside,
+            );
+            let cell = tray.width() / 3.0;
+            for index in 1..3 {
+                let x = tray.left() + cell * index as f32;
+                p.vline(
+                    x,
+                    tray.top() + 12.0 * s..=tray.bottom() - 12.0 * s,
+                    egui::Stroke::new(1.0, PILL),
+                );
+            }
+            for (index, (value, label)) in [
+                (&view.viewers, "Viewers"),
+                (&view.diamonds, "Diamonds"),
+                (&view.cents, if usd { "Earnings" } else { "Gifts" }),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let x = tray.left() + cell * (index as f32 + 0.5);
+                let font = look.numbers((20.0 * s).min(cell * 0.26));
+                if index == 2 && !usd {
+                    line(
+                        &p,
+                        pos2(x, tray.top() + 26.0 * s),
+                        Align2::CENTER_CENTER,
+                        &group(u64::from(self.stats.gifts)),
+                        font,
+                        WHITE,
+                        cell - 6.0 * s,
+                    );
+                } else {
+                    let w = value.width(&p, &font);
+                    value.paint(&p, pos2(x - w / 2.0, tray.top() + 26.0 * s), &font, WHITE);
+                }
+                line(
+                    &p,
+                    pos2(x, tray.bottom() - 16.0 * s),
+                    Align2::CENTER_CENTER,
+                    label,
+                    look.text(11.0 * s),
+                    SOFT,
+                    cell - 4.0 * s,
+                );
+            }
+            return;
+        }
         let tall = plan.level == Level::Full;
         let head = Rect::from_min_size(rect.min, vec2(rect.width(), plan.head));
         self.graph(
@@ -1808,6 +1893,7 @@ impl LiveChat {
             });
         }
         ui.checkbox(&mut st.show_usd, "Show dollar estimates");
+        ui.checkbox(&mut st.show_details, "Show detailed graph and supporters");
         if st.show_usd {
             ui.horizontal(|ui| {
                 ui.label("Dollars per diamond");

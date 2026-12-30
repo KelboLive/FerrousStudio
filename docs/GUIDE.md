@@ -79,6 +79,7 @@ on its own when the session can't host a webview or the host fails. In the sourc
 TikTok LIVE chat uses Ferrous Studio's **Animations** switch for chat, join and gift entrances, even when Windows animation effects are off. Message timestamps use 12-hour time.
 Large gifts appear at the top first, then their receipt enters the chat as the celebration leaves. You can still watch another LIVE from the dock before starting your own.
 During a large gift, the viewer, diamond and estimated earnings counters stay visible above the gift card. Recent room activity appears between the filters and chat when there is room.
+Chat options can show the expanded graph and supporters in place of the compact counters.
 
 **On the preview:** drag to move, drag the corners to resize, and hold **Alt** while dragging an edge to crop. The round
 handle turns it. Sources snap to edges and to each other.

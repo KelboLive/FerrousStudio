@@ -65,6 +65,8 @@ pub struct ChatSettings {
     pub show_likes: bool,
     /// Show what the diamonds are worth in dollars.
     pub show_usd: bool,
+    /// Show the expanded graph, supporters and thank-you area above chat.
+    pub show_details: bool,
     /// US dollars per diamond for that figure (creators commonly see about half a cent).
     pub usd_per_diamond: f64,
     /// Size of the number tiles and of the chat (1.0 = medium).
@@ -88,6 +90,7 @@ impl Default for ChatSettings {
             show_joins: false,
             show_likes: false,
             show_usd: true,
+            show_details: false,
             usd_per_diamond: USD_PER_DIAMOND,
             tile_scale: 1.0,
             text_scale: 1.0,
@@ -1159,9 +1162,8 @@ impl LiveChat {
             ui.spacing_mut().item_spacing.y = 0.0;
             let (first, last, above) = feed_window(heights, 0.0, viewport.y_range(), FEED_OVERSCAN);
             let last = last.min(first.saturating_add(FEED_WINDOW_MAX));
-            let short = (viewport.height() - stack_height(heights, 0.0) - 15.0 * k).max(0.0);
-            if above + short > 0.0 {
-                ui.add_space(above + short);
+            if above > 0.0 {
+                ui.add_space(above);
             }
             for (offset, &i) in visible[first..last].iter().enumerate() {
                 let position = first + offset;

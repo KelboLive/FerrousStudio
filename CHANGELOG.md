@@ -5,6 +5,7 @@ Newest first. What changed for people using the app. Older entries link to work 
 
 ## Unreleased
 
+- TikTok LIVE defaults to a compact three-counter header and starts a short chat at the top of its feed. The expanded graph and supporters remain available from Chat options.
 - TikTok LIVE places recent room activity above chat, uses underlined tabs, and keeps rolling viewer, diamond and earnings counters above a large gift. The existing graph and controls remain available.
 - The TikTok gift receipt rearranges its text at narrow dock widths, and chat headers reserve timestamp space only when it fits.
 - Large TikTok gifts now hold their chat receipt until the top celebration finishes, then the receipt grows and fades into the feed. Gift surfaces use a deeper violet palette, and wheel scrolling takes control of the chat immediately.
