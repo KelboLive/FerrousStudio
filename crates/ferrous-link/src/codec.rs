@@ -1106,12 +1106,12 @@ mod tests {
                     .zip(prev.data.par_chunks(n))
                     .map(|(a, b)| {
                         let diff: Vec<u8> = a.iter().zip(b).map(|(x, y)| x ^ y).collect();
-                        lz4_flex::compress_prepend_size(&diff)
+                        lz4_flex::block::compress_prepend_size(&diff)
                     })
                     .collect(),
                 _ => cur
                     .par_chunks(n)
-                    .map(lz4_flex::compress_prepend_size)
+                    .map(lz4_flex::block::compress_prepend_size)
                     .collect(),
             };
             self.prev = Some(frame.clone());
