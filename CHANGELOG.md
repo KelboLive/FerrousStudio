@@ -3,7 +3,7 @@
 Newest first. What changed for people using the app. Older entries link to work logs that are now in
 [`docs/archive`](docs/archive/README.md).
 
-## Unreleased
+## v1.3.0 - 2026-12-30
 
 - TikTok LIVE chat has grouped dark context menus, message actions, a username/recent-account switcher, reading anchors and Resume live. Questions can be answered, dismissed or restored. Gift spotlights have adjustable durations, visible actions and reliable receipts when skipped; counters keep stable digit widths and earnings are labeled as estimates.
 
