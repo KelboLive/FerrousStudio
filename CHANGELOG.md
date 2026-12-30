@@ -5,6 +5,7 @@ Newest first. What changed for people using the app. Older entries link to work 
 
 ## Unreleased
 
+- TikTok LIVE places recent room activity above chat, uses underlined tabs, and keeps rolling viewer, diamond and earnings counters above a large gift. The existing graph and controls remain available.
 - The TikTok gift receipt rearranges its text at narrow dock widths, and chat headers reserve timestamp space only when it fits.
 - Large TikTok gifts now hold their chat receipt until the top celebration finishes, then the receipt grows and fades into the feed. Gift surfaces use a deeper violet palette, and wheel scrolling takes control of the chat immediately.
 - **TikTok LIVE chat arrives smoothly.** New messages and gift cards expand and fade into the feed; join summaries ease in; the large gift takeover fades and settles into place. The dock follows Ferrous's Animations switch even when Windows effects are off, and chat timestamps use 12-hour time.

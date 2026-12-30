@@ -210,7 +210,15 @@ impl LiveChat {
         let chat = Rect::from_min_max(pos2(room.left(), y), room.max);
         if self.live_since.is_some() || self.feed.len() >= 2 {
             y += self.filters(ui, inner(y)) + 8.0;
-            let foot = if room.height() >= 420.0 && self.live_since.is_some() {
+            if room.height() >= 420.0 && self.live_since.is_some() {
+                let activity = Rect::from_min_size(
+                    pos2(room.left(), y),
+                    vec2(room.width(), 42.0 * self.settings.text_scale.min(1.2)),
+                );
+                self.joined(ui, activity, pad, &mut m);
+                y = activity.bottom() + 8.0;
+            }
+            let foot = if room.height() < 420.0 && self.live_since.is_some() {
                 42.0 * self.settings.text_scale.min(1.2)
             } else {
                 0.0
@@ -344,14 +352,60 @@ impl LiveChat {
             let age = age.as_secs_f32();
             let enter = if m.animate { ease(age / 0.45) } else { 1.0 };
             m.moving |= enter < 1.0;
-            let arriving = rect.translate(vec2(0.0, (1.0 - enter) * 20.0));
+            let card = Rect::from_min_max(pos2(rect.left(), rect.top() + 72.0 * plan.s), rect.max);
+            let arriving = card.translate(vec2(0.0, (1.0 - enter) * 20.0));
             self.big_gift(ui, &faded(big * enter), arriving, &t, age, Some(act), m);
         } else if big > 0.001 {
             if let Some(t) = view.leaving.clone() {
-                self.big_gift(ui, &faded(big), rect, &t, 99.0, None, m);
+                let card =
+                    Rect::from_min_max(pos2(rect.left(), rect.top() + 72.0 * plan.s), rect.max);
+                self.big_gift(ui, &faded(big), card, &t, 99.0, None, m);
             }
         } else {
             view.leaving = None;
+        }
+        if big > 0.001 {
+            if big >= 0.999 {
+                let viewers = group(self.stats.viewers);
+                let diamonds = group(self.stats.diamonds);
+                let cents = (self.dollars(self.stats.diamonds) * 100.0).round() as u64;
+                let money = format!("${:.2}", cents as f64 / 100.0);
+                view.viewers.set(self.stats.viewers, &viewers, m.animate);
+                view.diamonds.set(self.stats.diamonds, &diamonds, m.animate);
+                view.cents.set(cents, &money, m.animate);
+                for roll in [&mut view.viewers, &mut view.diamonds, &mut view.cents] {
+                    m.moving |= roll.tick(m.dt);
+                }
+            }
+            let tray = Rect::from_min_max(
+                rect.min + vec2(PAD * plan.s, 7.0 * plan.s),
+                pos2(rect.right() - PAD * plan.s, rect.top() + 65.0 * plan.s),
+            );
+            let p = faded(big);
+            p.rect_filled(tray, 11.0 * plan.s, Color32::from_rgb(31, 35, 48));
+            let values = [&view.viewers, &view.diamonds, &view.cents];
+            let labels = ["Viewers", "Diamonds", "Earnings"];
+            let cell = tray.width() / 3.0;
+            for (i, (value, label)) in values.into_iter().zip(labels).enumerate() {
+                let x = tray.left() + (i as f32 + 0.5) * cell;
+                let font = self.look.numbers((19.0 * plan.s).min(cell * 0.27));
+                let w = value.width(&p, &font);
+                value.paint(
+                    &p,
+                    pos2(x - w / 2.0, tray.top() + 21.0 * plan.s),
+                    &font,
+                    WHITE,
+                );
+                line(
+                    &p,
+                    pos2(x, tray.bottom() - 13.0 * plan.s),
+                    Align2::CENTER_CENTER,
+                    label,
+                    self.look.text(11.0 * plan.s),
+                    SOFT,
+                    cell - 4.0 * plan.s,
+                );
+            }
         }
         h
     }
@@ -1165,23 +1219,9 @@ impl LiveChat {
             let g = p.layout_no_wrap(
                 text.to_owned(),
                 look.strong(size),
-                if on {
-                    Color32::from_rgb(21, 22, 28)
-                } else {
-                    SOFT
-                },
+                if on { WHITE } else { SOFT },
             );
-            let c = (n > 0).then(|| {
-                p.layout_no_wrap(
-                    compact(n as u64),
-                    look.strong(size),
-                    if on {
-                        Color32::from_rgb(21, 22, 28)
-                    } else {
-                        ink
-                    },
-                )
-            });
+            let c = (n > 0).then(|| p.layout_no_wrap(compact(n as u64), look.strong(size), ink));
             let w = g.size().x + c.as_ref().map_or(0.0, |c| c.size().x + 0.45 * size) + 1.7 * size;
             let r = Rect::from_min_size(pos2(x, rect.top()), vec2(w, h));
             let hit = ui
@@ -1192,12 +1232,19 @@ impl LiveChat {
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             hit.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, text));
-            let fill = match (on, hit.hovered()) {
-                (true, _) => WHITE,
-                (_, true) => mix(PILL, WHITE, 0.12),
-                _ => PILL,
-            };
-            p.rect_filled(r, h / 2.0, fill);
+            if hit.hovered() && !on {
+                p.rect_filled(r, 7.0, WHITE.gamma_multiply(0.08));
+            }
+            if on {
+                p.rect_filled(
+                    Rect::from_min_max(
+                        pos2(r.left() + 0.55 * size, r.bottom() - 3.0),
+                        pos2(r.right() - 0.55 * size, r.bottom()),
+                    ),
+                    2.0,
+                    PINK,
+                );
+            }
             if hit.has_focus() {
                 p.rect_stroke(
                     r,
