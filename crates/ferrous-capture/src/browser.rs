@@ -2994,13 +2994,23 @@ mod tests {
         crate::webview_host::FAIL_AFTER_READY_FOR_TEST.store(true, Ordering::Relaxed);
         let _reset = Reset;
         let first = BrowserSource::start(page, 200, 100, 30, "", true).expect("GPU host start");
-        for _ in 0..100 {
+        // The host thread clears its alive flag only after WebView2 teardown finishes, and that
+        // teardown is slow and load-dependent (browser-process shutdown). The deadline is a hang
+        // guard, not a timing guarantee: the notice must happen, and the logged time makes a
+        // regression visible. Measured here at ~70-85 ms; CI runners can be far slower.
+        let start = Instant::now();
+        let mut noticed: Option<Duration> = None;
+        while start.elapsed() < Duration::from_secs(15) {
             if !first.is_alive() {
+                noticed = Some(start.elapsed());
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(!first.is_alive(), "the failed host must be noticed");
+        match noticed {
+            Some(w) => eprintln!("host-death notice took {w:?}"),
+            None => panic!("the failed host must be noticed within 15 s"),
+        }
         drop(first);
         crate::webview_host::FAIL_AFTER_READY_FOR_TEST.store(false, Ordering::Relaxed);
         let mut retry = BrowserSource::start(page, 200, 100, 30, "", true).expect("CDP retry");
