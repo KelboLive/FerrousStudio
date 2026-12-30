@@ -1253,7 +1253,8 @@ impl LiveChat {
         if !self.follow {
             let words = match self.unseen {
                 0 => "Newest".to_owned(),
-                n => format!("{} new", group(n as u64)),
+                1 => "1 new message".to_owned(),
+                n => format!("{} new messages", group(n as u64)),
             };
             let size = 14.0 * k.min(1.2);
             let w = paint::button_width(ui.painter(), &self.look, &words, true, size);
@@ -1263,8 +1264,8 @@ impl LiveChat {
                 text: &words,
                 icon: Some(Icon::Down),
                 size,
-                fill: paint::PINK,
-                ink: paint::ON_PINK,
+                fill: Color32::from_rgb(82, 28, 54),
+                ink: Color32::WHITE,
                 radius: r.height() / 2.0,
             };
             let id = ui.scope_id().with("tiktok-unseen");

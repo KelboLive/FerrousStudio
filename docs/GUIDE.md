@@ -77,7 +77,7 @@ handed straight from the graphics card instead of copied through memory every fr
 on its own when the session can't host a webview or the host fails. In the source's properties, you can enable it for all fixed-size browser sources in the collection at once; auto-sized sources are skipped. Undo restores the collection. A settled page, CSS, frame-rate or capture-size edit restarts the GPU host, which reloads the page.
 
 TikTok LIVE chat uses Ferrous Studio's **Animations** switch for chat, join and gift entrances, even when Windows animation effects are off. Message timestamps use 12-hour time.
-Large gifts appear at the top first, then their receipt enters the chat as the celebration leaves. You can still watch another LIVE from the dock before starting your own.
+Large gifts appear at the top first. Select the spotlight to mark a gift thanked or defer it. Its receipt enters chat as the celebration leaves. The composer’s gift shortcut selects gift receipts. Press Enter in the draft field to copy the message and open the current room on TikTok. Chat options include the repost reminder. You can still watch another LIVE from the dock before starting your own.
 During a large gift, the viewer, diamond and estimated earnings counters stay visible above the gift card. Recent room activity appears between the filters and chat when there is room.
 Chat options can show the expanded graph and supporters in place of the compact counters.
 

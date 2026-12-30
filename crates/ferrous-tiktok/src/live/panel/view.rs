@@ -7,7 +7,42 @@ use super::*;
 use egui::{pos2, vec2, Align2, Painter, Pos2, Rect, Shape, Vec2};
 
 /// Side padding, the same for the numbers and the chat.
-const PAD: f32 = 16.0;
+const PAD: f32 = 15.0;
+
+/// Bundled ornamental artwork; room text, portraits, and gift pictures remain live.
+fn chrome(p: &Painter, dest: Rect, source: Rect) {
+    let id = egui::Id::unique("tiktok-live-chrome");
+    let cached = p.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id));
+    let tex = cached.unwrap_or_else(|| {
+        let im = image::load_from_memory(include_bytes!("live-chrome.png"))
+            .expect("bundled dock artwork")
+            .into_rgba8();
+        let tex = p.ctx().load_texture(
+            "TikTok dock artwork",
+            egui::ColorImage::from_rgba_unmultiplied(
+                [im.width() as usize, im.height() as usize],
+                im.as_raw(),
+            ),
+            egui::TextureOptions::LINEAR,
+        );
+        p.ctx().data_mut(|d| d.insert_temp(id, tex.clone()));
+        tex
+    });
+    let uv = |pt: Pos2| pos2(pt.x / 888.0, pt.y / 408.0);
+    p.image(
+        tex.id(),
+        dest,
+        Rect::from_min_max(uv(source.min), uv(source.max)),
+        WHITE,
+    );
+}
+fn chrome_icon(p: &Painter, i: usize, at: Pos2, size: f32) {
+    chrome(
+        p,
+        Rect::from_center_size(at, Vec2::splat(size)),
+        Rect::from_min_size(pos2((40 * i) as f32, 370.0), Vec2::splat(36.0)),
+    );
+}
 
 /// A "+5" on its way up from the number it was added to.
 struct Plus {
@@ -194,22 +229,10 @@ impl LiveChat {
             y = card.min_rect().bottom() + 10.0;
             view.grew = 0.0;
         } else {
-            let mut spare = room.height();
-            let mut card = ui.new_child(egui::UiBuilder::new().max_rect(inner(y)));
-            // Measured last frame: the reminder comes and goes on a click, not every frame.
-            let id = ui.scope_id().with("tiktok-repost-h");
-            spare -= ui.ctx().data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0);
+            let spare = room.height();
             let h = self.top(ui, room, spare, &mut view, &mut m, &mut act);
             top = Rect::from_min_size(room.min, vec2(room.width(), h));
             y += h + 12.0;
-            card.set_max_height(0.0);
-            let mut card = ui.new_child(egui::UiBuilder::new().max_rect(inner(y)));
-            let start = card.cursor().top();
-            self.repost_ui(&mut card);
-            let used = card.min_rect().bottom() - start;
-            let used = if used > 4.0 { used + 12.0 } else { 0.0 };
-            ui.ctx().data_mut(|d| d.insert_temp(id, used));
-            y += used;
         }
 
         let chat = Rect::from_min_max(pos2(room.left(), y), room.max);
@@ -221,9 +244,59 @@ impl LiveChat {
                     vec2(room.width(), 42.0 * self.settings.text_scale.min(1.2)),
                 );
                 let strip = activity.shrink2(vec2(pad, 2.0));
-                ui.painter()
-                    .rect_filled(strip, 10.0, Color32::from_rgb(32, 35, 48));
-                self.joined(ui, strip, pad, &mut m);
+                chrome(
+                    ui.painter(),
+                    strip,
+                    Rect::from_min_size(pos2(0.0, 289.0), vec2(883.0, 75.0)),
+                );
+                self.forget_old();
+                let k =
+                    (strip.width() / 430.0).clamp(0.58, 1.0) * self.settings.text_scale.min(1.2);
+                let mid = strip.center().y;
+                let left = strip.left() + 15.0 * k;
+                chrome_icon(ui.painter(), 0, pos2(left + 12.0 * k, mid), 20.0 * k);
+                let phase = self.joins.back().map_or(1.0, |(time, _)| {
+                    if m.animate {
+                        ease(time.elapsed().as_secs_f32() / 0.35)
+                    } else {
+                        1.0
+                    }
+                });
+                m.moving |= phase < 1.0;
+                line(
+                    ui.painter(),
+                    pos2(left + 35.0 * k, mid + (1.0 - phase) * 4.0),
+                    Align2::LEFT_CENTER,
+                    &format!("{} joined", self.joins.len()),
+                    self.look.strong(14.0 * k),
+                    WHITE,
+                    88.0 * k,
+                );
+                let gifts = self.stats.gifts;
+                chrome_icon(ui.painter(), 3, pos2(left + 148.0 * k, mid), 20.0 * k);
+                line(
+                    ui.painter(),
+                    pos2(left + 166.0 * k, mid),
+                    Align2::LEFT_CENTER,
+                    &format!("{gifts} {}", if gifts == 1 { "gift" } else { "gifts" }),
+                    self.look.strong(14.0 * k),
+                    WHITE,
+                    75.0 * k,
+                );
+                ui.interact(
+                    strip,
+                    ui.scope_id().with("room-activity"),
+                    egui::Sense::hover(),
+                )
+                .on_hover_ui(|ui| {
+                    if let Some((_, v)) = self.joins.back() {
+                        ui.label(format!("{} joined", v.display()));
+                    }
+                    ui.label(format!(
+                        "{} likes this minute",
+                        self.likes.iter().map(|l| l.1).sum::<u32>()
+                    ));
+                });
                 y = activity.bottom() + 8.0;
             }
             let foot = if room.height() < 420.0 && self.live_since.is_some() {
@@ -238,17 +311,87 @@ impl LiveChat {
                     pos2(room.left() + pad, room.bottom() - compose_h + 5.0),
                     pos2(room.right() - pad, room.bottom() - 6.0),
                 );
-                let action = Rect::from_min_max(pos2(row.right() - 86.0, row.top()), row.max);
-                let field = Rect::from_min_max(row.min, pos2(action.left() - 6.0, row.bottom()));
-                ui.put(
-                    field,
-                    egui::TextEdit::singleline(&mut self.draft).hint_text("Draft a message…"),
+                let size = row.height().min(row.width() * 0.12);
+                let gap = 6.0;
+                let field = Rect::from_min_max(
+                    row.min,
+                    pos2(row.right() - 3.0 * (size + gap), row.bottom()),
                 );
-                if ui
-                    .put(action, egui::Button::new("Open LIVE"))
-                    .on_hover_text("Copy your draft and open this room to send it on TikTok")
-                    .clicked()
+                let p = ui.painter().clone();
+                let surface = |r: Rect| {
+                    p.rect_filled(r, 8.0, Color32::from_rgb(29, 33, 45));
+                    p.rect_stroke(
+                        r,
+                        8.0,
+                        egui::Stroke::new(1.0, Color32::from_rgb(64, 69, 84)),
+                        egui::StrokeKind::Inside,
+                    );
+                };
+                surface(field);
+                let face = Rect::from_center_size(
+                    pos2(field.left() + size * 0.5, field.center().y),
+                    Vec2::splat(size),
+                );
+                chrome_icon(&p, 5, face.center(), size * 0.52);
+                let emoji = ui
+                    .interact(face, ui.scope_id().with("chat-emoji"), egui::Sense::click())
+                    .on_hover_text("Insert emoji");
+                egui::Popup::menu(&emoji).show(|ui| {
+                    ui.horizontal(|ui| {
+                        for e in ["🙂", "❤️", "👏", "🔥"] {
+                            if ui.button(e).clicked() {
+                                self.draft.push_str(e);
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+                let edit = Rect::from_min_max(pos2(face.right(), field.top()), field.max);
+                let text = ui.put(
+                    edit,
+                    egui::TextEdit::singleline(&mut self.draft)
+                        .frame(egui::Frame::NONE)
+                        .hint_text("Draft a message…"),
+                );
+                let open = text.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let mut send = false;
+                for (i, label) in [
+                    "Show gifts",
+                    "Show or hide estimated earnings",
+                    "Chat options",
+                ]
+                .into_iter()
+                .enumerate()
                 {
+                    let r = Rect::from_min_size(
+                        pos2(field.right() + gap + (size + gap) * i as f32, row.top()),
+                        vec2(size, row.height()),
+                    );
+                    surface(r);
+                    chrome_icon(&p, 6 + i, r.center(), size * 0.54);
+                    let hit = ui
+                        .interact(r, ui.scope_id().with(("footer", i)), egui::Sense::click())
+                        .on_hover_text(label);
+                    match i {
+                        0 if hit.clicked() => {
+                            self.settings.tab = Tab::Gifts;
+                            self.follow = true;
+                            self.unseen = 0;
+                        }
+                        1 if hit.clicked() => self.settings.show_usd = !self.settings.show_usd,
+                        2 => {
+                            egui::Popup::menu(&hit).show(|ui| {
+                                send = ui.button("Copy draft and open LIVE").clicked();
+                                self.menu_ui(ui, &mut act);
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                text.on_hover_text(
+                    "Enter copies your draft and opens the room to send it on TikTok",
+                );
+                if open || send {
                     if !self.draft.is_empty() {
                         ui.ctx().copy_text(self.draft.clone());
                     }
@@ -525,7 +668,11 @@ impl LiveChat {
         if r.hovered() || r.has_focus() {
             p.rect_filled(menu, 9.0, WHITE.gamma_multiply(0.14));
         }
-        look.icon(&p, menu.center(), 20.0, Icon::Menu, WHITE);
+        if plan.level == Level::Compact {
+            chrome_icon(&p, 4, menu.center(), 18.0 * s);
+        } else {
+            look.icon(&p, menu.center(), 20.0, Icon::Menu, WHITE);
+        }
         egui::Popup::menu(&r)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| self.menu_ui(ui, act));
@@ -672,7 +819,13 @@ impl LiveChat {
                     );
                 } else {
                     let w = value.width(&p, &font);
-                    value.paint(&p, pos2(x - w / 2.0, tray.top() + 26.0 * s), &font, WHITE);
+                    let y = tray.top() + 26.0 * s;
+                    let size = (cell - w - 10.0 * s).clamp(0.0, 20.0 * s);
+                    let left = x - (w + size + 5.0 * s) * 0.5;
+                    if size >= 8.0 * s {
+                        chrome_icon(&p, index, pos2(left + size * 0.5, y), size);
+                    }
+                    value.paint(&p, pos2(left + size + 5.0 * s, y), &font, WHITE);
                 }
                 line(
                     &p,
@@ -1163,131 +1316,87 @@ impl LiveChat {
             ),
         )
         .shrink2(vec2(PAD * s, 5.0 * s));
-        banner(
-            p,
-            card,
-            17.0 * s,
-            [
-                Color32::from_rgb(37, 20, 72),
-                Color32::from_rgb(48, 27, 79),
-                Color32::from_rgb(28, 49, 94),
-            ],
-        );
-        p.rect_stroke(
-            card,
-            17.0 * s,
-            egui::Stroke::new(1.2 * s, PINK),
-            egui::StrokeKind::Inside,
-        );
-        // Fixed star positions keep the art quiet while the entire card moves.
-        for i in 0..28 {
-            let x = card.left() + card.width() * (0.05 + 0.90 * ((i * 37 % 101) as f32 / 101.0));
-            let y = card.top() + card.height() * (0.07 + 0.85 * ((i * 61 % 97) as f32 / 97.0));
-            p.circle_filled(
-                pos2(x, y),
-                if i % 5 == 0 { 1.25 * s } else { 0.65 * s },
-                Color32::from_white_alpha(68),
-            );
-        }
-        let image_side = (card.height() * 0.74).min(card.width() * 0.31);
+        chrome(p, card, Rect::from_min_size(Pos2::ZERO, vec2(888.0, 287.0)));
+        let y = card.center().y;
+        let side = (card.width() * 0.15).min(66.0 * s);
+        let portrait = pos2(card.left() + side * 0.72, y - 6.0 * s);
+        p.circle_filled(portrait, side * 0.52, PINK);
+        avatar(p, &self.look, &self.pictures, &t.viewer, portrait, side);
+        let art = (card.width() * 0.34).min(card.height() * 0.91);
         gift_picture(
             p,
             &self.pictures,
             &t.gift,
-            pos2(
-                card.right() - image_side * 0.62,
-                card.top() + card.height() * 0.43,
-            ),
-            image_side,
+            pos2(card.right() - card.width() * 0.23, y),
+            art,
         );
-        let avatar_side = 35.0 * s;
-        let name_x = card.left() + 13.0 * s + avatar_side + 8.0 * s;
-        let text_right = (card.right() - image_side * 1.2).max(name_x + 55.0 * s);
-        avatar(
-            p,
-            &self.look,
-            &self.pictures,
-            &t.viewer,
-            pos2(
-                card.left() + 13.0 * s + avatar_side / 2.0,
-                card.top() + 30.0 * s,
-            ),
-            avatar_side,
-        );
+        let x = portrait.x + side * 0.5 + 14.0 * s;
+        let wide = (card.right() - art - x - 4.0 * s).max(1.0);
         line(
             p,
-            pos2(name_x, card.top() + 25.0 * s),
+            pos2(x, y - 32.0 * s),
             Align2::LEFT_CENTER,
             t.viewer.display(),
-            self.look.strong(20.0 * s),
+            self.look.strong(23.0 * s),
             WHITE,
-            text_right - name_x,
+            wide,
         );
         line(
             p,
-            pos2(name_x, card.top() + 47.0 * s),
+            pos2(x, y - 6.0 * s),
             Align2::LEFT_CENTER,
             &format!("sent {}", say_gift(&t.gift, t.count)),
-            self.look.text(14.0 * s),
+            self.look.text(16.0 * s),
             SOFT,
-            text_right - name_x,
+            wide,
         );
-        let badge = Rect::from_min_size(
-            pos2(name_x - 4.0 * s, card.top() + 60.0 * s),
-            vec2((text_right - name_x + 6.0 * s).min(145.0 * s), 26.0 * s),
+        let value = format!("{} diamonds", group(t.diamonds()));
+        let font = self.look.strong(15.0 * s);
+        let w = (p
+            .layout_no_wrap(value.clone(), font.clone(), WHITE)
+            .size()
+            .x
+            + 32.0 * s)
+            .min(wide);
+        let badge = Rect::from_min_size(pos2(x, y + 15.0 * s), vec2(w, 26.0 * s));
+        banner(
+            p,
+            badge,
+            13.0 * s,
+            [
+                Color32::from_rgb(245, 42, 130),
+                Color32::from_rgb(207, 34, 126),
+                Color32::from_rgb(158, 28, 114),
+            ],
         );
-        p.rect_filled(badge, 13.0 * s, Color32::from_rgb(173, 35, 109));
+        chrome_icon(p, 1, pos2(x + 13.0 * s, badge.center().y), 15.0 * s);
         line(
             p,
-            pos2(name_x, card.top() + 73.0 * s),
+            pos2(x + 24.0 * s, badge.center().y),
             Align2::LEFT_CENTER,
-            &format!("{} diamonds", group(t.diamonds())),
-            self.look.strong(15.0 * s),
+            &value,
+            font,
             WHITE,
-            text_right - name_x,
+            (w - 27.0 * s).max(1.0),
         );
-
-        let size = 13.0 * s.max(0.88);
-        let btn_h = 32.0 * s;
-        let mut x = card.left() + 14.0 * s;
-        let mut clicked = [false; 2];
-        for (i, (text, icon, fill, ink)) in [
-            (
-                "Thanked",
-                Some(Icon::Done),
-                WHITE,
-                Color32::from_rgb(59, 20, 112),
-            ),
-            ("Later", None, Color32::from_rgb(73, 40, 95), WHITE),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let width = button_width(p, &self.look, text, icon.is_some(), size);
-            let button_rect = Rect::from_min_size(
-                pos2(x, card.bottom() - btn_h - 11.0 * s),
-                vec2(width, btn_h),
-            );
-            x += width + 8.0 * s;
-            clicked[i] = button(
-                ui,
-                p,
-                &self.look,
-                ui.scope_id().with(("tiktok-big", i)),
-                button_rect,
-                Button {
-                    text,
-                    icon,
-                    size,
-                    fill,
-                    ink,
-                    radius: 10.0 * s,
-                },
-            )
-            .clicked();
-        }
-        if let (Some(act), true) = (act, clicked[0] || clicked[1]) {
-            *act = Some(Act::BigDone(clicked[0]));
+        if let Some(act) = act {
+            let hit = ui
+                .interact(
+                    card,
+                    ui.scope_id().with("gift-actions"),
+                    egui::Sense::click(),
+                )
+                .on_hover_text("Gift actions");
+            egui::Popup::menu(&hit).show(|ui| {
+                if ui.button("Mark thanked").clicked() {
+                    *act = Some(Act::BigDone(true));
+                    ui.close();
+                }
+                if ui.button("Later").clicked() {
+                    *act = Some(Act::BigDone(false));
+                    ui.close();
+                }
+            });
         }
     }
 
@@ -1528,6 +1637,7 @@ impl LiveChat {
             }
         }
         let h = (size * 2.35).round();
+        let extra = ((rect.width() - measure(size, short)) / 4.0).max(0.0);
         let mut x = rect.left();
         for (tab, text, n, ink) in all {
             let text = if short && tab == Tab::All {
@@ -1543,7 +1653,7 @@ impl LiveChat {
             );
             let c = (n > 0).then(|| p.layout_no_wrap(compact(n as u64), look.strong(size), ink));
             let w = g.size().x + c.as_ref().map_or(0.0, |c| c.size().x + 0.45 * size) + 1.7 * size;
-            let r = Rect::from_min_size(pos2(x, rect.top()), vec2(w, h));
+            let r = Rect::from_min_size(pos2(x, rect.top()), vec2(w + extra, h));
             let hit = ui
                 .interact(
                     r,
@@ -1574,18 +1684,27 @@ impl LiveChat {
                 );
             }
             let ty = r.center().y - g.size().y / 2.0;
-            let tx = r.left() + 0.85 * size;
+            let tx = r.left() + 0.85 * size + extra * 0.5;
             let after = tx + g.size().x + 0.45 * size;
             p.galley(pos2(tx, ty), g, WHITE);
             if let Some(c) = c {
-                p.galley(pos2(after, ty), c, WHITE);
+                if tab == Tab::Gifts {
+                    p.rect_filled(
+                        Rect::from_min_size(pos2(after, ty), c.size()).expand2(vec2(3.0, 1.0)),
+                        8.0,
+                        PINK,
+                    );
+                    p.galley_with_override_text_color(pos2(after, ty), c, WHITE);
+                } else {
+                    p.galley(pos2(after, ty), c, WHITE);
+                }
             }
             if hit.clicked() && !on {
                 self.settings.tab = tab;
                 self.follow = true;
                 self.unseen = 0;
             }
-            x += w + 6.0;
+            x += w + extra + 6.0;
         }
         h
     }
@@ -2082,6 +2201,9 @@ impl LiveChat {
 
     fn menu_ui(&mut self, ui: &mut egui::Ui, act: &mut Option<Act>) {
         ui.set_min_width(230.0);
+        if self.settings.repost_reminder && self.state == State::Live {
+            ui.collapsing("Repost your LIVE", |ui| self.repost_ui(ui));
+        }
         let st = &mut self.settings;
         for (label, value) in [
             ("Size of the numbers", &mut st.tile_scale),
@@ -2209,7 +2331,7 @@ impl Rows<'_> {
                 count,
                 done,
                 ..
-            } => self.gift(ui, viewer, gift, *count, *done),
+            } => self.gift(ui, viewer, gift, *count, *done, at),
             Kind::Follow(v) => self.event(ui, v, "followed you", Icon::Follower, GREEN),
             Kind::Share(v) => self.event(ui, v, "shared your LIVE", Icon::Share, CYAN),
             Kind::Join(v) => self.note(ui, &format!("{} joined", v.display())),
@@ -2241,7 +2363,7 @@ impl Rows<'_> {
         answered: &mut bool,
     ) {
         let (k, look) = (self.k, self.look);
-        let side = 34.0 * k;
+        let side = 38.0 * k;
         let gutter = side + 10.0 * k;
         let end = if asks { 34.0 * k } else { 0.0 };
         let wide = (ui.available_width() - 2.0 * self.pad - gutter - end).max(40.0);
@@ -2249,7 +2371,7 @@ impl Rows<'_> {
             .painter()
             .layout(text.to_owned(), look.text(15.5 * k), WHITE, wide);
         let name = 17.0 * k;
-        let card = asks || mention;
+        let card = mention;
         let air = if card { 9.0 * k } else { 0.0 };
         let r = self.space(ui, (name + g.size().y + 1.0).max(side) + 2.0 * air);
         if card {
@@ -2349,7 +2471,15 @@ impl Rows<'_> {
         }
     }
 
-    fn gift(&self, ui: &mut egui::Ui, viewer: &Viewer, gift: &GiftInfo, count: u32, done: bool) {
+    fn gift(
+        &self,
+        ui: &mut egui::Ui,
+        viewer: &Viewer,
+        gift: &GiftInfo,
+        count: u32,
+        done: bool,
+        at: &str,
+    ) {
         let (k, look) = (self.k, self.look);
         let worth = u64::from(gift.diamonds) * u64::from(count);
         let verb = if done { "sent" } else { "is sending" };
@@ -2380,40 +2510,48 @@ impl Rows<'_> {
                 egui::StrokeKind::Inside,
             );
             let y = card.center().y;
-            avatar(
-                p,
-                look,
-                self.pictures,
-                viewer,
-                pos2(card.left() + 23.0 * k, y),
-                36.0 * k,
-            );
-            gift_picture(
-                p,
-                self.pictures,
-                gift,
-                pos2(card.right() - 27.0 * k, y),
-                44.0 * k,
-            );
-            let x = card.left() + 48.0 * k;
-            let wide = (card.right() - 51.0 * k - x).max(1.0);
+            let portrait = pos2(card.left() + 25.0 * k, y);
+            p.circle_filled(portrait, 21.2 * k, PINK);
+            avatar(p, look, self.pictures, viewer, portrait, 40.0 * k);
+            let x = card.left() + 53.0 * k;
+            let has_time = card.width() > 300.0 * k;
+            let right = card.right() - 5.0 * k;
+            let artwork = if has_time {
+                right - 61.0 * k
+            } else {
+                right - 18.0 * k
+            };
+            gift_picture(p, self.pictures, gift, pos2(artwork, y + 4.0 * k), 46.0 * k);
+            let wide = (artwork - 20.0 * k - x).max(1.0);
             line(
                 p,
-                pos2(x, y - 10.0 * k),
+                pos2(x, y - 11.0 * k),
                 Align2::LEFT_CENTER,
                 viewer.display(),
                 look.strong(15.0 * k),
                 WHITE,
                 wide,
             );
+            if has_time {
+                line(
+                    p,
+                    pos2(right, y - 12.0 * k),
+                    Align2::RIGHT_CENTER,
+                    at,
+                    look.text(11.0 * k),
+                    SUB,
+                    54.0 * k,
+                );
+            }
+            chrome_icon(p, 3, pos2(x + 9.0 * k, y + 10.0 * k), 17.0 * k);
             line(
                 p,
-                pos2(x, y + 11.0 * k),
+                pos2(x + 23.0 * k, y + 10.0 * k),
                 Align2::LEFT_CENTER,
                 &format!("{said} · {} diamonds", group(worth)),
-                look.text(13.5 * k),
+                look.strong(13.5 * k),
                 PINK,
-                wide,
+                (wide - 22.0 * k).max(1.0),
             );
             return;
         }
