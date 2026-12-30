@@ -1899,7 +1899,7 @@ impl Rows<'_> {
             pos2(r.left() + side / 2.0, y + side / 2.0 + 1.0),
             side,
         );
-        let time_width = 64.0 * k;
+        let time_width = if wide >= 160.0 * k { 64.0 * k } else { 0.0 };
         let who = line(
             p,
             pos2(x, y + name / 2.0),
@@ -1907,17 +1907,19 @@ impl Rows<'_> {
             viewer.display(),
             look.strong(13.0 * k),
             SUB,
-            (wide - time_width).max(20.0) * 0.72,
+            (wide - time_width).max(1.0) * 0.72,
         );
-        line(
-            p,
-            pos2(x + wide, y + name / 2.0),
-            Align2::RIGHT_CENTER,
-            at,
-            look.text(11.0 * k),
-            SUB,
-            time_width,
-        );
+        if time_width > 0.0 {
+            line(
+                p,
+                pos2(x + wide, y + name / 2.0),
+                Align2::RIGHT_CENTER,
+                at,
+                look.text(11.0 * k),
+                SUB,
+                time_width,
+            );
+        }
         let mut bx = who.right() + 7.0 * k;
         let gifter = self.gifters.get(&viewer.id).is_some_and(|g| g.1 > 0);
         for (on, word, fill, ink) in [
@@ -2002,6 +2004,34 @@ impl Rows<'_> {
                     Color32::from_rgb(207, 68, 130),
                 ],
             );
+            if card.width() < 350.0 * k {
+                let side = 58.0 * k;
+                gift_picture(
+                    p,
+                    self.pictures,
+                    gift,
+                    pos2(card.left() + 10.0 * k + side / 2.0, card.center().y),
+                    side,
+                );
+                let x = card.left() + 18.0 * k + side;
+                let wide = (card.right() - 12.0 * k - x).max(1.0);
+                for (y, text, font) in [
+                    (
+                        card.top() + 17.0 * k,
+                        viewer.display().to_owned(),
+                        look.strong(16.0 * k),
+                    ),
+                    (card.center().y, said, look.text(13.5 * k)),
+                    (
+                        card.bottom() - 14.0 * k,
+                        format!("{} diamonds", compact(worth)),
+                        look.strong(14.0 * k),
+                    ),
+                ] {
+                    line(p, pos2(x, y), Align2::LEFT_CENTER, &text, font, WHITE, wide);
+                }
+                return;
+            }
             // The picture is taller than its card, so it reads as something that landed on it.
             let side = 82.0 * k;
             gift_picture(
