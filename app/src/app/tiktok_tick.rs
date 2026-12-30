@@ -25,7 +25,8 @@ impl FerrousApp {
             || self.session_prompt.is_some();
         let Some(t) = &mut self.tiktok else { return };
         t.watch_stream(streaming);
-        t.chat.animate = !theme::calm();
+        // The dock follows Ferrous's explicit Animations switch even when Windows effects are off.
+        t.chat.animate = self.settings.ui.animations;
         t.chat.poll();
         t.persist(false);
         let Some(result) = t.poll_start() else { return };

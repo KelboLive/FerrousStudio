@@ -341,7 +341,11 @@ impl LiveChat {
         }
         if let Some((t, age)) = on_top {
             view.leaving = Some(t.clone());
-            self.big_gift(ui, &faded(big), rect, &t, age.as_secs_f32(), Some(act), m);
+            let age = age.as_secs_f32();
+            let enter = if m.animate { ease(age / 0.45) } else { 1.0 };
+            m.moving |= enter < 1.0;
+            let arriving = rect.translate(vec2(0.0, (1.0 - enter) * 20.0));
+            self.big_gift(ui, &faded(big * enter), arriving, &t, age, Some(act), m);
         } else if big > 0.001 {
             if let Some(t) = view.leaving.clone() {
                 self.big_gift(ui, &faded(big), rect, &t, 99.0, None, m);
@@ -1244,15 +1248,19 @@ impl LiveChat {
             );
             right = r.left() - 12.0;
         }
-        if let Some((when, _)) = self.joins.back() {
-            let age = when.elapsed().as_secs_f32();
-            if m.animate && age < 0.35 {
-                p.multiply_opacity(ease(age / 0.35));
-                m.moving = true;
+        let enter = self.joins.back().map_or(1.0, |(when, _)| {
+            if m.animate {
+                ease(when.elapsed().as_secs_f32() / 0.45)
+            } else {
+                1.0
             }
+        });
+        if enter < 1.0 {
+            p.multiply_opacity(enter);
+            m.moving = true;
         }
         let p = &p;
-        let mut x = rect.left() + pad;
+        let mut x = rect.left() + pad + (1.0 - enter) * 12.0;
         let mut newest: Vec<&Viewer> = Vec::new();
         for (_, v) in self.joins.iter().rev() {
             if !newest.iter().any(|n| n.id == v.id) {
@@ -1891,7 +1899,7 @@ impl Rows<'_> {
             pos2(r.left() + side / 2.0, y + side / 2.0 + 1.0),
             side,
         );
-        let time_width = 46.0 * k;
+        let time_width = 64.0 * k;
         let who = line(
             p,
             pos2(x, y + name / 2.0),

@@ -157,7 +157,7 @@ struct Item {
     kind: Kind,
     /// Local time when this item arrived, captured once for a stable timestamp.
     at: String,
-    /// When it arrived, for its fade-in.
+    /// When its entrance begins; a short burst is staggered so rows can be read.
     born: Instant,
     /// Height measured when this row was last laid out. Rows in the window refresh it every frame;
     /// rows outside it use the last value (or an estimate) instead of being laid out.
@@ -583,6 +583,8 @@ pub struct LiveChat {
     eased_target: f32,
     velocity: f32,
     last_frame: Instant,
+    /// Next entrance in a burst, bounded so a busy room never builds a long delay.
+    arrival_tail: Instant,
     /// Messages that arrived while scrolled up.
     unseen: usize,
     /// Whether Ferrous Studio's Animations setting allows motion.
@@ -630,6 +632,7 @@ impl LiveChat {
             eased_target: 0.0,
             velocity: 0.0,
             last_frame: Instant::now(),
+            arrival_tail: Instant::now() - Duration::from_millis(40),
             unseen: 0,
             animate: true,
             repost: Repost::default(),
@@ -721,10 +724,15 @@ impl LiveChat {
         if !self.follow && shows(&self.settings, &kind) {
             self.unseen += 1;
         }
+        let now = Instant::now();
+        let born = (self.arrival_tail + Duration::from_millis(40))
+            .max(now)
+            .min(now + Duration::from_millis(240));
+        self.arrival_tail = born;
         self.feed.push_back(Item {
             kind,
-            at: chrono::Local::now().format("%H:%M").to_string(),
-            born: Instant::now(),
+            at: chrono::Local::now().format("%-I:%M %p").to_string(),
+            born,
             height: None,
         });
         self.feed_rev = self.feed_rev.wrapping_add(1);
@@ -1054,16 +1062,25 @@ impl LiveChat {
             }
         }
 
-        // Only rows outside the viewport use these estimates; the rendered window replaces them with
-        // measured heights, so the scrollbar settles after those rows have been seen once.
+        // Each row owns its leading gap. A new row grows both its content and its gap from zero,
+        // so the existing chat and the scroll target move continuously, even before the feed fills
+        // the dock. Rows outside the viewport still use their measured height or an estimate.
+        let spacing = 13.0 * k;
+        let mut revealing = false;
         self.row_heights.clear();
         self.row_heights.reserve(self.visible.indices.len());
-        for &i in &self.visible.indices {
+        for (position, &i) in self.visible.indices.iter().enumerate() {
             let item = &self.feed[i];
-            self.row_heights.push(
-                item.height
-                    .unwrap_or_else(|| estimate_row_height(&item.kind, k, width)),
-            );
+            let full = item
+                .height
+                .unwrap_or_else(|| estimate_row_height(&item.kind, k, width));
+            let progress = entrance(item.born, now, animate);
+            revealing |= progress < 1.0;
+            let gap = if position == 0 { 0.0 } else { spacing };
+            self.row_heights.push((full + gap) * progress);
+        }
+        if revealing {
+            ui.ctx().request_repaint();
         }
 
         // The top opening or closing moves the chat's upper edge: what is being read stays put.
@@ -1078,7 +1095,6 @@ impl LiveChat {
         if hold {
             area = area.vertical_scroll_offset(self.shown_offset);
         }
-        let spacing = 13.0 * k;
         let visible = &self.visible.indices;
         let heights = &self.row_heights;
         let rows = Rows {
@@ -1095,42 +1111,46 @@ impl LiveChat {
         // per-frame cost flat instead of laying out all 2,000 rows, while the content size still
         // covers every message so the scrollbar can reach them all.
         let out = area.show_viewport(ui, |ui, viewport| {
-            ui.spacing_mut().item_spacing.y = spacing;
-            let (first, last, above) =
-                feed_window(heights, spacing, viewport.y_range(), FEED_OVERSCAN);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let (first, last, above) = feed_window(heights, 0.0, viewport.y_range(), FEED_OVERSCAN);
             let last = last.min(first.saturating_add(FEED_WINDOW_MAX));
-            // A chat that does not fill the dock yet starts at the bottom.
-            let short = (viewport.height() - stack_height(heights, spacing) - 15.0 * k).max(0.0);
+            let short = (viewport.height() - stack_height(heights, 0.0) - 15.0 * k).max(0.0);
             if above + short > 0.0 {
                 ui.add_space(above + short);
             }
-            let view = ui.clip_rect();
-            for &i in &visible[first..last] {
-                // A gentle fade and short downward slide make bursts of arrivals readable.
-                // Keep the row's layout height stable while its contents settle.
-                let born = if animate {
-                    ease((now - feed[i].born).as_secs_f32() / 0.8)
+            for (offset, &i) in visible[first..last].iter().enumerate() {
+                let position = first + offset;
+                let progress = entrance(feed[i].born, now, animate);
+                let full = feed[i]
+                    .height
+                    .unwrap_or_else(|| estimate_row_height(&feed[i].kind, k, width));
+                let gap = if position == 0 {
+                    0.0
                 } else {
-                    1.0
+                    spacing * progress
                 };
-                let slide = (1.0 - born) * 8.0 * k;
-                let top = ui.cursor().top();
-                let edge = ((top - view.top() + 16.0) / 28.0).clamp(0.0, 1.0);
-                let row = ui.scope(|ui| {
-                    ui.add_space(slide);
-                    ui.multiply_opacity(born * (0.15 + 0.85 * ease(edge)));
-                    let Item { kind, at, .. } = &mut feed[i];
-                    rows.row(ui, kind, at);
-                });
-                ui.add_space(-slide);
-                feed[i].height = Some((row.response.rect.height() - slide).max(0.0));
-                if born < 1.0 {
-                    ui.ctx().request_repaint();
-                }
+                let (slot, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), heights[position]),
+                    egui::Sense::hover(),
+                );
+                let body = egui::Rect::from_min_size(
+                    slot.min + egui::vec2(0.0, gap + (1.0 - progress) * 9.0 * k),
+                    egui::vec2(slot.width(), full),
+                );
+                let clip = slot.intersect(ui.clip_rect());
+                let mut row = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(body)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                row.set_clip_rect(clip);
+                row.multiply_opacity(progress);
+                let Item { kind, at, .. } = &mut feed[i];
+                rows.row(&mut row, kind, at);
+                feed[i].height = Some(row.min_rect().height().max(0.0));
             }
-            // Account for the rows outside the window so the scrollbar still reaches every message.
-            let total = stack_height(heights, spacing);
-            let below = (total - row_top(heights, spacing, last)).max(0.0);
+            let total = stack_height(heights, 0.0);
+            let below = (total - row_top(heights, 0.0, last)).max(0.0);
             if below > 0.0 {
                 ui.add_space(below);
             }
@@ -1214,6 +1234,15 @@ fn name_color(id: i64) -> Color32 {
         Color32::from_rgb(133, 183, 235),
     ];
     NAMES[(id.unsigned_abs() % NAMES.len() as u64) as usize]
+}
+
+/// A new row expands its layout and fades in over the same short interval.
+fn entrance(born: Instant, now: Instant, animate: bool) -> f32 {
+    if animate {
+        ease(now.saturating_duration_since(born).as_secs_f32() / 0.42)
+    } else {
+        1.0
+    }
 }
 
 fn ease(x: f32) -> f32 {
@@ -1487,7 +1516,13 @@ mod tests {
             c.feed.front().map(|i| &i.kind),
             Some(Kind::Chat { .. })
         ));
-        assert_eq!(c.feed.front().unwrap().at.len(), 5);
+        let at = &c.feed.front().unwrap().at;
+        assert!(at.ends_with(" AM") || at.ends_with(" PM"));
+        assert!(at
+            .split(':')
+            .next()
+            .and_then(|hour| hour.parse::<u8>().ok())
+            .is_some_and(|hour| (1..=12).contains(&hour)));
     }
 
     #[test]
@@ -1781,6 +1816,42 @@ mod tests {
         );
         let old: ChatSettings = serde_json::from_str(r#"{"tab":"Chat"}"#).unwrap();
         assert_eq!(old.tab, Tab::Questions);
+    }
+
+    /// The rendered feed itself expands a new row, then leaves it at a stable height.
+    #[test]
+    fn a_new_chat_row_grows_into_the_feed_and_settles() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut c = chat(&rt);
+        c.state = State::Live;
+        c.live_since = Some(Instant::now());
+        c.apply(Event::Chat {
+            viewer: viewer(1),
+            text: "hello from chat".into(),
+        });
+        let ctx = egui::Context::default();
+        let mut height = |born: Instant, animate: bool| {
+            c.feed[0].born = born;
+            c.animate = animate;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(340.0, 560.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| c.ui(ui, None));
+            out.textures_delta.clear();
+            assert!(c.feed[0].height.unwrap_or_default() > 0.0);
+            c.row_heights[0]
+        };
+        let waiting = height(Instant::now() + Duration::from_millis(100), true);
+        let entering = height(Instant::now() - Duration::from_millis(210), true);
+        let settled = height(Instant::now() - Duration::from_secs(1), true);
+        assert!(waiting < entering && entering < settled);
+        assert_eq!(height(Instant::now(), false), settled);
     }
 
     /// Draws the dock at many sizes in every state: nothing may panic, and it settles.
