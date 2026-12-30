@@ -77,7 +77,7 @@ handed straight from the graphics card instead of copied through memory every fr
 on its own when the session can't host a webview or the host fails. In the source's properties, you can enable it for all fixed-size browser sources in the collection at once; auto-sized sources are skipped. Undo restores the collection. A settled page, CSS, frame-rate or capture-size edit restarts the GPU host, which reloads the page.
 
 TikTok LIVE chat uses Ferrous Studio's **Animations** switch for chat, join and gift entrances, even when Windows animation effects are off. Message timestamps use 12-hour time.
-Large gifts appear at the top first. Select the spotlight to mark a gift thanked or defer it. Its receipt enters chat as the celebration leaves. The composer’s gift shortcut selects gift receipts. Press Enter in the draft field to copy the message and open the current room on TikTok. Chat options include the repost reminder. You can still watch another LIVE from the dock before starting your own.
+Large gifts appear at the top first. Use **Thanked**, **Later** or **Skip** beneath the spotlight. Its receipt enters chat as the celebration leaves. The composer’s gift shortcut selects gift receipts. Press Enter in the draft field to copy the message and open the current room on TikTok. Chat options include the repost reminder. Select the watched username or **Watch another LIVE** in Chat options to switch accounts at any time.
 During a large gift, the viewer, diamond and estimated earnings counters stay visible above the gift card. Recent room activity appears between the filters and chat when there is room.
 Chat options can show the expanded graph and supporters in place of the compact counters.
 
@@ -176,7 +176,13 @@ You need a Streamlabs account linked to your TikTok, and LIVE access from TikTok
 3. If it says your microphone is muted, press **Unmute**. Then press **Go LIVE on TikTok**. The app opens the room and fills in the key.
 4. **End LIVE** stops the stream and closes the room.
 
-**TikTok LIVE Chat** shows chat, gifts and follows. Before you are live, **Watch a LIVE that is on now** opens somebody else's.
+**TikTok LIVE Chat** shows chat, gifts and follows. Enter any username to watch that account. Select the watched username or **Watch another LIVE** in Chat options to switch; recent accounts and **My LIVE** are also available.
+
+Scroll up or select message text to pause reading. **Resume live** returns to the latest messages and shows how many arrived while paused. Right-click a message or its sender to copy text or the handle, pin it locally, show that viewer's messages, draft a reply, or manage a question. Answered and dismissed questions leave the Questions tab; **Undo** restores the last change. Pins and question status are local to this chat session.
+
+Chat options group appearance, activity, gift celebrations, estimated earnings and repost reminders. Gift spotlights default to seven seconds; choose three to twenty seconds. Busy queues shorten the duration automatically. Skipping a celebration preserves its chat receipt and thank-you entry. **Thanked** removes it from the thank-you list. The activity strip distinguishes joins in the last minute from gifts in this session.
+
+The composer is a draft: Enter copies it and opens the watched LIVE on TikTok. It does not send directly. Earnings use your configured USD-per-diamond rate and are an estimate, not a confirmed payout.
 
 ## 10. Two PCs with Ferrous Link
 

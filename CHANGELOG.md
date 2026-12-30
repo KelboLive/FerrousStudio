@@ -5,6 +5,8 @@ Newest first. What changed for people using the app. Older entries link to work 
 
 ## Unreleased
 
+- TikTok LIVE chat has grouped dark context menus, message actions, a username/recent-account switcher, reading anchors and Resume live. Questions can be answered, dismissed or restored. Gift spotlights have adjustable durations, visible actions and reliable receipts when skipped; counters keep stable digit widths and earnings are labeled as estimates.
+
 - The compact TikTok LIVE dock has an illustrated gift spotlight and activity strip. Select the gift to thank or defer it. Composer shortcuts open gifts and chat options, including the repost reminder.
 - In the compact TikTok LIVE dock, large gifts use a horizontal card with the sender, real gift art, diamond value, and Thanked/Later actions. The card eases into the chat receipt when it leaves.
 - TikTok LIVE defaults to a compact three-counter header and starts a short chat at the top of its feed. The expanded graph and supporters remain available from Chat options.

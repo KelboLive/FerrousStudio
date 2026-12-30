@@ -19,7 +19,7 @@ No account needed. No ads. No tracking.
 
 - **Record and stream.** MKV or MP4 recordings, a replay buffer, and streaming to one or several places at once.
 - **Make vertical video.** A second 9:16 canvas with its own layout for TikTok, Shorts and Reels, next to your normal one.
-- **Run a TikTok LIVE.** Chat, gifts and follows sit in their own panels.
+- **Run a TikTok LIVE.** Chat, gifts and follows sit in their own panels. Watch any LIVE by username, pause to read, and manage questions and gift thank-yous from the chat dock.
 - **Mix your sound.** Separate levels for each source, 6 tracks, noise removal, VST3 effects and a soundboard.
 - **Capture games safely.** Nothing is injected into the game.
 - **Use two PCs.** Ferrous Link sends picture and sound from your gaming PC to your streaming PC over your home network.

@@ -137,7 +137,7 @@ fn level_for(height: f32) -> Level {
 }
 
 /// What was clicked, done once everything is drawn.
-enum Act {
+pub(super) enum Act {
     Connect(String),
     Disconnect,
     Thanked(i64, i32),
@@ -267,21 +267,21 @@ impl LiveChat {
                     ui.painter(),
                     pos2(left + 35.0 * k, mid + (1.0 - phase) * 4.0),
                     Align2::LEFT_CENTER,
-                    &format!("{} joined", self.joins.len()),
-                    self.look.strong(14.0 * k),
+                    &format!("{} joined / min", self.joins.len()),
+                    self.look.text(12.0 * k),
                     WHITE,
-                    88.0 * k,
+                    112.0 * k,
                 );
                 let gifts = self.stats.gifts;
-                chrome_icon(ui.painter(), 3, pos2(left + 148.0 * k, mid), 20.0 * k);
+                chrome_icon(ui.painter(), 3, pos2(left + 170.0 * k, mid), 20.0 * k);
                 line(
                     ui.painter(),
-                    pos2(left + 166.0 * k, mid),
+                    pos2(left + 188.0 * k, mid),
                     Align2::LEFT_CENTER,
-                    &format!("{gifts} {}", if gifts == 1 { "gift" } else { "gifts" }),
-                    self.look.strong(14.0 * k),
+                    &format!("{gifts} gifts · session"),
+                    self.look.text(12.0 * k),
                     WHITE,
-                    75.0 * k,
+                    150.0 * k,
                 );
                 ui.interact(
                     strip,
@@ -298,6 +298,13 @@ impl LiveChat {
                     ));
                 });
                 y = activity.bottom() + 8.0;
+            }
+            let tools = Rect::from_min_max(
+                pos2(room.left() + pad, y),
+                pos2(room.right() - pad, room.bottom() - 120.0),
+            );
+            if tools.height() > 60.0 {
+                y += self.workflow_bar(ui, tools);
             }
             let foot = if room.height() < 420.0 && self.live_since.is_some() {
                 42.0 * self.settings.text_scale.min(1.2)
@@ -351,7 +358,7 @@ impl LiveChat {
                     edit,
                     egui::TextEdit::singleline(&mut self.draft)
                         .frame(egui::Frame::NONE)
-                        .hint_text("Draft a message…"),
+                        .hint_text("Draft · Enter copies & opens LIVE"),
                 );
                 let open = text.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let mut send = false;
@@ -380,10 +387,13 @@ impl LiveChat {
                         }
                         1 if hit.clicked() => self.settings.show_usd = !self.settings.show_usd,
                         2 => {
-                            egui::Popup::menu(&hit).show(|ui| {
-                                send = ui.button("Copy draft and open LIVE").clicked();
-                                self.menu_ui(ui, &mut act);
-                            });
+                            egui::Popup::menu(&hit)
+                                .frame(super::menu::frame())
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                .show(|ui| {
+                                    send = ui.button("Copy draft and open LIVE").clicked();
+                                    self.menu_ui(ui, &mut act);
+                                });
                         }
                         _ => {}
                     }
@@ -427,7 +437,13 @@ impl LiveChat {
                 }
             }
         }
-        bg.context_menu(|ui| self.menu_ui(ui, &mut act));
+        egui::Popup::context_menu(&bg)
+            .frame(super::menu::frame())
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| self.menu_ui(ui, &mut act));
+        if let Some(user) = self.switcher(ui.ctx(), account) {
+            act = Some(Act::Connect(user));
+        }
 
         if m.moving {
             ui.ctx().request_repaint();
@@ -439,7 +455,15 @@ impl LiveChat {
         self.view = view;
         self.pictures.fetch_wanted(ui.ctx(), &self.rt);
         match act {
-            Some(Act::Connect(user)) => self.connect(&user),
+            Some(Act::Connect(user)) => {
+                self.settings.username =
+                    if account.is_some_and(|own| own.eq_ignore_ascii_case(&user)) {
+                        String::new()
+                    } else {
+                        user.clone()
+                    };
+                self.connect(&user);
+            }
             Some(Act::Disconnect) => self.disconnect(),
             Some(Act::Thanked(viewer, gift)) => self.thanked(viewer, gift),
             Some(Act::BigDone(thanked)) => {
@@ -484,7 +508,7 @@ impl LiveChat {
         let open = view.open.go(if shrink { 0.0 } else { 1.0 }, 11.0, m);
         let big = view.big.go(f32::from(u8::from(on_top.is_some())), 8.0, m);
         let tall = if level == Level::Compact {
-            plan.head + 154.0 * plan.s
+            plan.head + 190.0 * plan.s
         } else {
             (448.0 * plan.s).min(spare * 0.6).max(216.0)
         };
@@ -542,14 +566,14 @@ impl LiveChat {
         if let Some((t, age)) = on_top {
             view.leaving = Some(t.clone());
             let age = age.as_secs_f32();
-            let enter = if m.animate { ease(age / 0.45) } else { 1.0 };
+            let enter = if m.animate { ease(age / 0.24) } else { 1.0 };
             m.moving |= enter < 1.0;
             let card = Rect::from_min_max(pos2(rect.left(), rect.top() + card_top), rect.max);
             let arriving = card.translate(vec2(0.0, (1.0 - enter) * 20.0));
             if level == Level::Compact {
-                self.big_gift_card(ui, &faded(big * enter), arriving, &t, Some(act));
+                self.big_gift_card(ui, &faded(enter), arriving, &t, Some(act));
             } else {
-                self.big_gift(ui, &faded(big * enter), arriving, &t, age, Some(act), m);
+                self.big_gift(ui, &faded(enter), arriving, &t, age, Some(act), m);
             }
         } else if big > 0.001 {
             if let Some(t) = view.leaving.clone() {
@@ -583,7 +607,7 @@ impl LiveChat {
             let p = faded(big);
             p.rect_filled(tray, 11.0 * plan.s, Color32::from_rgb(31, 35, 48));
             let values = [&view.viewers, &view.diamonds, &view.cents];
-            let labels = ["Viewers", "Diamonds", "Earnings"];
+            let labels = ["Viewers", "Diamonds", "Est. earnings"];
             let cell = tray.width() / 3.0;
             for (i, (value, label)) in values.into_iter().zip(labels).enumerate() {
                 let x = tray.left() + (i as f32 + 0.5) * cell;
@@ -674,6 +698,7 @@ impl LiveChat {
             look.icon(&p, menu.center(), 20.0, Icon::Menu, WHITE);
         }
         egui::Popup::menu(&r)
+            .frame(super::menu::frame())
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| self.menu_ui(ui, act));
 
@@ -736,16 +761,37 @@ impl LiveChat {
                 &p,
                 pos2(left + 27.0 * s, rect.top() + 31.0 * s),
                 Align2::LEFT_CENTER,
-                "Ferrous Studio",
+                &format!("@{}  ·  Switch", self.watching),
                 look.text(11.0 * s),
                 SUB,
                 menu.left() - left - 34.0 * s,
             );
+            let account_row = Rect::from_min_max(
+                pos2(left + 27.0 * s, rect.top() + 24.0 * s),
+                pos2(menu.left() - 4.0, rect.top() + 42.0 * s),
+            );
+            let switch = ui
+                .interact(
+                    account_row,
+                    ui.scope_id().with("switch-live"),
+                    egui::Sense::click(),
+                )
+                .on_hover_text("Watch another LIVE or return to your own");
+            switch.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, true, "Switch watched LIVE")
+            });
+            if switch.clicked() {
+                self.workflow.switch_open = true;
+                self.workflow.switch_username = self.watching.clone();
+            }
             let y = rect.top() + 61.0 * s;
             p.rect_filled(
                 Rect::from_min_size(
                     pos2(left - 3.0 * s, y - 11.0 * s),
-                    vec2(112.0 * s, 22.0 * s),
+                    vec2(
+                        (right - left - 85.0 * s).clamp(110.0 * s, 205.0 * s),
+                        22.0 * s,
+                    ),
                 ),
                 11.0 * s,
                 Color32::from_rgb(76, 30, 51),
@@ -775,7 +821,7 @@ impl LiveChat {
                 &status,
                 look.strong(14.0 * s),
                 WHITE,
-                (menu.left() - left - 25.0 * s).max(1.0),
+                (right - left - 105.0 * s).max(1.0),
             );
             let tray = Rect::from_min_max(
                 pos2(left, rect.top() + 83.0 * s),
@@ -800,7 +846,7 @@ impl LiveChat {
             for (index, (value, label)) in [
                 (&view.viewers, "Viewers"),
                 (&view.diamonds, "Diamonds"),
-                (&view.cents, if usd { "Earnings" } else { "Gifts" }),
+                (&view.cents, if usd { "Est. earnings" } else { "Gifts" }),
             ]
             .into_iter()
             .enumerate()
@@ -1301,7 +1347,7 @@ impl LiveChat {
     /// The compact celebration keeps the gift, sender and thank-you actions together.
     fn big_gift_card(
         &self,
-        ui: &egui::Ui,
+        ui: &mut egui::Ui,
         p: &Painter,
         rect: Rect,
         t: &Thanks,
@@ -1380,23 +1426,61 @@ impl LiveChat {
             (w - 27.0 * s).max(1.0),
         );
         if let Some(act) = act {
-            let hit = ui
-                .interact(
-                    card,
-                    ui.scope_id().with("gift-actions"),
-                    egui::Sense::click(),
+            let controls = Rect::from_min_size(
+                pos2(card.left(), card.bottom() + 3.0 * s),
+                vec2(card.width(), 30.0 * s),
+            );
+            let mut x = controls.left();
+            for (index, (label, thanked, fill, ink)) in [
+                ("Thanked", true, Color32::from_rgb(77, 29, 55), PINK),
+                ("Later", false, Color32::from_rgb(31, 35, 48), SOFT),
+                ("Skip", false, Color32::TRANSPARENT, SUB),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let size = 12.0 * s;
+                let width = button_width(p, &self.look, label, false, size);
+                let rect =
+                    Rect::from_min_size(pos2(x, controls.top()), vec2(width, controls.height()));
+                if button(
+                    ui,
+                    p,
+                    &self.look,
+                    ui.scope_id().with(("gift-action", index)),
+                    rect,
+                    Button {
+                        text: label,
+                        icon: None,
+                        size,
+                        fill,
+                        ink,
+                        radius: 7.0 * s,
+                    },
                 )
-                .on_hover_text("Gift actions");
-            egui::Popup::menu(&hit).show(|ui| {
-                if ui.button("Mark thanked").clicked() {
-                    *act = Some(Act::BigDone(true));
-                    ui.close();
+                .on_hover_text(if thanked {
+                    "Mark thanked and show the receipt"
+                } else {
+                    "Show the receipt; keep this gift in the thank-you list"
+                })
+                .clicked()
+                {
+                    *act = Some(Act::BigDone(thanked));
                 }
-                if ui.button("Later").clicked() {
-                    *act = Some(Act::BigDone(false));
-                    ui.close();
-                }
-            });
+                x += width + 6.0 * s;
+            }
+            let waiting = self.big.len().saturating_sub(1);
+            if waiting > 0 {
+                line(
+                    p,
+                    pos2(controls.right(), controls.center().y),
+                    Align2::RIGHT_CENTER,
+                    &format!("{waiting} waiting"),
+                    self.look.text(11.0 * s),
+                    SUB,
+                    (controls.right() - x).max(1.0),
+                );
+            }
         }
     }
 
@@ -1427,7 +1511,7 @@ impl LiveChat {
                 mix(b, c, (d - 0.58) / 0.42)
             }
         });
-        // It arrives with a push, then holds still: nothing here moves for the whole twenty seconds.
+        // It arrives with a push, then holds still: the artwork settles while the celebration is visible.
         let (land, spin) = if m.animate && age < 6.0 {
             m.moving = true;
             let x = 1.0 - (-age * 7.0).exp() * (age * 13.0).cos();
@@ -1701,8 +1785,7 @@ impl LiveChat {
             }
             if hit.clicked() && !on {
                 self.settings.tab = tab;
-                self.follow = true;
-                self.unseen = 0;
+                self.reset_feed_position();
             }
             x += w + extra + 6.0;
         }
@@ -2076,7 +2159,7 @@ impl LiveChat {
 
     /// The reminder to Repost: the only thing that sends followers a notification, and TikTok only
     /// has it in its phone app.
-    fn repost_ui(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn repost_ui(&mut self, ui: &mut egui::Ui) {
         if !self.settings.repost_reminder || self.state != State::Live {
             return;
         }
@@ -2198,100 +2281,6 @@ impl LiveChat {
             self.repost.show_at = Some(now + Duration::from_secs(u64::from(mins) * 60));
         }
     }
-
-    fn menu_ui(&mut self, ui: &mut egui::Ui, act: &mut Option<Act>) {
-        ui.set_min_width(230.0);
-        if self.settings.repost_reminder && self.state == State::Live {
-            ui.collapsing("Repost your LIVE", |ui| self.repost_ui(ui));
-        }
-        let st = &mut self.settings;
-        for (label, value) in [
-            ("Size of the numbers", &mut st.tile_scale),
-            ("Size of the chat", &mut st.text_scale),
-        ] {
-            ui.label(RichText::new(label).weak());
-            ui.horizontal(|ui| {
-                for (name, v) in SIZES {
-                    let on = (*value - v).abs() < 0.04;
-                    let b = egui::Button::new(name)
-                        .selected(on)
-                        .min_size(vec2(38.0, 26.0));
-                    if ui.add(b).clicked() {
-                        *value = v;
-                    }
-                }
-            });
-        }
-        ui.label(
-            RichText::new("Ctrl + scroll over either one fine-tunes it")
-                .small()
-                .weak(),
-        );
-        ui.separator();
-        ui.checkbox(&mut st.show_joins, "Show who joins in the chat");
-        ui.checkbox(&mut st.show_likes, "Show likes in the chat");
-        ui.checkbox(&mut st.hearts, "Hearts float up with likes");
-        let mut big = st.big_gift > 0;
-        if ui
-            .checkbox(&mut big, "Big gifts take over the top")
-            .changed()
-        {
-            st.big_gift = if big {
-                ChatSettings::default().big_gift
-            } else {
-                0
-            };
-        }
-        if big {
-            ui.horizontal(|ui| {
-                ui.label("From");
-                ui.add(
-                    egui::DragValue::new(&mut st.big_gift)
-                        .range(1..=50_000)
-                        .speed(5),
-                );
-                ui.label("diamonds");
-            });
-        }
-        ui.checkbox(&mut st.show_usd, "Show dollar estimates");
-        ui.checkbox(&mut st.show_details, "Show detailed graph and supporters");
-        if st.show_usd {
-            ui.horizontal(|ui| {
-                ui.label("Dollars per diamond");
-                ui.add(egui::DragValue::new(&mut st.usd_per_diamond).range(0.0..=0.05).speed(0.0001).max_decimals(4))
-                    .on_hover_text("TikTok doesn't publish the rate. About $0.005 is commonly reported; use your own from your TikTok earnings.");
-            });
-        }
-        ui.checkbox(&mut st.repost_reminder, "Remind me to Repost my LIVE")
-            .on_hover_text(
-                "Reposting in the TikTok app is what sends your followers a notification.",
-            );
-        if st.repost_reminder {
-            ui.horizontal(|ui| {
-                ui.label("Again after");
-                for m in [5u32, 10, 15, 30] {
-                    if ui
-                        .selectable_label(st.repost_delay_min == m, format!("{m} min"))
-                        .clicked()
-                    {
-                        st.repost_delay_min = m;
-                    }
-                }
-            });
-        }
-        if !self.thanks.is_empty() || self.room.is_some() {
-            ui.separator();
-        }
-        if !self.thanks.is_empty() && ui.button("Clear the list of people to thank").clicked() {
-            self.thanks.clear();
-            self.big.clear();
-            ui.close();
-        }
-        if self.room.is_some() && ui.button("Disconnect").clicked() {
-            *act = Some(Act::Disconnect);
-            ui.close();
-        }
-    }
 }
 
 /// Everything a chat row needs to draw itself.
@@ -2306,7 +2295,13 @@ pub(super) struct Rows<'a> {
 
 impl Rows<'_> {
     /// One row of the chat.
-    pub(super) fn row(&self, ui: &mut egui::Ui, kind: &mut Kind, at: &str) {
+    pub(super) fn row(
+        &self,
+        ui: &mut egui::Ui,
+        kind: &mut Kind,
+        at: &str,
+    ) -> Option<MessageAction> {
+        let mut action = None;
         match kind {
             Kind::Chat {
                 viewer,
@@ -2323,7 +2318,8 @@ impl Rows<'_> {
                 *mention,
                 *question && !*answered,
                 *new_here,
-                answered,
+                *answered,
+                &mut action,
             ),
             Kind::Gift {
                 viewer,
@@ -2343,6 +2339,7 @@ impl Rows<'_> {
             }
             Kind::Note(n) => self.note(ui, n),
         }
+        action
     }
 
     fn space(&self, ui: &mut egui::Ui, h: f32) -> Rect {
@@ -2360,7 +2357,8 @@ impl Rows<'_> {
         mention: bool,
         asks: bool,
         new_here: bool,
-        answered: &mut bool,
+        answered: bool,
+        action: &mut Option<MessageAction>,
     ) {
         let (k, look) = (self.k, self.look);
         let side = 38.0 * k;
@@ -2438,7 +2436,43 @@ impl Rows<'_> {
         let at = pos2(x, y + name + 1.0);
         let hit = Rect::from_min_size(at, g.size());
         // Drag selects the words to copy; a click goes through to the dock.
-        let sel = ui.interact(hit, ui.next_auto_id().with("text"), egui::Sense::drag());
+        let sel = ui.interact(
+            hit,
+            ui.next_auto_id().with("text"),
+            egui::Sense::click_and_drag(),
+        );
+        if sel.dragged() {
+            *action = Some(MessageAction::Pause);
+        }
+        egui::Popup::context_menu(&sel)
+            .frame(super::menu::frame())
+            .show(|ui| {
+                *action = Some(MessageAction::Pause);
+                if let Some(chosen) = super::menu::message_menu(
+                    ui,
+                    viewer.display(),
+                    !viewer.handle.is_empty(),
+                    asks,
+                    answered,
+                ) {
+                    *action = Some(chosen);
+                }
+            });
+        let name_hit = ui.interact(who, ui.next_auto_id().with("sender"), egui::Sense::click());
+        egui::Popup::context_menu(&name_hit)
+            .frame(super::menu::frame())
+            .show(|ui| {
+                *action = Some(MessageAction::Pause);
+                if let Some(chosen) = super::menu::message_menu(
+                    ui,
+                    viewer.display(),
+                    !viewer.handle.is_empty(),
+                    asks,
+                    answered,
+                ) {
+                    *action = Some(chosen);
+                }
+            });
         egui::text_selection::LabelSelectionState::label_text_selection(
             ui,
             &sel,
@@ -2467,7 +2501,9 @@ impl Rows<'_> {
             }
             let icon = if b.hovered() { Icon::Done } else { Icon::Reply };
             look.icon(ui.painter(), c, 21.0 * k, icon, CYAN);
-            *answered |= b.clicked();
+            if b.clicked() {
+                *action = Some(MessageAction::Answer);
+            }
         }
     }
 

@@ -37,7 +37,7 @@ If you use one of these, a note on how it went really helps. [HARDWARE.md](HARDW
 | Ferrous Link | Use the same version on both PCs. Without a PIN, anyone on your network can watch. Only **Your whole picture** is encoded straight on an NVIDIA card; a single source or scene goes through FFmpeg. |
 | Hotkeys | They may not work while Ferrous Studio is hidden in the tray. |
 | Stream Deck and similar | The common requests work: scenes, sources, mute, volume, recording, streaming, replay and Studio Mode. [The full list](REMOTE.md). |
-| TikTok LIVE | Needs a Streamlabs account linked to your TikTok, and LIVE access from TikTok. |
+| TikTok LIVE | Broadcasting needs a Streamlabs account linked to your TikTok and LIVE access. Chat can watch any username. Replies are copied and opened on TikTok; the dock does not send or moderate messages. Pins and question status are local. Earnings are estimates. |
 
 ## Things that look wrong but aren't
 

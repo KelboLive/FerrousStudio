@@ -4,8 +4,8 @@ Generated from the current tree; one row per source file, with its size and the 
 define it. Use this to find the right file before grepping the whole repository - reading large
 files is the most expensive thing a task can do.
 
-**Total .rs files:** 294
-**Total lines:** 240,450
+**Total .rs files:** 297
+**Total lines:** 241,808
 
 ## app
 
@@ -143,7 +143,7 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-capture\src\browser.rs` | 3971 | find_browser, wait_after, wait, failed, BrowserSource, CaptureSize, set, get, start, start_auto, +1 more |
+| `crates\ferrous-capture\src\browser.rs` | 3981 | find_browser, wait_after, wait, failed, BrowserSource, CaptureSize, set, get, start, start_auto, +1 more |
 | `crates\ferrous-capture\src\wgc.rs` | 3398 | process_name_of, CloseReport, close_report, OpenReport, open_report, WgcSource, monitor, window, GameSource, new, +3 more |
 | `crates\ferrous-capture\src\dxgi.rs` | 2133 | PointerUpdate, DxgiDisplaySource, last_pointer, latest_cursor, monitor |
 | `crates\ferrous-capture\src\mfmedia.rs` | 1406 | MfMediaSource, start |
@@ -365,14 +365,17 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-tiktok\src\live\panel\view.rs` | 2690 | View, like, gift, draw, Rows, row |
-| `crates\ferrous-tiktok\src\live\panel.rs` | 2006 | ChatSettings, Tab, Portrait, new, of, LiveChat, is_connected, is_watching, is_live, connect, +3 more |
+| `crates\ferrous-tiktok\src\live\panel\view.rs` | 2864 | View, like, gift, Act, draw, repost_ui, Rows, row |
+| `crates\ferrous-tiktok\src\live\panel.rs` | 2091 | ChatSettings, Tab, Portrait, new, of, LiveChat, is_connected, is_watching, is_live, connect, +3 more |
 | `crates\ferrous-tiktok\src\service\session.rs` | 1436 | DockSettings, used_title, DockConfig, AccountState, is_ready, username, needs_sign_in, LiveStatus, ChatStatus, ChatStats, +26 more |
 | `crates\ferrous-tiktok\src\dock.rs` | 1151 | TikTokDock, new, tiktok_enabled, is_ready, username, is_live, is_starting, needs_sign_in, request_start, cancel_start, +7 more |
 | `crates\ferrous-tiktok\src\live\conn.rs` | 696 | LiveRoom, connect, drain |
+| `crates\ferrous-tiktok\src\live\panel\workflow.rs` | 564 | Anchor, Workflow, MessageAction, username, spotlight_duration, resume_feed, reset_feed_position, clear_celebrations, message_action, undo_question, +2 more |
 | `crates\ferrous-tiktok\src\live\panel\paint.rs` | 326 | Spring, Motion, go, now, lerp, wash, banner, gem, texture, gift_picture, +3 more |
 | `crates\ferrous-tiktok\src\look.rs` | 290 | Icon, Look, text, strong, numbers, icon, line, mix, Button, raise, +6 more |
-| `crates\ferrous-tiktok\src\live\panel\roll.rs` | 227 | Roll, set, tick, width, paint |
+| `crates\ferrous-tiktok\src\live\panel\menu.rs` | 264 | frame, style, message_menu, menu_ui |
+| `crates\ferrous-tiktok\src\live\panel\roll.rs` | 254 | Roll, set, tick, width, paint |
+| `crates\ferrous-tiktok\src\live\panel\review.rs` | 234 | Opt-in visual fixture: renders the actual egui meshes without a TikTok connection or GPU. |
 | `crates\ferrous-tiktok\src\api.rs` | 215 | AccountInfo, User, ApplicationStatus, Category, other, StartRequest, LiveSession, StreamlabsClient, new, with_base |
 | `crates\ferrous-tiktok\src\service.rs` | 211 | RtmpHost, RtmpCredentials, LiveParams, TikTokLive, new, with_session_file, is_live |
 | `crates\ferrous-tiktok\src\live\event.rs` | 193 | Viewer, display, GiftInfo, Event, decode |

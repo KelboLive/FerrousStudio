@@ -10,9 +10,14 @@ use serde::{Deserialize, Serialize};
 
 use super::{Event, GiftInfo, LiveRoom, Viewer};
 
+mod menu;
 mod paint;
+#[cfg(test)]
+mod review;
 mod roll;
 mod view;
+mod workflow;
+use workflow::{Anchor, MessageAction, Workflow};
 
 use crate::look::{Icon, Look};
 use view::{Rows, View};
@@ -43,8 +48,6 @@ const JOINS_MAX: usize = 500;
 const LATELY: Duration = Duration::from_secs(60);
 /// Viewers remembered as having written before, for the "New here" mark.
 const KNOWN_MAX: usize = 20_000;
-/// How long a big gift holds the top before it joins the ones still to be thanked.
-const TAKEOVER: Duration = Duration::from_secs(20);
 /// Rows are laid out a little beyond the viewport so fast wheel scrolling doesn't expose blank space
 /// before the next frame catches up.
 const FEED_OVERSCAN: f32 = 160.0;
@@ -80,6 +83,10 @@ pub struct ChatSettings {
     pub big_gift: u32,
     /// Hearts float up as likes come in.
     pub hearts: bool,
+    /// Seconds per spotlight; busy queues shorten this automatically.
+    pub spotlight_secs: u32,
+    /// Most recently watched accounts, capped at eight.
+    pub recent_accounts: Vec<String>,
 }
 
 impl Default for ChatSettings {
@@ -98,6 +105,8 @@ impl Default for ChatSettings {
             repost_delay_min: 10,
             big_gift: 500,
             hearts: true,
+            spotlight_secs: 7,
+            recent_accounts: Vec::new(),
         }
     }
 }
@@ -124,9 +133,6 @@ pub enum Tab {
     #[serde(alias = "Activity")]
     Mods,
 }
-
-/// The size steps offered in the right-click menu.
-const SIZES: [(&str, f32); 4] = [("S", 0.85), ("M", 1.0), ("L", 1.2), ("XL", 1.45)];
 
 enum Kind {
     Chat {
@@ -157,6 +163,7 @@ enum Kind {
 }
 
 struct Item {
+    id: u64,
     kind: Kind,
     /// Local time when this item arrived, captured once for a stable timestamp.
     at: String,
@@ -185,6 +192,7 @@ struct Stats {
 /// A gift the streamer has not said thanks for yet.
 #[derive(Clone)]
 struct Thanks {
+    key: (i64, u64),
     viewer: Viewer,
     gift: GiftInfo,
     count: u32,
@@ -226,7 +234,12 @@ fn shows(settings: &ChatSettings, kind: &Kind) -> bool {
         (Tab::All, Kind::Join(_)) => settings.show_joins,
         (Tab::All, Kind::Like { .. }) => settings.show_likes,
         (Tab::All, _) => true,
-        (Tab::Questions, Kind::Chat { question, .. }) => *question,
+        (
+            Tab::Questions,
+            Kind::Chat {
+                question, answered, ..
+            },
+        ) => *question && !*answered,
         (Tab::Gifts, Kind::Gift { .. }) => true,
         (Tab::Mods, Kind::Chat { viewer, .. }) => viewer.moderator,
         _ => false,
@@ -238,6 +251,7 @@ fn shows(settings: &ChatSettings, kind: &Kind) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct VisibleStamp {
     feed_rev: u64,
+    viewer: Option<i64>,
     tab: Tab,
     show_joins: bool,
     show_likes: bool,
@@ -252,9 +266,16 @@ struct VisibleFeed {
 }
 
 impl VisibleFeed {
-    fn refresh(&mut self, feed: &VecDeque<Item>, settings: &ChatSettings, feed_rev: u64) {
+    fn refresh(
+        &mut self,
+        feed: &VecDeque<Item>,
+        settings: &ChatSettings,
+        feed_rev: u64,
+        viewer: Option<i64>,
+    ) {
         let stamp = VisibleStamp {
             feed_rev,
+            viewer,
             tab: settings.tab,
             show_joins: settings.show_joins,
             show_likes: settings.show_likes,
@@ -265,7 +286,11 @@ impl VisibleFeed {
         self.indices.clear();
         self.indices.reserve(feed.len());
         for (i, item) in feed.iter().enumerate() {
-            if shows(settings, &item.kind) {
+            if shows(settings, &item.kind)
+                && viewer.is_none_or(
+                    |id| matches!(&item.kind, Kind::Chat { viewer, .. } if viewer.id == id),
+                )
+            {
                 self.indices.push(i);
             }
         }
@@ -545,6 +570,7 @@ fn shrink(bytes: &[u8], side: u32) -> Option<egui::ColorImage> {
 
 pub struct LiveChat {
     pub settings: ChatSettings,
+    workflow: Workflow,
     rt: tokio::runtime::Handle,
     ctx: egui::Context,
     room: Option<LiveRoom>,
@@ -606,6 +632,7 @@ impl LiveChat {
     pub fn new(ctx: egui::Context, rt: tokio::runtime::Handle, settings: ChatSettings) -> Self {
         Self {
             settings,
+            workflow: Workflow::default(),
             rt,
             ctx,
             room: None,
@@ -667,10 +694,16 @@ impl LiveChat {
 
     /// Starts watching `@user`'s room (a fresh session: counters start at zero).
     pub fn connect(&mut self, user: &str) {
-        let user = user.trim().trim_start_matches('@').to_string();
-        if user.is_empty() {
+        let Some(user) = workflow::username(user) else {
             return;
-        }
+        };
+        self.settings
+            .recent_accounts
+            .retain(|name| !name.eq_ignore_ascii_case(&user));
+        self.settings.recent_accounts.insert(0, user.clone());
+        self.settings.recent_accounts.truncate(8);
+        self.workflow = Workflow::default();
+        self.reset_feed_position();
         let ctx = self.ctx.clone();
         self.room = Some(LiveRoom::connect(
             &self.rt,
@@ -739,17 +772,18 @@ impl LiveChat {
         self.arrival_tail = born;
         let receipt_pending = match &kind {
             Kind::Gift {
-                viewer,
+                key,
                 gift,
                 done: true,
                 ..
             } => self
                 .big
                 .iter()
-                .any(|big| big.viewer.id == viewer.id && big.gift.id == gift.id),
+                .any(|big| big.key == *key && big.gift.id == gift.id),
             _ => false,
         };
         self.feed.push_back(Item {
+            id: self.feed_rev,
             kind,
             at: chrono::Local::now().format("%-I:%M %p").to_string(),
             born,
@@ -823,6 +857,7 @@ impl LiveChat {
                         .or_insert_with(|| (viewer.clone(), 0));
                     entry.1 += value;
                     self.received(Thanks {
+                        key,
                         viewer: viewer.clone(),
                         gift: gift.clone(),
                         count,
@@ -856,7 +891,7 @@ impl LiveChat {
                             && self
                                 .big
                                 .iter()
-                                .any(|big| big.viewer.id == viewer.id && big.gift.id == gift.id)
+                                .any(|big| big.key == key && big.gift.id == gift.id)
                         {
                             item.receipt_pending = true;
                         }
@@ -973,7 +1008,9 @@ impl LiveChat {
     fn on_top(&mut self) -> Option<(Thanks, Duration)> {
         let first = self.big.front()?.clone();
         let since = *self.big_since.get_or_insert_with(Instant::now);
-        if since.elapsed() < TAKEOVER {
+        if since.elapsed()
+            < workflow::spotlight_duration(self.settings.spotlight_secs, self.big.len())
+        {
             return Some((first, since.elapsed()));
         }
         self.next_big();
@@ -986,8 +1023,8 @@ impl LiveChat {
         if let Some(finished) = self.big.pop_front() {
             if let Some(item) = self.feed.iter_mut().find(|item| {
                 item.receipt_pending
-                    && matches!(&item.kind, Kind::Gift { viewer, gift, .. }
-                        if viewer.id == finished.viewer.id && gift.id == finished.gift.id)
+                    && matches!(&item.kind, Kind::Gift { key, gift, .. }
+                        if *key == finished.key && gift.id == finished.gift.id)
             }) {
                 item.receipt_pending = false;
                 item.born = Instant::now();
@@ -1061,8 +1098,13 @@ impl LiveChat {
         m: &mut paint::Motion,
     ) {
         let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(rect));
-        self.visible
-            .refresh(&self.feed, &self.settings, self.feed_rev);
+        ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+        self.visible.refresh(
+            &self.feed,
+            &self.settings,
+            self.feed_rev,
+            self.workflow.filter.as_ref().map(|v| v.0),
+        );
         if self
             .visible
             .indices
@@ -1133,16 +1175,29 @@ impl LiveChat {
         if manual_scroll {
             self.follow = false;
             self.velocity = 0.0;
+            self.workflow.paused = false;
         }
-        // The top opening or closing moves the chat's upper edge: what is being read stays put.
-        if !self.follow && !manual_scroll && view.grew != 0.0 {
-            self.shown_offset = (self.shown_offset + view.grew).max(0.0);
+        // Anchor to a stable message identity and screen position, including when a receipt
+        // appears above it or the top/pinned card changes height.
+        if !self.follow && !manual_scroll {
+            if let Some(anchor) = self.workflow.anchor {
+                if let Some(position) = self
+                    .visible
+                    .indices
+                    .iter()
+                    .position(|&i| self.feed[i].id == anchor.id)
+                {
+                    self.shown_offset = (rect.top() + row_top(&self.row_heights, 0.0, position)
+                        - anchor.screen_y)
+                        .max(0.0);
+                }
+            }
         }
-        let hold = !manual_scroll && (self.follow || view.grew != 0.0);
+        let hold = !manual_scroll;
         let mut area = egui::ScrollArea::vertical()
             .id_salt("tiktok-feed")
             .auto_shrink([false, false])
-            .max_height(ui.available_height().max(96.0));
+            .max_height(rect.height().max(1.0));
         if hold {
             area = area.vertical_scroll_offset(self.shown_offset);
         }
@@ -1157,6 +1212,7 @@ impl LiveChat {
             pad,
         };
         let feed = &mut self.feed;
+        let mut actions = Vec::new();
         // Only the rows around the viewport are laid out; rows above and below it become spacers
         // sized from cached/measured heights (or a rough estimate the first time). That keeps the
         // per-frame cost flat instead of laying out all 2,000 rows, while the content size still
@@ -1194,13 +1250,16 @@ impl LiveChat {
                 let clip = slot.intersect(ui.clip_rect());
                 let mut row = ui.new_child(
                     egui::UiBuilder::new()
+                        .id_salt(("tiktok-row", feed[i].id))
                         .max_rect(body)
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
                 row.set_clip_rect(clip);
                 row.multiply_opacity(progress);
-                let Item { kind, at, .. } = &mut feed[i];
-                rows.row(&mut row, kind, at);
+                let Item { id, kind, at, .. } = &mut feed[i];
+                if let Some(action) = rows.row(&mut row, kind, at) {
+                    actions.push((*id, action));
+                }
                 feed[i].height = Some(row.min_rect().height().max(0.0));
             }
             let total = stack_height(heights, 0.0);
@@ -1227,7 +1286,10 @@ impl LiveChat {
             {
                 self.follow = false;
             }
-        } else if !manual_scroll && out.state.clamped_offset().y >= max - 4.0 {
+        } else if !manual_scroll
+            && !self.workflow.paused
+            && out.state.clamped_offset().y >= max - 4.0
+        {
             self.follow = true;
             self.unseen = 0;
             self.shown_offset = out.state.clamped_offset().y;
@@ -1250,11 +1312,31 @@ impl LiveChat {
                 self.shown_offset = max;
             }
         }
+        for (id, action) in actions {
+            self.message_action(id, action);
+        }
         if !self.follow {
+            let offset = out.state.clamped_offset().y;
+            let mut top = 0.0;
+            self.workflow.anchor = None;
+            for (position, &i) in self.visible.indices.iter().enumerate() {
+                let height = self.row_heights[position];
+                if height > 0.0
+                    && top + height > offset
+                    && shows(&self.settings, &self.feed[i].kind)
+                {
+                    self.workflow.anchor = Some(Anchor {
+                        id: self.feed[i].id,
+                        screen_y: rect.top() + top - offset,
+                    });
+                    break;
+                }
+                top += height;
+            }
             let words = match self.unseen {
-                0 => "Newest".to_owned(),
-                1 => "1 new message".to_owned(),
-                n => format!("{} new messages", group(n as u64)),
+                0 => "Resume live".to_owned(),
+                1 => "Resume live · 1 new".to_owned(),
+                n => format!("Resume live · {} new", group(n as u64)),
             };
             let size = 14.0 * k.min(1.2);
             let w = paint::button_width(ui.painter(), &self.look, &words, true, size);
@@ -1270,10 +1352,8 @@ impl LiveChat {
             };
             let id = ui.scope_id().with("tiktok-unseen");
             if paint::button(ui, ui.painter(), &self.look, id, r, b).clicked() {
-                self.follow = true;
-                self.unseen = 0;
                 self.shown_offset = out.state.clamped_offset().y;
-                self.eased_target = self.shown_offset;
+                self.resume_feed();
             }
         }
     }
@@ -1741,6 +1821,7 @@ mod tests {
         };
         let mut feed = VecDeque::new();
         feed.push_back(Item {
+            id: 0,
             kind: Kind::Note("note".into()),
             at: "12:34".into(),
             born: Instant::now(),
@@ -1748,6 +1829,7 @@ mod tests {
             height: None,
         });
         feed.push_back(Item {
+            id: 0,
             kind: Kind::Chat {
                 viewer: viewer(1),
                 text: "hi".into(),
@@ -1762,6 +1844,7 @@ mod tests {
             height: None,
         });
         feed.push_back(Item {
+            id: 0,
             kind: Kind::Gift {
                 viewer: viewer(2),
                 gift: GiftInfo::default(),
@@ -1775,10 +1858,11 @@ mod tests {
             height: None,
         });
         let mut visible = VisibleFeed::default();
-        visible.refresh(&feed, &settings, 0);
+        visible.refresh(&feed, &settings, 0, None);
         assert_eq!(visible.indices, vec![0, 1]);
         // Same revision: the cache is left alone even if the deque changed behind its back.
         feed.push_back(Item {
+            id: 0,
             kind: Kind::Chat {
                 viewer: viewer(3),
                 text: "again".into(),
@@ -1792,13 +1876,13 @@ mod tests {
             receipt_pending: false,
             height: None,
         });
-        visible.refresh(&feed, &settings, 0);
+        visible.refresh(&feed, &settings, 0, None);
         assert_eq!(visible.indices, vec![0, 1]);
         // A new revision (a push) or a filter change rebuilds it.
-        visible.refresh(&feed, &settings, 1);
+        visible.refresh(&feed, &settings, 1, None);
         assert_eq!(visible.indices, vec![0, 1, 3]);
         settings.tab = Tab::All;
-        visible.refresh(&feed, &settings, 1);
+        visible.refresh(&feed, &settings, 1, None);
         assert_eq!(visible.indices, vec![0, 1, 2, 3]);
     }
 
@@ -1841,7 +1925,7 @@ mod tests {
         c.next_big();
         assert_eq!(c.on_top().unwrap().0.viewer.id, 4);
         // Its time runs out: it leaves the top but still waits to be thanked.
-        c.big_since = Some(Instant::now() - TAKEOVER);
+        c.big_since = Some(Instant::now() - Duration::from_secs(21));
         assert!(c.on_top().is_none());
         assert_eq!(
             c.thanks.iter().map(|t| t.viewer.id).collect::<Vec<_>>(),

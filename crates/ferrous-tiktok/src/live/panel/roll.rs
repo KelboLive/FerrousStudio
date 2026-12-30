@@ -109,21 +109,37 @@ impl Roll {
         moving
     }
 
+    fn digit_width(p: &egui::Painter, font: &FontId) -> f32 {
+        p.fonts_mut(|fonts| {
+            ('0'..='9')
+                .map(|c| fonts.glyph_width(font, c))
+                .fold(0.0_f32, f32::max)
+        })
+    }
+
     pub(super) fn width(&self, p: &egui::Painter, font: &FontId) -> f32 {
-        p.layout_no_wrap(self.text.clone(), font.clone(), Color32::WHITE)
-            .size()
-            .x
+        let cell = Self::digit_width(p, font);
+        self.text
+            .chars()
+            .map(|c| {
+                if c.is_ascii_digit() {
+                    cell
+                } else {
+                    p.layout_no_wrap(c.to_string(), font.clone(), Color32::WHITE)
+                        .size()
+                        .x
+                }
+            })
+            .sum()
     }
 
     /// Paints with its left edge and the middle of its line at `at`; returns its width.
     pub(super) fn paint(&self, p: &egui::Painter, at: Pos2, font: &FontId, ink: Color32) -> f32 {
-        let whole = p.layout_no_wrap(self.text.clone(), font.clone(), ink);
-        let (size, width) = (whole.size(), whole.size().x);
-        let top = at.y - size.y / 2.0;
-        if self.digits.iter().all(|d| d.x == d.to) {
-            p.galley(Pos2::new(at.x, top), whole, ink);
-            return width;
-        }
+        // Stable cells in both resting and rolling states prevent proportional digits
+        // from changing the measured width halfway through an animation.
+        let width = self.width(p, font);
+        let top = at.y - p.fonts_mut(|fonts| fonts.row_height(font)) / 2.0;
+        let cell_width = Self::digit_width(p, font);
         // The strip's step: digits have no descenders, so they can pass closer than lines of text.
         let step = font.size * 1.02;
         let digit = |n: i32| p.layout_no_wrap(n.rem_euclid(10).to_string(), font.clone(), ink);
@@ -137,7 +153,13 @@ impl Roll {
                 x += w;
                 continue;
             };
-            let w = digit(0).size().x;
+            let w = cell_width;
+            if d.x == d.to {
+                let g = digit(d.to as i32);
+                p.galley(Pos2::new(x + (w - g.size().x) / 2.0, top), g, ink);
+                x += w;
+                continue;
+            }
             let low = d.x.floor();
             let part = d.x - low;
             let cell = Rect::from_center_size(
@@ -149,7 +171,12 @@ impl Roll {
                 // Fading as it leaves, so it is never cut off by the edge.
                 let mut soft = clipped.clone();
                 soft.multiply_opacity((1.0 - dy.abs()).clamp(0.0, 1.0).sqrt());
-                soft.galley(Pos2::new(x, top + dy * step), digit(n), ink);
+                let g = digit(n);
+                soft.galley(
+                    Pos2::new(x + (w - g.size().x) / 2.0, top + dy * step),
+                    g,
+                    ink,
+                );
             }
             x += w;
         }
