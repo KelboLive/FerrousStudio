@@ -14,9 +14,10 @@ pub fn locate(configured: &str) -> PathBuf {
     // A configured path that no longer exists (a moved or deleted install) falls back to the bundled
     // FFmpeg instead of failing every encode and every hardware Link with "file not found".
     let configured = configured.trim().trim_matches('"');
-    if !configured.is_empty()
-        && (Path::new(configured).is_file() || !Path::new(configured).is_absolute())
-    {
+    // Only honour the configured path when it actually resolves. A stale absolute path (a moved or
+    // deleted install) *and* a stale relative path both fall back to the bundled FFmpeg instead of
+    // failing every encode and every hardware Link with "file not found".
+    if !configured.is_empty() && Path::new(configured).is_file() {
         return PathBuf::from(configured);
     }
     if let Ok(exe) = std::env::current_exe() {

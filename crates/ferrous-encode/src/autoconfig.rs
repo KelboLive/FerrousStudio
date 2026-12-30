@@ -151,7 +151,9 @@ pub fn recommend(i: &Inputs<'_>) -> Recommendation {
                     break;
                 }
             }
-            output = chosen.unwrap_or((((480.0 * aspect) as u32) & !1, 480));
+            // Fall back to 480p, but never above the base: upscaling a smaller base adds no detail.
+            let fb_h = base.1.min(480);
+            output = chosen.unwrap_or((((fb_h as f32) * aspect) as u32 & !1, fb_h));
             encoder.rate_control = RateControl::Cbr;
             encoder.bitrate_kbps = budget
                 .min(ideal_kbps(output.0, output.1, fps).max(2500))

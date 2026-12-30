@@ -5,6 +5,7 @@ Newest first. What changed for people using the app. Older entries link to work 
 
 ## Unreleased
 
+- In the compact TikTok LIVE dock, large gifts use a horizontal card with the sender, real gift art, diamond value, and Thanked/Later actions. The card eases into the chat receipt when it leaves.
 - TikTok LIVE defaults to a compact three-counter header and starts a short chat at the top of its feed. The expanded graph and supporters remain available from Chat options.
 - TikTok LIVE places recent room activity above chat, uses underlined tabs, and keeps rolling viewer, diamond and earnings counters above a large gift. The existing graph and controls remain available.
 - The TikTok gift receipt rearranges its text at narrow dock widths, and chat headers reserve timestamp space only when it fits.
@@ -18,6 +19,8 @@ Newest first. What changed for people using the app. Older entries link to work 
   profile (previously left to the driver's default, which varies), and AV1 output uses 10-bit internal precision
   when the graphics card supports it — less banding in gradients, same settings. Measured: on an 8-bit source the
   10-bit path costs about 0.6 % more bytes for about 0.15 dB more PSNR; the real gain is headroom, not size.
+- **Recordings keep sound locked to the picture from the first frame.** The audio track now begins exactly where the
+  first picture does, so sound can't start late against the picture when a recording opens under load.
 - The hardware capability warnings (Settings → Video, and the presets) quote the current render measurements —
   1.13 ms of work per frame at 1080p60, 2.91 ms at 4K60 — instead of the older first-capture numbers. The
   warnings themselves are unchanged, and the "measure it yourself" hint now names a tool that still exists.

@@ -1094,20 +1094,40 @@ impl Plugin {
             ));
         }
         let (in_ch, out_ch) = self.bus_channels.as_ref().unwrap();
+        // The arrangement the plugin reports now can differ from the one it had at load (it may
+        // change its buses after activation). Grow the channel buffers to fit the current counts
+        // so no bus ever points past the allocation.
+        let in_total: usize = in_ch.iter().map(|&c| (c.max(0)) as usize).sum();
+        let out_total: usize = out_ch.iter().map(|&c| (c.max(0)) as usize).sum();
+        while self.planar.len() < in_total.max(self.in_channels as usize) {
+            self.planar.push(vec![0f32; self.block]);
+        }
+        while self.scratch.len() < out_total.max(self.out_channels as usize) {
+            self.scratch.push(vec![0f32; self.block]);
+        }
         unsafe {
             let mut in_ptrs: Vec<*mut f32> =
                 self.planar.iter_mut().map(|v| v.as_mut_ptr()).collect();
             let mut out_ptrs: Vec<*mut f32> =
                 self.scratch.iter_mut().map(|v| v.as_mut_ptr()).collect();
+            // Each bus gets `numChannels` valid pointers from its base, and the offset never
+            // advances past the allocation — so a plugin that reports more channels than we
+            // allocated can't read or write out of bounds. A bus we can't fill is reported with
+            // zero channels rather than a dangling base.
             let bus_bufs = |counts: &[i32], ptrs: &mut Vec<*mut f32>| -> Vec<AudioBusBuffers> {
                 let mut off = 0usize;
                 counts
                     .iter()
                     .map(|&ch| {
                         let mut bb: AudioBusBuffers = std::mem::zeroed();
-                        bb.numChannels = ch;
-                        bb.__field0.channelBuffers32 = ptrs.as_mut_ptr().add(off.min(ptrs.len()));
-                        off += ch as usize;
+                        let nch = (ch.max(0) as usize).min(ptrs.len().saturating_sub(off));
+                        bb.numChannels = nch as i32;
+                        bb.__field0.channelBuffers32 = if nch > 0 {
+                            ptrs.as_mut_ptr().add(off)
+                        } else {
+                            std::ptr::null_mut()
+                        };
+                        off += nch;
                         bb
                     })
                     .collect()
@@ -1316,8 +1336,13 @@ impl Plugin {
 impl Drop for Plugin {
     fn drop(&mut self) {
         #[cfg(windows)]
-        if let Some(h) = self.editor.lock().take() {
-            h.close();
+        {
+            // Take the handle out and drop the lock before `close`, which waits
+            // (bounded) for the editor thread to remove the view.
+            let ed = self.editor.lock().take();
+            if let Some(h) = ed {
+                h.close();
+            }
         }
         unsafe {
             self.processor.setProcessing(0);

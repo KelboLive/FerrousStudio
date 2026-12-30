@@ -29,30 +29,44 @@ impl FerrousApp {
                     "Scenes"
                 },
             );
-            match kind {
-                Kind::Profile => {
-                    let _ = self.library.save_profile(&name, &Settings::default());
-                }
-                Kind::Collection => {
-                    let _ = self
-                        .library
-                        .save_collection(&name, &SceneCollection::default());
+            let saved = match kind {
+                Kind::Profile => self.library.save_profile(&name, &Settings::default()),
+                Kind::Collection => self
+                    .library
+                    .save_collection(&name, &SceneCollection::default()),
+            };
+            // Only switch to a library that was actually written; a failed save must not
+            // leave the app pointing at something that doesn't exist.
+            match saved {
+                Ok(()) => self.switch_library(kind, name),
+                Err(e) => {
+                    let what = if kind == Kind::Profile {
+                        "profile"
+                    } else {
+                        "scene collection"
+                    };
+                    self.toast(format!("Can't create {what} \"{name}\": {e}"), true);
                 }
             }
-            self.switch_library(kind, name);
             ui.close();
         }
         if widgets::tip(ui.button(menu_text(Icon::Copy, "Duplicate")), "Duplicate").clicked() {
             let name = self.library.unique_name(kind, &format!("{current} copy"));
-            match kind {
-                Kind::Profile => {
-                    let _ = self.library.save_profile(&name, &self.settings);
-                }
-                Kind::Collection => {
-                    let _ = self.library.save_collection(&name, &self.scenes);
+            let saved = match kind {
+                Kind::Profile => self.library.save_profile(&name, &self.settings),
+                Kind::Collection => self.library.save_collection(&name, &self.scenes),
+            };
+            match saved {
+                Ok(()) => self.switch_library(kind, name),
+                Err(e) => {
+                    let what = if kind == Kind::Profile {
+                        "profile"
+                    } else {
+                        "scene collection"
+                    };
+                    self.toast(format!("Can't duplicate into {what} \"{name}\": {e}"), true);
                 }
             }
-            self.switch_library(kind, name);
             ui.close();
         }
         crate::kit::form_menu(ui, menu_text(Icon::Rename, "Rename"), |ui| {

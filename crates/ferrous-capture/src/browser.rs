@@ -2603,7 +2603,7 @@ mod tests {
                     continue;
                 };
                 if !Arc::ptr_eq(&held, &f.data) {
-                    let changed = f.changes.as_ref().and_then(|c| c.since(Arc::as_ptr(&held)));
+                    let changed = f.changes.as_ref().and_then(|c| c.since(&held));
                     rows += changed.map_or(f.height, |r| r.end - r.start) as usize;
                     drawn += 1;
                     held = f.data;

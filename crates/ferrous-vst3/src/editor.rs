@@ -7,6 +7,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use vst3::Steinberg::Vst::*;
@@ -42,6 +43,14 @@ impl EditorHandle {
             unsafe {
                 let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
+        }
+        // The editor thread removes the view and quits its message loop on
+        // WM_CLOSE. Wait (bounded) for it to finish so the caller can terminate
+        // the component only after the editor is gone — the VST3 ordering. If the
+        // plugin's editor is wedged we give up after the bound rather than hang.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while self.open.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }

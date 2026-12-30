@@ -80,7 +80,7 @@ recordings **don't use it yet**: they use FFmpeg on those cards. It has to pass 
 
 ## Finding your way in the code
 
-Three files are very large: `ferrous-render/src/gpu.rs` (~10,000 lines), `ferrous-engine/src/lib.rs` (~13,000 lines), and
+Three files are very large: `ferrous-render/src/gpu.rs` (~8,500 lines), `ferrous-engine/src/lib.rs` (~13,000 lines), and
 `app/src/docks.rs` (~4,700 lines). Search them instead of reading them from the top.
 
 ### The window (`app/src`)

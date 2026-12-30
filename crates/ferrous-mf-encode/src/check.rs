@@ -16,7 +16,10 @@ pub fn test_picture(w: u32, h: u32, n: u32) -> Vec<u8> {
     let mut p = vec![0u8; w * h * 3 / 2];
     let (luma, chroma) = p.split_at_mut(w * h);
     let side = h / 5;
-    let (x0, y0) = (n as usize * 11 % (w - side), h / 3);
+    // `w - side` underflows and `% (w - side)` divides by zero on a portrait picture (w ≤ h/5);
+    // keep the drift in range and never divide by zero.
+    let span = w.saturating_sub(side).max(1);
+    let (x0, y0) = (n as usize * 11 % span, h / 3);
     for (y, row) in luma.chunks_exact_mut(w).enumerate() {
         for (x, v) in row.iter_mut().enumerate() {
             let inside = (x0..x0 + side).contains(&x) && (y0..y0 + side).contains(&y);

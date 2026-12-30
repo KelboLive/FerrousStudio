@@ -60,6 +60,27 @@ pub(super) fn map_between(from: &Transform, to: &Transform) -> GroupMap {
     }
 }
 
+/// Whether `id` is held still: locked itself, or inside a group that is locked. A locked group holds
+/// its members still, so a member picked straight from the list is locked too, exactly as the canvas
+/// shows it (`placed_items` marks a member of a locked group as locked).
+pub(super) fn locked_deep_in(items: &[SceneItem], id: u64) -> bool {
+    let mut at = id;
+    for _ in 0..ferrous_core::groups::MAX_GROUP_DEPTH.saturating_add(1) {
+        let Some(item) = items.iter().find(|i| i.id == at) else {
+            return false;
+        };
+        // Its own lock always counts; above it, only a locked group holds its members still.
+        if item.locked && (at == id || matches!(item.source, SourceConfig::Group)) {
+            return true;
+        }
+        match item.parent {
+            Some(p) => at = p,
+            None => break,
+        }
+    }
+    false
+}
+
 impl FerrousApp {
     pub(super) fn is_group(&self, id: u64) -> bool {
         self.edit_scene()
@@ -70,6 +91,12 @@ impl FerrousApp {
 
     fn parent_of(&self, id: u64) -> Option<u64> {
         self.edit_scene().items.iter().find(|i| i.id == id)?.parent
+    }
+
+    /// Whether `id` is locked on the canvas: by its own lock, or by a group locked above it. The
+    /// canvas shows a member of a locked group as locked, so selecting it must not slip past that.
+    fn locked_deep(&self, id: u64) -> bool {
+        locked_deep_in(&self.edit_scene().items, id)
     }
 
     /// Everything selected, in list order.
@@ -193,25 +220,22 @@ impl FerrousApp {
             if src.0 == 0 || src.1 == 0 {
                 return None;
             }
+            // Locked by itself or by a group above it, as the canvas shows it.
+            let locked = self.locked_deep(*id);
             return Some(Target {
-                leaves: vec![(*id, item.locked, src, t)],
-                locked: item.locked,
+                leaves: vec![(*id, locked, src, t)],
+                locked,
                 src,
                 t,
                 set: false,
                 ids,
             });
         }
-        let own_lock = |id: u64| {
-            self.edit_scene()
-                .items
-                .iter()
-                .any(|i| i.id == id && i.locked)
-        };
-        // Locked ones stay behind when the rest moves; all locked is a locked selection.
-        let locked = ids.iter().all(|i| own_lock(*i));
+        // Locked ones stay behind when the rest moves; all locked is a locked selection. A member of
+        // a locked group counts as locked, so picking it from the list does not slip past the group.
+        let locked = ids.iter().all(|i| self.locked_deep(*i));
         if !locked {
-            ids.retain(|i| !own_lock(*i));
+            ids.retain(|i| !self.locked_deep(*i));
         }
         let inside: Vec<u64> = ids.iter().flat_map(|i| self.sources_in(*i)).collect();
         let leaves: Vec<Placed> = self
@@ -573,5 +597,36 @@ mod tests {
         assert_eq!(after.min, Pos2::new(0.0, 5.0));
         assert_eq!(after.size(), b.size() * 0.5);
         assert_eq!(moved[1].3.scale_x, 1.0);
+    }
+
+    /// A member picked straight from the list is locked when its group is, exactly as the canvas
+    /// shows it: selecting the member instead of the group does not bypass the group's lock.
+    #[test]
+    fn a_member_of_a_locked_group_is_locked() {
+        let mut scenes = ferrous_core::SceneCollection::default();
+        let group = scenes.add_item_to(0, "G", SourceConfig::Group);
+        let member = scenes.add_item_to(0, "M", SourceConfig::Clone { source: 1 });
+        scenes.set_parent(member, Some(group), false).unwrap();
+        scenes.scenes[0]
+            .items
+            .iter_mut()
+            .find(|i| i.id == group)
+            .unwrap()
+            .locked = true;
+        assert!(
+            locked_deep_in(&scenes.scenes[0].items, member),
+            "a member of a locked group is locked"
+        );
+        assert!(locked_deep_in(&scenes.scenes[0].items, group));
+        scenes.scenes[0]
+            .items
+            .iter_mut()
+            .find(|i| i.id == group)
+            .unwrap()
+            .locked = false;
+        assert!(
+            !locked_deep_in(&scenes.scenes[0].items, member),
+            "unlocking the group frees its member"
+        );
     }
 }

@@ -10,22 +10,38 @@ enum Request {
     Flush(Sender<()>),
 }
 
+/// What a queued save did. Reported back so the window only counts a collection as saved once the
+/// bytes are actually on disk, and can retry (and tell the user) when they are not.
+pub(super) enum Outcome {
+    Saved(SceneCollection),
+    Failed(String),
+}
+
 /// Keeps collection serialization and fsync off the window's paint thread. One worker preserves
 /// save order; a forced save flushes it before writing the final snapshot synchronously.
-pub(super) struct SceneSaveWorker(Sender<Request>);
+pub(super) struct SceneSaveWorker {
+    tx: Sender<Request>,
+    outcomes: mpsc::Receiver<Outcome>,
+}
 
 impl SceneSaveWorker {
     pub(super) fn start(library: Library) -> Self {
         let (tx, rx) = mpsc::channel();
+        let (otx, orx) = mpsc::channel();
         std::thread::Builder::new()
             .name("scene-autosave".into())
             .spawn(move || {
                 while let Ok(request) = rx.recv() {
                     match request {
                         Request::Save(name, scenes) => {
-                            if let Err(e) = library.save_collection(&name, &scenes) {
-                                log::warn!("saving scenes: {e}");
-                            }
+                            let outcome = match library.save_collection(&name, &scenes) {
+                                Ok(()) => Outcome::Saved(scenes),
+                                Err(e) => {
+                                    log::warn!("saving scenes: {e}");
+                                    Outcome::Failed(e.to_string())
+                                }
+                            };
+                            let _ = otx.send(outcome);
                         }
                         Request::Flush(reply) => {
                             let _ = reply.send(());
@@ -34,18 +50,27 @@ impl SceneSaveWorker {
                 }
             })
             .expect("start scene autosave worker");
-        Self(tx)
+        Self { tx, outcomes: orx }
     }
 
     pub(super) fn save(&self, name: String, scenes: SceneCollection) -> bool {
-        self.0.send(Request::Save(name, scenes)).is_ok()
+        self.tx.send(Request::Save(name, scenes)).is_ok()
     }
 
     pub(super) fn flush(&self) {
         let (tx, rx) = mpsc::channel();
-        if self.0.send(Request::Flush(tx)).is_ok() {
+        if self.tx.send(Request::Flush(tx)).is_ok() {
             let _ = rx.recv();
         }
+    }
+
+    /// Non-blocking: collects the outcomes of queued saves that finished since the last call.
+    pub(super) fn drain_outcomes(&self) -> Vec<Outcome> {
+        let mut out = Vec::new();
+        while let Ok(o) = self.outcomes.try_recv() {
+            out.push(o);
+        }
+        out
     }
 }
 

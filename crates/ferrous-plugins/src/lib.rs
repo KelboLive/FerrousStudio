@@ -11,6 +11,7 @@ mod discovery;
 
 use std::collections::HashSet;
 use std::ffi::{c_void, CStr, CString};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -26,6 +27,10 @@ pub use discovery::{Discovery, ProblemSink, Report};
 
 /// The documented bound for a caller that needs a plugin the scan has not published yet.
 pub const PLUGIN_WAIT_BOUND: Duration = discovery::WAIT_BOUND;
+
+/// The most plugins one library may register. A corrupt or hostile module table
+/// claiming more is rejected rather than read.
+const MAX_PLUGINS: u32 = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -140,7 +145,11 @@ pub(crate) fn load_library(path: &Path) -> anyhow::Result<Vec<LoadedPlugin>> {
     let lib = Arc::new(unsafe { Library::new(path) }?);
     let module = unsafe {
         let entry: libloading::Symbol<ModuleFn> = lib.get(FERROUS_PLUGIN_ENTRY)?;
-        &*entry()
+        let m = entry();
+        if m.is_null() {
+            anyhow::bail!("{} exports a null plugin module", path.display());
+        }
+        &*m
     };
     if module.abi_version != FERROUS_PLUGIN_ABI_VERSION {
         anyhow::bail!(
@@ -150,9 +159,39 @@ pub(crate) fn load_library(path: &Path) -> anyhow::Result<Vec<LoadedPlugin>> {
             FERROUS_PLUGIN_ABI_VERSION
         );
     }
-    let descs = unsafe { std::slice::from_raw_parts(module.plugins, module.count as usize) };
+    // A corrupt or hostile table must not drive an unbounded read: require the descriptor array
+    // when there are plugins, and cap the count so a bogus `count` can't ask for a huge slice.
+    let count = module.count;
+    let descs: &[FerrousPluginDesc] = if count == 0 {
+        &[]
+    } else {
+        if module.plugins.is_null() {
+            anyhow::bail!(
+                "{} reports {} plugins but no descriptor array",
+                path.display(),
+                count
+            );
+        }
+        if count > MAX_PLUGINS {
+            anyhow::bail!(
+                "{} reports {} plugins, over the {} cap",
+                path.display(),
+                count,
+                MAX_PLUGINS
+            );
+        }
+        unsafe { std::slice::from_raw_parts(module.plugins, count as usize) }
+    };
     let mut out = Vec::new();
     for d in descs {
+        // A descriptor with no id or name is corrupt: skip it rather than deref null.
+        if d.id.is_null() || d.name.is_null() {
+            log::warn!(
+                "plugin in {}: descriptor with a null id or name; skipped",
+                path.display()
+            );
+            continue;
+        }
         let id = unsafe { CStr::from_ptr(d.id) }
             .to_string_lossy()
             .into_owned();
@@ -221,8 +260,15 @@ pub(crate) fn try_instance(
     settings_json: &str,
     kind: Kind,
 ) -> anyhow::Result<Option<Instance>> {
+    enum Hit {
+        Loaded(LoadedPlugin),
+        Cached(PathBuf),
+    }
     for _ in 0..2 {
-        let cached_file = {
+        // Find the entry under the registry lock, but take a clone out and drop the guard
+        // before any plugin code runs: `create` is arbitrary plugin code and must not run
+        // while the global registry is locked (it could call back into it and deadlock).
+        let hit = {
             let reg = registry().read();
             match reg.iter().find(|e| e.id() == id) {
                 None => return Ok(None),
@@ -230,16 +276,41 @@ pub(crate) fn try_instance(
                     if p.kind != kind {
                         anyhow::bail!("plugin \"{id}\" is a {:?}, not a {kind:?}", p.kind);
                     }
-                    return p.instance(settings_json).map(Some);
+                    Hit::Loaded(p.clone())
                 }
-                Some(Entry::Cached { file, .. }) => file.clone(),
+                Some(Entry::Cached { file, .. }) => Hit::Cached(file.clone()),
             }
         };
-        // The cache only says this file was good when it was read: load it now. A failure drops
-        // the entry on disk so the next launch reads the library again instead of trusting it.
-        discovery.load_cached(&cached_file)?;
+        match hit {
+            // The registry lock is dropped here; run the plugin's create() outside it.
+            Hit::Loaded(p) => return p.instance(settings_json).map(Some),
+            // The cache only says this file was good when it was read: load it now. A failure
+            // drops the entry on disk so the next launch reads the library again instead of
+            // trusting it.
+            Hit::Cached(file) => discovery.load_cached(&file)?,
+        }
     }
     Ok(None)
+}
+
+/// Runs a plugin callback, containing a panic so it can neither unwind across the
+/// extern "C" boundary (undefined behaviour) nor kill the host's render thread.
+/// Returns `None` when the plugin panicked; the panic message is logged.
+fn call_plugin<T>(what: &str, id: &str, f: impl FnOnce() -> T) -> Option<T> {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            let msg = if let Some(s) = e.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = e.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "<no message>".to_string()
+            };
+            log::warn!("plugin \"{id}\" panicked in {what}: {msg}");
+            None
+        }
+    }
 }
 
 /// Loads one plugin library and publishes it. Returns the plugin ids it registered.
@@ -333,8 +404,12 @@ impl Instance {
     /// Video sources: renders a new frame.
     pub fn render_source(&mut self) -> Option<VideoFrame> {
         let (size_fn, render) = (self.info.video_size?, self.info.video_render?);
+        let ptr = self.ptr;
         let (mut w, mut h) = (0u32, 0u32);
-        unsafe { size_fn(self.ptr, &mut w, &mut h) };
+        // Contain a plugin panic so it can't unwind across extern "C" or kill the render thread.
+        call_plugin("video_size", &self.info.id, || unsafe {
+            size_fn(ptr, &mut w, &mut h)
+        })?;
         if w == 0 || h == 0 || w > 8192 || h > 8192 {
             return None;
         }
@@ -345,7 +420,10 @@ impl Instance {
             stride: w * 4,
             data: data.as_mut_ptr(),
         };
-        unsafe { render(self.ptr, &mut f, self.time_ns()) };
+        let t = self.time_ns();
+        call_plugin("video_render", &self.info.id, || unsafe {
+            render(ptr, &mut f, t)
+        })?;
         Some(VideoFrame::new(w, h, data))
     }
 
@@ -361,14 +439,27 @@ impl Instance {
             stride: frame.width * 4,
             data: data.as_mut_ptr(),
         };
-        unsafe { render(self.ptr, &mut f, self.time_ns()) };
+        let ptr = self.ptr;
+        let t = self.time_ns();
+        // On a plugin panic, return the untouched frame rather than propagating garbage.
+        if call_plugin("video_render", &self.info.id, || unsafe {
+            render(ptr, &mut f, t)
+        })
+        .is_none()
+        {
+            return frame.clone();
+        }
         VideoFrame::new(frame.width, frame.height, data)
     }
 
     /// Audio filters: processes interleaved stereo in place.
     pub fn filter_audio(&mut self, samples: &mut [f32]) {
         if let Some(f) = self.info.audio_process {
-            unsafe { f(self.ptr, samples.as_mut_ptr(), (samples.len() / 2) as u32) };
+            let ptr = self.ptr;
+            let n = (samples.len() / 2) as u32;
+            let p = samples.as_mut_ptr();
+            // Contain a plugin panic; on failure the samples are left as-is.
+            let _ = call_plugin("audio_process", &self.info.id, || unsafe { f(ptr, p, n) });
         }
     }
 }
@@ -380,7 +471,10 @@ impl LoadedPlugin {
         } else {
             settings_json
         })?;
-        let ptr = unsafe { (self.create)(c.as_ptr()) };
+        let create = self.create;
+        // Contain a plugin panic in create(); treat it as a failed start.
+        let ptr = call_plugin("create", &self.id, || unsafe { create(c.as_ptr()) })
+            .unwrap_or(std::ptr::null_mut());
         if ptr.is_null() {
             anyhow::bail!("plugin \"{}\" failed to start", self.id);
         }
@@ -394,7 +488,10 @@ impl LoadedPlugin {
 
 impl Drop for Instance {
     fn drop(&mut self) {
-        unsafe { (self.info.destroy)(self.ptr) };
+        let destroy = self.info.destroy;
+        let ptr = self.ptr;
+        // Contain a plugin panic in destroy(); the library stays loaded either way.
+        let _ = call_plugin("destroy", &self.info.id, || unsafe { destroy(ptr) });
         // `info.lib` keeps the library loaded until every instance is gone.
         let _ = &self.info.lib;
     }

@@ -89,7 +89,15 @@ impl Drop for MatteWorker {
         self.stop.store(true, Ordering::Relaxed);
         self.shared.wake.notify_all();
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            // A panicking model thread must not fail silently. Re-raise it here unless we are
+            // already unwinding, so a panic during shutdown does not become a double panic.
+            if let Err(e) = t.join() {
+                if thread::panicking() {
+                    log::error!("background-removal worker panicked during shutdown: {e:?}");
+                } else {
+                    std::panic::resume_unwind(e);
+                }
+            }
         }
     }
 }

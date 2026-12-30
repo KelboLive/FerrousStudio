@@ -124,7 +124,7 @@ impl Plan {
     fn new(level: Level, width: f32, k: f32, supporters: usize, thanks: bool) -> Self {
         let s = k * (width / 430.0).clamp(0.76, 1.0);
         let head = match level {
-            Level::Compact => 116.0 * s,
+            Level::Compact => 154.0 * s,
             Level::Full => 246.0 * s,
             Level::Short => 168.0 * s,
             Level::Line => 58.0 * s,
@@ -160,6 +160,8 @@ impl LiveChat {
         let mut view = std::mem::take(&mut self.view);
         let mut act = None;
         let room = ui.max_rect();
+        ui.painter()
+            .rect_filled(room, 0.0, Color32::from_rgb(15, 18, 28));
         let now = Instant::now();
         view.dt = now.duration_since(self.last_frame).as_secs_f32().min(0.05);
         self.last_frame = now;
@@ -218,7 +220,10 @@ impl LiveChat {
                     pos2(room.left(), y),
                     vec2(room.width(), 42.0 * self.settings.text_scale.min(1.2)),
                 );
-                self.joined(ui, activity, pad, &mut m);
+                let strip = activity.shrink2(vec2(pad, 2.0));
+                ui.painter()
+                    .rect_filled(strip, 10.0, Color32::from_rgb(32, 35, 48));
+                self.joined(ui, strip, pad, &mut m);
                 y = activity.bottom() + 8.0;
             }
             let foot = if room.height() < 420.0 && self.live_since.is_some() {
@@ -226,9 +231,36 @@ impl LiveChat {
             } else {
                 0.0
             };
+            let compose = self.state == State::Live && room.height() >= 480.0;
+            let compose_h = if compose { 48.0 } else { 0.0 };
+            if compose {
+                let row = Rect::from_min_max(
+                    pos2(room.left() + pad, room.bottom() - compose_h + 5.0),
+                    pos2(room.right() - pad, room.bottom() - 6.0),
+                );
+                let action = Rect::from_min_max(pos2(row.right() - 86.0, row.top()), row.max);
+                let field = Rect::from_min_max(row.min, pos2(action.left() - 6.0, row.bottom()));
+                ui.put(
+                    field,
+                    egui::TextEdit::singleline(&mut self.draft).hint_text("Draft a message…"),
+                );
+                if ui
+                    .put(action, egui::Button::new("Open LIVE"))
+                    .on_hover_text("Copy your draft and open this room to send it on TikTok")
+                    .clicked()
+                {
+                    if !self.draft.is_empty() {
+                        ui.ctx().copy_text(self.draft.clone());
+                    }
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
+                        "https://www.tiktok.com/@{}/live",
+                        self.watching
+                    )));
+                }
+            }
             let feed = Rect::from_min_max(
                 pos2(room.left(), y),
-                pos2(room.right(), room.bottom() - foot),
+                pos2(room.right(), room.bottom() - foot - compose_h),
             );
             if feed.height() > 40.0 {
                 self.feed_ui(ui, feed, pad, &mut view, &mut m);
@@ -308,7 +340,11 @@ impl LiveChat {
         let shrink = !matches!(level, Level::Line | Level::Compact) && !self.follow && view.long;
         let open = view.open.go(if shrink { 0.0 } else { 1.0 }, 11.0, m);
         let big = view.big.go(f32::from(u8::from(on_top.is_some())), 8.0, m);
-        let tall = (448.0 * plan.s).min(spare * 0.6).max(216.0);
+        let tall = if level == Level::Compact {
+            plan.head + 154.0 * plan.s
+        } else {
+            (448.0 * plan.s).min(spare * 0.6).max(216.0)
+        };
         let want = match (&on_top, shrink) {
             (Some(_), _) => tall,
             (None, true) => small,
@@ -331,14 +367,18 @@ impl LiveChat {
             q.multiply_opacity(x.clamp(0.0, 1.0));
             q
         };
-        if big < 0.999 {
+        let compact = level == Level::Compact;
+        let card_top = if compact { plan.head } else { 72.0 * plan.s };
+        if compact || big < 0.999 {
             let head = Rect::from_min_size(rect.min, vec2(rect.width(), plan.head.max(small)));
-            let live = 1.0 - big;
-            backdrop(
-                &faded(live),
-                &self.look,
-                head.with_max_y(head.bottom().min(rect.bottom().max(rect.top() + small))),
-            );
+            let live = if compact { 1.0 } else { 1.0 - big };
+            if !compact {
+                backdrop(
+                    &faded(live),
+                    &self.look,
+                    head.with_max_y(head.bottom().min(rect.bottom().max(rect.top() + small))),
+                );
+            }
             let line = if level == Level::Line {
                 1.0
             } else {
@@ -361,19 +401,26 @@ impl LiveChat {
             let age = age.as_secs_f32();
             let enter = if m.animate { ease(age / 0.45) } else { 1.0 };
             m.moving |= enter < 1.0;
-            let card = Rect::from_min_max(pos2(rect.left(), rect.top() + 72.0 * plan.s), rect.max);
+            let card = Rect::from_min_max(pos2(rect.left(), rect.top() + card_top), rect.max);
             let arriving = card.translate(vec2(0.0, (1.0 - enter) * 20.0));
-            self.big_gift(ui, &faded(big * enter), arriving, &t, age, Some(act), m);
+            if level == Level::Compact {
+                self.big_gift_card(ui, &faded(big * enter), arriving, &t, Some(act));
+            } else {
+                self.big_gift(ui, &faded(big * enter), arriving, &t, age, Some(act), m);
+            }
         } else if big > 0.001 {
             if let Some(t) = view.leaving.clone() {
-                let card =
-                    Rect::from_min_max(pos2(rect.left(), rect.top() + 72.0 * plan.s), rect.max);
-                self.big_gift(ui, &faded(big), card, &t, 99.0, None, m);
+                let card = Rect::from_min_max(pos2(rect.left(), rect.top() + card_top), rect.max);
+                if level == Level::Compact {
+                    self.big_gift_card(ui, &faded(big), card, &t, None);
+                } else {
+                    self.big_gift(ui, &faded(big), card, &t, 99.0, None, m);
+                }
             }
         } else {
             view.leaving = None;
         }
-        if big > 0.001 {
+        if !compact && big > 0.001 {
             if big >= 0.999 {
                 let viewers = group(self.stats.viewers);
                 let diamonds = group(self.stats.diamonds);
@@ -522,7 +569,49 @@ impl LiveChat {
         }
         let p = faded(full);
         if plan.level == Level::Compact {
-            let y = rect.top() + 23.0 * s;
+            for (i, h) in [8.0, 16.0, 22.0, 12.0].into_iter().enumerate() {
+                let bar = Rect::from_center_size(
+                    pos2(left + (2.0 + 5.0 * i as f32) * s, rect.top() + 21.0 * s),
+                    vec2(3.0 * s, h * s),
+                );
+                p.rect_filled(bar, 2.0, if i == 3 { CYAN } else { PINK });
+            }
+            line(
+                &p,
+                pos2(left + 27.0 * s, rect.top() + 14.0 * s),
+                Align2::LEFT_CENTER,
+                "TikTok LIVE Chat",
+                look.strong(16.0 * s),
+                WHITE,
+                menu.left() - left - 34.0 * s,
+            );
+            line(
+                &p,
+                pos2(left + 27.0 * s, rect.top() + 31.0 * s),
+                Align2::LEFT_CENTER,
+                "Ferrous Studio",
+                look.text(11.0 * s),
+                SUB,
+                menu.left() - left - 34.0 * s,
+            );
+            let y = rect.top() + 61.0 * s;
+            p.rect_filled(
+                Rect::from_min_size(
+                    pos2(left - 3.0 * s, y - 11.0 * s),
+                    vec2(112.0 * s, 22.0 * s),
+                ),
+                11.0 * s,
+                Color32::from_rgb(76, 30, 51),
+            );
+            line(
+                &p,
+                pos2(right, y),
+                Align2::RIGHT_CENTER,
+                &chrono::Local::now().format("%-I:%M %p").to_string(),
+                look.text(13.0 * s),
+                SUB,
+                70.0 * s,
+            );
             p.circle_filled(pos2(left + 4.0 * s, y), 4.5 * s, PINK);
             let status = self.trouble().unwrap_or_else(|| {
                 format!(
@@ -542,8 +631,8 @@ impl LiveChat {
                 (menu.left() - left - 25.0 * s).max(1.0),
             );
             let tray = Rect::from_min_max(
-                pos2(left, rect.top() + 45.0 * s),
-                pos2(right, rect.top() + 111.0 * s),
+                pos2(left, rect.top() + 83.0 * s),
+                pos2(right, rect.top() + 149.0 * s),
             );
             p.rect_filled(tray, 12.0 * s, Color32::from_rgb(30, 34, 48));
             p.rect_stroke(
@@ -1056,6 +1145,152 @@ impl LiveChat {
         }
     }
 
+    /// The compact celebration keeps the gift, sender and thank-you actions together.
+    fn big_gift_card(
+        &self,
+        ui: &egui::Ui,
+        p: &Painter,
+        rect: Rect,
+        t: &Thanks,
+        act: Option<&mut Option<Act>>,
+    ) {
+        let s = (rect.width() / 430.0).clamp(0.76, 1.0) * self.settings.tile_scale.min(1.2);
+        let card = Rect::from_min_size(
+            rect.min,
+            vec2(
+                rect.width(),
+                154.0 * (rect.width() / 430.0).clamp(0.76, 1.0) * self.settings.tile_scale.min(1.2),
+            ),
+        )
+        .shrink2(vec2(PAD * s, 5.0 * s));
+        banner(
+            p,
+            card,
+            17.0 * s,
+            [
+                Color32::from_rgb(37, 20, 72),
+                Color32::from_rgb(48, 27, 79),
+                Color32::from_rgb(28, 49, 94),
+            ],
+        );
+        p.rect_stroke(
+            card,
+            17.0 * s,
+            egui::Stroke::new(1.2 * s, PINK),
+            egui::StrokeKind::Inside,
+        );
+        // Fixed star positions keep the art quiet while the entire card moves.
+        for i in 0..28 {
+            let x = card.left() + card.width() * (0.05 + 0.90 * ((i * 37 % 101) as f32 / 101.0));
+            let y = card.top() + card.height() * (0.07 + 0.85 * ((i * 61 % 97) as f32 / 97.0));
+            p.circle_filled(
+                pos2(x, y),
+                if i % 5 == 0 { 1.25 * s } else { 0.65 * s },
+                Color32::from_white_alpha(68),
+            );
+        }
+        let image_side = (card.height() * 0.74).min(card.width() * 0.31);
+        gift_picture(
+            p,
+            &self.pictures,
+            &t.gift,
+            pos2(
+                card.right() - image_side * 0.62,
+                card.top() + card.height() * 0.43,
+            ),
+            image_side,
+        );
+        let avatar_side = 35.0 * s;
+        let name_x = card.left() + 13.0 * s + avatar_side + 8.0 * s;
+        let text_right = (card.right() - image_side * 1.2).max(name_x + 55.0 * s);
+        avatar(
+            p,
+            &self.look,
+            &self.pictures,
+            &t.viewer,
+            pos2(
+                card.left() + 13.0 * s + avatar_side / 2.0,
+                card.top() + 30.0 * s,
+            ),
+            avatar_side,
+        );
+        line(
+            p,
+            pos2(name_x, card.top() + 25.0 * s),
+            Align2::LEFT_CENTER,
+            t.viewer.display(),
+            self.look.strong(20.0 * s),
+            WHITE,
+            text_right - name_x,
+        );
+        line(
+            p,
+            pos2(name_x, card.top() + 47.0 * s),
+            Align2::LEFT_CENTER,
+            &format!("sent {}", say_gift(&t.gift, t.count)),
+            self.look.text(14.0 * s),
+            SOFT,
+            text_right - name_x,
+        );
+        let badge = Rect::from_min_size(
+            pos2(name_x - 4.0 * s, card.top() + 60.0 * s),
+            vec2((text_right - name_x + 6.0 * s).min(145.0 * s), 26.0 * s),
+        );
+        p.rect_filled(badge, 13.0 * s, Color32::from_rgb(173, 35, 109));
+        line(
+            p,
+            pos2(name_x, card.top() + 73.0 * s),
+            Align2::LEFT_CENTER,
+            &format!("{} diamonds", group(t.diamonds())),
+            self.look.strong(15.0 * s),
+            WHITE,
+            text_right - name_x,
+        );
+
+        let size = 13.0 * s.max(0.88);
+        let btn_h = 32.0 * s;
+        let mut x = card.left() + 14.0 * s;
+        let mut clicked = [false; 2];
+        for (i, (text, icon, fill, ink)) in [
+            (
+                "Thanked",
+                Some(Icon::Done),
+                WHITE,
+                Color32::from_rgb(59, 20, 112),
+            ),
+            ("Later", None, Color32::from_rgb(73, 40, 95), WHITE),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let width = button_width(p, &self.look, text, icon.is_some(), size);
+            let button_rect = Rect::from_min_size(
+                pos2(x, card.bottom() - btn_h - 11.0 * s),
+                vec2(width, btn_h),
+            );
+            x += width + 8.0 * s;
+            clicked[i] = button(
+                ui,
+                p,
+                &self.look,
+                ui.scope_id().with(("tiktok-big", i)),
+                button_rect,
+                Button {
+                    text,
+                    icon,
+                    size,
+                    fill,
+                    ink,
+                    radius: 10.0 * s,
+                },
+            )
+            .clicked();
+        }
+        if let (Some(act), true) = (act, clicked[0] || clicked[1]) {
+            *act = Some(Act::BigDone(clicked[0]));
+        }
+    }
+
     /// A big gift over the whole top. `act` is `None` while it is leaving.
     #[allow(clippy::too_many_arguments)]
     fn big_gift(
@@ -1388,7 +1623,7 @@ impl LiveChat {
             }
         });
         if enter < 1.0 {
-            p.multiply_opacity(enter);
+            p.multiply_opacity(0.65 + 0.35 * enter);
             m.moving = true;
         }
         let p = &p;
@@ -1403,7 +1638,11 @@ impl LiveChat {
             }
         }
         let Some(first) = newest.first() else {
-            let text = format!("Most watching at once: {}", group(self.stats.peak));
+            let gifts = self.stats.gifts;
+            let text = format!(
+                "0 joined   ·   {gifts} {}",
+                if gifts == 1 { "gift" } else { "gifts" }
+            );
             line(
                 p,
                 pos2(x, y),
@@ -2038,8 +2277,8 @@ impl Rows<'_> {
             pos2(x, y + name / 2.0),
             Align2::LEFT_CENTER,
             viewer.display(),
-            look.strong(13.0 * k),
-            SUB,
+            look.strong(14.5 * k),
+            WHITE,
             (wide - time_width).max(1.0) * 0.72,
         );
         if time_width > 0.0 {
@@ -2121,90 +2360,49 @@ impl Rows<'_> {
             ChatSettings::default().big_gift
         };
         if worth >= u64::from(from) {
-            let r = self.space(ui, 84.0 * k);
-            let card = Rect::from_min_max(
-                pos2(r.left() - self.pad * 0.5, r.top() + 12.0 * k),
-                pos2(r.right() + self.pad * 0.5, r.bottom()),
-            );
+            let r = self.space(ui, 62.0 * k);
+            let card = r.shrink2(vec2(0.0, 3.0 * k));
             let p = ui.painter();
             banner(
                 p,
                 card,
-                17.0 * k,
+                10.0 * k,
                 [
-                    Color32::from_rgb(57, 27, 91),
-                    Color32::from_rgb(121, 41, 119),
-                    Color32::from_rgb(207, 68, 130),
+                    Color32::from_rgb(43, 29, 47),
+                    Color32::from_rgb(34, 30, 48),
+                    Color32::from_rgb(53, 33, 55),
                 ],
             );
-            if card.width() < 350.0 * k {
-                let side = 58.0 * k;
-                gift_picture(
-                    p,
-                    self.pictures,
-                    gift,
-                    pos2(card.left() + 10.0 * k + side / 2.0, card.center().y),
-                    side,
-                );
-                let x = card.left() + 18.0 * k + side;
-                let wide = (card.right() - 12.0 * k - x).max(1.0);
-                for (y, text, font) in [
-                    (
-                        card.top() + 17.0 * k,
-                        viewer.display().to_owned(),
-                        look.strong(16.0 * k),
-                    ),
-                    (card.center().y, said, look.text(13.5 * k)),
-                    (
-                        card.bottom() - 14.0 * k,
-                        format!("{} diamonds", compact(worth)),
-                        look.strong(14.0 * k),
-                    ),
-                ] {
-                    line(p, pos2(x, y), Align2::LEFT_CENTER, &text, font, WHITE, wide);
-                }
-                return;
-            }
-            // The picture is taller than its card, so it reads as something that landed on it.
-            let side = 82.0 * k;
+            p.rect_stroke(
+                card,
+                10.0 * k,
+                egui::Stroke::new(1.0, Color32::from_rgb(110, 60, 96)),
+                egui::StrokeKind::Inside,
+            );
+            let y = card.center().y;
+            avatar(
+                p,
+                look,
+                self.pictures,
+                viewer,
+                pos2(card.left() + 23.0 * k, y),
+                36.0 * k,
+            );
             gift_picture(
                 p,
                 self.pictures,
                 gift,
-                pos2(
-                    card.left() + 10.0 * k + side / 2.0,
-                    card.bottom() - side / 2.0 - 2.0 * k,
-                ),
-                side,
+                pos2(card.right() - 27.0 * k, y),
+                44.0 * k,
             );
-            let right = card.right() - 15.0 * k;
-            let y = card.center().y;
-            let n = line(
-                p,
-                pos2(right, y - 8.0 * k),
-                Align2::RIGHT_CENTER,
-                &compact(worth),
-                look.numbers(23.0 * k),
-                WHITE,
-                140.0 * k,
-            );
-            let d = line(
-                p,
-                pos2(right, y + 13.0 * k),
-                Align2::RIGHT_CENTER,
-                "diamonds",
-                look.text(13.0 * k),
-                WHITE,
-                140.0 * k,
-            );
-            let x = card.left() + 20.0 * k + side;
-            let wide = n.left().min(d.left()) - 8.0 * k - x;
+            let x = card.left() + 48.0 * k;
+            let wide = (card.right() - 51.0 * k - x).max(1.0);
             line(
                 p,
                 pos2(x, y - 10.0 * k),
                 Align2::LEFT_CENTER,
                 viewer.display(),
-                look.strong(17.0 * k),
+                look.strong(15.0 * k),
                 WHITE,
                 wide,
             );
@@ -2212,9 +2410,9 @@ impl Rows<'_> {
                 p,
                 pos2(x, y + 11.0 * k),
                 Align2::LEFT_CENTER,
-                &said,
-                look.text(14.5 * k),
-                WHITE,
+                &format!("{said} · {} diamonds", group(worth)),
+                look.text(13.5 * k),
+                PINK,
                 wide,
             );
             return;

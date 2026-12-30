@@ -1498,9 +1498,10 @@ struct CachedTexture {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     size: (u32, u32),
-    /// The picture the texture holds, when it is a plan slot's (`_frame` is empty then, so the
-    /// source's pool gets its buffer back). The same picture again needs no upload.
-    content: std::sync::Weak<Vec<u8>>,
+    /// The picture the texture holds, when it is a plan slot's (`_frame` is empty then). Held
+    /// strongly so identity checks cannot mistake a recycled pool address for the same picture.
+    /// The same picture again needs no upload.
+    content: Option<Arc<Vec<u8>>>,
     /// Where this texture's top-left sits in the source picture. Zero except for an NV12 picture of
     /// which only the visible part was converted (see `nv12_region`).
     origin: (u32, u32),
@@ -4172,7 +4173,9 @@ impl GpuCompositor {
                     // The slot still holds this very picture (an image, or a camera slower than the
                     // canvas): nothing to send.
                     if self.share_sources
-                        && std::ptr::eq(c.content.as_ptr(), Arc::as_ptr(&frame.data))
+                        && c.content
+                            .as_ref()
+                            .is_some_and(|held| Arc::ptr_eq(held, &frame.data))
                     {
                         return key;
                     }
@@ -4180,10 +4183,10 @@ impl GpuCompositor {
                     let rows = frame
                         .changes
                         .as_ref()
-                        .and_then(|ch| ch.since(c.content.as_ptr()))
+                        .and_then(|ch| c.content.as_ref().and_then(|held| ch.since(held)))
                         .filter(|r| r.start < r.end && r.end <= dims.1)
                         .unwrap_or(0..dims.1);
-                    c.content = Arc::downgrade(&frame.data);
+                    c.content = Some(frame.data.clone());
                     let tex = c.texture.clone();
                     let whole = [0, 0, dims.0, dims.1];
                     self.store.wrote(&frame.data, whole, &tex, &c.view);
@@ -4269,12 +4272,13 @@ impl GpuCompositor {
             key,
             CachedTexture {
                 content: if slot.is_some() {
-                    Arc::downgrade(&frame.data)
+                    Some(frame.data.clone())
                 } else {
-                    std::sync::Weak::new()
+                    None
                 },
-                // A slot key is the texture, not the frame: keeping this frame's buffer alive would
-                // stop the engine's pool from reusing it, so the guard is empty for a slot.
+                // A slot key is the texture, not the frame: `content` already keeps the latest
+                // frame alive for exact identity checks (so the pool cannot recycle it under us),
+                // and the extra guard would just hold a second reference.
                 _frame: if slot.is_some() {
                     Arc::new(Vec::new())
                 } else {
@@ -4460,7 +4464,7 @@ impl GpuCompositor {
         self.cache.insert(
             key,
             CachedTexture {
-                content: std::sync::Weak::new(),
+                content: None,
                 _frame: nv12.clone(),
                 texture: set.out.clone(),
                 view: set.out_view.clone(),
@@ -6667,22 +6671,28 @@ impl GpuCompositor {
                 std::time::Duration::ZERO
             };
             let finished = wait_done(&self.device, Some(l.sub.clone()), &l.done, l.expect, limit);
-            if !finished && limit.is_zero() {
-                break;
+            if !finished {
+                // The card may still be writing this picture's timestamps. Keep the entry — and
+                // its buffer out of `spare_ts`, where the next `set_aside` would recycle it into a
+                // live submission — and retry it next frame. A wedged card must not grow the queue
+                // without bound: the oldest picture is dropped and its buffer leaked rather than
+                // reused while still in flight.
+                if limit.is_zero() {
+                    break;
+                }
+                self.note_stall();
+                if self.late.len() > MAX_LATE * 4 {
+                    let _ = self.late.pop_front();
+                }
+                return false;
             }
             let Some(l) = self.late.pop_front() else {
                 break;
             };
             if let Some(ts) = l.ts {
-                if finished {
-                    self.read_times(&ts, l.yuv_timed, l.preview_timed);
-                }
+                self.read_times(&ts, l.yuv_timed, l.preview_timed);
                 ts.unmap();
                 self.spare_ts.push(ts);
-            }
-            if !finished {
-                self.note_stall();
-                return false;
             }
             self.stalls = 0;
         }

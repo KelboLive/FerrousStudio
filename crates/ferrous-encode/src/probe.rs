@@ -66,7 +66,9 @@ pub fn parse_encoder_list(text: &str) -> HashSet<String> {
         let (Some(flags), Some(name)) = (parts.next(), parts.next()) else {
             continue;
         };
-        if flags.len() == 6 {
+        // The table header row is `V..... = Video`: six flag characters and a name of `=`. Require an
+        // identifier name so the header is not parsed as an encoder.
+        if flags.len() == 6 && name.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
             names.insert(name.to_string());
         }
     }
@@ -134,6 +136,10 @@ pub fn probe(ffmpeg_path: &Path) -> anyhow::Result<ProbeResult> {
             None => by_vendor.push(vec![enc]),
         }
     }
+    // Keep the vendor→encoders mapping so a panicked probe thread's encoders can be recorded as
+    // failed (untested) rather than silently dropped — a dropped vendor would leave its encoders in
+    // neither list, which `is_absent` reads as the one *definitive* negative.
+    let groups: Vec<Vec<&'static EncoderInfo>> = by_vendor.clone();
     let results: Vec<(&'static EncoderInfo, Result<(), String>)> = thread::scope(|s| {
         let handles: Vec<_> = by_vendor
             .into_iter()
@@ -146,10 +152,18 @@ pub fn probe(ffmpeg_path: &Path) -> anyhow::Result<ProbeResult> {
                 })
             })
             .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap_or_default())
-            .collect()
+        let mut out = Vec::new();
+        for (handle, group) in handles.into_iter().zip(groups) {
+            match handle.join() {
+                Ok(pairs) => out.extend(pairs),
+                Err(_) => out.extend(
+                    group
+                        .into_iter()
+                        .map(|e| (e, Err("the probe thread panicked".to_string()))),
+                ),
+            }
+        }
+        out
     });
 
     let mut working = Vec::new();
@@ -308,6 +322,9 @@ fn start_with(
     loader: impl FnOnce(&Path) -> anyhow::Result<ProbeResult> + Send + 'static,
 ) -> Arc<ProbeHandle> {
     let fingerprint = Fingerprint::of(ffmpeg);
+    // The cache lock is held only across the fingerprint check and the thread spawn, never across the
+    // probe itself: the probe runs on the spawned thread and never touches `CACHE`, so a slow probe
+    // cannot block other callers of `cached_probe` or `probe_async`.
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((key, handle)) = cache.as_ref() {
         if *key == fingerprint {
@@ -324,11 +341,14 @@ fn start_with(
     let started = thread::Builder::new()
         .name("ffmpeg-probe".into())
         .spawn(move || {
-            let result = loader(&path);
+            // A panic in the loader must not leave the slot `Running` forever: every later start
+            // would join this stuck handle and never get a verdict. Record it as failed instead.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loader(&path)));
             if let Some(handle) = worker.upgrade() {
                 handle.finish(match result {
-                    Ok(r) => SlotState::Done(Arc::new(r)),
-                    Err(e) => SlotState::Failed(format!("{e:#}")),
+                    Ok(Ok(r)) => SlotState::Done(Arc::new(r)),
+                    Ok(Err(e)) => SlotState::Failed(format!("{e:#}")),
+                    Err(_) => SlotState::Failed("the encoder probe panicked".into()),
                 });
             }
         });

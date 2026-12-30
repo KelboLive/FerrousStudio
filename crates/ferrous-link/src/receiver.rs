@@ -2383,6 +2383,11 @@ impl AudioDelay {
             return;
         }
         if self.thread.is_none() {
+            // No delay thread: the chunk still counts, it just plays on arrival.
+            self.line
+                .stats
+                .audio_chunks_received
+                .fetch_add(1, Ordering::Relaxed);
             (self.line.sink)(&samples);
             return;
         }
@@ -2876,6 +2881,12 @@ const STREAM_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 /// it gives up and reconnects. Matches the existing "no picture for 5 s" watchdog: a wedged
 /// decoder must not park the session (and with it `LinkReceiver::drop`) forever.
 const STREAM_WRITE_GIVE_UP: Duration = Duration::from_secs(5);
+/// How long the session will wait for the lossless worker to take a picture before it gives up and
+/// reconnects. The lossless send is the one place the session thread blocks on a worker, and a
+/// channel send cannot be woken by shutting the socket: a wedged worker would park the session (and
+/// with it `LinkReceiver::drop`) forever. Same 5 s as the hardware-stream give-up and the silence
+/// watchdog; a worker that is merely busy takes a picture well inside it.
+const LOSSLESS_JOB_GIVE_UP: Duration = Duration::from_secs(5);
 
 /// Owns a hardware-stream decoder on its own thread.
 ///
@@ -4074,11 +4085,23 @@ fn session(
                 // so the payload is never copied out of the buffer the read already filled (C11).
                 let job = (seq, arrived, body);
                 if hello.codec == CodecKind::Lossless {
-                    // Deltas can't be skipped.
-                    if job_tx.send(job).is_err() {
-                        break Err(anyhow::anyhow!("decoder stopped"));
+                    // Deltas can't be skipped, but the send is bounded: a wedged worker must not
+                    // park the session (and with it `LinkReceiver::drop`) forever — a channel send
+                    // is not woken by shutting the socket. On expiry the session ends and
+                    // reconnects; the sender forces a keyframe for a joining client, which
+                    // resynchronises the chain.
+                    match job_tx.send_timeout(job, LOSSLESS_JOB_GIVE_UP) {
+                        Ok(()) => seq += 1,
+                        Err(crossbeam_channel::SendTimeoutError::Timeout(_)) => {
+                            let e = anyhow::anyhow!(
+                                "lossless decoder took no picture in {} s",
+                                LOSSLESS_JOB_GIVE_UP.as_secs()
+                            );
+                            stats.error.lock().replace(format!("link lost: {e}"));
+                            break Err(e);
+                        }
+                        Err(_) => break Err(anyhow::anyhow!("decoder stopped")),
                     }
-                    seq += 1;
                 } else {
                     match job_tx.try_send(job) {
                         Ok(()) => seq += 1,
@@ -4336,9 +4359,18 @@ fn session(
                 let remote = u64::from_be_bytes(p[8..16].try_into().unwrap());
                 let now = protocol::now_us();
                 let rtt = now.saturating_sub(sent);
-                stats.rtt_ms.store((rtt / 1000) as u32, Ordering::Relaxed);
-                // remote clock at `now` ≈ remote + rtt/2
-                *offset.lock() = remote as i64 + (rtt / 2) as i64 - now as i64;
+                // Same clamp as `latency_ms` below: a wall-clock jump or a late PONG must not wrap
+                // the gauge.
+                stats.rtt_ms.store(
+                    (rtt / 1000).min(u64::from(u32::MAX)) as u32,
+                    Ordering::Relaxed,
+                );
+                // remote clock at `now` ≈ remote + rtt/2. Saturating: `remote` comes off the wire,
+                // and a value above `i64::MAX` would overflow this arithmetic (a panic in debug).
+                *offset.lock() = i64::try_from(remote)
+                    .unwrap_or(i64::MAX)
+                    .saturating_add((rtt / 2) as i64)
+                    .saturating_sub(now as i64);
                 framed.recycle(body);
             }
             _ => framed.recycle(body),

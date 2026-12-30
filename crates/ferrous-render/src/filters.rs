@@ -338,7 +338,7 @@ impl PartialEq for GpuFilter {
                     threshold: t2,
                     softness: s2,
                 },
-            ) => mask.version == m2.version && (threshold, softness) == (t2, s2),
+            ) => std::sync::Arc::ptr_eq(mask, m2) && (threshold, softness) == (t2, s2),
             _ => false,
         }
     }

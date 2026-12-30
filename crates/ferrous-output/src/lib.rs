@@ -16,7 +16,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -335,9 +335,6 @@ pub fn encoder_input_size(v: &VideoSettings) -> (u32, u32) {
     ((v.output_width & !1).max(2), (v.output_height & !1).max(2))
 }
 
-/// 0 = not probed (assume supported), 1 = FFmpeg accepts `-thread_queue_size` on inputs, 2 = it doesn't.
-static INPUT_QUEUE_OPT: AtomicU8 = AtomicU8::new(0);
-
 /// What makes this FFmpeg binary a different probe target: its canonical path, size and modification
 /// time (the same shape `ferrous_encode::probe::Fingerprint` uses).
 ///
@@ -413,20 +410,15 @@ fn cached_input_queue_option(ffmpeg: &Path) -> Option<u8> {
         .map(|(_, value)| *value)
 }
 
-/// Applies the cached answer to the argument builder. **This is the output start path**: it stats
-/// the binary and reads one entry (one small `metadata` call and a mutex, no process, no wait).
-///
-/// A cold cache (engine start has not finished its prewarm, or the binary was replaced) keeps the
-/// historical "assume accepted" for this start and kicks the probe in the background; a build that
-/// refuses the option then fails that start loudly and the next start reads the cached answer. The
+/// Kicks the `-thread_queue_size` probe in the background when this binary is not cached yet.
+/// **This is the output start path**: it stats the binary and reads one cache entry (one small
+/// `metadata` call and a mutex, no process, no wait). The argument builder reads the same cache via
+/// [`tqs_for`]; a cold cache keeps the historical "assume accepted" for this start, and a build that
+/// refuses the option then fails that start loudly while the next start reads the cached answer. The
 /// first start is never delayed by the probe.
 fn use_cached_input_queue_option(ffmpeg: &Path) {
-    match cached_input_queue_option(ffmpeg) {
-        Some(value) => INPUT_QUEUE_OPT.store(value, Ordering::Relaxed),
-        None => {
-            INPUT_QUEUE_OPT.store(0, Ordering::Relaxed);
-            probe_input_queue_async(ffmpeg);
-        }
+    if cached_input_queue_option(ffmpeg).is_none() {
+        probe_input_queue_async(ffmpeg);
     }
 }
 
@@ -439,7 +431,11 @@ fn probe_input_queue_async(ffmpeg: &Path) {
     let spawned = thread::Builder::new()
         .name("queue-opt-probe".into())
         .spawn(move || {
-            probe_input_queue_option(&ffmpeg);
+            // A panic inside the probe must not leave the single-flight flag set: the next start
+            // would then skip the probe forever and keep guessing. Unwind-safe wrapper, then clear.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                probe_input_queue_option(&ffmpeg);
+            }));
             INPUT_QUEUE_PROBING.store(false, Ordering::Release);
         });
     if spawned.is_err() {
@@ -456,8 +452,8 @@ fn probe_input_queue_async(ffmpeg: &Path) {
 /// ferrous_output::prewarm_ffmpeg(&ffmpeg);
 /// ```
 ///
-/// It is cached per binary fingerprint and single-flight (the cache mutex is held across the one
-/// process), so a second call, or several threads calling at once, costs one lock and spawns
+/// The answer is cached per binary fingerprint and single-flight (the cache mutex is held across the
+/// one process), so a second call, or several threads calling at once, costs one lock and spawns
 /// nothing. It never fails a start: an FFmpeg that cannot be probed keeps the old "assume
 /// supported" behaviour, and the output's own launch reports the real problem.
 pub fn prewarm_ffmpeg(ffmpeg: &Path) {
@@ -494,8 +490,7 @@ fn queue_probe_command(ffmpeg: &Path) -> std::process::Command {
 fn probe_input_queue_option(ffmpeg: &std::path::Path) {
     let fingerprint = QueueOptFingerprint::of(ffmpeg);
     let mut probed = INPUT_QUEUE_CACHE.lock();
-    if let Some((_, value)) = probed.iter().find(|(key, _)| *key == fingerprint) {
-        INPUT_QUEUE_OPT.store(*value, Ordering::Relaxed);
+    if probed.iter().any(|(key, _)| *key == fingerprint) {
         return;
     }
     let ok = queue_probe_command(ffmpeg)
@@ -506,7 +501,6 @@ fn probe_input_queue_option(ffmpeg: &std::path::Path) {
     #[cfg(test)]
     count_probe_run(ffmpeg);
     let value = if ok { 1 } else { 2 };
-    INPUT_QUEUE_OPT.store(value, Ordering::Relaxed);
     probed.retain(|(key, _)| *key != fingerprint);
     probed.push((fingerprint, value));
     drop(probed);
@@ -515,13 +509,10 @@ fn probe_input_queue_option(ffmpeg: &std::path::Path) {
     }
 }
 
-/// The `-thread_queue_size` arguments for this FFmpeg binary, resolved from the probe cache rather
-/// than the process-wide `INPUT_QUEUE_OPT`. The global is a convenience for the start path and the
-/// probe tests; reading it here would let a concurrent probe of a *different* binary clobber the
-/// answer mid-build (a fake-binary test stores `1` between this binary's store and this load), so a
-/// real start could build with the option in front of an input the binary refuses. The cache is keyed
-/// by the binary fingerprint, so this read is per-binary and race-free. A cold cache (no probe yet)
-/// keeps the historical "assume accepted" default, exactly as `INPUT_QUEUE_OPT == 0` did.
+/// The `-thread_queue_size` arguments for this FFmpeg binary, resolved from the probe cache keyed by
+/// the binary fingerprint, so this read is per-binary and race-free: a concurrent probe of a
+/// *different* binary cannot clobber this binary's answer mid-build. A cold cache (no probe yet)
+/// keeps the historical "assume accepted" default.
 fn tqs_for(ffmpeg: &Path) -> &'static [&'static str] {
     if cached_input_queue_option(ffmpeg) == Some(2) {
         &[]
@@ -2040,9 +2031,15 @@ fn spawn_video_writer(
                 .store(started_at.elapsed().as_micros() as u64, Ordering::Relaxed);
             stats.frames_written.fetch_add(1, Ordering::Relaxed);
             stats.bytes_piped.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            // The audio's timeline starts where the picture's does: record the first frame's offset
+            // so the audio writer can prepend the matching lead silence (mirrors the packet path).
             match first_write {
                 Some(t) => stats.record_video_span(t.elapsed()),
-                None => first_write = Some(Instant::now()),
+                None => {
+                    let now = Instant::now();
+                    first_write = Some(now);
+                    stats.record_first_video_offset(now.saturating_duration_since(started_at));
+                }
             }
             life.started();
             // No `owed` repayment here any more: the timeline comes from when a frame
@@ -2138,7 +2135,10 @@ fn spawn_audio_writer(
             // recording would be right for its length but shifted against the picture. The
             // writer knows the picture's first frame (`first_video_offset_us`) and how much
             // backlog it is about to write, so it prepends the difference as silence.
-            let backlog = Duration::from_millis(10 * early.len() as u64);
+            // The backlog is the real queued audio counted in samples - chunks are variable-length,
+            // so an assumed 10 ms each would mis-size the lead silence. 48 kHz stereo (the contract).
+            let queued: u64 = early.iter().map(|c| (c.len() / 2) as u64).sum();
+            let backlog = Duration::from_secs_f64(queued as f64 / 48_000.0);
             let video_at = stats.first_video_offset_us();
             let mut lead_chunks = 0u64;
             if video_at > 0 {
@@ -2174,6 +2174,8 @@ fn spawn_audio_writer(
                 *filled = lost;
                 sync_drops();
                 if !write_silence(sock, add, &silence) {
+                    log::error!("audio output: FFmpeg stopped accepting audio");
+                    stats.fail_classified(FailureClass::Unknown, "FFmpeg stopped accepting audio");
                     return false;
                 }
                 if drift_track {
@@ -2187,6 +2189,8 @@ fn spawn_audio_writer(
                     bytes.extend_from_slice(&s.to_le_bytes());
                 }
                 if sock.write_all(&bytes).is_err() {
+                    log::error!("audio output: FFmpeg stopped accepting audio");
+                    stats.fail_classified(FailureClass::Unknown, "FFmpeg stopped accepting audio");
                     return;
                 }
                 if drift_track {
@@ -2211,6 +2215,8 @@ fn spawn_audio_writer(
                     bytes.extend_from_slice(&s.to_le_bytes());
                 }
                 if sock.write_all(&bytes).is_err() {
+                    log::error!("audio output: FFmpeg stopped accepting audio");
+                    stats.fail_classified(FailureClass::Unknown, "FFmpeg stopped accepting audio");
                     break;
                 }
                 if drift_track {
@@ -2232,6 +2238,8 @@ fn spawn_audio_writer(
                     bytes.extend_from_slice(&s.to_le_bytes());
                 }
                 if sock.write_all(&bytes).is_err() {
+                    log::error!("audio output: FFmpeg stopped accepting audio");
+                    stats.fail_classified(FailureClass::Unknown, "FFmpeg stopped accepting audio");
                     break;
                 }
                 if drift_track {
@@ -2580,6 +2588,12 @@ pub fn replay_clip_paths(folder: &Path, format: RecordingFormat) -> (PathBuf, Pa
         }
         claimed.push(main.clone());
         claimed.push(vertical.clone());
+        // Names are timestamped, so claims older than the last few seconds can never collide with a
+        // new save; drop them to keep the list bounded over a long-running process.
+        if claimed.len() > 128 {
+            let excess = claimed.len() - 128;
+            claimed.drain(..excess);
+        }
         return (main, vertical);
     }
     unreachable!("the name space is unbounded")
@@ -3657,8 +3671,8 @@ mod tests {
             return;
         }
         prewarm_ffmpeg(Path::new("ffmpeg"));
-        // Assert on the per-binary cache, not the shared global `INPUT_QUEUE_OPT`: a concurrent test's
-        // probe (or a cold-cache start elsewhere) can store over the global between here and the read.
+        // Assert on the per-binary cache (keyed by fingerprint, so race-free): a concurrent test's
+        // probe targets a different binary and cannot affect this read.
         assert_ne!(
             cached_input_queue_option(Path::new("ffmpeg")),
             None,
@@ -3708,9 +3722,8 @@ mod tests {
         let before = probe_runs(&file);
         probe_input_queue_option(&file);
         assert_eq!(probe_runs(&file), before + 1, "the cold probe runs once");
-        // Read the per-binary cache, not the process-wide `INPUT_QUEUE_OPT`: the global is shared
-        // with every other test's probe and a concurrent one can store over it between here and the
-        // next assertion. The cache is keyed by this binary's fingerprint, so it is race-free.
+        // Read the per-binary cache (keyed by this binary's fingerprint, so race-free): a concurrent
+        // test's probe targets a different binary and cannot affect this read.
         let answer = cached_input_queue_option(&file).expect("the probe cached an answer");
         assert_ne!(answer, 0, "the process now has an answer");
 
@@ -3777,8 +3790,7 @@ mod tests {
         }
         let took = started.elapsed();
         assert_eq!(probe_runs(&file), runs, "a cached read starts no probe");
-        // The start path's read is the per-binary cache; assert on that, not the shared global
-        // `INPUT_QUEUE_OPT` (a concurrent test's probe can store over it between the read and here).
+        // The start path's read is the per-binary cache; assert on that (keyed by fingerprint, race-free).
         assert_eq!(cached_input_queue_option(&file), Some(answer));
         assert!(
             took < Duration::from_millis(50),

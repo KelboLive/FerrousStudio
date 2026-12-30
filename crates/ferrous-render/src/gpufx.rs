@@ -183,7 +183,9 @@ pub(crate) struct Fx {
     dummy_mask: wgpu::TextureView,
     /// Uploaded LUTs by identity; kept while some layer still uses them.
     luts: HashMap<usize, (Arc<crate::filters::Lut3d>, wgpu::TextureView)>,
-    mask: Option<(u64, wgpu::TextureView)>,
+    /// The uploaded mask, by identity: two models' version counters both start at 1, so a version
+    /// key alone would hand one layer another's mask.
+    mask: Option<(Arc<Mask>, wgpu::TextureView)>,
     /// Intermediate targets, free for reuse.
     free: Vec<Target>,
     /// Targets handed out for the frame being prepared; they go back to `free` on the next frame.
@@ -475,10 +477,10 @@ impl Fx {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        mask: &Mask,
+        mask: &Arc<Mask>,
     ) -> wgpu::TextureView {
-        if let Some((v, view)) = &self.mask {
-            if *v == mask.version {
+        if let Some((held, view)) = &self.mask {
+            if Arc::ptr_eq(held, mask) {
                 return view.clone();
             }
         }
@@ -504,7 +506,7 @@ impl Fx {
             bytemuck::cast_slice(&mask.cells),
         );
         let view = t.create_view(&Default::default());
-        self.mask = Some((mask.version, view.clone()));
+        self.mask = Some((mask.clone(), view.clone()));
         view
     }
 
@@ -593,7 +595,7 @@ impl Fx {
         let mut groups: Vec<Vec<&GpuFilter>> = Vec::new();
         let mut cur: Vec<&GpuFilter> = Vec::new();
         let mut cur_lut: Option<usize> = None;
-        let mut cur_mask: Option<u64> = None;
+        let mut cur_mask: Option<usize> = None;
         for op in ops {
             if op.is_identity(size) {
                 continue;
@@ -602,8 +604,10 @@ impl Fx {
                 GpuFilter::Lut { lut, .. } => Some(Arc::as_ptr(lut) as usize),
                 _ => None,
             };
+            // By identity, not version: two models' counters both start at 1, and a version key
+            // would fuse two different masks into one group and bind the wrong one.
             let mask = match op {
-                GpuFilter::Matte { mask, .. } => Some(mask.version),
+                GpuFilter::Matte { mask, .. } => Some(Arc::as_ptr(mask) as usize),
                 _ => None,
             };
             // A scroll changes which source pixel every output pixel reads, so it never joins a

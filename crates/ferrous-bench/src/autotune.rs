@@ -232,7 +232,8 @@ pub struct Choice {
     pub rate_control: RateControl,
     pub quality_setting: u32,
     pub quality_metric: String,
-    pub quality_value: f32,
+    /// VMAF, or SSIM in dB — `None` when quality was not measured (never a fabricated 0.0).
+    pub quality_value: Option<f32>,
     pub quality_target: f32,
     pub achieved_fps: f32,
     pub speed_x: f32,
@@ -423,18 +424,31 @@ impl AutotuneResult {
                     "  {} {} via {}, preset {}",
                     ch.vendor, ch.codec, ch.encoder, ch.preset
                 );
-                let _ = writeln!(
-                    s,
-                    "  {} {} (target {:.1}, {})",
-                    ch.quality_metric,
-                    ch.quality_value,
-                    ch.quality_target,
-                    if ch.quality_value >= ch.quality_target {
-                        "met"
-                    } else {
-                        "not met"
+                // Only claim met/not-met for a measured quality; an unmeasured one is not "met"
+                // just because a 0.0 placeholder would clear a 0.0 target.
+                match ch.quality_value {
+                    Some(q) => {
+                        let _ = writeln!(
+                            s,
+                            "  {} {} (target {:.1}, {})",
+                            ch.quality_metric,
+                            q,
+                            ch.quality_target,
+                            if q >= ch.quality_target {
+                                "met"
+                            } else {
+                                "not met"
+                            }
+                        );
                     }
-                );
+                    None => {
+                        let _ = writeln!(
+                            s,
+                            "  {} not measured (target {:.1})",
+                            ch.quality_metric, ch.quality_target
+                        );
+                    }
+                }
                 let _ = writeln!(
                     s,
                     "  {:.0} fps ({:.2}× real time, floor {:.2}×)",
@@ -544,8 +558,8 @@ pub fn pick(
 /// Builds the explainable [`Choice`] for a candidate returned by [`pick`].
 pub fn choice_for(index: usize, candidates: &[CandidateResult], headroom: f32) -> Choice {
     let c = &candidates[index];
-    let quality = c.quality_value.unwrap_or(0.0);
-    let target_met = quality >= c.quality_target;
+    let quality = c.quality_value;
+    let target_met = quality.is_some_and(|q| q >= c.quality_target);
     let headroom_met = c.speed_x >= headroom;
 
     let best_quality = candidates
@@ -576,14 +590,26 @@ pub fn choice_for(index: usize, candidates: &[CandidateResult], headroom: f32) -
         )),
         None => {}
     }
-    rationale.push(format!(
-        "Quality {} {:.1} against the source ({} target {:.1}) — {}.",
-        c.quality_metric,
-        quality,
-        c.quality_metric,
-        c.quality_target,
-        if target_met { "met" } else { "not met" }
-    ));
+    match quality {
+        Some(q) => rationale.push(format!(
+            "Quality {} {:.1} against the source ({} target {:.1}) — {}.",
+            c.quality_metric,
+            q,
+            c.quality_metric,
+            c.quality_target,
+            if target_met { "met" } else { "not met" }
+        )),
+        None => rationale.push(format!(
+            "Quality {} was not measured ({} target {:.1}){}.",
+            c.quality_metric,
+            c.quality_metric,
+            c.quality_target,
+            c.quality_note
+                .as_deref()
+                .map(|n| format!(": {n}"))
+                .unwrap_or_default()
+        )),
+    }
     if let Some(b) = c.measured_bitrate_kbps {
         rationale.push(format!(
             "Measured {:.2} Mbps at {} {}.",
@@ -598,17 +624,20 @@ pub fn choice_for(index: usize, candidates: &[CandidateResult], headroom: f32) -
             c.target_fps
         ));
     } else if !target_met {
-        rationale.push(format!(
-            "No candidate met the quality target while keeping {headroom:.2}× headroom, so this is the best quality that did."
-        ));
+        // Only call it "the best quality that did" when quality was actually measured.
+        if quality.is_some() {
+            rationale.push(format!(
+                "No candidate met the quality target while keeping {headroom:.2}× headroom, so this is the best quality that did."
+            ));
+        }
     } else if (c.speed_x - fastest).abs() < f32::EPSILON {
         rationale.push("Fastest candidate that met both constraints.".into());
-    } else if (quality - best_quality).abs() < f32::EPSILON {
+    } else if quality.is_some_and(|q| (q - best_quality).abs() < f32::EPSILON) {
         rationale.push("Highest quality among candidates that met both constraints.".into());
-    } else {
+    } else if let Some(q) = quality {
         rationale.push(format!(
             "Within {:.1} of the best measured quality but with more speed headroom, so it is the safer choice for live encoding.",
-            best_quality - quality
+            best_quality - q
         ));
     }
 
@@ -621,7 +650,7 @@ pub fn choice_for(index: usize, candidates: &[CandidateResult], headroom: f32) -
         rate_control: c.settings.rate_control,
         quality_setting: c.settings.quality,
         quality_metric: c.quality_metric.clone(),
-        quality_value: quality,
+        quality_value: c.quality_value,
         quality_target: c.quality_target,
         achieved_fps: c.achieved_fps,
         speed_x: c.speed_x,
@@ -1564,7 +1593,7 @@ mod tests {
         let r = [result("libx264 veryfast", 4.0, Some(95.0))];
         let c = choice_for(0, &r, 1.2);
         assert_eq!(c.encoder, "libx264");
-        assert_eq!(c.quality_value, 95.0);
+        assert_eq!(c.quality_value, Some(95.0));
         assert!(c.rationale.iter().any(|line| line.contains("sustained")));
         assert!(c.rationale.iter().any(|line| line.contains("VMAF")));
         assert!(c.rationale.iter().any(|line| line.contains("Mbps")));

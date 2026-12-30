@@ -549,6 +549,7 @@ pub struct LiveChat {
     ctx: egui::Context,
     room: Option<LiveRoom>,
     watching: String,
+    draft: String,
     /// `@mention` to look for, lowercased once per connect instead of per chat line.
     mention: String,
     state: State,
@@ -609,6 +610,7 @@ impl LiveChat {
             ctx,
             room: None,
             watching: String::new(),
+            draft: String::new(),
             mention: String::new(),
             state: State::Off,
             feed: VecDeque::new(),
@@ -693,6 +695,7 @@ impl LiveChat {
         self.live_since = None;
         self.state = State::Connecting;
         self.mention = format!("@{}", user.to_ascii_lowercase());
+        self.draft.clear();
         self.watching = user;
     }
 
@@ -1324,7 +1327,7 @@ fn estimate_row_height(kind: &Kind, k: f32, width: f32) -> f32 {
             (18.0 + lines * 19.0 + card) * k
         }
         Kind::Gift { gift, count, .. } if u64::from(gift.diamonds) * u64::from(*count) >= 500 => {
-            84.0 * k
+            62.0 * k
         }
         Kind::Gift { .. } => 38.0 * k,
         Kind::Follow(_) | Kind::Share(_) => 36.0 * k,

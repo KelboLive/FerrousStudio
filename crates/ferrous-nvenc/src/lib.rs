@@ -147,7 +147,7 @@ pub struct Config {
     pub output: (u32, u32),
     pub fps: u32,
     pub rate: Rate,
-    /// NVENC preset 1–7 (p1 fastest, p7 best).
+    /// NVENC preset 1–7 (p1 fastest, p7 best). Values outside that range are clamped to it.
     pub preset: u8,
     pub keyframe_interval_frames: u32,
     /// Look ahead (better bit distribution, more latency): recordings yes, live links no.
@@ -517,7 +517,9 @@ impl AppliedConfig {
         let lookahead = if limits.lookahead { lookahead } else { 0 };
         Self {
             codec: config.codec,
-            preset: config.preset,
+            // The preset NVENC actually gets: out-of-range requests are clamped to 1–7 here and at
+            // the GUID lookup (encoder.rs), so the logged line and the driver can't disagree.
+            preset: config.preset.clamp(1, 7),
             output: config.output,
             fps: config.fps.max(1),
             rate,
@@ -1003,6 +1005,9 @@ impl Session<'_> {
         let mut n = 0u32;
         // SAFETY: valid session; writes one u32.
         check("codec count", unsafe { count_fn(self.enc, &mut n) })?;
+        // A driver that reports an absurd count must not allocate that much: no real driver lists
+        // more than a handful of codecs, so 64 is generous headroom. `list_fn` writes at most `n`.
+        let n = n.min(64);
         let mut guids = vec![guid(0, 0, 0, [0; 8]); n as usize];
         let mut got = 0u32;
         // SAFETY: the buffer holds `n` GUIDs.
@@ -1085,8 +1090,18 @@ mod tests {
 
     #[test]
     fn missing_driver_is_an_error_not_a_crash() {
-        if Api::load().is_err() {
-            // Expected on machines without an NVIDIA driver.
+        // Reaching the end of this test is the "not a crash" half: on a machine without the NVIDIA
+        // driver the call must return, never panic or abort. The "is an error" half: the Err it
+        // returns must carry a message, so the log has something to act on.
+        match Api::load() {
+            Ok(api) => {
+                // A load only succeeds when the driver is at least as new as the API this crate uses.
+                assert!(api.driver_version >= (NVENCAPI_MAJOR_VERSION, NVENCAPI_MINOR_VERSION));
+            }
+            Err(e) => assert!(
+                !format!("{e:#}").is_empty(),
+                "a failed load must carry a message"
+            ),
         }
     }
 

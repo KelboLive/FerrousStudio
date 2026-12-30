@@ -520,7 +520,8 @@ impl Session {
     ) -> anyhow::Result<(Self, AppliedConfig)> {
         let f = &self.api.f;
         let codec = cfg.codec.guid();
-        let preset = preset_guid(cfg.preset);
+        // Clamped to 1–7 so the GUID matches what `AppliedConfig` reports (out-of-range → p5).
+        let preset = preset_guid(cfg.preset.clamp(1, 7));
         // Tuning decides how much motion work the encoder does up front. HIGH_QUALITY is the shipped
         // default; LOW_LATENCY/ULTRA_LOW_LATENCY are the single-PC levers and are env-selectable for
         // measurement (`FERROUS_NVENC_TUNING=lowlatency|ultralowlatency`).
@@ -1252,7 +1253,7 @@ impl Worker {
             if let Some(missing) = catch_up(next_pts, pts) {
                 for at in missing {
                     if let Err(e) = self.repeat(at) {
-                        return self.stats.fail(e);
+                        return self.fail_and_drain(e);
                     }
                 }
             }
@@ -1262,7 +1263,7 @@ impl Worker {
                 Job::Idle { .. } => Ok(()),
             };
             if let Err(e) = r {
-                return self.stats.fail(e);
+                return self.fail_and_drain(e);
             }
             next_pts = Some(pts + 1);
             if self.ended {
@@ -1652,6 +1653,16 @@ impl Worker {
             self.ended = true;
         }
         Ok(())
+    }
+
+    /// Records a driver error, but empties the bitstreams first: pictures NVENC still holds are
+    /// locked, and `Worker::drop` must not destroy them (E3). A flush that itself fails is only
+    /// logged — the session is already failed, and teardown continues either way.
+    fn fail_and_drain(&mut self, e: anyhow::Error) {
+        if let Err(fe) = self.flush() {
+            log::warn!("GPU encoder: flush after a driver error: {fe:#}");
+        }
+        self.stats.fail(e);
     }
 
     fn flush(&mut self) -> anyhow::Result<()> {

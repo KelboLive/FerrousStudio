@@ -153,7 +153,17 @@ impl Encoder {
             // Stuck in the driver. Waiting for it would only hang the caller as well.
             return Err(Error::Device(format!("{} did not stop", self.name)));
         }
-        let _ = thread.join();
+        // A thread that panicked on its way out must not read as a clean stop: surface it. The
+        // payload is `Box<dyn Any + Send>`; recover its message when it is a string.
+        if let Err(payload) = thread.join() {
+            let detail = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .map(str::to_string)
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "no message".into());
+            return Err(Error::Unknown(format!("{} panicked: {detail}", self.name)));
+        }
         Ok(())
     }
 }

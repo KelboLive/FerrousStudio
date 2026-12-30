@@ -148,11 +148,17 @@ fn record_with(format: RecordingFormat, encoder: &str, renderer: RendererMode) -
     });
     std::thread::sleep(Duration::from_millis(300));
     let path = engine.start_recording().expect("start recording");
-    std::thread::sleep(Duration::from_secs(3));
-    let st = engine.status();
+    let st = wait_for("recording to become active", || {
+        let st = engine.status();
+        st.recording.active.then_some(st)
+    });
     assert!(st.recording.active);
     if renderer != RendererMode::Cpu {
         // 640x360 base -> 320x180 output, composed at the output size: 10x6 damage tiles, not 20x12.
+        let st = wait_for("the encoder-only canvas to compose at output size", || {
+            let st = engine.status();
+            (st.pipeline.damage_canvas_tiles == 60).then_some(st)
+        });
         println!(
             "compose {}x{}, {} damage tiles",
             st.pipeline.compose_width, st.pipeline.compose_height, st.pipeline.damage_canvas_tiles
@@ -162,6 +168,13 @@ fn record_with(format: RecordingFormat, encoder: &str, renderer: RendererMode) -
             "the encoder-only canvas should compose at 320x180 (tile gauge), not base"
         );
     }
+    // `active` is true as soon as the output exists, so it says nothing about the file's content:
+    // stopping now finalises a header-only file with no streams (the duration check below expects
+    // 2.5-4.0 s of pictures). Let the recording actually run before stopping.
+    let st = wait_for("the recording to run for three seconds", || {
+        let st = engine.status();
+        (st.recording.active && st.recording.elapsed >= Duration::from_secs(3)).then_some(st)
+    });
     engine.stop_recording();
     // Stop runs in the background; wait for the "saved" event.
     let mut saved = false;

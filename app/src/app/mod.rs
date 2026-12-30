@@ -796,8 +796,14 @@ impl FerrousApp {
     }
 
     fn save_scenes_if_changed(&mut self, force: bool) {
+        // A collection only counts as saved once the worker confirms its bytes are on disk, so a
+        // failed autosave is retried and reported instead of being silently marked saved.
+        self.drain_scene_outcomes();
         if force {
             self.scene_saves.flush();
+            // The flush ran the queued saves to completion; pick up their outcomes before deciding
+            // what still needs saving.
+            self.drain_scene_outcomes();
         }
         // Comparing a large imported collection walks every item. Autosave cannot run before the
         // debounce expires, so keep that walk off the intervening preview frames.
@@ -810,15 +816,34 @@ impl FerrousApp {
                     .scene_saves
                     .save(self.active.collection.clone(), snapshot.clone())
             {
-                if let Err(e) = self
+                // Synchronous path (forced, or the worker is gone): we hold the result directly.
+                match self
                     .library
                     .save_collection(&self.active.collection, &snapshot)
                 {
-                    log::warn!("saving scenes: {e}");
+                    Ok(()) => self.saved_scenes = snapshot,
+                    Err(e) => {
+                        log::warn!("saving scenes: {e}");
+                        self.toast(format!("Scene autosave failed: {e}"), true);
+                    }
                 }
             }
-            self.saved_scenes = snapshot;
+            // The queued (asynchronous) path leaves `saved_scenes` alone and advances it only when
+            // its outcome comes back as Saved, so an unconfirmed save is never counted as saved.
             self.last_scene_save = Instant::now();
+        }
+    }
+
+    /// Applies the outcomes of queued autosaves: a confirmed save advances `saved_scenes`, a failed
+    /// one is reported (and left unadvanced, so the next pass retries it).
+    fn drain_scene_outcomes(&mut self) {
+        for outcome in self.scene_saves.drain_outcomes() {
+            match outcome {
+                scene_save::Outcome::Saved(snapshot) => self.saved_scenes = snapshot,
+                scene_save::Outcome::Failed(msg) => {
+                    self.toast(format!("Scene autosave failed: {msg}"), true);
+                }
+            }
         }
     }
 
@@ -1872,8 +1897,8 @@ impl eframe::App for FerrousApp {
         self.stop_question(&ctx);
         match self.settings_win.show(&ctx, &probe) {
             SettingsAction::None => {}
-            SettingsAction::Reprobe => {
-                self.probe = settings_ui::start_probe(&self.settings.ffmpeg_path, ctx.clone());
+            SettingsAction::Reprobe(path) => {
+                self.probe = settings_ui::start_probe(&path, ctx.clone());
             }
             SettingsAction::Apply(new) => {
                 let new = *new;

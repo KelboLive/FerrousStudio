@@ -240,7 +240,8 @@ pub enum SettingsAction {
     None,
     /// Boxed: returned every frame, and Settings is large.
     Apply(Box<Settings>),
-    Reprobe,
+    /// Re-probe the encoders with the FFmpeg path being edited (the draft), not the applied one.
+    Reprobe(Box<str>),
 }
 
 impl SettingsWindow {
@@ -559,7 +560,10 @@ impl SettingsWindow {
                                             Tab::Link => self.link_tab(ui, probe),
                                             Tab::Advanced => {
                                                 if self.advanced_tab(ui, probe) {
-                                                    action = SettingsAction::Reprobe;
+                                                    // Test the path being edited, not the applied one.
+                                                    action = SettingsAction::Reprobe(
+                                                        self.draft.ffmpeg_path.as_str().into(),
+                                                    );
                                                 }
                                             }
                                         }

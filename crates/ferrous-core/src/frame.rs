@@ -4,7 +4,7 @@
 //! and frame operations. Agents working on video frames should read this first.
 
 use std::ops::Range;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 /// A tightly packed BGRA8 frame (4 bytes per pixel, no row padding).
 ///
@@ -42,8 +42,10 @@ pub struct VideoFrame {
 /// pictures, such as the texture on the graphics card, only has to take these rows.
 #[derive(Default)]
 pub struct Changes {
-    /// Newest first: the earlier picture, and the rows between it and this one.
-    since: Vec<(Weak<Vec<u8>>, Range<u32>)>,
+    /// Newest first: the earlier picture, and the rows between it and this one. Strong references
+    /// keep the tracked buffers alive so their addresses cannot be reused by a pooled frame while
+    /// an entry still points at them.
+    since: Vec<(Arc<Vec<u8>>, Range<u32>)>,
 }
 
 /// How many pictures back [`Changes`] reaches: a source may repaint more often than it is drawn.
@@ -51,10 +53,10 @@ const CHANGES_KEPT: usize = 4;
 
 impl Changes {
     /// The rows to replace in a copy of `held` to make it this picture; `None`: all of them.
-    pub fn since(&self, held: *const Vec<u8>) -> Option<Range<u32>> {
+    pub fn since(&self, held: &Arc<Vec<u8>>) -> Option<Range<u32>> {
         self.since
             .iter()
-            .find(|(w, _)| std::ptr::eq(w.as_ptr(), held))
+            .find(|(a, _)| Arc::ptr_eq(a, held))
             .map(|(_, rows)| rows.clone())
     }
 }
@@ -189,7 +191,7 @@ impl VideoFrame {
         };
         let last = rows().rposition(differ).unwrap_or(first);
         let rows = first as u32..last as u32 + 1;
-        let mut since = vec![(Arc::downgrade(&before.data), rows.clone())];
+        let mut since = vec![(before.data.clone(), rows.clone())];
         for (held, r) in before.changes.iter().flat_map(|c| &c.since) {
             if since.len() == CHANGES_KEPT {
                 break;
@@ -351,9 +353,9 @@ mod tests {
         let mut c = with(&[3, 7]);
         assert!(c.compare_with(&b));
         let seen = c.changes.as_ref().unwrap();
-        assert_eq!(seen.since(Arc::as_ptr(&b.data)), Some(7..8));
-        assert_eq!(seen.since(Arc::as_ptr(&a.data)), Some(3..8));
-        assert_eq!(seen.since(Arc::as_ptr(&with(&[]).data)), None);
+        assert_eq!(seen.since(&b.data), Some(7..8));
+        assert_eq!(seen.since(&a.data), Some(3..8));
+        assert_eq!(seen.since(&with(&[]).data), None);
         assert!(!with(&[3, 7]).compare_with(&c));
         let mut last = c;
         for i in 0..6 {

@@ -48,6 +48,10 @@ struct Cache {
 }
 
 impl Cache {
+    /// The cached clip for `path`, decoding it on this thread the first time it is needed. That first
+    /// decode is synchronous on the soundboard's mix thread, so a long file's first press briefly
+    /// delays mixing — a known trade-off: short stingers decode in milliseconds, and every later press
+    /// hits the cache.
     fn get_or_decode(&mut self, path: &Path) -> anyhow::Result<Clip> {
         if let Some(c) = self.clips.get(path).cloned() {
             self.touch(path);
@@ -365,14 +369,21 @@ fn decode_to_pcm(path: &Path) -> anyhow::Result<Vec<f32>> {
     use anyhow::Context;
     use windows::core::HSTRING;
     use windows::Win32::Media::MediaFoundation::*;
-    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
     let audio = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
     // SAFETY: plain Media Foundation calls, matched against their documented signatures; the
     // buffer is locked and unlocked in a matching pair on each loop iteration.
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
+        // COM is balanced here the way `ferrous-mf-encode`'s `Runtime` does it: this thread decodes
+        // once per file, and an unbalanced `CoInitializeEx` would leak its apartment on every one.
+        let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_FULL) {
+            if com {
+                CoUninitialize();
+            }
+            return Err(e.into());
+        }
         let result = (|| -> anyhow::Result<Vec<f32>> {
             let reader =
                 MFCreateSourceReaderFromURL(&HSTRING::from(path.to_string_lossy().as_ref()), None)
@@ -408,6 +419,9 @@ fn decode_to_pcm(path: &Path) -> anyhow::Result<Vec<f32>> {
             Ok(pcm)
         })();
         let _ = MFShutdown();
+        if com {
+            CoUninitialize();
+        }
         result
     }
 }

@@ -49,3 +49,6 @@ If you use one of these, a note on how it went really helps. [HARDWARE.md](HARDW
   little.
 - **Some games can't be captured as a window or a game.** Use **Display Capture** instead.
 - **The microphone in the top bar only shows while you are live or recording.**
+- **A soundboard pad can lag on its first press.** The first time a pad plays a sound file, the file is
+  decoded before it can play, so a long file delays the sound for a moment. After that it's cached and
+  plays at once.
