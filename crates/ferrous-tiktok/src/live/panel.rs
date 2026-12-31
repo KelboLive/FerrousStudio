@@ -2194,7 +2194,7 @@ mod tests {
     }
 
     fn three_a_second(c: &mut LiveChat, n: usize) {
-        if n % 20 == 0 {
+        if n.is_multiple_of(20) {
             c.apply(Event::Chat {
                 viewer: viewer(7),
                 text: format!("new {n}"),
@@ -2203,7 +2203,7 @@ mod tests {
     }
 
     fn in_threes(c: &mut LiveChat, n: usize) {
-        if n % 60 == 0 {
+        if n.is_multiple_of(60) {
             for i in 0..3 {
                 c.apply(Event::Chat {
                     viewer: viewer(7),
