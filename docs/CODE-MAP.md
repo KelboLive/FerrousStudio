@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 357
-**Total lines:** 266,050
+**Total lines:** 266,062
 
 ## app
 
@@ -26,7 +26,7 @@ files is the most expensive thing a task can do.
 | `app\src\app\dialogs.rs` | 1241 | report_window, add_source_window, projector_window, resize_confirm_window, source_projector_window, session_prompt_window, obs_wizard_window, import_report_window, mixer_rename_window, stop_question, +5 more |
 | `app\src\kit.rs` | 1159 | card, heading, one_line, note, trouble, label, pair, field, form_menu, menu_group, +24 more |
 | `app\src\tray.rs` | 1159 | ShellApp, new |
-| `app\src\update.rs` | 1119 | Release, Verification, Outcome, Checker, start, check_now, poll |
+| `app\src\update.rs` | 1131 | Release, Verification, Outcome, Checker, start, check_now, poll |
 | `app\src\setup.rs` | 1061 | Platform, Outcome, Setup, Around, new, show |
 | `app\src\app\controls.rs` | 994 | StartKind, ReplayFollow, replay_with_stream, start_in_background, is_starting, poll_starts, live_output_running, set_output_mode, has_output_switch, output_switch, +6 more |
 | `app\src\theme.rs` | 969 | Palette, high_contrast, patterns, calm, fade_time, system_calm, sync_access, set, bg, panel, +69 more |
