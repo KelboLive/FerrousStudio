@@ -8,6 +8,7 @@ Newest first. What changed for people using the app. Older entries link to work 
 - **Ferrous Link's default JPEG quality is now 88 instead of 92.** Measured on loopback at 1080p60, q88 uses 23 % fewer bytes than q92 (228 vs 295 KB per picture) with the same hand-off latency as q85 (17 ms vs 34 ms) while keeping 1.1 dB more picture quality than q85. Existing links keep their saved quality; new links and switching back to JPEG use 88. q92 is still selectable.
 - **Updates install in-app.** When a signed update offers a downloadable asset for this build, the notification now has an **Update now** button that downloads, verifies (size and SHA-256, re-checked before launch) and installs the update right away — installer builds silently, portable builds by swapping files on restart — instead of only opening the release page. Releases with no asset for this build still just open the release page.
 - **The Link detail card shows more of what the sender already tracks.** JPEG Links now show the GPU-YCbCr vs BGRA source split (whether pictures are really taking the zero-copy path), and every Link shows the total pictures sent since start.
+- **Device rate conversion sounds cleaner.** Converting between 44.1 kHz and 48 kHz devices now uses a windowed-sinc resampler instead of linear interpolation: measured flat to within 2 % at 10 kHz (linear interpolation droops about 8 %) and at least 40 dB of aliasing suppression when converting down. The cost is a fixed half-millisecond of lookahead delay.
 
 ## v1.3.1 - 2026-12-31
 

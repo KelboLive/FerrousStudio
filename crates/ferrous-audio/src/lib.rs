@@ -72,7 +72,7 @@ use parking_lot::Mutex;
 
 use loudness::LoudnessTap;
 pub use loudness::{Loudness, LoudnessSnapshot, MASTER_SLOT, SILENCE_FLOOR_LUFS};
-pub use resample::LinearResampler;
+pub use resample::SincResampler;
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: usize = 2;
@@ -2967,7 +2967,7 @@ fn open_monitor(
     }
     let label = device_label(&device);
     let channels = config.channels() as usize;
-    let mut resampler = LinearResampler::new(SAMPLE_RATE, config.sample_rate());
+    let mut resampler = SincResampler::new(SAMPLE_RATE, config.sample_rate());
     // Sized up front so the realtime callback doesn't allocate (~100 ms cap plus one block of headroom).
     let mut queue: VecDeque<f32> =
         VecDeque::with_capacity((SAMPLE_RATE as usize / 10) * CHANNELS * 2);
@@ -3085,8 +3085,8 @@ where
 /// The capture-side resampler for a device running at `device_hz`. Split out so the 48 kHz
 /// invariant (§14.15) can be tested without a sound card: a 44.1 kHz device converts, a 48 kHz one
 /// passes through, and the mixer never receives the device's rate.
-fn capture_resampler(device_hz: u32) -> LinearResampler {
-    LinearResampler::new(device_hz, SAMPLE_RATE)
+fn capture_resampler(device_hz: u32) -> SincResampler {
+    SincResampler::new(device_hz, SAMPLE_RATE)
 }
 
 #[cfg(test)]
@@ -4323,20 +4323,22 @@ mod device_watch_tests {
             capture.process(&block, &mut out);
         }
         let cap_frames = out.len() / 2;
+        // The sinc resampler withholds a fixed lookahead of input frames, so
+        // the count is short by that constant, not by drift.
         assert!(
-            (cap_frames as i64 - 48_000).abs() <= 2,
+            (cap_frames as i64 - 48_000).abs() <= 60,
             "one second of 44.1 kHz became {cap_frames} frames, not 48 000"
         );
         // Monitor: the 48 kHz mix is converted down to the device's rate (`open_monitor`).
         let block = vec![0.5f32; 480 * 2];
-        let mut monitor = LinearResampler::new(SAMPLE_RATE, 44_100);
+        let mut monitor = SincResampler::new(SAMPLE_RATE, 44_100);
         let mut out = Vec::new();
         for _ in 0..100 {
             monitor.process(&block, &mut out);
         }
         let mon_frames = out.len() / 2;
         assert!(
-            (mon_frames as i64 - 44_100).abs() <= 2,
+            (mon_frames as i64 - 44_100).abs() <= 60,
             "one second of the mix became {mon_frames} frames, not 44 100"
         );
         // And a 48 kHz device passes through untouched: no double conversion.
