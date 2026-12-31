@@ -32,7 +32,10 @@ version and is no longer developed.
 
 ## Before a pull request
 
-Every pull request runs these checks. Running them first saves a round trip:
+Every pull request runs these checks. Running them first saves a round trip. For the
+day-to-day edit loop use `pwsh -File tools/verify.ps1 -Crate <package>` (check, test,
+clippy, fmt and the doc gates for one crate); `pwsh -File tools/verify.ps1 -Full` runs
+the workspace gates. The full list:
 
 ```powershell
 cargo install cargo-nextest cargo-deny cargo-machete --locked   # once

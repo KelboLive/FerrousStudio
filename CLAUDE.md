@@ -28,6 +28,8 @@ goes to `docs/wip/`, which is not committed.
 ## Commands
 
 ```powershell
+pwsh -File tools/verify.ps1 -Crate ferrous   # edit loop: check, test, clippy, fmt, doc gates
+pwsh -File tools/verify.ps1 -Full            # merge: workspace clippy, fmt, tests, doc gates
 cargo check -p ferrous
 cargo test -p ferrous
 cargo clippy --workspace --all-targets --locked -- -D warnings

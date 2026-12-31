@@ -24,26 +24,26 @@ edit with a release build spends almost all of its time linking.
    the expensive pattern - batch it.
 4. **Do not touch `ferrous-core` casually.** It is a dependency of everything; one field there
    rebuilds the world. Land settings changes in one pass.
-5. **Look in `docs/ARCHITECTURE.md` before grepping.** `ferrous-render/src/gpu.rs` and
-   `ferrous-engine/src/lib.rs` have about 10,000–13,000 lines each; reading them from the top is the most
-   expensive thing a task can do.
+5. **Look in `docs/ARCHITECTURE.md` before grepping.** `ferrous-render/src/gpu.rs` (~8,200 lines) and
+   `ferrous-engine/src/lib.rs` (~12,800 lines) are the two monoliths; reading them from the top is the most
+   expensive thing a task can do. `docs/CODE-MAP.md` lists their public items.
 6. **One app instance, one GPU.** Probes, screenshots and benches serialise. Take the lock, do the
    work, release it - do not run two lanes' captures at once and then wonder why the numbers moved.
-7. **If several lanes rebuild the same crates**, install `sccache` and set `RUSTC_WRAPPER=sccache`.
-   It is not installed today; it pays off when worktrees or `cargo clean` force cold builds.
-8. **Update `docs/CODE-MAP.md` before pushing.** Run `python tools/generate-code-map.py` to keep the
-   map in sync with the code. The map prevents drift and helps agents find the right file.
+7. **If several lanes rebuild the same crates**, use `sccache` (installed; cache at `D:\sccache`
+   via the user env var `SCCACHE_DIR`, 10 GiB cap) and set `RUSTC_WRAPPER=sccache` per shell.
+   It pays off when worktrees or `cargo clean` force cold builds.
+8. **Update the generated indexes before pushing.** Run `python tools/generate-code-map.py` and
+   `python tools/generate-env-index.py`; CI runs both with `--check` and fails on drift.
 
 ## What a task should look like
 
 ```
-edit -> cargo check -p <crate>            (1.7 s, loop)
-     -> cargo test -p <crate>             (seconds)
-     -> cargo clippy -p <crate> --all-targets -- -D warnings
-     -> cargo fmt -p <crate>
+edit -> pwsh -File tools/verify.ps1 -Crate <crate>   (check, test, clippy, fmt, doc gates)
      -> (batch) cargo build -p ferrous --release once
      -> (batch) screenshots / probes / benches
 ```
+
+`tools/verify.ps1 -Full` is the merge equivalent (workspace clippy, fmt, tests, doc gates).
 
 The merge adds `cargo test --workspace` and `cargo clippy --workspace` once, on a quiet machine.
 

@@ -4,8 +4,8 @@ Generated from the current tree; one row per source file, with its size and the 
 define it. Use this to find the right file before grepping the whole repository - reading large
 files is the most expensive thing a task can do.
 
-**Total .rs files:** 295
-**Total lines:** 239,641
+**Total .rs files:** 357
+**Total lines:** 266,050
 
 ## app
 
@@ -130,6 +130,13 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-audio\src\goxlr.rs` | 137 | GoxlrChannel, GoxlrDevice, detect, build_channels |
 | `crates\ferrous-audio\src\resample.rs` | 86 | LinearResampler, new, process |
 
+### ferrous-audio/tests
+
+| file | lines | what it holds |
+|---|---:|---|
+| `crates\ferrous-audio\tests\handle_cycles.rs` | 156 | handles, threads |
+| `crates\ferrous-audio\tests\vst3_chain.rs` | 98 | A VST3 effect in a filter chain: loads from config, processes, keeps |
+
 ## ferrous-bench
 
 | file | lines | what it holds |
@@ -138,6 +145,12 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-bench\src\compare.rs` | 502 | Source, Spec, Trial, TrialResult, speed, realtime, quality, noticeable, ssim_db, Picks, +11 more |
 | `crates\ferrous-bench\src\lib.rs` | 458 | EncoderResult, realtime, parse_speed, bench_encoder, bench_compositor, bench_upload, BenchReport, Recommendation, recommend |
 | `crates\ferrous-bench\src\ingest.rs` | 369 | Ingest, IngestResult, parse_twitch, fetch_twitch, youtube, host_port, measure_rtt, rank, score, sort, +3 more |
+
+### ferrous-bench/examples
+
+| file | lines | what it holds |
+|---|---:|---|
+| `crates\ferrous-bench\examples\autotune.rs` | 137 | Run the B12 auto-tune from a shell and save the evidence. |
 
 ## ferrous-capture
 
@@ -165,6 +178,20 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-capture\src\appaudio.rs` | 247 | AppAudioSource, start, start_pid |
 | `crates\ferrous-capture\src\screen.rs` | 92 | monitor_for |
 
+### ferrous-capture/examples
+
+| file | lines | what it holds |
+|---|---:|---|
+| `crates\ferrous-capture\examples\browser_stress.rs` | 351 | Browser sources under stress, with the real browser: many at once, made and removed over and over, |
+
+### ferrous-capture/tests
+
+| file | lines | what it holds |
+|---|---:|---|
+| `crates\ferrous-capture\tests\obs_permanent.rs` | 341 | An OBS outside 30-32 is a deterministic failure, so M1 must not spend its restart budget on it. |
+| `crates\ferrous-capture\tests\handle_cycles.rs` | 318 | handles, threads |
+| `crates\ferrous-capture\tests\ffmpeg_gpu_gap_probe.rs` | 116 | Phase 0 of `docs/archive/wip/ffmpeg-gpu/DESIGN.md` (B7, second half): *which* source configurations |
+
 ## ferrous-core
 
 | file | lines | what it holds |
@@ -181,6 +208,12 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-core\src\source_id.rs` | 162 | DisplayId, is_empty, describe, WindowId |
 | `crates\ferrous-core\src\paths.rs` | 154 | config_dir, write_atomic, default_recording_dir |
 | `crates\ferrous-core\src\lib.rs` | 23 | Shared types for Ferrous: video frames, the scene model and user settings. |
+
+### ferrous-core/examples
+
+| file | lines | what it holds |
+|---|---:|---|
+| `crates\ferrous-core\examples\settings_migrate.rs` | 157 | A read-only audit of Ferrous profiles, for `tools/settings-migrate.ps1`. |
 
 ## ferrous-encode
 
@@ -214,6 +247,36 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-engine\src\tests\misc.rs` | 58 | Misc engine tests. |
 | `crates\ferrous-engine\src\tests\mod.rs` | 18 | Engine tests, grouped by subject. |
 
+### ferrous-engine/examples
+
+| file | lines | what it holds |
+|---|---:|---|
+| `crates\ferrous-engine\examples\render_bench.rs` | 2880 | Render-loop frame pacing and per-stage cost under a realistic load. |
+| `crates\ferrous-engine\examples\stream_probe.rs` | 529 | Live-ingest probe: streams the engine's test pattern to a real RTMP/RTMPS/SRT receiver. |
+| `crates\ferrous-engine\examples\device_loss_probe.rs` | 474 | Device-loss probe (M2): drives the real engine through repeated forced GPU losses. |
+| `crates\ferrous-engine\examples\preview_vp_bench.rs` | 463 | The preview downsample, measured on the **video engine** instead of the 3D engine. |
+| `crates\ferrous-engine\examples\multiview_tile_bench.rs` | 307 | What a **live** multiview grid costs the engine, measured without changing the engine. |
+| `crates\ferrous-engine\examples\static_preview_measure.rs` | 100 | Lever A measurement: how many compose passes a still scene costs, and that a moving one still |
+| `crates\ferrous-engine\examples\preview_cadence.rs` | 79 | How smoothly the UI preview updates: runs the engine on a moving 1080p60 |
+
+### ferrous-engine/tests
+
+| file | lines | what it holds |
+|---|---:|---|
+| `crates\ferrous-engine\tests\record_e2e.rs` | 1481 | Records a few seconds of a test pattern through the full pipeline and |
+| `crates\ferrous-engine\tests\output_recovery_e2e.rs` | 927 | M3 acceptance: record/replay survive a failure, roll a new segment, never clobber a file, and |
+| `crates\ferrous-engine\tests\obs_recovery_e2e.rs` | 802 | M1 acceptance (`docs/PLUGIN-ISOLATION.md`): killing the OBS plugin host during stream+record. |
+| `crates\ferrous-engine\tests\device_loss_output_e2e.rs` | 695 | M2 stage 3 acceptance: running outputs survive a GPU device rebuild. |
+| `crates\ferrous-engine\tests\vertical_record_e2e.rs` | 345 | Vertical recording companion (`OutputMode::Both`): landscape mode leaves exactly one output, |
+| `crates\ferrous-engine\tests\startup_s6.rs` | 241 | S6 (docs/archive/STARTUP-UI-BUDGET.md): plugin discovery is off the launch path. |
+| `crates\ferrous-engine\tests\handle_cycles.rs` | 219 | handles, threads |
+| `crates\ferrous-engine\tests\shared_preview_lease.rs` | 178 | The shared preview ring's consumer protocol at the [`Engine`] boundary: a shell takes a lease per |
+| `crates\ferrous-engine\tests\obs_plugin_e2e.rs` | 171 | An OBS plugin source through the bridge, on the real libobs (when OBS is |
+| `crates\ferrous-engine\tests\vcam_windows_e2e.rs` | 122 | The virtual camera's ownership on Windows. |
+| `crates\ferrous-engine\tests\vcam_e2e.rs` | 83 | The virtual camera path end to end, with the file-backed region standing |
+| `crates\ferrous-engine\tests\startup_s6_marks.rs` | 79 | S6 measurement: how much of `Engine::start` is plugin discovery. |
+| `crates\ferrous-engine\tests\studio_availability.rs` | 60 | Studio availability is a runtime fact of the renderer, not a build constant. |
+
 ## ferrous-link
 
 | file | lines | what it holds |
@@ -235,6 +298,23 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-link\src\lib.rs` | 106 | set_gpu_frames, gpu_frames_wanted, default_adapter_luid, gpu_frames |
 | `crates\ferrous-link\src\fuzz.rs` | 50 | read_raw, hello, announcement, cipher_open, codec_header, pake |
 
+### ferrous-link/examples
+
+| file | lines | what it holds |
+|---|---:|---|
+| `crates\ferrous-link\examples\link_bench.rs` | 1581 | seconds |
+| `crates\ferrous-link\examples\link_soak.rs` | 1364 | Ferrous Link loopback soak: a real [`LinkSender`] and a real [`LinkReceiver`] on one machine. |
+| `crates\ferrous-link\examples\link_gpu_bench.rs` | 1285 | cpu_seconds, memory, build_processes |
+| `crates\ferrous-link\examples\codec_stages.rs` | 1219 | **Where the q92 CPU actually goes**, per picture, at 1080p60. |
+| `crates\ferrous-link\examples\link_stress.rs` | 696 | Ferrous Link under a bad network, in one process: a real sender, a real receiver and a proxy between |
+| `crates\ferrous-link\examples\link_scratch_idle.rs` | 249 | memory |
+
+### ferrous-link/tests
+
+| file | lines | what it holds |
+|---|---:|---|
+| `crates\ferrous-link\tests\link_e2e.rs` | 1436 | Real sender ↔ receiver over loopback TCP. |
+
 ## ferrous-loudness-ffi
 
 | file | lines | what it holds |
@@ -245,6 +325,12 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-loudness-ffi\src\dsp.rs` | 232 | Biquad, new, process, gain_at, shelf, highpass, KWeight, interpolator, TruePeak, push, +1 more |
 | `crates\ferrous-loudness-ffi\src\error.rs` | 112 | FerrousLoudnessCode, set_last_error, last_error_message, fail, guard, guard_value |
 | `crates\ferrous-loudness-ffi\src\strings.rs` | 31 | UTF-8 `char*` helpers. |
+
+### ferrous-loudness-ffi/tests
+
+| file | lines | what it holds |
+|---|---:|---|
+| `crates\ferrous-loudness-ffi\tests\header.rs` | 81 | Compiles `include/ferrous_loudness.h` as C (C11, warnings as errors) and as C++ (C++17), links |
 
 ## ferrous-matte
 
@@ -262,6 +348,12 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-mf-encode\src\worker.rs` | 224 | Encoder, open, name, device, submit, request_idr, stop |
 | `crates\ferrous-mf-encode\src\lib.rs` | 158 | Codec, Rate, Config, Sink, Packet, OwnedPacket, as_packet, pts_frames_to_100ns, pts_100ns_to_frames, has_parameter_sets, +1 more |
 | `crates\ferrous-mf-encode\src\error.rs` | 96 | ErrorClass, as_str, Error, class, windows, Result |
+
+### ferrous-mf-encode/examples
+
+| file | lines | what it holds |
+|---|---:|---|
+| `crates\ferrous-mf-encode\examples\check.rs` | 10 | Tries every graphics card's encoder and prints the report. |
 
 ## ferrous-nvenc
 
@@ -285,6 +377,12 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-obs\src\protocol.rs` | 255 | Command_, Reply, TypeInfo, Property, PropertyKind, MediaHeader, to_bytes, parse |
 | `crates\ferrous-obs\src\settings.rs` | 139 | merge_settings, parse_settings |
 
+### ferrous-obs/tests
+
+| file | lines | what it holds |
+|---|---:|---|
+| `crates\ferrous-obs\tests\host_requests.rs` | 654 | `Host::request` is one atomic request/reply pair: concurrent callers each get their own reply, and |
+
 ## ferrous-output
 
 | file | lines | what it holds |
@@ -297,6 +395,23 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-output\src\lifecycle.rs` | 730 | OutputPhase, as_str, is_terminal, StopStatus, phase, StopOutcome, StopReport, is_ok, outcome, has_gaps, +22 more |
 | `crates\ferrous-output\src\recovery.rs` | 306 | recovery_delay, recovered_recording_path, is_recoverable, replay_generation_dir |
 | `crates\ferrous-output\src\keyframe.rs` | 178 | KeyframeControl, KeyframeOutcome, KeyframeSlot, new, set, request |
+
+### ferrous-output/examples
+
+| file | lines | what it holds |
+|---|---:|---|
+| `crates\ferrous-output\examples\tsmux_check.rs` | 43 | TS mux check example. |
+
+### ferrous-output/tests
+
+| file | lines | what it holds |
+|---|---:|---|
+| `crates\ferrous-output\tests\full_volume.rs` | 333 | Opt-in evidence: what a **full volume** does to a recording and to a replay save. |
+| `crates\ferrous-output\tests\convert_alloc.rs` | 191 | ms |
+| `crates\ferrous-output\tests\handle_cycles.rs` | 190 | handles, threads |
+| `crates\ferrous-output\tests\prewarm.rs` | 117 | Opt-in measurement: what the one-off `-thread_queue_size` probe costs, and that moving it to |
+| `crates\ferrous-output\tests\replay_save_cost.rs` | 108 | Opt-in: what a replay save of a **long ring** costs. |
+| `crates\ferrous-output\tests\containers.rs` | 79 | What each recording file type can hold, checked against FFmpeg itself: `RecordingFormat` says |
 
 ## ferrous-plugin-api
 
@@ -351,6 +466,23 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-render\src\gpu\nv12.rs` | 97 | set_nv12_jfif, set_nv12_chroma, nv12_jfif, nv12_full_chroma, set_nv12_size, set_nv12_filter, nv12_kind, nv12_size |
 | `crates\ferrous-render\src\gpu\preview.rs` | 83 | set_preview_width, take_preview, window_preview, has_preview_width, preview_size, ensure_preview_pass |
 
+### ferrous-render/examples
+
+| file | lines | what it holds |
+|---|---:|---|
+| `crates\ferrous-render\examples\vram_cycles.rs` | 346 | AUDIT-VRAM's cycle harness: what each churn class leaves behind, in dedicated VRAM. |
+| `crates\ferrous-render\examples\gpu_stress.rs` | 339 | Does the GPU work stay flat, and does everything a change allocates come back? |
+| `crates\ferrous-render\examples\readback_slots.rs` | 273 | memory |
+| `crates\ferrous-render\examples\readback_heap_probe.rs` | 131 | AUDIT-SUMMARY #25, the accounting question the measurement raised: why does a 16.6-66.4 MB |
+| `crates\ferrous-render\examples\luma_demo.rs` | 47 | Writes a contact sheet of luma wipes at 40% progress: |
+
+### ferrous-render/tests
+
+| file | lines | what it holds |
+|---|---:|---|
+| `crates\ferrous-render\tests\groups.rs` | 211 | Groups on the real CPU rasteriser: the layers a group produces are the layers of the same items |
+| `crates\ferrous-render\tests\window_device.rs` | 178 | The compositor on a device it was lent (the window's, with *GPU preview*): the preview is drawn |
+
 ## ferrous-sysmon
 
 | file | lines | what it holds |
@@ -384,6 +516,14 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-tiktok\src\lib.rs` | 38 | TikTok LIVE stream keys for Ferrous Studio, via the Streamlabs API. |
 | `crates\ferrous-tiktok\src\live\mod.rs` | 18 | TikTok LIVE room events (chat, gifts, likes, follows, viewers) for the TikTok dock. |
 
+### ferrous-tiktok/tests
+
+| file | lines | what it holds |
+|---|---:|---|
+| `crates\ferrous-tiktok\tests\dock.rs` | 471 | TikTok dock tests: TikTok integration and dock behavior. |
+| `crates\ferrous-tiktok\tests\flow.rs` | 278 | TikTok flow tests. |
+| `crates\ferrous-tiktok\tests\login.rs` | 83 | TikTok login tests. |
+
 ## ferrous-update-ffi
 
 | file | lines | what it holds |
@@ -398,6 +538,12 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-update-ffi\src\verify.rs` | 115 | parse_key, key_id, parse_signature, Verified, verify_files |
 | `crates\ferrous-update-ffi\src\check.rs` | 103 | Target, host, evaluate |
 | `crates\ferrous-update-ffi\src\strings.rs` | 59 | UTF-8 `char*` helpers. |
+
+### ferrous-update-ffi/tests
+
+| file | lines | what it holds |
+|---|---:|---|
+| `crates\ferrous-update-ffi\tests\header.rs` | 81 | Compiles `include/ferrous_update.h` as C (C11, warnings as errors) and as C++ (C++17), links |
 
 ## ferrous-vcam
 
@@ -421,3 +567,34 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-vst3\src\cache.rs` | 552 | default_path, Stamp, of_file, of_bundle, Cache, load, get, put, forget, retain_under, +5 more |
 | `crates\ferrous-vst3\src\scan.rs` | 273 | ScanOptions, with_cache_path, cache_path, ScanProgress, ScanIssue, ScanReport, evidence_line, scan_dirs, scan_dirs_simple |
 | `crates\ferrous-vst3\src\editor.rs` | 210 | EditorHandle, is_open, focus, close, open |
+
+### ferrous-vst3/examples
+
+| file | lines | what it holds |
+|---|---:|---|
+| `crates\ferrous-vst3\examples\scan_bench.rs` | 58 | Cold/warm scan timing for a folder of VST3 bundles (evidence for the scan cache). |
+
+### ferrous-vst3/tests
+
+| file | lines | what it holds |
+|---|---:|---|
+| `crates\ferrous-vst3\tests\scan_cache.rs` | 372 | Incremental scan tests against the workspace's real test plugin: cold scan caches, a warm |
+| `crates\ferrous-vst3\tests\host_e2e.rs` | 144 | Hosts a real VST3 plugin (the workspace's test gain plugin, built as a |
+
+## plugins/example
+
+| file | lines | what it holds |
+|---|---:|---|
+| `plugins\example\src\lib.rs` | 147 | Example plugin showing all three plugin kinds. Copy this to start your own. |
+
+## plugins/vst3-test-gain
+
+| file | lines | what it holds |
+|---|---:|---|
+| `plugins\vst3-test-gain\src\lib.rs` | 665 | VST3 test gain plugin: a simple gain plugin for testing. |
+
+## tools/obs-host
+
+| file | lines | what it holds |
+|---|---:|---|
+| `tools\obs-host\src\main.rs` | 1040 | `ferrous-obs-host`: runs one OBS plugin source on the real libobs. |

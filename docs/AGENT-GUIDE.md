@@ -182,46 +182,33 @@ fn the_engine_starts_not_recording() {
 ### Running Tests
 
 ```powershell
-# Test a specific crate
+# Test a specific crate (the edit loop; see docs/BUILD-DISCIPLINE.md)
 cargo test -p ferrous-engine
 
-# Test with dev profile (faster)
-cargo test -p ferrous-engine --lib
+# Preferred when installed: better output, same tests
+cargo nextest run -p ferrous-engine
 
-# Test all crates
+# Test all crates (merge only, ~7 min)
 cargo test --workspace
 ```
 
 ## Running Gates
 
-Before committing, run these gates:
+One entry point, `tools/verify.ps1` — it runs the gates in order and stops at the
+first failure, naming the gate and the fix:
 
 ```powershell
-# 1. Check compilation
-cargo check -p <crate>
+# Edit loop: check, test, clippy and fmt for one crate, then the doc gates
+pwsh -File tools/verify.ps1 -Crate ferrous-engine
 
-# 2. Run tests
-cargo test -p <crate>
-
-# 3. Run clippy
-cargo clippy --workspace --all-targets --locked -- -D warnings
-
-# 4. Check formatting
-cargo fmt --all -- --check
-
-# 5. Check doc claims
-pwsh -File tools/check-doc-claims.ps1
-
-# 6. Check links
-python tools/check_links.py
-
-# 7. Check file sizes
-pwsh -File tools/check-file-size.ps1
-
-# 8. Update CODE-MAP and the env-var index
-python tools/generate-code-map.py
-python tools/generate-env-index.py
+# Merge: workspace clippy, fmt and tests, then the doc gates
+pwsh -File tools/verify.ps1 -Full
 ```
+
+The doc gates it runs (generated indexes up to date, doc claims, links, file size)
+are also enforced in CI, so a stale `docs/CODE-MAP.md` or `docs/ENV-VARS.md` fails
+the build. Regenerate them with `python tools/generate-code-map.py` and
+`python tools/generate-env-index.py` after touching source files.
 
 **All gates must pass before committing.**
 
@@ -260,6 +247,27 @@ python tools/generate-env-index.py
 5. **Verify the test passes**
 6. **Run all gates**
 7. **Update CHANGELOG.md** if user-noticeable
+
+## Symptom Routing
+
+Start at the first file; only widen the search if it does not explain the symptom.
+
+| Symptom | Read first | Then |
+|---|---|---|
+| Preview lags, wrong frame, render pacing | `crates/ferrous-engine/src/lib.rs` (`render_loop`) | `crates/ferrous-render/src/gpu.rs` |
+| Picture filter looks wrong | `crates/ferrous-render/src/filters.rs` | `crates/ferrous-render/src/gpufx.rs` (GPU mirror) |
+| Link drops, bad picture on the other PC | `crates/ferrous-link/src/sender.rs` | `crates/ferrous-link/src/receiver.rs` |
+| Capture freezes / black screen | `crates/ferrous-capture/src/dxgi.rs` | `crates/ferrous-capture/src/wgc.rs` |
+| Encoder stalls, GPU overload | `crates/ferrous-nvenc/src/encoder.rs` | `crates/ferrous-nvenc/src/fabric.rs` |
+| Recording/streaming fails or restarts | `crates/ferrous-output/src/lib.rs` | `crates/ferrous-output/src/recovery.rs` |
+| Audio crackle, wrong level | `crates/ferrous-audio/src/lib.rs` | `app/src/mixer.rs` |
+| Setting does not stick / missing in UI | `crates/ferrous-core/src/settings.rs` | `app/src/settings_ui/mod.rs` |
+| Scene/source model wrong | `crates/ferrous-core/src/scene.rs` | `crates/ferrous-engine/src/lib.rs` |
+| Window layout, docks, menus | `app/src/app/mod.rs` | `app/src/layout.rs` |
+
+Stress harnesses for the hardware paths live in each crate's `examples/` (listed in
+`docs/CODE-MAP.md`): `link_stress`, `gpu_stress`, `vram_cycles`, `stream_probe`,
+`device_loss_probe`, `browser_stress`.
 
 ## Token Optimization Tips
 

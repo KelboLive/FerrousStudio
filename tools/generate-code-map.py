@@ -77,40 +77,25 @@ def extract_public_items(path: Path, max_items: int = 10) -> str:
     except Exception:
         return "-"
 
-def scan_crate(crate_path: Path, crate_name: str) -> list[tuple[str, int, str]]:
-    """
-    Scan a crate directory and return list of (relative_path, line_count, items).
-    """
+def scan_dir(base_dir: Path) -> list[tuple[str, int, str]]:
+    """Scan a directory tree for .rs files, sorted by line count descending."""
     results = []
-    src_dir = crate_path / "src"
-    
-    if not src_dir.exists():
+    if not base_dir.is_dir():
         return results
-    
-    for root, dirs, files in os.walk(src_dir):
-        # Skip top-level tests/ and examples/ directories, but keep nested test modules
-        rel_root = Path(root).relative_to(src_dir)
-        if rel_root.parts and rel_root.parts[0] in ("tests", "examples"):
-            # Skip if this is the top-level tests/ or examples/ directory
-            # But allow nested test modules (e.g., gpu/tests/, settings/tests/)
-            if len(rel_root.parts) == 1:
-                # Don't skip entirely - include the files but mark them as test files
-                pass
-        
+    for root, _dirs, files in os.walk(base_dir):
         for file in files:
             if not file.endswith(".rs"):
                 continue
-            
             file_path = Path(root) / file
             rel_path = file_path.relative_to(REPO_ROOT)
-            lines = count_lines(file_path)
-            items = extract_public_items(file_path)
-            
-            results.append((str(rel_path), lines, items))
-    
-    # Sort by line count descending
+            results.append((str(rel_path), count_lines(file_path), extract_public_items(file_path)))
     results.sort(key=lambda x: x[1], reverse=True)
     return results
+
+
+def scan_crate(crate_path: Path, crate_name: str) -> list[tuple[str, int, str]]:
+    """Scan a crate's src/ directory and return (relative_path, line_count, items)."""
+    return scan_dir(crate_path / "src")
 
 def scan_app() -> list[tuple[str, int, str]]:
     """Scan the app directory."""
@@ -141,19 +126,34 @@ def build_content() -> tuple[str, int, int]:
     
     # Scan app
     app_files = scan_app()
-    
-    # Scan all crates
+
+    # Scan all crates: src/ plus the top-level examples/ and tests/ trees, which
+    # hold the stress harnesses and integration tests an agent looks for first.
     crate_data = {}
+    crate_extras: dict[str, dict[str, list]] = {}
     for crate_dir in sorted(CRATES_DIR.iterdir()):
         if not crate_dir.is_dir():
             continue
         if not (crate_dir / "src").exists():
             continue
-        
         crate_name = crate_dir.name
         files = scan_crate(crate_dir, crate_name)
         if files:
             crate_data[crate_name] = files
+        extras = {}
+        for kind in ("examples", "tests"):
+            rows = scan_dir(crate_dir / kind)
+            if rows:
+                extras[kind] = rows
+        if extras:
+            crate_extras[crate_name] = extras
+
+    # Workspace members outside crates/: the OBS helper and the plugin examples.
+    extra_members: dict[str, list] = {}
+    for rel in ("tools/obs-host", "plugins/example", "plugins/vst3-test-gain"):
+        rows = scan_dir(REPO_ROOT / rel / "src")
+        if rows:
+            extra_members[rel] = rows
     
     # Generate markdown
     lines = []
@@ -163,8 +163,16 @@ def build_content() -> tuple[str, int, int]:
     lines.append("define it. Use this to find the right file before grepping the whole repository - reading large")
     lines.append("files is the most expensive thing a task can do.")
     lines.append("")
-    lines.append(f"**Total .rs files:** {len(app_files) + sum(len(v) for v in crate_data.values())}")
-    lines.append(f"**Total lines:** {sum(x[1] for x in app_files) + sum(x[1] for v in crate_data.values() for x in v):,}")
+    all_rows = list(app_files)
+    for rows in crate_data.values():
+        all_rows.extend(rows)
+    for extras in crate_extras.values():
+        for rows in extras.values():
+            all_rows.extend(rows)
+    for rows in extra_members.values():
+        all_rows.extend(rows)
+    lines.append(f"**Total .rs files:** {len(all_rows)}")
+    lines.append(f"**Total lines:** {sum(x[1] for x in all_rows):,}")
     lines.append("")
     
     # App section
@@ -177,23 +185,36 @@ def build_content() -> tuple[str, int, int]:
             lines.append(f"| `{rel_path}` | {line_count} | {items} |")
         lines.append("")
     
+    def emit_table(rows: list) -> None:
+        lines.append("| file | lines | what it holds |")
+        lines.append("|---|---:|---|")
+        for rel_path, line_count, items in rows:
+            lines.append(f"| `{rel_path}` | {line_count} | {items} |")
+        lines.append("")
+
     # Crate sections
     for crate_name, files in sorted(crate_data.items()):
         lines.append(f"## {crate_name}")
         lines.append("")
-        lines.append("| file | lines | what it holds |")
-        lines.append("|---|---:|---|")
-        for rel_path, line_count, items in files:
-            lines.append(f"| `{rel_path}` | {line_count} | {items} |")
+        emit_table(files)
+        for kind, rows in sorted(crate_extras.get(crate_name, {}).items()):
+            lines.append(f"### {crate_name}/{kind}")
+            lines.append("")
+            emit_table(rows)
+
+    # Workspace members outside crates/
+    for rel, rows in sorted(extra_members.items()):
+        lines.append(f"## {rel}")
         lines.append("")
-    
-    return "\n".join(lines), len(app_files), sum(len(v) for v in crate_data.values())
+        emit_table(rows)
+
+    return "\n".join(lines), len(all_rows), len(all_rows) - len(app_files)
 
 
 def main():
     """Generate the code map, or with --check only verify it is up to date."""
     check = "--check" in sys.argv[1:]
-    content, n_app, n_crates = build_content()
+    content, n_total, n_non_app = build_content()
     if check:
         try:
             current = OUTPUT_FILE.read_text(encoding="utf-8")
@@ -211,8 +232,7 @@ def main():
     OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
     OUTPUT_FILE.write_text(content, encoding="utf-8")
     print(f"Generated {OUTPUT_FILE.relative_to(REPO_ROOT)}")
-    print(f"  {n_app} app files")
-    print(f"  {n_crates} crate files")
+    print(f"  {n_total} files total ({n_non_app} outside app/src)")
 
 
 if __name__ == "__main__":
