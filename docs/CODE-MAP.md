@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 357
-**Total lines:** 266,777
+**Total lines:** 266,778
 
 ## app
 
@@ -55,7 +55,7 @@ files is the most expensive thing a task can do.
 | `app\src\remote.rs` | 449 | Remote, start, handle_remote |
 | `app\src\app\shell_widgets.rs` | 432 | transition_options, wipe_thumb, open_folder, Lead, secondary_action, secondary_action_with, disclosure_row, mode_switch, fit_rotated, toggle_source_visibility |
 | `app\src\settings_ui\pages\stream.rs` | 430 | output_mode_control, stream_tab, recording_follows, track_pick, show_button |
-| `app\src\main.rs` | 426 | work_area_points, clamp_size, fit_to_area |
+| `app\src\main.rs` | 427 | work_area_points, clamp_size, fit_to_area |
 | `app\src\settings_ui\pending.rs` | 426 | pending_bar, pending_list_height, pending_rows, pending_sentence, pending_row, value_pill, split_unit, cost_chip |
 | `app\src\app\status.rs` | 425 | status_bar |
 | `app\src\app\transitions.rs` | 405 | transitions_dock, scene_transition_window, transition_look |

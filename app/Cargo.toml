@@ -52,8 +52,14 @@ zip.workspace = true
 ferrous-tiktok = { workspace = true, features = ["egui", "keyring-store", "live"] }
 tokio = { version = "1", features = ["rt"] }
 
+[features]
+# Diagnostic only: `--check-encoders` tries every graphics card's own encoder and writes a report.
+# Kept out of the shipped exe (CI's release build enables no features); build with
+# `cargo run --release -p ferrous --features check-encoders -- --check-encoders` to use it.
+check-encoders = ["dep:ferrous-mf-encode"]
+
 [target.'cfg(windows)'.dependencies]
-ferrous-mf-encode.workspace = true
+ferrous-mf-encode = { workspace = true, optional = true }
 # Custom browser docks: a WebView2 child window laid over the dock's rect.
 wry = { version = "0.58", default-features = false }
 # The notification-area icon takes the main window's HWND (see app/src/tray.rs).

@@ -75,8 +75,10 @@ Also in the repository: `plugins/example` (start your own plugin from this), `pl
 `fuzz` (robustness tests) and `vendor` (copies of egui with small changes, each described in its `FERROUS-PATCH.md`).
 
 `ferrous-mf-encode` compresses video with Windows' own hardware encoders, for AMD and Intel cards. Streams and
-recordings **don't use it yet**: they use FFmpeg on those cards. It has to pass on real ones first. Start the app with
-`--check-encoders` to try every card in a PC; it writes `encoder-check/report.txt` in the settings folder and opens it.
+recordings **don't use it yet**: they use FFmpeg on those cards. It has to pass on real ones first. It is built only
+with the `check-encoders` feature, so the shipped exe does not carry it: `cargo run --release -p ferrous --features
+check-encoders -- --check-encoders` tries every card in a PC; it writes `encoder-check/report.txt` in the settings
+folder and opens it.
 
 ## Finding your way in the code
 

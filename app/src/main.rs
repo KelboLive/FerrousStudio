@@ -84,8 +84,9 @@ fn main() -> eframe::Result {
         std::process::exit(0);
     }
     // Tries every graphics card's own encoder and opens the report. For people helping to test AMD and
-    // Intel cards; the app itself doesn't start.
-    #[cfg(windows)]
+    // Intel cards; the app itself doesn't start. Built only with the `check-encoders` feature, so the
+    // shipped exe does not carry the Media Foundation encoder stack.
+    #[cfg(all(windows, feature = "check-encoders"))]
     if args.get(1).is_some_and(|a| a == "--check-encoders") {
         let folder = ferrous_core::paths::config_dir().join("encoder-check");
         let _ = std::fs::create_dir_all(&folder);
