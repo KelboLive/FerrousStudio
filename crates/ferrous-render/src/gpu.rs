@@ -1736,9 +1736,13 @@ struct PrefixLayerKey {
 fn filters_cacheable(filters: &[crate::filters::GpuFilter]) -> bool {
     use crate::filters::GpuFilter::*;
     filters.iter().all(|f| match f {
-        ChromaKey { .. } | ColorCorrection { .. } | Scroll { .. } | Lut { .. } | Matte { .. } => {
-            true
-        }
+        ChromaKey { .. }
+        | ColorCorrection { .. }
+        | Scroll { .. }
+        | Lut { .. }
+        | Matte { .. }
+        | Invert
+        | Sharpen { .. } => true,
     })
 }
 

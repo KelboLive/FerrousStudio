@@ -103,6 +103,18 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             let o = lut_sample(px.rgb, op);
             let v = clamp(px.rgb + (o - px.rgb) * op.f0.x, vec3<f32>(0.0), vec3<f32>(1.0));
             px = q8(vec4<f32>(v, px.a));
+        } else if (kind == 5) {
+            px = q8(vec4<f32>(vec3<f32>(1.0) - px.rgb, px.a));
+        } else if (kind == 6) {
+            // Unsharp mask: centre pushed away from the 3x3 average (edges clamped).
+            var sum = vec3<f32>(0.0);
+            for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+                for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+                    let s = vec2<i32>(clamp(ip.x + dx, 0, dims.x - 1), clamp(ip.y + dy, 0, dims.y - 1));
+                    sum = sum + textureLoad(src, s, 0).rgb;
+                }
+            }
+            px = q8(vec4<f32>(px.rgb + op.f0.x * (px.rgb - sum / 9.0), px.a));
         } else {
             // Person mask, upsampled bilinearly, sharpened around a threshold.
             let size = f32(textureDimensions(mask).x);
@@ -590,6 +602,13 @@ impl Fx {
                 let soft = softness.max(0.01);
                 p.f0 = [threshold - soft, threshold + soft, 0.0, 0.0];
             }
+            GpuFilter::Invert => {
+                p.ints[0] = 5;
+            }
+            GpuFilter::Sharpen { amount } => {
+                p.ints[0] = 6;
+                p.f0[0] = *amount;
+            }
         }
         p
     }
@@ -619,8 +638,9 @@ impl Fx {
                 _ => None,
             };
             // A scroll changes which source pixel every output pixel reads, so it never joins a
-            // pointwise run; a LUT/mask change needs its own bind group; `MAX_FUSED` bounds the UBO.
-            let barrier = matches!(op, GpuFilter::Scroll { .. });
+            // pointwise run; sharpen reads neighbours, so it is a barrier too; a LUT/mask change
+            // needs its own bind group; `MAX_FUSED` bounds the UBO.
+            let barrier = matches!(op, GpuFilter::Scroll { .. } | GpuFilter::Sharpen { .. });
             let conflict = !fuse
                 || barrier
                 || cur.len() >= MAX_FUSED

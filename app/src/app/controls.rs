@@ -445,6 +445,9 @@ impl FerrousApp {
                 format!("Saves to {}", self.settings.record.folder.display())
             };
             ui.label(RichText::new(hint).small().color(theme::muted()));
+            if recording && crate::kit::button(ui, Some(Icon::Star), "Add marker").clicked() {
+                self.perform(HotkeyAction::AddMarker);
+            }
             ui.add_space(theme::row_gap());
             let streaming = self.engine.is_streaming();
             let label = if self.is_starting(Start2::Stream) {

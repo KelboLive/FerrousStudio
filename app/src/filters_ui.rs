@@ -463,6 +463,10 @@ fn video_look(f: &VideoFilter) -> Look {
                 format!("{name}, {:.0}%", amount * 100.0),
             )
         }
+        VideoFilter::Invert => (Icon::Wipe, hue::violet(), "Inverted".into()),
+        VideoFilter::Sharpen { amount } => {
+            (Icon::Gauge, hue::cyan(), format!("{:.0}%", amount * 100.0))
+        }
         VideoFilter::Plugin { .. } => (Icon::Puzzle, hue::violet(), "Plugin".into()),
     }
 }
@@ -684,6 +688,15 @@ fn video_body(ui: &mut egui::Ui, f: &mut VideoFilter) {
                 ui.add(egui::Label::new(shown).truncate());
             });
             slider(ui, "Amount", amount, 0.0..=1.0, Unit::PERCENT, Some(1.0));
+        }
+        VideoFilter::Invert => {
+            kit::note(
+                ui,
+                "Turns every colour into its opposite. There is nothing to set.",
+            );
+        }
+        VideoFilter::Sharpen { amount } => {
+            slider(ui, "Amount", amount, 0.0..=2.0, Unit::PERCENT, Some(0.5));
         }
     }
 }

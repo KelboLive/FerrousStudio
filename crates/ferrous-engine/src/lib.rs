@@ -1880,6 +1880,10 @@ struct Outputs {
     replay: Option<(Output, PathBuf)>,
     record: Option<Output>,
     record_path: Option<PathBuf>,
+    /// When the current recording started, for marker timestamps.
+    record_started: Option<Instant>,
+    /// User markers dropped during the current recording, in drop order.
+    record_markers: Vec<(Duration, String)>,
     /// The primary recording reads the vertical renderer (`OutputMode::Vertical`), not the main
     /// canvas. Set when the recording starts; the render loop feeds `vcanvas` and the main canvas
     /// does not count this output as a reason to compose.
@@ -2620,6 +2624,66 @@ fn wait_for_encoder_flush(done: &[Arc<AtomicBool>], what: &str) -> bool {
 /// clean stop: the file is kept (never truncated or deleted), but the user has to know its video
 /// has a hole. It is an [`EngineEvent::Error`] so the shell surfaces it; the wording still says
 /// "saved", never "failed", because the output itself finalised.
+/// Writes the recording's markers as a YouTube chapter file (`<stem>.chapters.txt`)
+/// beside the recording: one `HH:MM:SS Title` line per marker. Best-effort: a
+/// failure to write never affects the recording itself.
+fn write_chapters(path: &Path, markers: &[(Duration, String)]) {
+    if markers.is_empty() {
+        return;
+    }
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return;
+    };
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let mut text = String::new();
+    for (at, label) in markers {
+        let secs = at.as_secs();
+        text.push_str(&format!(
+            "{:02}:{:02}:{:02} {}\n",
+            secs / 3600,
+            (secs / 60) % 60,
+            secs % 60,
+            if label.is_empty() { "Marker" } else { label }
+        ));
+    }
+    let _ = std::fs::write(parent.join(format!("{stem}.chapters.txt")), text);
+}
+
+#[cfg(test)]
+mod chapter_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn write_chapters_formats_hh_mm_ss_and_defaults_label() {
+        let dir = std::env::temp_dir().join(format!("ferrous-chapters-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("recording.mkv");
+        write_chapters(
+            &path,
+            &[
+                (Duration::from_secs(0), "Intro".to_owned()),
+                (Duration::from_secs(3661), String::new()),
+            ],
+        );
+        let text = std::fs::read_to_string(dir.join("recording.chapters.txt")).unwrap();
+        assert_eq!(text, "00:00:00 Intro\n01:01:01 Marker\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_chapters_skips_empty_markers() {
+        let dir =
+            std::env::temp_dir().join(format!("ferrous-chapters-empty-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        write_chapters(&dir.join("recording.mkv"), &[]);
+        assert!(!dir.join("recording.chapters.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 fn saved_event(saved: String, report: &StopReport) -> EngineEvent {
     let Some(note) = &report.gap_note else {
         return EngineEvent::Info(saved);
@@ -4364,6 +4428,17 @@ impl Engine {
         self.control().stop_recording()
     }
 
+    /// Drops a named marker at the current recording position (see
+    /// [`Control::add_record_marker`]).
+    pub fn add_record_marker(&self, label: &str) -> Option<Duration> {
+        self.control().add_record_marker(label)
+    }
+
+    /// The markers dropped so far in the current recording.
+    pub fn record_markers(&self) -> Vec<(Duration, String)> {
+        self.control().record_markers()
+    }
+
     /// Start streaming to the configured destinations.
     pub fn start_streaming(&self) -> anyhow::Result<()> {
         self.control().start_streaming()
@@ -4602,6 +4677,8 @@ impl Control {
             o.record_vertical_cfg = None;
             o.record = Some(out);
             o.record_path = Some(path.clone());
+            o.record_started = Some(Instant::now());
+            o.record_markers.clear();
             o.record_last_stop = None;
             o.record_vertical_last_stop = None;
             o.record_base = Some(RecordJoinTarget {
@@ -4672,19 +4749,22 @@ impl Control {
         // `stop_report` below must not close the sink before that has arrived (E3, so the last
         // pictures are in the file instead of being refused).
         let flush = self.shared.release_encoder_leases(EncoderKind::Record);
-        let (out, path, join, v_out, v_path) = {
+        let (out, path, join, v_out, v_path, markers) = {
             let mut o = self.shared.outputs.lock();
             // A stop during a recovery gap cancels the pending restart.
             o.record_retry = None;
             o.record_cfg = None;
             o.record_vertical_cfg = None;
             o.record_primary_vertical = false;
+            let markers = std::mem::take(&mut o.record_markers);
+            o.record_started = None;
             (
                 o.record.take(),
                 o.record_path.take(),
                 o.record_base.take(),
                 o.record_vertical.take(),
                 o.record_vertical_path.take(),
+                markers,
             )
         };
         // The vertical companion finalises on its own thread and never gates the main file's
@@ -4739,6 +4819,9 @@ impl Control {
             let result = report.result();
             match &result {
                 Ok(()) => {
+                    if let Some(path) = &path {
+                        write_chapters(path, &markers);
+                    }
                     let p = path.map(|p| p.display().to_string()).unwrap_or_default();
                     let _ = events.try_send(saved_event(format!("Recording saved: {p}"), &report));
                 }
@@ -4755,6 +4838,24 @@ impl Control {
             }
         });
         rx
+    }
+
+    /// Drops a named marker at the current recording position. Returns its
+    /// offset from the recording start, or `None` when not recording.
+    pub fn add_record_marker(&self, label: &str) -> Option<Duration> {
+        let mut o = self.shared.outputs.lock();
+        let started = o.record_started?;
+        if o.record.is_none() && o.record_retry.is_none() {
+            return None;
+        }
+        let at = started.elapsed();
+        o.record_markers.push((at, label.trim().to_owned()));
+        Some(at)
+    }
+
+    /// The markers dropped so far in the current recording, in drop order.
+    pub fn record_markers(&self) -> Vec<(Duration, String)> {
+        self.shared.outputs.lock().record_markers.clone()
     }
 
     /// Start streaming to the configured destinations.
@@ -11565,7 +11666,9 @@ fn filters_animating(scenes: &SceneCollection, cache: &HashMap<u64, CachedSource
                     VideoFilter::BackgroundRemoval { .. } | VideoFilter::Plugin { .. } => true,
                     VideoFilter::ChromaKey { .. }
                     | VideoFilter::ColorCorrection { .. }
-                    | VideoFilter::Lut { .. } => false,
+                    | VideoFilter::Lut { .. }
+                    | VideoFilter::Invert
+                    | VideoFilter::Sharpen { .. } => false,
                 }
         })
 }

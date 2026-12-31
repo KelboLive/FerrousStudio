@@ -155,6 +155,11 @@ pub enum VideoFilter {
         #[serde(default = "bg_fps")]
         max_fps: u32,
     },
+    /// Inverts the colour of every pixel (alpha unchanged).
+    Invert,
+    /// Unsharp-mask sharpening: `amount` 0..=2 scales how much the centre pixel
+    /// is pushed away from its 3x3 neighbourhood average.
+    Sharpen { amount: f32 },
     /// From a plugin DLL; `settings` is a JSON object.
     Plugin {
         plugin: String,
@@ -172,6 +177,8 @@ impl VideoFilter {
             Self::Scroll { .. } => "Scroll",
             Self::Lut { .. } => "Apply LUT",
             Self::BackgroundRemoval { .. } => "Background Removal",
+            Self::Invert => "Invert",
+            Self::Sharpen { .. } => "Sharpen",
             Self::Plugin { .. } => "Plugin Filter",
         }
     }
@@ -207,6 +214,8 @@ impl VideoFilter {
                 smoothing: bg_smoothing(),
                 max_fps: bg_fps(),
             },
+            Self::Invert,
+            Self::Sharpen { amount: 0.5 },
         ]
     }
 }

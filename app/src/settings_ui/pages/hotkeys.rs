@@ -174,6 +174,7 @@ fn action_name(a: &ferrous_core::HotkeyAction) -> String {
         H::ToggleMute { channel } => format!("Mute {}", or(channel)),
         H::PlaySound { .. } => "Play a sound".into(),
         H::StopAllSounds => "Stop all sounds".into(),
+        H::AddMarker => "Add a recording marker".into(),
     }
 }
 
@@ -189,6 +190,7 @@ fn action_look(a: &ferrous_core::HotkeyAction) -> (Icon, egui::Color32) {
         H::ToggleSourceVisibility { .. } => (Icon::Eye, hue::teal()),
         H::ToggleMute { .. } => (Icon::Mic, hue::cyan()),
         H::PlaySound { .. } | H::StopAllSounds => (Icon::Megaphone, hue::pink()),
+        H::AddMarker => (Icon::Star, hue::amber()),
     }
 }
 

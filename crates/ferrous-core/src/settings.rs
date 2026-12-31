@@ -816,6 +816,8 @@ pub enum HotkeyAction {
     },
     /// Stops every Soundboard pad that is currently playing.
     StopAllSounds,
+    /// Drops a named marker in the current recording (written to the chapter file on stop).
+    AddMarker,
 }
 
 impl HotkeyAction {
@@ -832,6 +834,7 @@ impl HotkeyAction {
             Self::ToggleMute { .. } => "Mute/Unmute",
             Self::PlaySound { .. } => "Play Soundboard Pad",
             Self::StopAllSounds => "Stop All Sounds",
+            Self::AddMarker => "Add Recording Marker",
         }
     }
 
@@ -855,6 +858,7 @@ impl HotkeyAction {
                 channel: "Mic/Aux".into(),
             },
             Self::StopAllSounds,
+            Self::AddMarker,
         ]
     }
 }

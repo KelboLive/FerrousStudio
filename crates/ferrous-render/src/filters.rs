@@ -217,6 +217,48 @@ pub fn color_correction(
     })
 }
 
+/// Inverts the colour of every pixel (alpha unchanged).
+pub fn invert(frame: &VideoFrame) -> VideoFrame {
+    map_pixels(frame, |px| {
+        px[0] = 255 - px[0];
+        px[1] = 255 - px[1];
+        px[2] = 255 - px[2];
+    })
+}
+
+/// Unsharp-mask sharpening: each pixel is pushed away from the average of its
+/// 3x3 neighbourhood (edges clamped) by `amount`. Mirrors the GPU pass.
+pub fn sharpen(frame: &VideoFrame, amount: f32) -> VideoFrame {
+    if amount == 0.0 || frame.width == 0 || frame.height == 0 {
+        return frame.clone();
+    }
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    let src = frame.data.as_slice();
+    let mut out = vec![0u8; src.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let mut sum = [0f32; 3];
+            for dy in -1i64..=1 {
+                let yy = (y as i64 + dy).clamp(0, h as i64 - 1) as usize;
+                for dx in -1i64..=1 {
+                    let xx = (x as i64 + dx).clamp(0, w as i64 - 1) as usize;
+                    let p = &src[(yy * w + xx) * 4..];
+                    sum[0] += p[0] as f32;
+                    sum[1] += p[1] as f32;
+                    sum[2] += p[2] as f32;
+                }
+            }
+            let c = &src[(y * w + x) * 4..];
+            for (i, s) in sum.iter_mut().enumerate() {
+                let v = c[i] as f32 + amount * (c[i] as f32 - *s / 9.0);
+                out[(y * w + x) * 4 + i] = (v.clamp(0.0, 255.0) + 0.5) as u8;
+            }
+            out[(y * w + x) * 4 + 3] = c[3];
+        }
+    }
+    VideoFrame::new(frame.width, frame.height, out)
+}
+
 /// Shifts the image by (dx, dy) pixels with wrap-around.
 pub fn scroll(frame: &VideoFrame, dx: f32, dy: f32) -> VideoFrame {
     let (w, h) = (frame.width as i64, frame.height as i64);
@@ -278,7 +320,10 @@ pub enum GpuFilter {
         opacity: f32,
     },
     /// Offset in pixels (wraps).
-    Scroll { dx: f32, dy: f32 },
+    Scroll {
+        dx: f32,
+        dy: f32,
+    },
     Lut {
         lut: std::sync::Arc<Lut3d>,
         amount: f32,
@@ -287,6 +332,11 @@ pub enum GpuFilter {
         mask: std::sync::Arc<crate::matte::Mask>,
         threshold: f32,
         softness: f32,
+    },
+    Invert,
+    /// Unsharp-mask sharpening (3x3 neighbourhood average, edges clamped).
+    Sharpen {
+        amount: f32,
     },
 }
 
@@ -346,6 +396,8 @@ impl PartialEq for GpuFilter {
                     softness: s2,
                 },
             ) => std::sync::Arc::ptr_eq(mask, m2) && (threshold, softness) == (t2, s2),
+            (Invert, Invert) => true,
+            (Sharpen { amount }, Sharpen { amount: a2 }) => amount == a2,
             _ => false,
         }
     }
@@ -381,6 +433,8 @@ impl GpuFilter {
             // The shader clamps the amount to 0..1, so a non-positive amount is a pure copy.
             GpuFilter::Lut { amount, .. } => *amount <= 0.0,
             GpuFilter::Matte { .. } => false,
+            GpuFilter::Invert => false,
+            GpuFilter::Sharpen { amount } => *amount == 0.0,
         }
     }
 
@@ -416,6 +470,8 @@ impl GpuFilter {
                 threshold,
                 softness,
             } => crate::matte::apply_mask(frame, mask, *threshold, *softness),
+            GpuFilter::Invert => invert(frame),
+            GpuFilter::Sharpen { amount } => sharpen(frame, *amount),
         }
     }
 }
@@ -725,6 +781,10 @@ impl VideoFilterChain {
                         }
                     }
                 }
+                VideoFilter::Invert => plan.push(GpuFilter::Invert),
+                VideoFilter::Sharpen { amount } => {
+                    plan.push(GpuFilter::Sharpen { amount: *amount })
+                }
                 VideoFilter::Plugin { .. } => unreachable!("plugin chains return early"),
             }
         }
@@ -812,6 +872,8 @@ impl VideoFilterChain {
                     let t = self.start.elapsed().as_secs_f32();
                     scroll(&f, speed_x * t, speed_y * t)
                 }
+                VideoFilter::Invert => invert(&f),
+                VideoFilter::Sharpen { amount } => sharpen(&f, *amount),
                 VideoFilter::Plugin { plugin, settings } => {
                     let key = (plugin.clone(), settings.clone());
                     if !self.plugins.iter().any(|(k, _)| *k == key) {
@@ -915,6 +977,35 @@ mod tests {
         let grey = color_correction(&f, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0);
         let p = px(&grey, 0);
         assert!(p[0] == p[1] && p[1] == p[2], "{p:?}");
+    }
+
+    #[test]
+    fn invert_flips_rgb_keeps_alpha() {
+        let f = VideoFrame::solid(2, 2, [10, 128, 240, 200]);
+        let out = invert(&f);
+        assert_eq!(px(&out, 0), [245, 127, 15, 200]);
+    }
+
+    #[test]
+    fn sharpen_zero_is_identity_and_boosts_edges() {
+        let mut data = vec![128u8; 3 * 3 * 4];
+        // Centre pixel bright, neighbours mid-grey.
+        data[16] = 200;
+        data[17] = 200;
+        data[18] = 200;
+        let f = VideoFrame::new(3, 3, data);
+        assert_eq!(sharpen(&f, 0.0).data, f.data);
+        let out = sharpen(&f, 1.0);
+        assert!(
+            px(&out, 4)[0] > 200,
+            "centre pushed brighter: {:?}",
+            px(&out, 4)
+        );
+        assert!(
+            px(&out, 0)[0] < 128,
+            "neighbour pulled darker: {:?}",
+            px(&out, 0)
+        );
     }
 
     #[test]

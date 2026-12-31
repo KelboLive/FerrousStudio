@@ -1721,6 +1721,18 @@ impl FerrousApp {
                     });
                 }
             }
+            HotkeyAction::AddMarker => match self.engine.add_record_marker("Marker") {
+                Some(at) => self.toast(
+                    format!(
+                        "Marker at {:02}:{:02}:{:02}",
+                        at.as_secs() / 3600,
+                        (at.as_secs() / 60) % 60,
+                        at.as_secs() % 60
+                    ),
+                    false,
+                ),
+                None => self.toast("Not recording.", true),
+            },
             HotkeyAction::ToggleReplayBuffer => {
                 if self.is_starting(StartKind::Replay) {
                     // Already on its way.
