@@ -160,6 +160,9 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 /// (bilinear) and sharpened around `threshold` over `softness`.
 pub fn apply_mask(frame: &VideoFrame, mask: &Mask, threshold: f32, softness: f32) -> VideoFrame {
     let (w, h) = (frame.width as usize, frame.height as usize);
+    if w == 0 || h == 0 || mask.cells.len() < SIZE * SIZE || frame.data.len() < w * h * 4 {
+        return frame.clone();
+    }
     let soft = softness.max(0.01);
     let (lo, hi) = (threshold - soft, threshold + soft);
     // Horizontal sample positions once per frame, not per pixel.

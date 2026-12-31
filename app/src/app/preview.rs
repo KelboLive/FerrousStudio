@@ -836,7 +836,13 @@ impl FerrousApp {
             .on_hover_text("Sends the next scene to your viewers.")
             .clicked()
         {
-            self.scenes.current = self.studio_scene.min(self.scenes.scenes.len() - 1);
+            // A take swaps program and preview: the previewed scene goes live and the old
+            // program becomes the preview (as `StudioState::finish_take` does).
+            let last = self.scenes.scenes.len().saturating_sub(1);
+            let preview = self.studio_scene.min(last);
+            let old_program = self.scenes.current.min(last);
+            self.scenes.current = preview;
+            self.studio_scene = old_program;
         }
         let now = &mut self.scenes.transition;
         let ms = now.duration_ms;

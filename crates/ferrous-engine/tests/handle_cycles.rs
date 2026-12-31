@@ -16,15 +16,14 @@ use ferrous_engine::Engine;
 
 const CYCLES: usize = 50;
 
-/// Known residual for this path (AUDIT-HANDLES R4): **+1.68 to +1.90 handles per add/remove cycle**
-/// (84-95 handles over 50 cycles) on this tree, measured after the retire helper's 500 ms settle.
-/// The suspect is the engine's per-source start/stop machinery - the detached `source-start` and
-/// `source-stop` helper threads are not joined (R4) - but the residual is not explained down to the
-/// individual handle, and it moves run to run (1.68 on the first sample, 1.90 on the second). A
-/// number that unstable is not a merge gate: the test is `#[ignore]`d and must be run manually with
-/// `--ignored --nocapture`; the allowance below still catches a return to the old unbounded slope
-/// when it is run.
-const ALLOWED_HANDLES_PER_CYCLE: f64 = 2.0;
+/// The slope this path must hold once one-time initialisation has settled: zero. The earlier
+/// "+1.68 to +1.90 handles/cycle" reading (AUDIT-HANDLES R4) was an artefact of the measurement
+/// window, not a leak: `Engine::start` spawns the `sysmon` thread, which deliberately sleeps 5 s
+/// before opening NVML/GPU counters (ferrous-sysmon, to avoid driver crashes during renderer
+/// startup). That one-time batch of ~95 handles landed inside the 8 s cycle window and was
+/// attributed to the cycles. Waiting for the handle count to stabilise before the baseline makes
+/// the slope honest again; the allowance below only absorbs counting noise.
+const ALLOWED_HANDLES_PER_CYCLE: f64 = 0.1;
 
 #[cfg(windows)]
 mod sys {
@@ -150,16 +149,39 @@ fn cycle(engine: &Engine) {
     std::thread::sleep(Duration::from_millis(80));
 }
 
+/// Waits until one-time initialisation that lands after `Engine::start` is done, so its handles
+/// are not counted as a leak. The sysmon thread sleeps 5 s before opening NVML/GPU counters
+/// (ferrous-sysmon), so stability alone is not enough: the count is flat for seconds *before*
+/// that batch lands. Require at least 6 s since start and a full second of an unchanged count.
+/// Bounded: a count that never settles still gets measured, not waited on forever.
+fn wait_handles_stable(started: Instant) {
+    let mut previous = sys::handles();
+    let mut changed_at = Instant::now();
+    for _ in 0..60 {
+        std::thread::sleep(Duration::from_millis(250));
+        let now = sys::handles();
+        if now != previous {
+            previous = now;
+            changed_at = Instant::now();
+        }
+        if started.elapsed() >= Duration::from_secs(6)
+            && changed_at.elapsed() >= Duration::from_secs(1)
+        {
+            return;
+        }
+    }
+}
+
 #[test]
-#[ignore = "AUDIT-HANDLES R4 residual: +1.68 to +1.90 handles/cycle over 50 source add/removes, \
-            unexplained and noisy; run manually with --ignored --nocapture. Kept as evidence and it \
-            still fails a return to the old unbounded slope."]
 fn fifty_source_add_remove_cycles_have_a_zero_handle_and_thread_slope() {
+    let started = Instant::now();
     let engine = Engine::start(settings(), without_source());
     // Let the render loop and the empty scene settle, and warm the one-off threads/state.
     std::thread::sleep(Duration::from_millis(500));
     cycle(&engine);
-    std::thread::sleep(Duration::from_millis(300));
+    // One-time initialisation (sysmon's delayed GPU counters) must be done before the baseline,
+    // or its handles are misread as a per-cycle leak.
+    wait_handles_stable(started);
 
     let handles_before = sys::handles();
     let threads_before = sys::threads();
@@ -186,7 +208,7 @@ fn fifty_source_add_remove_cycles_have_a_zero_handle_and_thread_slope() {
     assert!(
         dh as f64 <= allowed,
         "handles grew by {dh} over {CYCLES} source cycles ({:.3}/cycle; allowed {allowed:.1} = \
-         {ALLOWED_HANDLES_PER_CYCLE:.2}/cycle + 2, AUDIT-HANDLES R4 residual)",
+         {ALLOWED_HANDLES_PER_CYCLE:.2}/cycle + 2)",
         dh as f64 / CYCLES as f64
     );
     assert!(

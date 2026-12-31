@@ -148,6 +148,9 @@ impl Drop for SurfaceHold {
 struct HeldGuard {
     handle: HANDLE,
     _hold: SurfaceHold,
+    /// The ring's fence stays open while any of its frames is held, so a consumer can
+    /// still open it on first use even after the ring itself is dropped or recreated.
+    _fence: Option<Arc<FenceGuard>>,
 }
 
 impl Drop for HeldGuard {
@@ -309,6 +312,7 @@ impl HeldRing {
         let guard = Arc::new(HeldGuard {
             handle,
             _hold: hold,
+            _fence: self.fence.clone(),
         });
         self.lanes[lane] = Some(guard.clone());
         let shared = SharedFrame {

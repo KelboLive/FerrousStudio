@@ -1870,7 +1870,13 @@ impl Compositor {
     /// and every source pixel opaque.
     fn covers_opaquely(&self, layer: &Layer<'_>) -> bool {
         let (f, t) = (layer.frame, &layer.transform);
-        (f.width, f.height) == (self.width, self.height)
+        // Only a Normal, unfiltered, full BGRA buffer may pass through untouched: a blend
+        // mode would change the pixels against the background, and a GPU-only/NV12-only
+        // frame has no BGRA data (its alpha scan would be vacuously true).
+        t.blend == ferrous_core::BlendMode::Normal
+            && layer.filters.is_empty()
+            && f.data.len() == f.width as usize * f.height as usize * 4
+            && (f.width, f.height) == (self.width, self.height)
             && t.crop == [0; 4]
             && t.x == 0.0
             && t.y == 0.0
@@ -1891,6 +1897,11 @@ impl Compositor {
         let src_w = f.width.saturating_sub(cl + cr);
         let src_h = f.height.saturating_sub(ct + cb);
         if src_w == 0 || src_h == 0 || t.scale_x <= 0.0 || t.scale_y <= 0.0 || t.opacity <= 0.0 {
+            return;
+        }
+        // GPU-only and NV12-only frames carry no BGRA data; drawing them would index an
+        // empty/short buffer. The caller refetches a CPU frame for those.
+        if f.data.len() != f.width as usize * f.height as usize * 4 {
             return;
         }
         if t.is_rotated() {
@@ -2117,7 +2128,13 @@ impl Compositor {
         let t = &sprite.transform;
         let src_w = f.width as usize;
         let src_h = f.height as usize;
-        if src_w == 0 || src_h == 0 || t.scale_x <= 0.0 || t.scale_y <= 0.0 || t.opacity <= 0.0 {
+        if src_w == 0
+            || src_h == 0
+            || f.data.len() != src_w * src_h * 4
+            || t.scale_x <= 0.0
+            || t.scale_y <= 0.0
+            || t.opacity <= 0.0
+        {
             return;
         }
         let (w, h) = t.output_size(f.width, f.height);
@@ -2374,6 +2391,54 @@ pub fn preview_rgba(frame: &VideoFrame, max_width: u32) -> (u32, u32, Vec<u8>) {
 
 #[cfg(test)]
 mod tests {
+    /// The opaque shortcut must not pass a blended layer through untouched: Multiply of
+    /// white over the opaque-black background is black, not the raw white source.
+    #[test]
+    fn covers_opaquely_respects_blend_mode() {
+        let frame = crate::VideoFrame::solid(4, 4, [255, 255, 255, 255]);
+        let layer = [crate::Layer {
+            frame: &frame,
+            transform: crate::Transform {
+                blend: ferrous_core::BlendMode::Multiply,
+                ..Default::default()
+            },
+            filters: &[],
+        }];
+        let out = crate::Compositor::new(4, 4).compose(&layer);
+        assert_eq!(&out.data[..4], &[0, 0, 0, 255]);
+    }
+
+    /// A GPU-only/NV12-only frame has no BGRA data: it must be skipped, not passed
+    /// through as an empty canvas or indexed into.
+    #[test]
+    fn gpu_only_frames_do_not_panic_the_cpu_compositor() {
+        let nv12 = crate::VideoFrame::from_nv12(4, 4, std::sync::Arc::new(vec![16u8; 16 + 8]));
+        let layer = [crate::Layer {
+            frame: &nv12,
+            transform: crate::Transform::default(),
+            filters: &[],
+        }];
+        let out = crate::Compositor::new(4, 4).compose(&layer);
+        assert_eq!(out.data.len(), 4 * 4 * 4);
+        assert_eq!(&out.data[..4], &[0, 0, 0, 255]);
+
+        let red = crate::VideoFrame::solid(4, 4, [0, 0, 255, 255]);
+        let layers = [
+            crate::Layer {
+                frame: &red,
+                transform: crate::Transform::default(),
+                filters: &[],
+            },
+            crate::Layer {
+                frame: &nv12,
+                transform: crate::Transform::default(),
+                filters: &[],
+            },
+        ];
+        let out = crate::Compositor::new(4, 4).compose(&layers);
+        assert_eq!(&out.data[..4], &[0, 0, 255, 255]);
+    }
+
     /// R7 of `docs/archive/wip/perf/AUDIT-RENDER-PIPELINE.md`: a settings re-init that only needs new
     /// textures keeps the GPU device (same serial, new size); a change that wants a different
     /// device — here a fresh start, which is what an adapter-level change does — creates one.

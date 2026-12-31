@@ -1229,6 +1229,12 @@ struct EncoderProgress {
     skipped: u64,
 }
 
+/// Which ring's slot a side render draws into, for the submit-time claim re-check.
+enum SideGuard {
+    Shared(CanvasTarget, usize),
+    Sheet(usize),
+}
+
 impl GpuCompositor {
     /// Whether this compositor runs on the window's own device.
     pub fn on_window_device(&self) -> bool {
@@ -6327,6 +6333,16 @@ impl GpuCompositor {
                 }
             }
         }
+        #[cfg(windows)]
+        if let (Some(target), Some(slot)) = (shared_target, shared_slot) {
+            if let Some(ring) = self.shared_rings[target.index()].as_mut() {
+                // A consumer may have claimed the slot's previous frame since `prepare`
+                // decided; re-validate before the draw submits (see `guard_before_submit`).
+                if let Err(error) = ring.ring.guard_before_submit(&self.queue, slot) {
+                    log::error!("shared {} preview guard: {error:#}", target.as_str());
+                }
+            }
+        }
         let sub = self.queue.submit([enc.finish()]);
         settle(&self.queue);
         #[cfg(windows)]
@@ -6482,7 +6498,7 @@ impl GpuCompositor {
                 .ring
                 .slot_view(slot)
                 .clone();
-            self.record_side_cells(&groups, &[], &view);
+            self.record_side_cells(&groups, &[], &view, Some(SideGuard::Shared(target, slot)));
             self.scratch.groups = groups;
             let published = self.shared_rings[target.index()]
                 .as_mut()?
@@ -6762,6 +6778,7 @@ impl GpuCompositor {
         groups: &[DrawnLayer],
         cells: &[([u32; 4], std::ops::Range<usize>)],
         view: &wgpu::TextureView,
+        guard: Option<SideGuard>,
     ) {
         let sheet = !cells.is_empty();
         let measure = self.timestamps_on();
@@ -6884,6 +6901,20 @@ impl GpuCompositor {
         self.pipe.layer_draws += drawn;
         if sheet && self.on_window {
             leave_readable(&mut enc, view.texture());
+        }
+        #[cfg(windows)]
+        match guard {
+            Some(SideGuard::Shared(target, slot)) => {
+                if let Some(ring) = self.shared_rings[target.index()].as_mut() {
+                    let _ = ring.ring.guard_before_submit(&self.queue, slot);
+                }
+            }
+            Some(SideGuard::Sheet(slot)) => {
+                if let Some(sheet_ring) = self.multiview_sheet.as_mut() {
+                    let _ = sheet_ring.ring.guard_before_submit(&self.queue, slot);
+                }
+            }
+            None => {}
         }
         let _ = self.queue.submit([enc.finish()]);
         settle(&self.queue);

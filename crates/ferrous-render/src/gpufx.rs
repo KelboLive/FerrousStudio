@@ -565,8 +565,16 @@ impl Fx {
             }
             GpuFilter::Scroll { dx, dy } => {
                 p.ints[0] = 2;
-                p.ints[1] = (dx.round() as i64).rem_euclid(size.0 as i64) as i32;
-                p.ints[2] = (dy.round() as i64).rem_euclid(size.1 as i64) as i32;
+                p.ints[1] = if size.0 > 0 {
+                    (dx.round() as i64).rem_euclid(size.0 as i64) as i32
+                } else {
+                    0
+                };
+                p.ints[2] = if size.1 > 0 {
+                    (dy.round() as i64).rem_euclid(size.1 as i64) as i32
+                } else {
+                    0
+                };
             }
             GpuFilter::Lut { lut, amount } => {
                 p.ints[0] = 3;

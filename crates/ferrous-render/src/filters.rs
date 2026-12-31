@@ -217,6 +217,9 @@ pub fn color_correction(
 /// Shifts the image by (dx, dy) pixels with wrap-around.
 pub fn scroll(frame: &VideoFrame, dx: f32, dy: f32) -> VideoFrame {
     let (w, h) = (frame.width as i64, frame.height as i64);
+    if w <= 0 || h <= 0 {
+        return frame.clone();
+    }
     let ox = (dx.round() as i64).rem_euclid(w) as usize;
     let oy = (dy.round() as i64).rem_euclid(h) as usize;
     if ox == 0 && oy == 0 {

@@ -96,9 +96,11 @@ impl SideTiming {
         }
         let mut out = None;
         if let Ok(data) = self.read.slice(..).get_mapped_range() {
-            let t0 = u64::from_le_bytes(data[0..8].try_into().unwrap_or_default());
-            let t1 = u64::from_le_bytes(data[8..16].try_into().unwrap_or_default());
-            out = (t1 > t0).then(|| (t1 - t0) as f32 * self.period / 1_000_000.0);
+            if data.len() >= 16 {
+                let t0 = u64::from_le_bytes(data[0..8].try_into().unwrap_or_default());
+                let t1 = u64::from_le_bytes(data[8..16].try_into().unwrap_or_default());
+                out = (t1 > t0).then(|| (t1 - t0) as f32 * self.period / 1_000_000.0);
+            }
         }
         self.read.unmap();
         self.mapped = false;
@@ -172,6 +174,10 @@ impl Timing {
             segs: None,
             preview: None,
         };
+        // A short mapped buffer must read as "not timed", never panic on slice indexing.
+        if data.len() < 16 {
+            return out;
+        }
         let t0 = u64::from_le_bytes(data[0..8].try_into().unwrap_or_default());
         let t1 = u64::from_le_bytes(data[8..16].try_into().unwrap_or_default());
         out.pass = (t1 > t0).then(|| (t1 - t0) as f32 * self.period / 1_000_000.0);
@@ -181,13 +187,16 @@ impl Timing {
             let mut total = 0u64;
             for k in 0..n {
                 let at = 16 + 16 * k;
+                if at + 16 > data.len() {
+                    break;
+                }
                 let a = u64::from_le_bytes(data[at..at + 8].try_into().unwrap_or_default());
                 let b = u64::from_le_bytes(data[at + 8..at + 16].try_into().unwrap_or_default());
                 total += b.saturating_sub(a);
             }
             out.yuv = Some(total as f32 * self.period / 1_000_000.0);
         }
-        if encoder_timestamps {
+        if encoder_timestamps && TOTAL_TS_SLOT as usize + 16 <= data.len() {
             let at = TOTAL_TS_SLOT as usize;
             let a = u64::from_le_bytes(data[at..at + 8].try_into().unwrap_or_default());
             let b = u64::from_le_bytes(data[at + 8..at + 16].try_into().unwrap_or_default());
@@ -197,6 +206,9 @@ impl Timing {
             // negative.
             let mark = |k: usize| {
                 let at = SEG_TS_SLOT as usize + 8 * k;
+                if at + 8 > data.len() {
+                    return 0;
+                }
                 u64::from_le_bytes(data[at..at + 8].try_into().unwrap_or_default())
             };
             let to_ms = |from: u64, to: u64| {
@@ -218,7 +230,7 @@ impl Timing {
             }
             out.segs = Some(segs);
         }
-        if preview_timed {
+        if preview_timed && PREVIEW_TS_SLOT as usize + 16 <= data.len() {
             let at = PREVIEW_TS_SLOT as usize;
             let a = u64::from_le_bytes(data[at..at + 8].try_into().unwrap_or_default());
             let b = u64::from_le_bytes(data[at + 8..at + 16].try_into().unwrap_or_default());

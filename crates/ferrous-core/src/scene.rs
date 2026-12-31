@@ -245,7 +245,8 @@ pub fn browser_capture_size(native: (u32, u32), scale: (f32, f32)) -> (u32, u32)
     let even_up = |v: f32| -> u32 { (v.max(0.0).ceil() as u32).saturating_add(1) & !1 };
     let axis = |n: u32, s: f32, max: u32| -> u32 {
         // The page's own (even) size is the ceiling: asking for more would only upscale.
-        let cap = (n.max(16) & !1).max(16).min(max);
+        // (A 2 px floor keeps evenness usable for degenerate sub-2 px natives.)
+        let cap = (n & !1).max(2).min(max);
         let wanted = n as f32 * s.max(0.0) * BROWSER_CAPTURE_SUPERSAMPLE;
         even_up(wanted).max(BROWSER_CAPTURE_MIN.min(cap)).min(cap)
     };
@@ -452,8 +453,8 @@ impl Default for Transform {
 impl Transform {
     /// Size of the source on the canvas once cropped and scaled.
     pub fn output_size(&self, src_w: u32, src_h: u32) -> (f32, f32) {
-        let w = src_w.saturating_sub(self.crop[0] + self.crop[2]) as f32;
-        let h = src_h.saturating_sub(self.crop[1] + self.crop[3]) as f32;
+        let w = src_w.saturating_sub(self.crop[0].saturating_add(self.crop[2])) as f32;
+        let h = src_h.saturating_sub(self.crop[1].saturating_add(self.crop[3])) as f32;
         (w * self.scale_x, h * self.scale_y)
     }
 
@@ -835,8 +836,12 @@ fn align_frac(align: u32) -> (f32, f32) {
 impl PendingLayout {
     /// Final top-left based transform for a source of `src_w x src_h`.
     pub fn resolve(&self, t: &Transform, src_w: u32, src_h: u32) -> Transform {
-        let w = src_w.saturating_sub(t.crop[0] + t.crop[2]).max(1) as f32;
-        let h = src_h.saturating_sub(t.crop[1] + t.crop[3]).max(1) as f32;
+        let w = src_w
+            .saturating_sub(t.crop[0].saturating_add(t.crop[2]))
+            .max(1) as f32;
+        let h = src_h
+            .saturating_sub(t.crop[1].saturating_add(t.crop[3]))
+            .max(1) as f32;
         let mut out = *t;
         let (ax, ay) = align_frac(self.align);
         // A flipped OBS item is mirrored about its position, so without a bounding box its picture
@@ -1370,14 +1375,22 @@ impl SceneCollection {
     }
 
     /// The scene currently on air (clamped to the last scene when the index is stale).
+    ///
+    /// Panics if the collection has no scenes: `skeleton()` documents that callers fill `scenes`
+    /// first, and `from_json_str` repairs emptiness on load. The explicit expect keeps an empty
+    /// collection from underflowing `len() - 1` into a confusing index panic.
     pub fn current_scene(&self) -> &Scene {
-        &self.scenes[self.current.min(self.scenes.len() - 1)]
+        self.scenes
+            .get(self.current.min(self.scenes.len().saturating_sub(1)))
+            .expect("SceneCollection must contain at least one scene")
     }
 
     /// The scene currently on air, mutably (clamped to the last scene when the index is stale).
     pub fn current_scene_mut(&mut self) -> &mut Scene {
-        let i = self.current.min(self.scenes.len() - 1);
-        &mut self.scenes[i]
+        let i = self.current.min(self.scenes.len().saturating_sub(1));
+        self.scenes
+            .get_mut(i)
+            .expect("SceneCollection must contain at least one scene")
     }
 
     /// Appends a scene with this name and returns its index.
@@ -1725,30 +1738,34 @@ impl SceneCollection {
         source: SourceConfig,
     ) -> u64 {
         let id = self.alloc_id();
-        let scene = scene.min(self.scenes.len() - 1);
-        self.scenes[scene].items.push(SceneItem {
-            id,
-            name: name.into(),
-            source,
-            visible: true,
-            locked: false,
-            keep_running: false,
-            transform: Transform::default(),
-            video_filters: Vec::new(),
-            audio_filters: Vec::new(),
-            audio_tracks: 1,
-            audio_monitor: 0,
-            audio_volume: 1.0,
-            audio_muted: false,
-            audio_balance: 0.0,
-            audio_sync_ms: 0,
-            pending_layout: None,
-            color: None,
-            show_transition: None,
-            hide_transition: None,
-            parent: None,
-            collapsed: false,
-        });
+        let scene = scene.min(self.scenes.len().saturating_sub(1));
+        self.scenes
+            .get_mut(scene)
+            .expect("SceneCollection must contain at least one scene")
+            .items
+            .push(SceneItem {
+                id,
+                name: name.into(),
+                source,
+                visible: true,
+                locked: false,
+                keep_running: false,
+                transform: Transform::default(),
+                video_filters: Vec::new(),
+                audio_filters: Vec::new(),
+                audio_tracks: 1,
+                audio_monitor: 0,
+                audio_volume: 1.0,
+                audio_muted: false,
+                audio_balance: 0.0,
+                audio_sync_ms: 0,
+                pending_layout: None,
+                color: None,
+                show_transition: None,
+                hide_transition: None,
+                parent: None,
+                collapsed: false,
+            });
         id
     }
 
@@ -2622,6 +2639,9 @@ mod source_id_tests {
         assert_eq!(browser_capture_size((1920, 1080), (-1.0, 0.0)), (64, 64));
         // The absolute ceiling applies even to a huge page.
         assert_eq!(browser_capture_size((7680, 4320), (1.0, 1.0)), (3840, 2160));
+        // A sub-16 px native is capped at its own even size, not upscaled to 16.
+        assert_eq!(browser_capture_size((8, 8), (1.0, 1.0)), (8, 8));
+        assert_eq!(browser_capture_size((15, 9), (1.0, 1.0)), (14, 8));
     }
 }
 

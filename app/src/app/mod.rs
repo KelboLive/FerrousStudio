@@ -1661,7 +1661,12 @@ impl FerrousApp {
             }
             HotkeyAction::Transition => {
                 if self.studio_mode {
-                    self.scenes.current = self.studio_scene.min(self.scenes.scenes.len() - 1);
+                    // A take swaps program and preview (see `StudioState::finish_take`).
+                    let last = self.scenes.scenes.len().saturating_sub(1);
+                    let preview = self.studio_scene.min(last);
+                    let old_program = self.scenes.current.min(last);
+                    self.scenes.current = preview;
+                    self.studio_scene = old_program;
                 }
             }
             HotkeyAction::ToggleSourceVisibility { scene, source } => {

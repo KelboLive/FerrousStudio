@@ -169,16 +169,18 @@ pub fn split_matte(f: &VideoFrame, layout: MatteLayout) -> (Option<VideoFrame>, 
         MatteLayout::Luma => (None, whole()),
         MatteLayout::Horizontal if f.width >= 2 => {
             let w = f.width / 2;
+            // The matte takes the remainder, so an odd width's last column is kept.
             (
                 Some(crop(f, 0, 0, w, f.height)),
-                matte_of(f, w, 0, w, f.height),
+                matte_of(f, w, 0, f.width - w, f.height),
             )
         }
         MatteLayout::Vertical if f.height >= 2 => {
             let h = f.height / 2;
+            // The matte takes the remainder, so an odd height's last row is kept.
             (
                 Some(crop(f, 0, 0, f.width, h)),
-                matte_of(f, 0, h, f.width, h),
+                matte_of(f, 0, h, f.width, f.height - h),
             )
         }
         _ => (None, whole()),

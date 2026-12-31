@@ -4,8 +4,8 @@ Generated from the current tree; one row per source file, with its size and the 
 define it. Use this to find the right file before grepping the whole repository - reading large
 files is the most expensive thing a task can do.
 
-**Total .rs files:** 297
-**Total lines:** 241,808
+**Total .rs files:** 295
+**Total lines:** 239,572
 
 ## app
 
@@ -14,8 +14,8 @@ files is the most expensive thing a task can do.
 | `app\src\docks.rs` | 4667 | preview_menu, view_menu, History, push, last, sparkline, Smooth, get, retain, fmt_bytes, +34 more |
 | `app\src\settings_diff.rs` | 3418 | Section, label, tab_key, Cost, interrupts, detail, FieldValue, Change, Baseline, capture, +27 more |
 | `app\src\mixer.rs` | 3302 | lin_to_db, db_to_lin, gain_to_pos, pos_to_gain, db_to_meter, Strip, step, tick, clipping, needs_frame, +46 more |
-| `app\src\app\mod.rs` | 2853 | FerrousApp, new, poll_hotkeys, shape_layout, perform |
-| `app\src\app\preview.rs` | 2153 | Drag, Marquee, needs_preview_repaint, layout_for_mode_change, set_canvas_layout, share_window_device, gpu_preview_override, register_window_preview, picture_rect, preview_is_live, +11 more |
+| `app\src\app\mod.rs` | 2858 | FerrousApp, new, poll_hotkeys, shape_layout, perform |
+| `app\src\app\preview.rs` | 2159 | Drag, Marquee, needs_preview_repaint, layout_for_mode_change, set_canvas_layout, share_window_device, gpu_preview_override, register_window_preview, picture_rect, preview_is_live, +11 more |
 | `app\src\app\sources.rs` | 1960 | SourceAction, MenuState, menu_text, menu_danger, transform_menu, source_menu, source_look, sources_dock, make_source, new_source, +6 more |
 | `app\src\helper.rs` | 1912 | Severity, label, color, SettingsTab, key, Fix, hint, is_none, Advice, EngineStatus, +10 more |
 | `app\src\preflight.rs` | 1909 | Kind, Severity, Fix, label, Check, ItemInfo, Inputs, run, per_hour_gb, folder_writable, +29 more |
@@ -143,7 +143,7 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-capture\src\browser.rs` | 3981 | find_browser, wait_after, wait, failed, BrowserSource, CaptureSize, set, get, start, start_auto, +1 more |
+| `crates\ferrous-capture\src\browser.rs` | 3990 | find_browser, wait_after, wait, failed, BrowserSource, CaptureSize, set, get, start, start_auto, +1 more |
 | `crates\ferrous-capture\src\wgc.rs` | 3398 | process_name_of, CloseReport, close_report, OpenReport, open_report, WgcSource, monitor, window, GameSource, new, +3 more |
 | `crates\ferrous-capture\src\dxgi.rs` | 2133 | PointerUpdate, DxgiDisplaySource, last_pointer, latest_cursor, monitor |
 | `crates\ferrous-capture\src\mfmedia.rs` | 1406 | MfMediaSource, start |
@@ -156,7 +156,7 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-capture\src\webview_host.rs` | 684 | WebViewHost, start, latest_gpu_frame, frame_serial, is_alive |
 | `crates\ferrous-capture\src\hdr.rs` | 671 | hdr_display, hdr_display_for, hdr_white_of, display_targets, Turn, of, size, ToneMapper, new, with_turn, +4 more |
 | `crates\ferrous-capture\src\resolve.rs` | 543 | Pick, DisplayKey, WindowKey, pick_display, pick_window, pick_camera, pick_legacy_index |
-| `crates\ferrous-capture\src\gpu_ring.rs` | 411 | HeldError, Rejected, SurfaceHold, new, HeldRing, size, take_high_water, take_dropped, outstanding, publish, +1 more |
+| `crates\ferrous-capture\src\gpu_ring.rs` | 415 | HeldError, Rejected, SurfaceHold, new, HeldRing, size, take_high_water, take_dropped, outstanding, publish, +1 more |
 | `crates\ferrous-capture\src\pool.rs` | 390 | CpuPool, take, track, trim_if_idle, retained_pictures, retained_bytes, mb, ProbeWindow, new, hwnd, +9 more |
 | `crates\ferrous-capture\src\text.rs` | 372 | resolve_font, TextStyleConfig, render_text, TextSource, new |
 | `crates\ferrous-capture\src\activity.rs` | 326 | SourceActivity, ActivityGate, new, set, matches, video, audio, resume_generation, wait_for_video |
@@ -170,12 +170,12 @@ files is the most expensive thing a task can do.
 | file | lines | what it holds |
 |---|---:|---|
 | `crates\ferrous-core\src\settings.rs` | 3200 | RateControl, label, EncoderEffort, as_str, EncoderSettings, streaming_default, recording_default, PresetFamily, preset_family, preset_correction, +61 more |
-| `crates\ferrous-core\src\scene.rs` | 2693 | SourceConfig, kind_label, browser_capture_size, TextAlign, HandleDrag, Transform, ScaleFilter, label, from_obs, BlendMode, +53 more |
-| `crates\ferrous-core\src\groups.rs` | 1629 | schema_v1, is_v1, check_schema_version, GroupMap, of, compose, apply, unapply, GroupState, has_groups, +19 more |
+| `crates\ferrous-core\src\scene.rs` | 2713 | SourceConfig, kind_label, browser_capture_size, TextAlign, HandleDrag, Transform, ScaleFilter, label, from_obs, BlendMode, +53 more |
+| `crates\ferrous-core\src\groups.rs` | 1633 | schema_v1, is_v1, check_schema_version, GroupMap, of, compose, apply, unapply, GroupState, has_groups, +19 more |
 | `crates\ferrous-core\src\import_obs.rs` | 1108 | ImportReport, import_file, import_json, ObsInstall, detect, scan, apply_profile |
 | `crates\ferrous-core\src\capability.rs` | 792 | Capability, is_ok, reason, AdapterClass, EncoderClass, Tier, label, Evidence, adapter_class, capability, +3 more |
 | `crates\ferrous-core\src\cpu.rs` | 593 | CpuMode, Topology, describe, configure, software_worker_count, background_thread_priority |
-| `crates\ferrous-core\src\frame.rs` | 472 | VideoFrame, Changes, since, SharedFrame, SharedFence, new, solid, from_gpu, from_nv12, is_gpu_only, +13 more |
+| `crates\ferrous-core\src\frame.rs` | 534 | VideoFrame, Changes, since, SharedFrame, SharedFence, new, solid, from_gpu, from_nv12, is_gpu_only, +13 more |
 | `crates\ferrous-core\src\library.rs` | 296 | Active, Library, sanitize, open, default_root, profile_path, collection_path, profiles, collections, active, +9 more |
 | `crates\ferrous-core\src\filters.rs` | 231 | AudioFilter, same_instance, label, defaults, VideoFilter, Filter, new, AudioFilters, VideoFilters |
 | `crates\ferrous-core\src\source_id.rs` | 162 | DisplayId, is_empty, describe, WindowId |
@@ -198,10 +198,8 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-engine\src\lib.rs` | 13296 | SourcePerf, LinkReceiverQuality, LinkReceiverState, LinkQualityError, LinkQualitySource, LinkReceivers, LinkSenderStats, PreviewConfig, SharedPreviewConfig, SharedPreviewSupport, +117 more |
+| `crates\ferrous-engine\src\lib.rs` | 13313 | SourcePerf, LinkReceiverQuality, LinkReceiverState, LinkQualityError, LinkQualitySource, LinkReceivers, LinkSenderStats, PreviewConfig, SharedPreviewConfig, SharedPreviewSupport, +117 more |
 | `crates\ferrous-engine\src\tests\scene.rs` | 2149 | Scene engine tests. |
-| `crates\ferrous-engine\src\composition.rs` | 1696 | ActiveTransition, WipeMaps, StingerClip, FilterJob, run_filters, NestWarnings, blend_transition_cpu, SceneLayers, whole_canvas, draws_in_place, +25 more |
-| `crates\ferrous-engine\src\sources.rs` | 836 | notice_sink, SourceEnv, auto_browser_native, transform_for_frame, shown_scale, auto_capture_sizes, start_config_source, resolve_link_receiver, link_receiver_quality_of, publish_link_receiver, +9 more |
 | `crates\ferrous-engine\src\tests\output.rs` | 824 | Output engine tests. |
 | `crates\ferrous-engine\src\logging.rs` | 763 | log_dir, log_path, init, scrub |
 | `crates\ferrous-engine\src\tests\preview.rs` | 689 | Preview engine tests. |
@@ -275,7 +273,7 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-nvenc\src\lib.rs` | 1812 | Codec, guid, Rate, Config, recording_defaults, live_defaults, replay_defaults, replay_defaults_for_segment, effective_bframes, lookahead_depth, +32 more |
 | `crates\ferrous-nvenc\src\fabric.rs` | 1603 | ConversionFormat, ColourSpace, ConversionKey, Pending, Cursor, reach, finish, Conversions, key, group_id, +23 more |
 | `crates\ferrous-nvenc\src\session.rs` | 1408 | GroupOptions, SessionGroup, new_on_ring, ring, config, config_hash, attach_consumer, attach, wait_ready, consumer_count, +10 more |
-| `crates\ferrous-nvenc\src\settle.rs` | 523 | Level, Source, context, done, after |
+| `crates\ferrous-nvenc\src\settle.rs` | 529 | Level, Source, context, done, after |
 | `crates\ferrous-nvenc\src\priority.rs` | 34 | go_first, apply |
 
 ## ferrous-obs
@@ -324,29 +322,29 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-render\src\gpu.rs` | 8480 | CanvasTarget, index, as_str, MultiviewTile, PipelineCounters, nv12_filter_name, add_work, accumulate, since, summary, +48 more |
-| `crates\ferrous-render\src\lib.rs` | 4637 | Composed, Renderer, Backend, new, new_with_handoff, device_handoff, device_serial, new_sharing, compose, is_gpu, +100 more |
+| `crates\ferrous-render\src\gpu.rs` | 8511 | CanvasTarget, index, as_str, MultiviewTile, PipelineCounters, nv12_filter_name, add_work, accumulate, since, summary, +48 more |
+| `crates\ferrous-render\src\lib.rs` | 4702 | Composed, Renderer, Backend, new, new_with_handoff, device_handoff, device_serial, new_sharing, compose, is_gpu, +100 more |
 | `crates\ferrous-render\src\gpu\shared_preview_tests.rs` | 3030 | Shared preview GPU tests: compose a known pattern, read it back on a second |
 | `crates\ferrous-render\src\gpu\tests\compose.rs` | 1580 | Rng, below |
-| `crates\ferrous-render\src\shared.rs` | 1269 | SharedPreviewFormat, code, wgpu, bytes_per_pixel, label, SharedPreviewLifetime, acquire, consumer_acquire, consumer_release, consumers, +22 more |
+| `crates\ferrous-render\src\shared.rs` | 1304 | SharedPreviewFormat, code, wgpu, bytes_per_pixel, label, SharedPreviewLifetime, acquire, consumer_acquire, consumer_release, consumers, +23 more |
 | `crates\ferrous-render\src\gpu\tests\prefix_damage.rs` | 1225 | GPU prefix damage tests. |
 | `crates\ferrous-render\src\gpu\tests\scaling.rs` | 1189 | GPU scaling tests. |
-| `crates\ferrous-render\src\filters.rs` | 1045 | Lut3d, parse, load, size, entries, chroma_key, color_correction, scroll, apply_lut, GpuFilter, +11 more |
-| `crates\ferrous-render\src\gpufx.rs` | 866 | Fx, new, set_fusion, vram_bytes, begin_frame, draws, kept_target, run, finish_frame, take_counts |
+| `crates\ferrous-render\src\filters.rs` | 1048 | Lut3d, parse, load, size, entries, chroma_key, color_correction, scroll, apply_lut, GpuFilter, +11 more |
+| `crates\ferrous-render\src\gpufx.rs` | 874 | Fx, new, set_fusion, vram_bytes, begin_frame, draws, kept_target, run, finish_frame, take_counts |
 | `crates\ferrous-render\src\health.rs` | 784 | LossKind, LossReport, DeviceHealth, new, note_suppressed, suppressed, id, is_lost, expect_forced, record, +21 more |
 | `crates\ferrous-render\src\gpu\tests\filters.rs` | 771 | GPU filter tests. |
 | `crates\ferrous-render\src\gpu\tests\pipeline.rs` | 749 | GPU pipeline tests. |
-| `crates\ferrous-render\src\transitions.rs` | 704 | ease, apply, Matte, split_matte, matte_mix, luma_mix, Cache, find, luma_map, luma_map_versioned, +1 more |
+| `crates\ferrous-render\src\transitions.rs` | 706 | ease, apply, Matte, split_matte, matte_mix, luma_mix, Cache, find, luma_map, luma_map_versioned, +1 more |
 | `crates\ferrous-render\src\gpu\tests\encoder.rs` | 568 | GPU encoder tests. |
 | `crates\ferrous-render\src\gpu\encoders.rs` | 564 | set_encode_pts, add_encoder, encoders_tick, retain_live_encoder_groups, force_link_keyframes, encoder_skipped, encoder_count, encoder_session_count, feed_encoders, poll_encoder_stats |
 | `crates\ferrous-render\src\gpu\aside.rs` | 419 | AsideKind, AsideSize, AsidePixels, Asides, uses, compose_aside, take_asides, keep_asides |
-| `crates\ferrous-render\src\gpu\multiview.rs` | 384 | enable_multiview_sheet, disable_multiview_sheet, multiview_sheet_size, multiview_sheet, window_multiview_sheet, multiview_sheet_held, multiview_sheet_consumers, multiview_sheet_vram, last_multiview_sheet_gpu_ms, multiview_sheet_drawn, +1 more |
+| `crates\ferrous-render\src\gpu\multiview.rs` | 388 | enable_multiview_sheet, disable_multiview_sheet, multiview_sheet_size, multiview_sheet, window_multiview_sheet, multiview_sheet_held, multiview_sheet_consumers, multiview_sheet_vram, last_multiview_sheet_gpu_ms, multiview_sheet_drawn, +1 more |
 | `crates\ferrous-render\src\gpu\perf.rs` | 329 | set_timestamp_collection, timestamp_collection, timestamps_on, segment_mark, main_pass_timestamps, last_gpu_ms, take_perf_ms, take_perf_total_ms, take_perf_segments_ms, take_preview_perf_ms, +6 more |
 | `crates\ferrous-render\src\gpu\tests\mod.rs` | 286 | GPU compositor tests, grouped by subject. |
 | `crates\ferrous-render\src\overrides.rs` | 265 | TransformOverrides, new, generation, is_empty, len, get, set, remove, clear, prune |
 | `crates\ferrous-render\src\share.rs` | 250 | PictureStore, new, for_another, wrote, forget, uploaded, begin_frame, filtered, make_filtered, end_frame, +2 more |
-| `crates\ferrous-render\src\matte.rs` | 237 | Mask, MatteWorker, start, submit, mask, error, apply_mask |
-| `crates\ferrous-render\src\gpu\timing.rs` | 229 | SideTiming, new, take_ms, Timing, Timings, read |
+| `crates\ferrous-render\src\gpu\timing.rs` | 241 | SideTiming, new, take_ms, Timing, Timings, read |
+| `crates\ferrous-render\src\matte.rs` | 240 | Mask, MatteWorker, start, submit, mask, error, apply_mask |
 | `crates\ferrous-render\src\gpu\shared.rs` | 206 | shared_preview_supported, enable_shared_target, enable_shared_target_for, disable_shared_target, disable_shared_preview, enable_shared_preview, set_shared_preview_live, set_shared_target_live, shared_target_live, shared_preview_live, +6 more |
 | `crates\ferrous-render\src\usage.rs` | 126 | ProcessUsage, vram_mb, since, process_usage |
 | `crates\ferrous-render\src\gpu\jfif_full_chroma_tests.rs` | 125 | JFIF full chroma tests. |

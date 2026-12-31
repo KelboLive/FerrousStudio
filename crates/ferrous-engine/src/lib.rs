@@ -7,9 +7,7 @@ mod perf;
 pub mod studio;
 mod transition;
 
-mod composition;
 mod links;
-mod sources;
 
 pub use studio::{StudioChange, StudioError, StudioState, TakePlan};
 pub use transition::TransitionStatus;
@@ -2506,6 +2504,11 @@ fn install_scenes(
     scenes: &SceneCollection,
     on_swap: impl FnOnce(&Arc<SceneCollection>, &Arc<SceneCollection>),
 ) -> bool {
+    // An empty collection has no current scene: the render loop indexes `scenes[program]`
+    // every frame, so keep the previous collection instead of installing one that panics it.
+    if scenes.scenes.is_empty() {
+        return false;
+    }
     // Deep work outside the lock: one `Arc` clone here, the whole collection below.
     let previous = slot.lock().clone();
     if *previous == *scenes {
@@ -3257,6 +3260,12 @@ impl Engine {
                     .try_send(EngineEvent::Error(format!("Plugin not loaded: {problem}")));
             }),
         );
+        // The render loop indexes the current scene every frame; an empty initial collection
+        // would panic it, so repair it the way `SceneCollection::from_json_str` does on load.
+        let mut scenes = scenes;
+        if scenes.scenes.is_empty() {
+            scenes.scenes.push(ferrous_core::Scene::new("Scene"));
+        }
         let shared = Arc::new(Shared {
             scenes: Mutex::new(Arc::new(scenes)),
             overrides: Mutex::new(Arc::new(ferrous_render::TransformOverrides::new())),
@@ -7456,6 +7465,10 @@ fn render_loop(
                     stinger,
                 });
                 shared.transition_aborted.store(false, Ordering::Relaxed);
+            } else {
+                // A cut (or zero-duration switch) mid-transition ends the old blend: the new
+                // scene goes live at once instead of the old transition blending into it.
+                transition = None;
             }
         }
         last_program = Some((program, scenes.clone()));
@@ -10207,15 +10220,19 @@ fn run_filters(
         c.acc.0 += t.elapsed().as_secs_f32() * 1000.0;
         out
     }
-    if jobs.len() < 2 {
-        return jobs
-            .into_iter()
+    // Duplicate ids (an invalid document) cannot share one `&mut` in the parallel path, so
+    // they take the sequential path, which handles repeats correctly.
+    let mut sequential = |jobs: Vec<FilterJob<'_>>| {
+        jobs.into_iter()
             .filter_map(|j| {
                 cache
                     .get_mut(&j.id)
                     .map(|c| (j.slot, one(c, j.frame, j.filters, j.preview)))
             })
-            .collect();
+            .collect()
+    };
+    if jobs.len() < 2 || jobs.iter().map(|j| j.id).collect::<HashSet<_>>().len() != jobs.len() {
+        return sequential(jobs);
     }
     let mut refs: HashMap<u64, &mut CachedSource> = cache
         .iter_mut()

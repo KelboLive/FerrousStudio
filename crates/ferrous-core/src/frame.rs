@@ -89,10 +89,21 @@ pub struct SharedFence {
     pub value: u64,
 }
 
+/// BGRA byte count for `width x height`, computed in `u128` so absurd dimensions cannot wrap
+/// the `u32` product before the cast.
+fn bgra_bytes(width: u32, height: u32) -> usize {
+    (width as u128 * height as u128 * 4) as usize
+}
+
+/// NV12 byte count for `width x height` (even dimensions), computed in `u128`.
+fn nv12_bytes(width: u32, height: u32) -> usize {
+    (width as u128 * height as u128 * 3 / 2) as usize
+}
+
 impl VideoFrame {
     /// A CPU frame from `data` (BGRA, `width * height * 4` bytes).
     pub fn new(width: u32, height: u32, data: Vec<u8>) -> Self {
-        debug_assert_eq!(data.len(), (width * height * 4) as usize);
+        debug_assert_eq!(data.len(), bgra_bytes(width, height));
         Self {
             width,
             height,
@@ -107,7 +118,7 @@ impl VideoFrame {
 
     /// A CPU frame filled with one solid BGRA colour.
     pub fn solid(width: u32, height: u32, bgra: [u8; 4]) -> Self {
-        let mut data = vec![0u8; (width * height * 4) as usize];
+        let mut data = vec![0u8; bgra_bytes(width, height)];
         for px in data.as_chunks_mut::<4>().0.iter_mut() {
             px.copy_from_slice(&bgra);
         }
@@ -131,7 +142,11 @@ impl VideoFrame {
     /// A frame that exists only as NV12 (`w * h` luma bytes, then `w * h / 2` of interleaved Cb, Cr);
     /// `width` and `height` are even.
     pub fn from_nv12(width: u32, height: u32, nv12: Arc<Vec<u8>>) -> Self {
-        debug_assert_eq!(nv12.len(), (width * height * 3 / 2) as usize);
+        debug_assert!(
+            width.is_multiple_of(2) && height.is_multiple_of(2),
+            "NV12 frames are even-sized"
+        );
+        debug_assert_eq!(nv12.len(), nv12_bytes(width, height));
         Self {
             width,
             height,
@@ -180,6 +195,11 @@ impl VideoFrame {
             return true;
         }
         let line = self.width as usize * 4;
+        if line == 0 {
+            // A zero-width frame has no rows to compare; treat it as changed rather than
+            // panicking on `chunks_exact(0)`.
+            return true;
+        }
         let differ = |(a, b): (&[u8], &[u8])| a != b;
         let rows = || {
             self.data
@@ -208,6 +228,11 @@ impl VideoFrame {
 /// The GPU compositor's shader does the same integer maths, and a test holds the two equal byte for byte.
 pub fn nv12_to_bgra(nv12: &[u8], w: usize, h: usize, out: &mut [u8]) {
     use rayon::prelude::*;
+    // Producers mask to even sizes, but a short buffer or odd dimension must not panic here:
+    // leave `out` untouched instead of indexing past the planes.
+    if w == 0 || h == 0 || nv12.len() < w * h + w * h.div_ceil(2) || out.len() < w * h * 4 {
+        return;
+    }
     let (y_plane, uv_plane) = nv12.split_at(w * h);
     out.par_chunks_exact_mut(w * 4 * 2)
         .enumerate()
@@ -218,7 +243,8 @@ pub fn nv12_to_bgra(nv12: &[u8], w: usize, h: usize, out: &mut [u8]) {
                 for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let c = (y_row[x] as i32 - 16) * 9539;
                     let d = uv[x & !1] as i32 - 128;
-                    let e = uv[(x & !1) + 1] as i32 - 128;
+                    // Odd `w`: the last pixel's pair has no second chroma byte; reuse the first.
+                    let e = uv.get((x & !1) + 1).copied().unwrap_or(uv[x & !1]) as i32 - 128;
                     let r = (c + 14688 * e + 4096) >> 13;
                     let g = (c - 1747 * d - 4366 * e + 4096) >> 13;
                     let b = (c + 17307 * d + 4096) >> 13;
@@ -229,6 +255,25 @@ pub fn nv12_to_bgra(nv12: &[u8], w: usize, h: usize, out: &mut [u8]) {
                 }
             }
         });
+    if h % 2 == 1 {
+        // `par_chunks_exact_mut` only covers whole 2-row pairs; fill the last row the same way.
+        let pair = (h - 1) / 2;
+        let uv = &uv_plane[pair * w..pair * w + w];
+        let y_row = &y_plane[(h - 1) * w..][..w];
+        let row = &mut out[(h - 1) * w * 4..h * w * 4];
+        for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let c = (y_row[x] as i32 - 16) * 9539;
+            let d = uv[x & !1] as i32 - 128;
+            let e = uv.get((x & !1) + 1).copied().unwrap_or(uv[x & !1]) as i32 - 128;
+            let r = (c + 14688 * e + 4096) >> 13;
+            let g = (c - 1747 * d - 4366 * e + 4096) >> 13;
+            let b = (c + 17307 * d + 4096) >> 13;
+            px[0] = b.clamp(0, 255) as u8;
+            px[1] = g.clamp(0, 255) as u8;
+            px[2] = r.clamp(0, 255) as u8;
+            px[3] = 255;
+        }
+    }
 }
 
 impl std::fmt::Debug for VideoFrame {
@@ -366,6 +411,23 @@ mod tests {
         }
         // Another size has nothing in common.
         assert!(VideoFrame::solid(4, 9, [0; 4]).compare_with(&last));
+    }
+
+    #[test]
+    fn zero_width_compare_and_odd_nv12_do_not_panic() {
+        let mut empty = VideoFrame::new(0, 4, vec![]);
+        assert!(empty.compare_with(&VideoFrame::new(0, 4, vec![])));
+        // Odd dimensions: no panic, and every row is filled (not just whole pairs).
+        let (w, h) = (3usize, 3usize);
+        let mut nv12 = vec![16u8; w * h];
+        nv12.extend(vec![128u8; w * h.div_ceil(2)]);
+        let mut out = vec![0u8; w * h * 4];
+        nv12_to_bgra(&nv12, w, h, &mut out);
+        assert!(out.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        // A short buffer is left alone instead of panicking.
+        let mut short = vec![0u8; w * h * 4];
+        nv12_to_bgra(&nv12[..4], w, h, &mut short);
+        assert!(short.iter().all(|&b| b == 0));
     }
 
     struct DropCount(Arc<AtomicUsize>);

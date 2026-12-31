@@ -133,6 +133,10 @@ impl GroupMap {
 
     /// The placement a member needs inside this group to appear at `t` in the parent space.
     pub fn unapply(&self, t: &Transform) -> Transform {
+        if !self.scale.is_finite() || self.scale == 0.0 {
+            // Load validation rejects such groups; an in-memory zero scale has no inverse.
+            return *t;
+        }
         Transform {
             x: (t.x - self.x) / self.scale,
             y: (t.y - self.y) / self.scale,

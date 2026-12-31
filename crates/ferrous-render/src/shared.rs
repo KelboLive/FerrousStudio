@@ -550,6 +550,9 @@ mod dx12 {
         /// used by the shared-preview integration test to prove reuse waits for `free_value`.
         #[cfg(test)]
         waits: u64,
+        /// The slot `prepare` last chose and the previous frame's `(signal, free)` pair.
+        /// [`Self::guard_before_submit`] re-validates consumer claims against it at submit time.
+        pending_guard: Option<(usize, u64, u64)>,
     }
 
     impl SharedCanvasRing {
@@ -601,6 +604,7 @@ mod dx12 {
                 lifetime: SharedPreviewLifetime::default(),
                 #[cfg(test)]
                 waits: 0,
+                pending_guard: None,
             })
         }
 
@@ -682,6 +686,10 @@ mod dx12 {
 
             {
                 let slot = &mut self.slots[choice.index];
+                // Remember the previous pair: a consumer may claim this frame after `prepare`
+                // snapshots `held()` but before the draw submits, and `guard_before_submit`
+                // re-checks at that last moment.
+                self.pending_guard = Some((choice.index, slot.signal, slot.free));
                 if choice.wait {
                     // Every slot is handed to a live consumer. Wait for the one we picked to reach
                     // its free value on every consumer that still holds it; the wait stays on the
@@ -710,6 +718,33 @@ mod dx12 {
                 self.waits += 1;
             }
             Ok(choice.index)
+        }
+
+        /// Re-validates the slot `prepare` chose, immediately before the draw submits.
+        ///
+        /// `prepare` decides whether to stage a wait from a snapshot of `held()`; a consumer can
+        /// claim the previous frame after that snapshot (its `slot_acquired` fetch happens under
+        /// the engine's publication lock, which `prepare` does not take). Without this re-check
+        /// the draw could overwrite a texture the consumer is about to sample, and the consumer's
+        /// wait on the previous signal would pass once the new signal lands. Staging the wait here
+        /// still puts it ahead of the draw in queue order, so the GPU waits for the consumer's
+        /// `free` before writing. Callers that never call this keep the old behaviour.
+        pub fn guard_before_submit(&mut self, queue: &wgpu::Queue, index: usize) -> Result<()> {
+            let Some((pending, prev_signal, prev_free)) = self.pending_guard.take() else {
+                return Ok(());
+            };
+            if pending != index || prev_signal == 0 || prev_free == 0 {
+                return Ok(());
+            }
+            let slot = &self.slots[index];
+            for k in 0..slot.fences.len() {
+                if slot.acquired[k].load(Ordering::Acquire) >= prev_signal
+                    && slot.fences[k].completed() < prev_free
+                {
+                    slot.fences[k].stage_wait(queue, prev_free)?;
+                }
+            }
+            Ok(())
         }
 
         /// Builds the metadata for a submitted slot. Must be called after `queue.submit`.

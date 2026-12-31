@@ -260,6 +260,10 @@ impl GpuCompositor {
             if dirty.is_empty() {
                 // The slot already holds every tile: publish it as is. The submit is still needed
                 // because the ring staged this slot's fence signal on it.
+                #[cfg(windows)]
+                if let Some(sheet) = self.multiview_sheet.as_mut() {
+                    let _ = sheet.ring.guard_before_submit(&self.queue, slot);
+                }
                 let _ = self.queue.submit([self
                     .device
                     .create_command_encoder(&Default::default())
@@ -311,7 +315,7 @@ impl GpuCompositor {
                 }
                 out
             };
-            self.record_side_cells(&groups, &cells, &view);
+            self.record_side_cells(&groups, &cells, &view, Some(SideGuard::Sheet(slot)));
             self.scratch.groups = groups;
             self.scratch.inputs = index_of;
             let published = self.multiview_sheet.as_mut()?.ring.publish(slot);
