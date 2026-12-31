@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 359
-**Total lines:** 269,677
+**Total lines:** 269,737
 
 ## app
 
@@ -157,7 +157,7 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-capture\src\browser.rs` | 3993 | find_browser, wait_after, wait, failed, BrowserSource, CaptureSize, set, get, start, start_auto, +1 more |
+| `crates\ferrous-capture\src\browser.rs` | 4003 | find_browser, wait_after, wait, failed, BrowserSource, CaptureSize, set, get, start, start_auto, +1 more |
 | `crates\ferrous-capture\src\wgc.rs` | 3404 | process_name_of, CloseReport, close_report, OpenReport, open_report, WgcSource, monitor, window, GameSource, new, +3 more |
 | `crates\ferrous-capture\src\dxgi.rs` | 2135 | PointerUpdate, DxgiDisplaySource, last_pointer, latest_cursor, monitor |
 | `crates\ferrous-capture\src\mfmedia.rs` | 1526 | MfMediaSource, start |
@@ -232,11 +232,11 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-engine\src\lib.rs` | 13525 | SourcePerf, LinkReceiverQuality, LinkReceiverState, LinkQualityError, LinkQualitySource, LinkReceivers, LinkSenderStats, PreviewConfig, SharedPreviewConfig, SharedPreviewSupport, +121 more |
+| `crates\ferrous-engine\src\lib.rs` | 13556 | SourcePerf, LinkReceiverQuality, LinkReceiverState, LinkQualityError, LinkQualitySource, LinkReceivers, LinkSenderStats, PreviewConfig, SharedPreviewConfig, SharedPreviewSupport, +121 more |
 | `crates\ferrous-engine\src\tests\scene.rs` | 2150 | Scene engine tests. |
 | `crates\ferrous-engine\src\tests\output.rs` | 824 | Output engine tests. |
 | `crates\ferrous-engine\src\logging.rs` | 763 | log_dir, log_path, init, scrub |
-| `crates\ferrous-engine\src\tests\preview.rs` | 689 | Preview engine tests. |
+| `crates\ferrous-engine\src\tests\preview.rs` | 692 | Preview engine tests. |
 | `crates\ferrous-engine\src\tests\link.rs` | 657 | Link engine tests. |
 | `crates\ferrous-engine\src\links.rs` | 623 | ActiveLink, link_fps, link_sender_config, apply_link_settings, sync_links, spawn_link_restart, LinkEncoderFailures, note, given_up, note_dead_link_encoders, +3 more |
 | `crates\ferrous-engine\src\tests\encoder.rs` | 564 | Encoder engine tests. |
@@ -265,7 +265,7 @@ files is the most expensive thing a task can do.
 | file | lines | what it holds |
 |---|---:|---|
 | `crates\ferrous-engine\tests\record_e2e.rs` | 1481 | Records a few seconds of a test pattern through the full pipeline and |
-| `crates\ferrous-engine\tests\output_recovery_e2e.rs` | 927 | M3 acceptance: record/replay survive a failure, roll a new segment, never clobber a file, and |
+| `crates\ferrous-engine\tests\output_recovery_e2e.rs` | 943 | M3 acceptance: record/replay survive a failure, roll a new segment, never clobber a file, and |
 | `crates\ferrous-engine\tests\obs_recovery_e2e.rs` | 802 | M1 acceptance (`docs/PLUGIN-ISOLATION.md`): killing the OBS plugin host during stream+record. |
 | `crates\ferrous-engine\tests\device_loss_output_e2e.rs` | 695 | M2 stage 3 acceptance: running outputs survive a GPU device rebuild. |
 | `crates\ferrous-engine\tests\vertical_record_e2e.rs` | 345 | Vertical recording companion (`OutputMode::Both`): landscape mode leaves exactly one output, |

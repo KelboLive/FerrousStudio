@@ -42,14 +42,14 @@ a default.
 | `FERROUS_BENCH_VERTICAL_PREVIEW` | `crates\ferrous-engine\examples\render_bench.rs:1672` |
 | `FERROUS_BROWSER` | `crates\ferrous-capture\src\browser.rs:36` |
 | `FERROUS_BROWSER_GPU` | `crates\ferrous-capture\src\browser.rs:1300` |
-| `FERROUS_BROWSER_JPEG` | `crates\ferrous-capture\src\browser.rs:1727` |
+| `FERROUS_BROWSER_JPEG` | `crates\ferrous-capture\src\browser.rs:1737` |
 | `FERROUS_BROWSER_JPEG_QUALITY` | `crates\ferrous-capture\src\browser.rs:732` |
-| `FERROUS_BROWSER_LOSSLESS` | `crates\ferrous-capture\src\browser.rs:1721` |
-| `FERROUS_BROWSER_PNG` | `crates\ferrous-capture\src\browser.rs:1720` |
-| `FERROUS_BROWSER_WEBP` | `crates\ferrous-capture\src\browser.rs:1719` |
+| `FERROUS_BROWSER_LOSSLESS` | `crates\ferrous-capture\src\browser.rs:1731` |
+| `FERROUS_BROWSER_PNG` | `crates\ferrous-capture\src\browser.rs:1730` |
+| `FERROUS_BROWSER_WEBP` | `crates\ferrous-capture\src\browser.rs:1729` |
 | `FERROUS_CAPTURE_SDR` | `crates\ferrous-capture\src\wgc.rs:1769` |
-| `FERROUS_CAPTURE_STATS` | `crates\ferrous-capture\src\browser.rs:1747`, `crates\ferrous-capture\src\dxgi.rs:1381`, `crates\ferrous-capture\src\mfmedia.rs:271`, `crates\ferrous-capture\src\webview_host.rs:523`, `crates\ferrous-capture\src\wgc.rs:1786` |
-| `FERROUS_COMPOSE_BASE` | `crates\ferrous-engine\src\lib.rs:7123` |
+| `FERROUS_CAPTURE_STATS` | `crates\ferrous-capture\src\browser.rs:1757`, `crates\ferrous-capture\src\dxgi.rs:1381`, `crates\ferrous-capture\src\mfmedia.rs:271`, `crates\ferrous-capture\src\webview_host.rs:523`, `crates\ferrous-capture\src\wgc.rs:1786` |
+| `FERROUS_COMPOSE_BASE` | `crates\ferrous-engine\src\lib.rs:7127` |
 | `FERROUS_CONFIG_DIR` | `crates\ferrous-core\src\paths.rs:13`, `crates\ferrous-engine\tests\startup_s6_marks.rs:54` |
 | `FERROUS_DAMAGE_DEBUG` | `crates\ferrous-render\src\gpu.rs:3433` |
 | `FERROUS_DOCK_SCRUB` | `app\src\app\mod.rs:694` |
@@ -83,11 +83,11 @@ a default.
 | `FERROUS_NO_DAMAGE` | `crates\ferrous-render\src\gpu.rs:3432` |
 | `FERROUS_NO_FILTER_FUSION` | `crates\ferrous-render\src\gpu.rs:3448` |
 | `FERROUS_NO_LAYER_CULL` | `crates\ferrous-render\src\lib.rs:363` |
-| `FERROUS_NO_LOOP_RESTART` | `crates\ferrous-engine\src\lib.rs:6586` |
+| `FERROUS_NO_LOOP_RESTART` | `crates\ferrous-engine\src\lib.rs:6590` |
 | `FERROUS_NO_SOURCE_SHARE` | `crates\ferrous-render\src\gpu.rs:3409` |
 | `FERROUS_NO_STATIC_PREFIX` | `crates\ferrous-render\src\gpu.rs:3438` |
 | `FERROUS_NO_VP_FLUSH` | `crates\ferrous-nvenc\src\fabric.rs:1089` |
-| `FERROUS_NV12_FUSE` | `crates\ferrous-engine\src\lib.rs:7131` |
+| `FERROUS_NV12_FUSE` | `crates\ferrous-engine\src\lib.rs:7135` |
 | `FERROUS_NV12_SCALE` | `crates\ferrous-render\src\gpu.rs:7942` |
 | `FERROUS_NVENC_BREF` | `crates\ferrous-nvenc\src\encoder.rs:660` |
 | `FERROUS_NVENC_LOOKAHEAD` | `crates\ferrous-nvenc\src\lib.rs:293`, `crates\ferrous-nvenc\src\lib.rs:328` |
@@ -96,18 +96,18 @@ a default.
 | `FERROUS_NVENC_TUNING` | `crates\ferrous-nvenc\src\lib.rs:621` |
 | `FERROUS_OBS_DIR` | `crates\ferrous-obs\src\lib.rs:61` |
 | `FERROUS_OBS_HOST` | `crates\ferrous-obs\src\lib.rs:41`, `crates\ferrous-obs\tests\host_requests.rs:549` |
-| `FERROUS_PERF_LOG` | `app\src\app\mod.rs:1445`, `crates\ferrous-engine\src\lib.rs:7089`, `crates\ferrous-link\src\receiver.rs:3925`, `crates\ferrous-link\src\sender.rs:2659`, `crates\ferrous-output\src\lib.rs:1375`, `crates\ferrous-sysmon\src\lib.rs:146` |
-| `FERROUS_PNG_BENCH_URL` | `crates\ferrous-capture\src\browser.rs:2746` |
+| `FERROUS_PERF_LOG` | `app\src\app\mod.rs:1445`, `crates\ferrous-engine\src\lib.rs:7093`, `crates\ferrous-link\src\receiver.rs:3925`, `crates\ferrous-link\src\sender.rs:2659`, `crates\ferrous-output\src\lib.rs:1375`, `crates\ferrous-sysmon\src\lib.rs:146` |
+| `FERROUS_PNG_BENCH_URL` | `crates\ferrous-capture\src\browser.rs:2756` |
 | `FERROUS_PROBE_ROW` | `crates\ferrous-capture\src\mfmedia.rs:1407` |
 | `FERROUS_REBUILD_EXPERIMENT` | `crates\ferrous-render\src\gpu.rs:3107` |
 | `FERROUS_REBUILD_STORM` | `crates\ferrous-engine\examples\device_loss_probe.rs:162`, `crates\ferrous-render\src\health.rs:358` |
-| `FERROUS_REBUILD_TRACE` | `crates\ferrous-engine\examples\device_loss_probe.rs:166`, `crates\ferrous-engine\src\lib.rs:10125` |
+| `FERROUS_REBUILD_TRACE` | `crates\ferrous-engine\examples\device_loss_probe.rs:166`, `crates\ferrous-engine\src\lib.rs:10129` |
 | `FERROUS_REPLAY_RING` | `crates\ferrous-output\tests\replay_save_cost.rs:28` |
 | `FERROUS_REVIEW_MOTION` | `crates\ferrous-tiktok\src\live\panel\review.rs:184` |
 | `FERROUS_SEG_DEBUG` | `crates\ferrous-render\src\gpu\timing.rs:224` |
-| `FERROUS_SHARED_CANVAS` | `crates\ferrous-engine\src\lib.rs:7178` |
+| `FERROUS_SHARED_CANVAS` | `crates\ferrous-engine\src\lib.rs:7182` |
 | `FERROUS_SKIP_VP_BLIT` | `crates\ferrous-nvenc\src\fabric.rs:1055` |
-| `FERROUS_STATIC_SKIP` | `crates\ferrous-engine\examples\static_preview_measure.rs:81`, `crates\ferrous-engine\src\lib.rs:7127` |
+| `FERROUS_STATIC_SKIP` | `crates\ferrous-engine\examples\static_preview_measure.rs:81`, `crates\ferrous-engine\src\lib.rs:7131` |
 | `FERROUS_STUDIO_FORCE_AVAILABLE` | `crates\ferrous-engine\src\studio.rs:44` |
 | `FERROUS_TEST_CAMERA` | `crates\ferrous-capture\src\mfcam.rs:1194` |
 | `FERROUS_TEST_LIST` | `crates\ferrous-obs\tests\host_requests.rs:132` |
