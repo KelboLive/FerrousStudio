@@ -53,8 +53,8 @@ impl Renderer {
                 }
                 let min = a.pos.min(b.pos).min(c.pos).max(clip.min);
                 let max = a.pos.max(b.pos).max(c.pos).min(clip.max);
-                for y in min.y.ceil().max(0.0) as u32..max.y.ceil().min(height as f32) as u32 {
-                    for x in min.x.ceil().max(0.0) as u32..max.x.ceil().min(width as f32) as u32 {
+                for y in min.y.floor().max(0.0) as u32..max.y.ceil().min(height as f32) as u32 {
+                    for x in min.x.floor().max(0.0) as u32..max.x.ceil().min(width as f32) as u32 {
                         let pt = pos2(x as f32 + 0.5, y as f32 + 0.5);
                         let wa = cross(b.pos - pt, c.pos - pt) / area;
                         let wb = cross(c.pos - pt, a.pos - pt) / area;
@@ -161,7 +161,7 @@ fn render_dock_review() {
             text: text.into(),
         });
     }
-    chat.apply(Event::Gift {
+    let gift = Event::Gift {
         viewer: Viewer {
             id: 6,
             nickname: "Liv2bgr8".into(),
@@ -177,10 +177,68 @@ fn render_dock_review() {
         count: 1,
         streak_done: true,
         group_id: 1,
-    });
+    };
     let mut renderer = Renderer {
         textures: HashMap::new(),
     };
+    if std::env::var_os("FERROUS_REVIEW_MOTION").is_some() {
+        chat.animate = true;
+        chat.settings.spotlight_secs = 6;
+        let mut gift = Some(gift);
+        let dir = output.join("frames");
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..540u32 {
+            let now = Instant::now();
+            let secs = i as f32 / 60.;
+            chat.last_frame = now - Duration::from_secs_f32(1. / 60.);
+            chat.live_since = Some(now - Duration::from_secs_f32(517. + secs));
+            if i == 60 {
+                chat.apply(gift.take().unwrap());
+            }
+            if i >= 60 && !chat.big.is_empty() {
+                chat.big_since = Some(now - Duration::from_secs_f32(secs - 1.));
+            }
+            if i % 48 == 0 {
+                chat.stats.viewers += 3;
+                chat.apply(Event::Join {
+                    viewer: Viewer {
+                        id: 100 + i64::from(i),
+                        nickname: "Sky".into(),
+                        ..Default::default()
+                    },
+                });
+            }
+            if let Some((id, nick, msg)) = match i {
+                30 => Some((7, "Alex", "Hey Kelbo!")),
+                132 => Some((2, "RenderNick", "Look at those wings!")),
+                234 => Some((8, "Luna", "How many diamonds was that?")),
+                321 => Some((6, "Liv2bgr8", "Much love from Florida!")),
+                455 => Some((9, "Ember", "That was beautiful.")),
+                _ => None,
+            } {
+                chat.apply(Event::Chat {
+                    viewer: Viewer {
+                        id,
+                        nickname: nick.into(),
+                        handle: nick.to_lowercase(),
+                        ..Default::default()
+                    },
+                    text: msg.into(),
+                });
+            }
+            let result = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(f64::from(secs)),
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(470., 900.))),
+                    ..Default::default()
+                },
+                |ui| chat.ui(ui, Some("KelboLive")),
+            );
+            renderer.frame(&ctx, result, &dir.join(format!("{i:04}.png")));
+        }
+        return;
+    }
+    chat.apply(gift);
     for (mode_index, mode) in ["dock", "menu", "message-menu", "message-menu-short"]
         .into_iter()
         .enumerate()

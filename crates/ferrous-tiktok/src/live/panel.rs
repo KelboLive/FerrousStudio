@@ -1,6 +1,6 @@
 //! The TikTok LIVE Chat dock: what the room is doing now, who to thank, and the chat. This file
 //! keeps the numbers and the feed; `view` draws them.
-
+mod wings;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -20,7 +20,7 @@ mod workflow;
 use workflow::{Anchor, MessageAction, Workflow};
 
 use crate::look::{Icon, Look};
-use view::{Rows, View};
+use view::{GiftAction, Rows, View};
 
 /// Diamonds the streamer receives per US dollar is not published; creators commonly see about half
 /// a cent per diamond. Shown only as a rough "≈" figure, and can be turned off.
@@ -1038,6 +1038,24 @@ impl LiveChat {
         self.big_since = None;
     }
 
+    /// Applies a deliberate action to the current celebration.
+    fn gift_action(&mut self, action: GiftAction) {
+        if matches!(action, GiftAction::Thanked) {
+            if let Some(t) = self.big.front() {
+                self.thanked(t.viewer.id, t.gift.id);
+            }
+        }
+        match action {
+            GiftAction::Later if self.big.len() > 1 => {
+                if let Some(t) = self.big.pop_front() {
+                    self.big.push_back(t);
+                }
+                self.big_since = Some(Instant::now());
+            }
+            _ => self.next_big(),
+        }
+    }
+
     /// Viewers now against five minutes ago (or since the start, before that).
     fn trend(&self) -> Option<i64> {
         let then = self
@@ -1944,6 +1962,30 @@ mod tests {
         assert_eq!(c.thanks.len(), THANKS_MAX);
         assert!(c.thanks.iter().any(|t| t.diamonds() == 500));
         assert!(c.pins.len() <= PINS_MAX);
+    }
+
+    #[test]
+    fn gift_actions_rotate_skip_and_remove_the_current_celebration() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut c = chat(&rt);
+        send(&mut c, 3, gift(2, 1000), 1);
+        send(&mut c, 4, gift(3, 500), 1);
+        assert_eq!(
+            c.big.iter().map(|t| t.viewer.id).collect::<Vec<_>>(),
+            [3, 4]
+        );
+        c.gift_action(GiftAction::Later);
+        assert_eq!(
+            c.big.iter().map(|t| t.viewer.id).collect::<Vec<_>>(),
+            [4, 3]
+        );
+        c.gift_action(GiftAction::Skip);
+        assert_eq!(c.big.front().unwrap().viewer.id, 3);
+        assert!(c.feed.iter().any(|item| !item.receipt_pending));
+        c.gift_action(GiftAction::Thanked);
+        assert!(c.thanks.iter().all(|t| t.viewer.id != 3));
     }
 
     #[test]

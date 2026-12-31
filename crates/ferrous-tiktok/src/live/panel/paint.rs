@@ -189,7 +189,9 @@ pub(super) fn gift_picture(
         texture(p, Rect::from_center_size(centre, fit), 0.0, &t);
         return;
     }
-    p.circle_filled(centre, side * 0.46, Color32::from_rgb(74, 61, 27));
+    if side < 70.0 {
+        p.circle_filled(centre, side * 0.46, Color32::from_rgb(74, 61, 27));
+    }
     gem(p, centre, side * 0.52);
 }
 

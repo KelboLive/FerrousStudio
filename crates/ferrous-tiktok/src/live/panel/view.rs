@@ -142,7 +142,14 @@ pub(super) enum Act {
     Disconnect,
     Thanked(i64, i32),
     /// Thanked, or put off, from the top.
-    BigDone(bool),
+    BigDone(GiftAction),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum GiftAction {
+    Thanked,
+    Later,
+    Skip,
 }
 
 /// Where the top's parts go, for one width, size and level.
@@ -278,7 +285,11 @@ impl LiveChat {
                     ui.painter(),
                     pos2(left + 188.0 * k, mid),
                     Align2::LEFT_CENTER,
-                    &format!("{gifts} gifts · session"),
+                    &format!(
+                        "{} {} · session",
+                        gifts,
+                        if gifts == 1 { "gift" } else { "gifts" }
+                    ),
                     self.look.text(12.0 * k),
                     WHITE,
                     150.0 * k,
@@ -325,8 +336,13 @@ impl LiveChat {
                     pos2(row.right() - 3.0 * (size + gap), row.bottom()),
                 );
                 let p = ui.painter().clone();
+                p.hline(
+                    row.x_range(),
+                    row.top() - 5.,
+                    egui::Stroke::new(1., WHITE.gamma_multiply(0.09)),
+                );
                 let surface = |r: Rect| {
-                    p.rect_filled(r, 8.0, Color32::from_rgb(29, 33, 45));
+                    p.rect_filled(r, 8.0, Color32::from_rgb(32, 35, 51));
                     p.rect_stroke(
                         r,
                         8.0,
@@ -466,13 +482,7 @@ impl LiveChat {
             }
             Some(Act::Disconnect) => self.disconnect(),
             Some(Act::Thanked(viewer, gift)) => self.thanked(viewer, gift),
-            Some(Act::BigDone(thanked)) => {
-                if let Some(t) = self.big.front().filter(|_| thanked) {
-                    let (viewer, gift) = (t.viewer.id, t.gift.id);
-                    self.thanked(viewer, gift);
-                }
-                self.next_big();
-            }
+            Some(Act::BigDone(action)) => self.gift_action(action),
             None => {}
         }
     }
@@ -507,7 +517,10 @@ impl LiveChat {
         let shrink = !matches!(level, Level::Line | Level::Compact) && !self.follow && view.long;
         let open = view.open.go(if shrink { 0.0 } else { 1.0 }, 11.0, m);
         let big = view.big.go(f32::from(u8::from(on_top.is_some())), 8.0, m);
-        let tall = if level == Level::Compact {
+        // Leave the regular header alone until the spotlight arrives.
+        let compact = spare < 665.0 * plan.s.max(0.9)
+            && matches!(level, Level::Compact | Level::Short | Level::Line);
+        let tall = if compact {
             plan.head + 190.0 * plan.s
         } else {
             (448.0 * plan.s).min(spare * 0.6).max(216.0)
@@ -534,11 +547,14 @@ impl LiveChat {
             q.multiply_opacity(x.clamp(0.0, 1.0));
             q
         };
-        let compact = level == Level::Compact;
         let card_top = if compact { plan.head } else { 72.0 * plan.s };
         if compact || big < 0.999 {
             let head = Rect::from_min_size(rect.min, vec2(rect.width(), plan.head.max(small)));
-            let live = if compact { 1.0 } else { 1.0 - big };
+            let live = if compact {
+                1.0
+            } else {
+                smoother(1.0 - big * 2.0)
+            };
             if !compact {
                 backdrop(
                     &faded(live),
@@ -563,25 +579,34 @@ impl LiveChat {
                 act,
             );
         }
+        // Clip the revealed portion without squeezing artwork into the moving header.
+        let card = Rect::from_min_max(
+            pos2(rect.left(), rect.top() + card_top),
+            pos2(rect.right(), rect.top() + tall),
+        );
+        let reveal = if compact {
+            big
+        } else {
+            smoother(2. * big - 1.)
+        };
         if let Some((t, age)) = on_top {
             view.leaving = Some(t.clone());
             let age = age.as_secs_f32();
             let enter = if m.animate { ease(age / 0.24) } else { 1.0 };
             m.moving |= enter < 1.0;
-            let card = Rect::from_min_max(pos2(rect.left(), rect.top() + card_top), rect.max);
+
             let arriving = card.translate(vec2(0.0, (1.0 - enter) * 20.0));
-            if level == Level::Compact {
-                self.big_gift_card(ui, &faded(enter), arriving, &t, Some(act));
+            if compact {
+                self.big_gift_card(ui, &faded(enter), arriving, &t, age, Some(act));
             } else {
-                self.big_gift(ui, &faded(enter), arriving, &t, age, Some(act), m);
+                self.big_gift(ui, &faded(enter * reveal), arriving, &t, age, Some(act), m);
             }
         } else if big > 0.001 {
             if let Some(t) = view.leaving.clone() {
-                let card = Rect::from_min_max(pos2(rect.left(), rect.top() + card_top), rect.max);
-                if level == Level::Compact {
-                    self.big_gift_card(ui, &faded(big), card, &t, None);
+                if compact {
+                    self.big_gift_card(ui, &faded(big), card, &t, 99.0, None);
                 } else {
-                    self.big_gift(ui, &faded(big), card, &t, 99.0, None, m);
+                    self.big_gift(ui, &faded(reveal), card, &t, 99.0, None, m);
                 }
             }
         } else {
@@ -604,12 +629,27 @@ impl LiveChat {
                 rect.min + vec2(PAD * plan.s, 7.0 * plan.s),
                 pos2(rect.right() - PAD * plan.s, rect.top() + 65.0 * plan.s),
             );
-            let p = faded(big);
+            let sliding = level == Level::Compact;
+            let tray = if sliding {
+                tray.translate(vec2(0., 76. * plan.s * (1. - smoother(big))))
+            } else {
+                tray
+            };
+            let p = faded(if sliding { 1. } else { reveal });
             p.rect_filled(tray, 11.0 * plan.s, Color32::from_rgb(31, 35, 48));
+            let cells = if self.settings.show_usd { 3 } else { 2 };
+            for i in 1..cells {
+                let x = tray.left() + tray.width() * i as f32 / cells as f32;
+                p.vline(
+                    x,
+                    tray.top() + 12. * plan.s..=tray.bottom() - 12. * plan.s,
+                    egui::Stroke::new(1., WHITE.gamma_multiply(0.11)),
+                );
+            }
             let values = [&view.viewers, &view.diamonds, &view.cents];
             let labels = ["Viewers", "Diamonds", "Est. earnings"];
-            let cell = tray.width() / 3.0;
-            for (i, (value, label)) in values.into_iter().zip(labels).enumerate() {
+            let cell = tray.width() / cells as f32;
+            for (i, (value, label)) in values.into_iter().zip(labels).take(cells).enumerate() {
                 let x = tray.left() + (i as f32 + 0.5) * cell;
                 let font = self.look.numbers((19.0 * plan.s).min(cell * 0.27));
                 let w = value.width(&p, &font);
@@ -617,7 +657,7 @@ impl LiveChat {
                     &p,
                     pos2(x - w / 2.0, tray.top() + 21.0 * plan.s),
                     &font,
-                    WHITE,
+                    [CYAN, VIOLET, GOLD][i],
                 );
                 line(
                     &p,
@@ -823,6 +863,9 @@ impl LiveChat {
                 WHITE,
                 (right - left - 105.0 * s).max(1.0),
             );
+            if view.big.now() > 0.001 && ui.max_rect().height() >= 665.0 * s.max(0.9) {
+                return;
+            }
             let tray = Rect::from_min_max(
                 pos2(left, rect.top() + 83.0 * s),
                 pos2(right, rect.top() + 149.0 * s),
@@ -871,7 +914,12 @@ impl LiveChat {
                     if size >= 8.0 * s {
                         chrome_icon(&p, index, pos2(left + size * 0.5, y), size);
                     }
-                    value.paint(&p, pos2(left + size + 5.0 * s, y), &font, WHITE);
+                    value.paint(
+                        &p,
+                        pos2(left + size + 5.0 * s, y),
+                        &font,
+                        [CYAN, VIOLET, GOLD][index],
+                    );
                 }
                 line(
                     &p,
@@ -1351,6 +1399,7 @@ impl LiveChat {
         p: &Painter,
         rect: Rect,
         t: &Thanks,
+        age: f32,
         act: Option<&mut Option<Act>>,
     ) {
         let s = (rect.width() / 430.0).clamp(0.76, 1.0) * self.settings.tile_scale.min(1.2);
@@ -1369,6 +1418,24 @@ impl LiveChat {
         p.circle_filled(portrait, side * 0.52, PINK);
         avatar(p, &self.look, &self.pictures, &t.viewer, portrait, side);
         let art = (card.width() * 0.34).min(card.height() * 0.91);
+        let zone = card
+            .with_min_x(card.right() - card.width() * 0.46)
+            .shrink(4.);
+        let duration =
+            super::workflow::spotlight_duration(self.settings.spotlight_secs, self.big.len())
+                .as_secs_f32()
+                .max(1.);
+        super::wings::paint(
+            p,
+            zone,
+            zone.center(),
+            art,
+            if self.animate {
+                (age / duration).min(1.) * 6.
+            } else {
+                2.25
+            },
+        );
         gift_picture(
             p,
             &self.pictures,
@@ -1431,10 +1498,28 @@ impl LiveChat {
                 vec2(card.width(), 30.0 * s),
             );
             let mut x = controls.left();
-            for (index, (label, thanked, fill, ink)) in [
-                ("Thanked", true, Color32::from_rgb(77, 29, 55), PINK),
-                ("Later", false, Color32::from_rgb(31, 35, 48), SOFT),
-                ("Skip", false, Color32::TRANSPARENT, SUB),
+            for (index, (label, action, fill, ink, tip)) in [
+                (
+                    "Thanked",
+                    GiftAction::Thanked,
+                    Color32::from_rgb(77, 29, 55),
+                    PINK,
+                    "Remove from the thank-you list and show the receipt",
+                ),
+                (
+                    "Later",
+                    GiftAction::Later,
+                    Color32::from_rgb(31, 35, 48),
+                    SOFT,
+                    "Move this gift behind the next celebration; if it is alone, end the spotlight",
+                ),
+                (
+                    "Skip",
+                    GiftAction::Skip,
+                    Color32::TRANSPARENT,
+                    SUB,
+                    "End the spotlight and keep it in the thank-you list",
+                ),
             ]
             .into_iter()
             .enumerate()
@@ -1458,14 +1543,10 @@ impl LiveChat {
                         radius: 7.0 * s,
                     },
                 )
-                .on_hover_text(if thanked {
-                    "Mark thanked and show the receipt"
-                } else {
-                    "Show the receipt; keep this gift in the thank-you list"
-                })
+                .on_hover_text(tip)
                 .clicked()
                 {
-                    *act = Some(Act::BigDone(thanked));
+                    *act = Some(Act::BigDone(action));
                 }
                 x += width + 6.0 * s;
             }
@@ -1481,6 +1562,20 @@ impl LiveChat {
                     (controls.right() - x).max(1.0),
                 );
             }
+            let duration =
+                super::workflow::spotlight_duration(self.settings.spotlight_secs, self.big.len())
+                    .as_secs_f32();
+            let progress = (1.0 - age / duration.max(1.0)).clamp(0.0, 1.0);
+            let track = Rect::from_min_size(
+                pos2(card.left(), card.bottom() - 2.0 * s),
+                vec2(card.width(), 2.0 * s),
+            );
+            p.rect_filled(track, s, Color32::from_white_alpha(44));
+            p.rect_filled(
+                Rect::from_min_size(track.min, vec2(track.width() * progress, track.height())),
+                s,
+                PINK,
+            );
         }
     }
 
@@ -1498,26 +1593,27 @@ impl LiveChat {
     ) {
         let look = &self.look;
         let s = (rect.width() / 430.0).clamp(0.78, 1.1) * self.settings.tile_scale.min(1.2);
-        let [a, b, c] = [
-            Color32::from_rgb(27, 21, 65),
-            Color32::from_rgb(67, 31, 94),
-            Color32::from_rgb(139, 43, 111),
-        ];
-        wash(p, rect, 6, 10, |u, v| {
-            let d = (u * 0.3 + v * 0.82).min(1.0);
-            if d < 0.58 {
-                mix(a, b, d / 0.58)
-            } else {
-                mix(b, c, (d - 0.58) / 0.42)
-            }
+        let time = if m.animate {
+            age.min(self.settings.spotlight_secs as f32)
+        } else {
+            1.5
+        };
+        wash(p, rect, 12, 16, |u, v| {
+            let ribbon = (v - 0.65 - (u * 4.0 + time * 0.32).sin() * 0.18).abs();
+            let glow = (-ribbon * ribbon * 35.0).exp();
+            let base = mix(
+                Color32::from_rgb(13, 15, 32),
+                Color32::from_rgb(39, 20, 65),
+                v,
+            );
+            mix(base, Color32::from_rgb(99, 44, 128), glow * 0.55)
         });
         // It arrives with a push, then holds still: the artwork settles while the celebration is visible.
-        let (land, spin) = if m.animate && age < 6.0 {
+        let land = if m.animate {
             m.moving = true;
-            let x = 1.0 - (-age * 7.0).exp() * (age * 13.0).cos();
-            (0.55 + 0.45 * x, age * 0.10 - age * age * 0.0083)
+            0.8 + 0.2 * smoother(age / 0.65)
         } else {
-            (1.0, 0.3)
+            1.0
         };
         let btn = 42.0 * s;
         let bottom = rect.bottom() - 16.0 * s;
@@ -1531,22 +1627,28 @@ impl LiveChat {
         let sky = rect.top() + 34.0 * s;
         let side = (y - sky - 8.0).clamp(24.0, 190.0 * s);
         let centre = pos2(rect.center().x, (sky + y) / 2.0);
-        let far = rect.size().length();
-        let mut rays = egui::Mesh::default();
-        for i in 0..18 {
-            let a = i as f32 * std::f32::consts::TAU / 18.0 + spin;
-            let first = rays.vertices.len() as u32;
-            rays.colored_vertex(centre, WHITE.gamma_multiply(0.09));
-            for a in [a, a + 0.17] {
-                rays.colored_vertex(
-                    centre + far * vec2(a.cos(), a.sin()),
-                    WHITE.gamma_multiply(0.06),
-                );
-            }
-            rays.add_triangle(first, first + 1, first + 2);
-        }
-        p.add(rays);
-        confetti(p, rect, centre, if m.animate { age } else { 99.0 });
+        let span =
+            super::workflow::spotlight_duration(self.settings.spotlight_secs, self.big.len())
+                .as_secs_f32()
+                .max(1.0);
+        let phase = if !m.animate {
+            2.25
+        } else if span <= 6. {
+            6. * age / span
+        } else if age < 1.5 {
+            age
+        } else if age > span - 1.5 {
+            6. + age - span
+        } else {
+            1.5 + 3. * (age - 1.5) / (span - 3.)
+        };
+        super::wings::paint(
+            p,
+            rect.with_min_y(sky - 5. * s).with_max_y(y + 4. * s),
+            centre,
+            side,
+            phase.min(6.),
+        );
 
         let mid = rect.top() + 20.0 * s;
         let edge = PAD * s;
@@ -1554,7 +1656,9 @@ impl LiveChat {
             .live_since
             .map(|t| clock(t.elapsed()))
             .unwrap_or_default();
-        p.circle_filled(pos2(rect.left() + edge + 4.0, mid), 4.5, WHITE);
+        let beacon = pos2(rect.left() + edge + 4., mid);
+        p.circle_filled(beacon, 7. * s, PINK.gamma_multiply(0.18));
+        p.circle_filled(beacon, 4. * s, PINK);
         line(
             p,
             pos2(rect.left() + edge + 16.0, mid),
@@ -1574,6 +1678,17 @@ impl LiveChat {
             WHITE,
             rect.width() / 2.0 - edge,
         );
+        if self.big.len() > 1 {
+            line(
+                p,
+                pos2(rect.center().x, mid + 20.0 * s),
+                Align2::CENTER_CENTER,
+                &format!("{} more queued", self.big.len() - 1),
+                look.text(12.0 * s),
+                SUB,
+                rect.width() - 2.0 * edge,
+            );
+        }
 
         gift_picture(p, &self.pictures, &t.gift, centre, side * land);
         if t.count > 1 {
@@ -1642,7 +1757,13 @@ impl LiveChat {
             button_width(p, look, "Thanked", true, size),
             button_width(p, look, "Later", false, size),
         ];
-        let mut x = rect.center().x - (widths[0] + widths[1] + 10.0) / 2.0;
+        let skip = button_width(p, look, "Skip", false, size);
+        let extra = if widths[0] + widths[1] + skip + 28. <= rect.width() {
+            skip + 10.
+        } else {
+            0.
+        };
+        let mut x = rect.center().x - (widths[0] + widths[1] + 10.0 + extra) / 2.0;
         let mut clicked = [false; 2];
         for (i, w) in widths.into_iter().enumerate() {
             let r = Rect::from_min_size(pos2(x, bottom - btn), vec2(w, btn));
@@ -1675,9 +1796,47 @@ impl LiveChat {
             };
             clicked[i] = button(ui, p, look, id, r, b).on_hover_text(tip).clicked();
         }
-        if let (Some(act), true) = (act, clicked[0] || clicked[1]) {
-            *act = Some(Act::BigDone(clicked[0]));
+        let skipped = extra > 0.
+            && button(
+                ui,
+                p,
+                look,
+                ui.scope_id().with("skip-large"),
+                Rect::from_min_size(pos2(x, bottom - btn), vec2(skip, btn)),
+                Button {
+                    text: "Skip",
+                    icon: None,
+                    size,
+                    fill: WHITE.gamma_multiply(0.09),
+                    ink: SOFT,
+                    radius: 13. * s,
+                },
+            )
+            .on_hover_text("Skip this celebration")
+            .clicked();
+        if let (Some(act), true) = (act, clicked[0] || clicked[1] || skipped) {
+            *act = Some(Act::BigDone(if skipped {
+                GiftAction::Skip
+            } else if clicked[0] {
+                GiftAction::Thanked
+            } else {
+                GiftAction::Later
+            }));
         }
+        let duration =
+            super::workflow::spotlight_duration(self.settings.spotlight_secs, self.big.len())
+                .as_secs_f32();
+        let progress = (1.0 - age / duration.max(1.0)).clamp(0.0, 1.0);
+        let track = Rect::from_min_size(
+            pos2(rect.left(), rect.bottom() - 2.0 * s),
+            vec2(rect.width(), 2.0 * s),
+        );
+        p.rect_filled(track, s, Color32::from_white_alpha(44));
+        p.rect_filled(
+            Rect::from_min_size(track.min, vec2(track.width() * progress, track.height())),
+            s,
+            PINK,
+        );
     }
 
     /// The filters over the chat; returns their height.
@@ -1750,6 +1909,7 @@ impl LiveChat {
                 p.rect_filled(r, 7.0, WHITE.gamma_multiply(0.08));
             }
             if on {
+                p.rect_filled(r, 9., VIOLET.gamma_multiply(0.16));
                 p.rect_filled(
                     Rect::from_min_max(
                         pos2(r.left() + 0.55 * size, r.bottom() - 3.0),
@@ -1772,13 +1932,13 @@ impl LiveChat {
             let after = tx + g.size().x + 0.45 * size;
             p.galley(pos2(tx, ty), g, WHITE);
             if let Some(c) = c {
-                if tab == Tab::Gifts {
+                if matches!(tab, Tab::Questions | Tab::Gifts) {
                     p.rect_filled(
                         Rect::from_min_size(pos2(after, ty), c.size()).expand2(vec2(3.0, 1.0)),
                         8.0,
-                        PINK,
+                        ink.gamma_multiply(0.18),
                     );
-                    p.galley_with_override_text_color(pos2(after, ty), c, WHITE);
+                    p.galley_with_override_text_color(pos2(after, ty), c, ink);
                 } else {
                     p.galley(pos2(after, ty), c, WHITE);
                 }
@@ -2369,12 +2529,12 @@ impl Rows<'_> {
             .painter()
             .layout(text.to_owned(), look.text(15.5 * k), WHITE, wide);
         let name = 17.0 * k;
-        let card = mention;
-        let air = if card { 9.0 * k } else { 0.0 };
+        let card = mention || asks;
+        let air = if card { 7.0 * k } else { 2.0 * k };
         let r = self.space(ui, (name + g.size().y + 1.0).max(side) + 2.0 * air);
         if card {
             let fill = if asks {
-                TEAL
+                mix(look.base, TEAL, 0.58)
             } else {
                 Color32::from_rgb(56, 32, 46)
             };
@@ -2762,43 +2922,6 @@ fn smooth(points: &[Pos2]) -> Vec<Pos2> {
     }
     out.extend(points.last());
     out
-}
-
-/// Paper bits thrown out from the gift that drift down and come to rest.
-fn confetti(p: &Painter, rect: Rect, from: Pos2, age: f32) {
-    let inks = [GOLD, CYAN, PINK, WHITE, VIOLET];
-    let bit = |n: u32| {
-        // Well mixed: neighbours must not line up.
-        let mut x = n.wrapping_add(0x9e37_79b9).wrapping_mul(0x85eb_ca6b);
-        x = (x ^ (x >> 13)).wrapping_mul(0xc2b2_ae35);
-        x = (x ^ (x >> 16)).wrapping_mul(0x27d4_eb2f);
-        ((x ^ (x >> 15)) >> 8) as f32 / (1u32 << 24) as f32
-    };
-    // Mostly there within a second, still falling a little after six.
-    let out = 1.0 - (-age * 2.6).exp();
-    let fall = 26.0 * (1.0 - (-age * 0.6).exp());
-    let mut m = egui::Mesh::default();
-    for i in 0..44u32 {
-        let (a, b, c) = (bit(i * 3 + 1), bit(i * 3 + 2), bit(i * 3 + 3));
-        // Beside the picture and the words, never over them.
-        let side = if i % 2 == 0 { a * 0.22 } else { 1.0 - a * 0.22 };
-        let rest = pos2(
-            rect.left() + 8.0 + side * (rect.width() - 16.0),
-            rect.top() + 34.0 + b * (rect.height() * 0.84 - 34.0),
-        );
-        let at = from.lerp(rest, out) + vec2(0.0, fall);
-        let turn = c * 6.3 + (1.0 - out) * 9.0;
-        let (sin, cos) = turn.sin_cos();
-        let (w, h) = (3.5 + 2.0 * a, 2.4);
-        let ink = inks[i as usize % inks.len()];
-        let first = m.vertices.len() as u32;
-        for (x, y) in [(-w, -h), (w, -h), (w, h), (-w, h)] {
-            m.colored_vertex(at + vec2(x * cos - y * sin, x * sin + y * cos), ink);
-        }
-        m.add_triangle(first, first + 1, first + 2);
-        m.add_triangle(first, first + 2, first + 3);
-    }
-    p.add(m);
 }
 
 /// Hearts drifting up the right side of the chat, one for each burst of likes.

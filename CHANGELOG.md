@@ -5,6 +5,9 @@ Newest first. What changed for people using the app. Older entries link to work 
 
 ## Unreleased
 
+- Large TikTok gifts unfold cyan and rose wings around the gift artwork. Short docks keep a horizontal celebration. Reduced motion holds the wings still. Selected filters, questions and live totals have distinct accents.
+
+- Gift celebrations now show remaining time and queued gifts. **Later** rotates a celebration behind the next gift, **Skip** releases its receipt while keeping it available to thank, and **Thanked** removes it from the thank-you list.
 - **Dialogs and controls look more consistent.** Confirm dialogs (resize, go-live, rename, pre-flight, update install) now share one sheet frame and footer style instead of each using default egui chrome; second-line text uses a named 13 pt ramp step instead of scattered literals, and several body buttons use the shared kit buttons.
 - **Ferrous Link's default JPEG quality is now 88 instead of 92.** Measured on loopback at 1080p60, q88 uses 23 % fewer bytes than q92 (228 vs 295 KB per picture) with the same hand-off latency as q85 (17 ms vs 34 ms) while keeping 1.1 dB more picture quality than q85. Existing links keep their saved quality; new links and switching back to JPEG use 88. q92 is still selectable.
 - **Updates install in-app.** When a signed update offers a downloadable asset for this build, the notification now has an **Update now** button that downloads, verifies (size and SHA-256, re-checked before launch) and installs the update right away — installer builds silently, portable builds by swapping files on restart — instead of only opening the release page. Releases with no asset for this build still just open the release page.
