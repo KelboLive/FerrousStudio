@@ -27,8 +27,7 @@ compiles. [docs/BUILD-DISCIPLINE.md](docs/BUILD-DISCIPLINE.md) has more on keepi
 The app also builds and runs on Linux, which is handy for interface work. Screen capture, sound devices, the virtual
 camera and NVIDIA encoding only work on Windows.
 
-**Branches:** `ui/modern-shell` is the main branch. Start from it and send pull requests to it. `main` is an older
-version and is no longer developed.
+**Branches:** `main` is the main branch. Start from it and send pull requests to it.
 
 ## Before a pull request
 

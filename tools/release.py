@@ -25,8 +25,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VERSION_RE = re.compile(r'^version = "(\d+\.\d+\.\d+)"$', re.MULTILINE)
 TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
 PACKAGE_PATH = os.path.join("winget", "manifests", "k", "KelboLive", "FerrousStudio")
-# The branch releases come from (`main` is the older 1.1.4 line).
-RELEASE_BRANCH = "ui/modern-shell"
+# The branch releases come from.
+RELEASE_BRANCH = "main"
 WINGET_UPSTREAM = "microsoft/winget-pkgs"
 WINGET_FORK = "KelboLive/winget-pkgs"
 WINGET_PACKAGE_PATH = "manifests/k/KelboLive/FerrousStudio"

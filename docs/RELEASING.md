@@ -3,7 +3,7 @@
 Pushing a version tag makes GitHub build, test and publish the release. Everything before that is preparation, and
 everything after it is checking.
 
-Releases come from the `ui/modern-shell` branch.
+Releases come from the `main` branch.
 
 ## 1. Prepare
 

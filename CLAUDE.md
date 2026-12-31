@@ -7,7 +7,7 @@ Read this first, then `docs/ARCHITECTURE.md`.
 Ferrous Studio is a Windows recording and streaming app in Rust. `app/` is the window (egui), and `crates/` is the
 engine: capture, drawing, NVENC and FFmpeg outputs, sound and Ferrous Link. GPL-3.0-or-later.
 
-Work happens on `ui/modern-shell`, the default branch. `main` is the older 1.1.4 line.
+Work happens on `main`, the default branch.
 
 A second interface, built on Qt, was dropped on 2026-12-09. Pages about it are in `docs/archive/qt`. The tag
 `qt-dogfood-2026-12-08-b2` is the record of that code. Comments that mention "the Qt shell" are left over from it.
