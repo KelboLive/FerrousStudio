@@ -110,6 +110,7 @@ fn input_kind(src: &SourceConfig) -> std::borrow::Cow<'static, str> {
         SourceConfig::Media { .. } => "ffmpeg_source",
         SourceConfig::ApplicationAudio { .. } => "wasapi_process_output_capture",
         SourceConfig::Text { .. } => "text_gdiplus_v3",
+        SourceConfig::Clock { .. } => "text_gdiplus_v3",
         SourceConfig::Scene { .. } => "scene",
         SourceConfig::Clone { .. } => "source_clone",
         SourceConfig::Group => "group",

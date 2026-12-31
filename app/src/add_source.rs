@@ -23,6 +23,7 @@ pub enum Kind {
     Scene,
     Pattern,
     Text,
+    Clock,
     Camera,
     Window,
     /// A Ferrous plugin source: (id, name).
@@ -33,7 +34,7 @@ pub enum Kind {
 
 impl Kind {
     /// The built-in kinds, in the order the list shows them.
-    pub const BUILTIN: [Kind; 14] = [
+    pub const BUILTIN: [Kind; 15] = [
         Kind::AppAudio,
         Kind::Browser,
         Kind::Color,
@@ -46,6 +47,7 @@ impl Kind {
         Kind::Scene,
         Kind::Pattern,
         Kind::Text,
+        Kind::Clock,
         Kind::Camera,
         Kind::Window,
     ];
@@ -65,6 +67,7 @@ impl Kind {
             Kind::Scene => "Scene".into(),
             Kind::Pattern => "Test Pattern".into(),
             Kind::Text => "Text".into(),
+            Kind::Clock => "Clock".into(),
             Kind::Camera => "Video Capture Device".into(),
             Kind::Window => "Window Capture".into(),
             Kind::Plugin(_, n) | Kind::Obs(_, n) => n.clone(),
@@ -94,6 +97,7 @@ impl Kind {
             Kind::Scene => (Icon::Scene, theme::accent()),
             Kind::Pattern => (Icon::Pattern, hue::grey()),
             Kind::Text => (Icon::Text, hue::amber()),
+            Kind::Clock => (Icon::Clock, hue::cyan()),
             Kind::Camera => (Icon::Webcam, hue::blue()),
             Kind::Window => (Icon::Window, hue::blue()),
             Kind::Plugin(..) | Kind::Obs(..) => (Icon::Puzzle, hue::amber()),
@@ -114,6 +118,7 @@ impl Kind {
             Kind::Scene => "Show a scene inside this one",
             Kind::Pattern => "Color bars to test your setup",
             Kind::Text => "Type it, or read it from a file",
+            Kind::Clock => "Clock, countdown or stopwatch",
             Kind::Camera => "A webcam or capture card",
             Kind::Window => "One app's window",
             Kind::Plugin(..) => "From a Ferrous Studio plugin",
@@ -147,6 +152,7 @@ impl Kind {
             SourceConfig::Media { .. } => Kind::Media,
             SourceConfig::ApplicationAudio { .. } => Kind::AppAudio,
             SourceConfig::Text { .. } => Kind::Text,
+            SourceConfig::Clock { .. } => Kind::Clock,
             SourceConfig::Browser { .. } => Kind::Browser,
             SourceConfig::Scene { .. } => Kind::Scene,
             SourceConfig::LinkReceiver { .. } => Kind::Link,

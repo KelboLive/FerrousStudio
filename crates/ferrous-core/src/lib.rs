@@ -16,8 +16,9 @@ pub use cpu::{CpuMode, Topology};
 pub use frame::{nv12_to_bgra, Changes, FramePool, SharedFence, SharedFrame, VideoFrame};
 pub use groups::{GroupMap, GroupState, SceneWalk, MAX_GROUP_DEPTH, SCHEMA_VERSION};
 pub use scene::{
-    BlendMode, HandleDrag, ItemTransition, ItemTransitionKind, ScaleFilter, Scene, SceneCollection,
-    SceneItem, SourceConfig, TextAlign, Transform, Transition, TransitionDirection, TransitionKind,
+    BlendMode, ClockMode, HandleDrag, ItemTransition, ItemTransitionKind, ScaleFilter, Scene,
+    SceneCollection, SceneItem, SourceConfig, TextAlign, Transform, Transition,
+    TransitionDirection, TransitionKind,
 };
 pub use settings::*;
 pub use source_id::{DisplayId, WindowId};

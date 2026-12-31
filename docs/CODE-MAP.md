@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 358
-**Total lines:** 268,460
+**Total lines:** 268,711
 
 ## app
 
@@ -16,7 +16,7 @@ files is the most expensive thing a task can do.
 | `app\src\mixer.rs` | 3322 | lin_to_db, db_to_lin, gain_to_pos, pos_to_gain, db_to_meter, Strip, step, tick, clipping, needs_frame, +46 more |
 | `app\src\app\mod.rs` | 2959 | FerrousApp, new, poll_hotkeys, start_update_install, shape_layout, perform |
 | `app\src\app\preview.rs` | 2177 | Drag, Marquee, needs_preview_repaint, layout_for_mode_change, set_canvas_layout, share_window_device, gpu_preview_override, register_window_preview, picture_rect, preview_is_live, +11 more |
-| `app\src\app\sources.rs` | 1960 | SourceAction, MenuState, menu_text, menu_danger, transform_menu, source_menu, source_look, sources_dock, make_source, new_source, +6 more |
+| `app\src\app\sources.rs` | 1976 | SourceAction, MenuState, menu_text, menu_danger, transform_menu, source_menu, source_look, sources_dock, make_source, new_source, +6 more |
 | `app\src\update.rs` | 1942 | Asset, Release, Verification, Outcome, Checker, start, check_now, poll, InstallEvent, start_install |
 | `app\src\preflight.rs` | 1927 | Kind, Severity, Fix, label, Check, ItemInfo, Inputs, run, per_hour_gb, folder_writable, +29 more |
 | `app\src\helper.rs` | 1917 | Severity, label, color, SettingsTab, key, Fix, hint, is_none, Advice, EngineStatus, +10 more |
@@ -40,11 +40,11 @@ files is the most expensive thing a task can do.
 | `app\src\settings_ui\a11y.rs` | 656 | Settings UI accessibility: screen reader support and keyboard navigation. |
 | `app\src\app\selection.rs` | 632 | Placed, Target, click_modifiers, around, map_between, locked_deep_in, is_group, selection, is_selected, select_only, +17 more |
 | `app\src\app\mixer_dock.rs` | 614 | mixer_dock |
+| `app\src\app\properties.rs` | 583 | properties_dock, properties_contents, PropsPart |
 | `app\src\app\dock.rs` | 562 | apply_dock_scrub, dock, dock_contents, dock_area, header_bar, DockViewer |
 | `app\src\presets_ui.rs` | 543 | PresetsUi, quick_row, show |
-| `app\src\app\properties.rs` | 541 | properties_dock, properties_contents, PropsPart |
+| `app\src\add_source.rs` | 541 | Kind, title, look, has_picture, key, of, Existing, Outcome, State, looking_at, +3 more |
 | `app\src\titlebar.rs` | 540 | Button, Zones, Part, part, wanted, buttons, publish, clear, set_zones, pointer, +1 more |
-| `app\src\add_source.rs` | 535 | Kind, title, look, has_picture, key, of, Existing, Outcome, State, looking_at, +3 more |
 | `app\src\widgets.rs` | 525 | fmt_duration, dock_title, Toolbar, toolbar, header_toolbar, header_fits, icon, section_title, focus_stroke, fitted_label, +5 more |
 | `app\src\app\soundboard.rs` | 508 | new_pad_id, hex_to_color, color_to_hex, soundboard_dock, pad_editor_inline |
 | `app\src\presets.rs` | 494 | Preset, applied, warning, all, find |
@@ -52,7 +52,7 @@ files is the most expensive thing a task can do.
 | `app\src\settings_ui\home.rs` | 478 | HomeRow, HomeCard, encoder_summary, capability_summary, device_label, track_summary, home_cards, home_card, preset_card, home_page, +2 more |
 | `app\src\obs_import.rs` | 471 | Outcome, Done, Wizard, open, finish, ui |
 | `app\src\settings_ui\rows.rs` | 461 | card, title, row, row_with, flag, pick, text, number, size, segments, +4 more |
-| `app\src\remote.rs` | 452 | Remote, start, handle_remote |
+| `app\src\remote.rs` | 453 | Remote, start, handle_remote |
 | `app\src\app\shell_widgets.rs` | 432 | transition_options, wipe_thumb, open_folder, Lead, secondary_action, secondary_action_with, disclosure_row, mode_switch, fit_rotated, toggle_source_visibility |
 | `app\src\settings_ui\pages\stream.rs` | 430 | output_mode_control, stream_tab, recording_follows, track_pick, show_button |
 | `app\src\main.rs` | 427 | work_area_points, clamp_size, fit_to_area |
@@ -165,14 +165,14 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-capture\src\ffsource.rs` | 1162 | Input, needs_ffmpeg_for_alpha, input_args, parse_output_size, FfmpegSource, start, list_video_devices, list_audio_devices, parse_dshow_devices |
 | `crates\ferrous-capture\src\cursor.rs` | 1122 | CursorImage, CursorOverlay, CursorSource, new, poll |
 | `crates\ferrous-capture\src\obs.rs` | 985 | ObsPluginSource, start, host |
-| `crates\ferrous-capture\src\lib.rs` | 874 | LinkSource, quality, reset_quality, PluginSource, AudioSink, SourceNotice, NoticeSink, SourceContext, set_gpu_capture, gpu_capture, +19 more |
+| `crates\ferrous-capture\src\lib.rs` | 899 | LinkSource, quality, reset_quality, PluginSource, AudioSink, SourceNotice, NoticeSink, SourceContext, set_gpu_capture, gpu_capture, +19 more |
 | `crates\ferrous-capture\src\gpu_convert.rs` | 772 | GpuPublish, sdr_709_ok, Held, HeldQueue, len, reap, push, GpuOut, new, publish, +8 more |
 | `crates\ferrous-capture\src\webview_host.rs` | 684 | WebViewHost, start, latest_gpu_frame, frame_serial, is_alive |
 | `crates\ferrous-capture\src\hdr.rs` | 674 | hdr_display, hdr_display_for, hdr_white_of, display_targets, Turn, of, size, ToneMapper, new, with_turn, +4 more |
 | `crates\ferrous-capture\src\resolve.rs` | 543 | Pick, DisplayKey, WindowKey, pick_display, pick_window, pick_camera, pick_legacy_index |
+| `crates\ferrous-capture\src\text.rs` | 495 | resolve_font, TextStyleConfig, render_text, TextSource, new, format_clock_duration, format_clock_time, ClockSource |
 | `crates\ferrous-capture\src\gpu_ring.rs` | 415 | HeldError, Rejected, SurfaceHold, new, HeldRing, size, take_high_water, take_dropped, outstanding, publish, +1 more |
 | `crates\ferrous-capture\src\pool.rs` | 390 | CpuPool, take, track, trim_if_idle, retained_pictures, retained_bytes, mb, ProbeWindow, new, hwnd, +9 more |
-| `crates\ferrous-capture\src\text.rs` | 376 | resolve_font, TextStyleConfig, render_text, TextSource, new |
 | `crates\ferrous-capture\src\activity.rs` | 332 | SourceActivity, ActivityGate, new, set, matches, video, audio, resume_generation, wait_for_video |
 | `crates\ferrous-capture\src\basic.rs` | 268 | ColorSource, new, ImageSource, open, TestPatternSource, frame_at |
 | `crates\ferrous-capture\src\stuck.rs` | 267 | reap_or_keep, reap_stuck_captures, stuck_captures, stuck_capture_threads |
@@ -198,7 +198,7 @@ files is the most expensive thing a task can do.
 | file | lines | what it holds |
 |---|---:|---|
 | `crates\ferrous-core\src\settings.rs` | 3226 | RateControl, label, EncoderEffort, as_str, EncoderSettings, streaming_default, recording_default, PresetFamily, preset_family, preset_correction, +61 more |
-| `crates\ferrous-core\src\scene.rs` | 2788 | SourceConfig, kind_label, browser_capture_size, TextAlign, HandleDrag, Transform, ScaleFilter, label, from_obs, BlendMode, +53 more |
+| `crates\ferrous-core\src\scene.rs` | 2829 | SourceConfig, kind_label, browser_capture_size, ClockMode, TextAlign, HandleDrag, Transform, ScaleFilter, label, from_obs, +54 more |
 | `crates\ferrous-core\src\groups.rs` | 1634 | schema_v1, is_v1, check_schema_version, GroupMap, of, compose, apply, unapply, GroupState, has_groups, +19 more |
 | `crates\ferrous-core\src\import_obs.rs` | 1109 | ImportReport, import_file, import_json, ObsInstall, detect, scan, apply_profile |
 | `crates\ferrous-core\src\capability.rs` | 792 | Capability, is_ok, reason, AdapterClass, EncoderClass, Tier, label, Evidence, adapter_class, capability, +3 more |
@@ -208,7 +208,7 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-core\src\filters.rs` | 244 | AudioFilter, same_instance, label, defaults, VideoFilter, Filter, new, AudioFilters, VideoFilters |
 | `crates\ferrous-core\src\source_id.rs` | 162 | DisplayId, is_empty, describe, WindowId |
 | `crates\ferrous-core\src\paths.rs` | 154 | config_dir, write_atomic, default_recording_dir |
-| `crates\ferrous-core\src\lib.rs` | 23 | Shared types for Ferrous: video frames, the scene model and user settings. |
+| `crates\ferrous-core\src\lib.rs` | 24 | Shared types for Ferrous: video frames, the scene model and user settings. |
 
 ### ferrous-core/examples
 

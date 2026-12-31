@@ -233,6 +233,48 @@ impl FerrousApp {
                             kit::slider(ui, "Outline width", &mut outline.1, 0..=32, kit::Unit::of(" px"), Some(0));
                         });
                     }
+                    SourceConfig::Clock { mode, duration_secs, use_24h, font, size, bgra, outline, background, align, wrap_width } => {
+                        kit::label(ui, "Shows", "");
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(mode, ferrous_core::ClockMode::Clock, "Clock");
+                            ui.selectable_value(mode, ferrous_core::ClockMode::Countdown, "Countdown");
+                            ui.selectable_value(mode, ferrous_core::ClockMode::Stopwatch, "Stopwatch");
+                        });
+                        if *mode == ferrous_core::ClockMode::Countdown {
+                            kit::label(ui, "Countdown length (seconds)", "");
+                            kit::number(ui, duration_secs, 1..=86400, "s");
+                        }
+                        if *mode == ferrous_core::ClockMode::Clock {
+                            kit::switch(ui, use_24h, "24-hour time");
+                        }
+                        let shown = if font.trim().is_empty() { "Default (Segoe UI)".to_owned() } else { font.clone() };
+                        if let Some(p) = file_row(ui, "Font", &shown, || rfd::FileDialog::new().add_filter("Fonts", &["ttf", "otf", "ttc"]).pick_file()) {
+                            *font = p.display().to_string();
+                        }
+                        kit::pair(
+                            ui,
+                            |ui| {
+                                kit::label(ui, "Size", "");
+                                kit::number(ui, size, 4.0..=512.0, "px");
+                            },
+                            |ui| {
+                                kit::label(ui, "Wrap at (0 is off)", "");
+                                kit::number(ui, wrap_width, 0..=7680, "px");
+                            },
+                        );
+                        kit::label(ui, "Align", "");
+                        ui.horizontal(|ui| {
+                            for (a, l) in [(TextAlign::Left, "Left"), (TextAlign::Center, "Center"), (TextAlign::Right, "Right")] {
+                                ui.selectable_value(align, a, l);
+                            }
+                        });
+                        kit::card(ui, |ui| {
+                            color_row(ui, "Color", bgra);
+                            color_row(ui, "Background", background);
+                            color_row(ui, "Outline", &mut outline.0);
+                            kit::slider(ui, "Outline width", &mut outline.1, 0..=32, kit::Unit::of(" px"), Some(0));
+                        });
+                    }
                     SourceConfig::LinkReceiver { sender, pin } => {
                         let found = ferrous_link::discovered();
                         kit::label(ui, "Sending PC", "");

@@ -60,8 +60,8 @@ a default.
 | `FERROUS_FAKE_OBS_HOST` | `crates\ferrous-engine\tests\obs_recovery_e2e.rs:63` |
 | `FERROUS_FAKE_SPAWN_LOG` | `crates\ferrous-engine\tests\obs_recovery_e2e.rs:134` |
 | `FERROUS_FFMPEG` | `crates\ferrous-encode\src\probe.rs:563` |
-| `FERROUS_FFMPEG_CAMERA` | `crates\ferrous-capture\src\lib.rs:394` |
-| `FERROUS_FFMPEG_MEDIA` | `crates\ferrous-capture\src\lib.rs:326` |
+| `FERROUS_FFMPEG_CAMERA` | `crates\ferrous-capture\src\lib.rs:419` |
+| `FERROUS_FFMPEG_MEDIA` | `crates\ferrous-capture\src\lib.rs:351` |
 | `FERROUS_FORCE_DEVICE_LOSS` | `crates\ferrous-engine\examples\device_loss_probe.rs:147`, `crates\ferrous-render\src\health.rs:172` |
 | `FERROUS_FORCE_GPU` | `crates\ferrous-engine\tests\record_e2e.rs:1046`, `crates\ferrous-render\src\lib.rs:558` |
 | `FERROUS_FULL_VOLUME` | `crates\ferrous-output\tests\full_volume.rs:39` |

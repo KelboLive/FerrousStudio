@@ -123,6 +123,32 @@ pub enum SourceConfig {
         #[serde(default)]
         wrap_width: u32,
     },
+    /// A live clock, countdown or stopwatch, rendered like text.
+    Clock {
+        mode: ClockMode,
+        /// Countdown length in seconds (countdown mode only).
+        #[serde(default)]
+        duration_secs: u64,
+        /// 24-hour display (clock mode only).
+        #[serde(default = "yes")]
+        use_24h: bool,
+        /// Font file path or a font file name in the system fonts folder. Empty = default.
+        #[serde(default)]
+        font: String,
+        size: f32,
+        bgra: [u8; 4],
+        /// Outline colour and width in pixels (0 = none).
+        #[serde(default)]
+        outline: ([u8; 4], u32),
+        /// Background colour (alpha 0 = transparent).
+        #[serde(default)]
+        background: [u8; 4],
+        #[serde(default)]
+        align: TextAlign,
+        /// Wrap long lines at this width (0 = no wrapping).
+        #[serde(default)]
+        wrap_width: u32,
+    },
     /// Another scene used as a source (nested scene).
     Scene { name: String },
     /// Shows another item's live picture without capturing it again. The
@@ -210,6 +236,7 @@ impl SourceConfig {
             SourceConfig::Media { .. } => "Media Source",
             SourceConfig::ApplicationAudio { .. } => "Application Audio",
             SourceConfig::Text { .. } => "Text",
+            SourceConfig::Clock { .. } => "Clock",
             SourceConfig::Scene { .. } => "Scene",
             SourceConfig::Clone { .. } => "Source Clone",
             SourceConfig::Group => "Group",
@@ -254,6 +281,19 @@ pub fn browser_capture_size(native: (u32, u32), scale: (f32, f32)) -> (u32, u32)
         axis(native.0, scale.0, BROWSER_CAPTURE_MAX.0),
         axis(native.1, scale.1, BROWSER_CAPTURE_MAX.1),
     )
+}
+
+/// What a clock source shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClockMode {
+    /// The current local time.
+    #[default]
+    Clock,
+    /// Counts down from `duration_secs`, then holds at zero.
+    Countdown,
+    /// Counts up from zero since the source was created.
+    Stopwatch,
 }
 
 /// Horizontal alignment for a text source.
@@ -1127,6 +1167,7 @@ fn source_heap_bytes(source: &SourceConfig) -> usize {
             font,
             ..
         } => string_bytes(text) + opt_path_bytes(from_file) + string_bytes(font),
+        SourceConfig::Clock { font, .. } => string_bytes(font),
         SourceConfig::Scene { name } => string_bytes(name),
         SourceConfig::Clone { .. } | SourceConfig::Group => 0,
         SourceConfig::Browser { url, css, .. } => string_bytes(url) + string_bytes(css),

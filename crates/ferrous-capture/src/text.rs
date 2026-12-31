@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use chrono::Timelike;
 use ferrous_core::scene::TextAlign;
 use ferrous_core::VideoFrame;
 use fontdue::layout::{CoordinateSystem, HorizontalAlign, Layout, LayoutSettings, TextStyle};
@@ -289,6 +290,113 @@ impl Drop for TextWatcher {
     }
 }
 
+/// Formats a duration as `MM:SS`, or `HH:MM:SS` once it reaches an hour.
+pub fn format_clock_duration(total_secs: u64) -> String {
+    if total_secs >= 3600 {
+        format!(
+            "{:02}:{:02}:{:02}",
+            total_secs / 3600,
+            (total_secs / 60) % 60,
+            total_secs % 60
+        )
+    } else {
+        format!("{:02}:{:02}", total_secs / 60, total_secs % 60)
+    }
+}
+
+/// Formats a wall-clock time, 24-hour or 12-hour with an AM/PM suffix.
+pub fn format_clock_time(hour: u32, minute: u32, second: u32, use_24h: bool) -> String {
+    if use_24h {
+        format!("{hour:02}:{minute:02}:{second:02}")
+    } else {
+        let (h, suffix) = match hour % 12 {
+            0 => (12, if hour < 12 { "AM" } else { "PM" }),
+            h => (h, if hour < 12 { "AM" } else { "PM" }),
+        };
+        format!("{h}:{minute:02}:{second:02} {suffix}")
+    }
+}
+
+/// A clock, countdown or stopwatch source: re-renders only when the displayed
+/// second changes, so the picture is steady between ticks.
+pub struct ClockSource {
+    font: Font,
+    style: TextStyleConfig,
+    mode: ferrous_core::ClockMode,
+    duration_secs: u64,
+    use_24h: bool,
+    started: std::time::Instant,
+    text: Arc<str>,
+    frame: VideoFrame,
+    serial: u64,
+}
+
+impl ClockSource {
+    /// Creates a clock source, resolving its font.
+    pub fn new(
+        mode: ferrous_core::ClockMode,
+        duration_secs: u64,
+        use_24h: bool,
+        font: &str,
+        style: TextStyleConfig,
+    ) -> anyhow::Result<Self> {
+        let path =
+            resolve_font(font).ok_or_else(|| anyhow::anyhow!("font \"{font}\" not found"))?;
+        let bytes = std::fs::read(&path)?;
+        let font = Font::from_bytes(bytes, FontSettings::default())
+            .map_err(|e| anyhow::anyhow!("bad font {}: {e}", path.display()))?;
+        let started = std::time::Instant::now();
+        let text: Arc<str> = Self::current_text(mode, duration_secs, use_24h, started).into();
+        let frame = render_text(&font, &text, &style);
+        Ok(Self {
+            font,
+            style,
+            mode,
+            duration_secs,
+            use_24h,
+            started,
+            text,
+            frame,
+            serial: 0,
+        })
+    }
+
+    fn current_text(
+        mode: ferrous_core::ClockMode,
+        duration_secs: u64,
+        use_24h: bool,
+        started: std::time::Instant,
+    ) -> String {
+        let elapsed = started.elapsed().as_secs();
+        match mode {
+            ferrous_core::ClockMode::Clock => {
+                let now = chrono::Local::now();
+                format_clock_time(now.hour(), now.minute(), now.second(), use_24h)
+            }
+            ferrous_core::ClockMode::Countdown => {
+                format_clock_duration(duration_secs.saturating_sub(elapsed))
+            }
+            ferrous_core::ClockMode::Stopwatch => format_clock_duration(elapsed),
+        }
+    }
+}
+
+impl Source for ClockSource {
+    fn latest_frame(&mut self) -> Option<VideoFrame> {
+        let text = Self::current_text(self.mode, self.duration_secs, self.use_24h, self.started);
+        if text.as_str() != &*self.text {
+            self.text = text.into();
+            self.frame = render_text(&self.font, &self.text, &self.style);
+            self.serial += 1;
+        }
+        Some(self.frame.clone())
+    }
+
+    fn frame_serial(&self) -> Option<u64> {
+        Some(self.serial)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,6 +410,17 @@ mod tests {
             align: TextAlign::Left,
             wrap_width: 0,
         }
+    }
+
+    #[test]
+    fn clock_formatting() {
+        assert_eq!(format_clock_duration(0), "00:00");
+        assert_eq!(format_clock_duration(65), "01:05");
+        assert_eq!(format_clock_duration(3661), "01:01:01");
+        assert_eq!(format_clock_time(23, 5, 9, true), "23:05:09");
+        assert_eq!(format_clock_time(0, 0, 0, false), "12:00:00 AM");
+        assert_eq!(format_clock_time(12, 0, 0, false), "12:00:00 PM");
+        assert_eq!(format_clock_time(13, 2, 3, false), "1:02:03 PM");
     }
 
     #[test]

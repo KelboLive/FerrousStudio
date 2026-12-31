@@ -14,6 +14,7 @@ Newest first. What changed for people using the app. Older entries link to work 
 - **TikTok LIVE chat no longer jitters while resizing the dock.** Row heights are only re-measured once the dock width has moved well past the last re-measure, instead of on every resize frame, so chat text stays put while dragging.
 - **Two new video filters: Invert and Sharpen.** Invert flips every colour (alpha unchanged). Sharpen is an unsharp mask with an amount slider from 0 to 2 (default 0.5), identity at 0. Both run on the GPU when the compositor is active and on the CPU otherwise, using the same formula.
 - **Recording markers write a chapter file.** While recording, the Controls dock has an **Add marker** button (and a bindable **Add Recording Marker** hotkey). On stop, markers are written beside the recording as `<name>.chapters.txt` in YouTube chapter format (`HH:MM:SS Title`), one line per marker.
+- **New Clock source.** Shows the current local time (24-hour or 12-hour), a countdown from a set length (holds at zero), or a stopwatch counting up, rendered with the same font, colour, outline and alignment controls as Text. The picture only re-renders when the displayed second changes.
 
 ## v1.3.1 - 2026-12-31
 
