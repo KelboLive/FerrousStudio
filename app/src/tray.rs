@@ -953,6 +953,8 @@ impl eframe::App for ShellApp {
         // eframe does not run `ui` for a hidden window, so the hotkey queue is drained here too:
         // a chord registered with Windows must still perform its action from the tray.
         self.inner.poll_hotkeys(ctx);
+        // So is the TikTok chat: its gifts are counted from these events, and the queue has an end.
+        self.inner.poll_tiktok_chat();
         // A restore in the previous pass asked for the window to be raised; `Visible(true)` is
         // applied at the end of that pass, so the OS can only raise it now.
         if self.focus_next {

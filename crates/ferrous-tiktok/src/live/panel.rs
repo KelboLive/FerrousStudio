@@ -1349,6 +1349,13 @@ impl LiveChat {
             self.eased_target = self.shown_offset;
         }
         if self.follow {
+            // Back from being hidden, with pages of new chat: start near the end, don't race past it.
+            let page = out.inner_rect.height();
+            if max - self.shown_offset > 3.0 * page {
+                self.shown_offset = max - page;
+                self.eased_target = self.shown_offset;
+                self.velocity = 0.0;
+            }
             if self.animate {
                 self.eased_target += (max - self.eased_target) * (1.0 - (-dt * 9.0).exp());
                 let (stiff, damp) = (60.0_f32, 2.0 * 60.0_f32.sqrt());
@@ -2098,13 +2105,14 @@ mod tests {
             assert!(c.feed[0].height.unwrap_or_default() > 0.0);
             c.row_heights[0]
         };
-        let soon = Instant::now() + Duration::from_millis(100);
-        let half = Instant::now() - Duration::from_millis(210);
+        // Times are taken right before each frame: a slow first one must not eat the animation.
+        let soon = || Instant::now() + Duration::from_secs(60);
         // The first frame goes by an estimate; drawing the row measures it.
-        height(soon, true, false);
+        height(soon(), true, false);
         let settled = height(Instant::now() - Duration::from_secs(1), true, false);
-        assert_eq!(height(soon, true, false), settled);
-        let (waiting, entering) = (height(soon, true, true), height(half, true, true));
+        assert_eq!(height(soon(), true, false), settled);
+        let waiting = height(soon(), true, true);
+        let entering = height(Instant::now() - Duration::from_millis(120), true, true);
         assert!(waiting < entering && entering < settled);
         assert_eq!(height(Instant::now(), false, true), settled);
     }

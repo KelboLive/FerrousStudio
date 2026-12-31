@@ -11,6 +11,8 @@ Newest first. What changed for people using the app. Older entries link to work 
 - **A busy TikTok LIVE chat uses much less of the graphics card.** **Settings → Appearance → Window frame rate** now
   covers everything that moves in the window. Animations used to skip it, and could redraw the whole window more than
   600 times a second. Floating hearts no longer send new letters to the card on every frame either.
+- **TikTok LIVE counts everything while Ferrous Studio is minimized.** A busy room filled the chat's waiting line in about
+  a quarter of an hour, and later messages, gifts and diamonds were lost.
 - The TikTok LIVE counters fade softly from one number to the next. The digits used to be cut off while they changed.
 
 - **A recovered 9:16 recording is joined reliably.** When a recording was interrupted and recovered, its vertical

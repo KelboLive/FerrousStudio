@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 359
-**Total lines:** 269,995
+**Total lines:** 270,014
 
 ## app
 
@@ -26,7 +26,7 @@ files is the most expensive thing a task can do.
 | `app\src\eric.rs` | 1335 | Prefs, from_settings, motion, Mood, tilt, Eyes, Mouth, Light, React, Face, +12 more |
 | `app\src\app\dialogs.rs` | 1311 | report_window, add_source_window, projector_window, resize_confirm_window, source_projector_window, session_prompt_window, obs_wizard_window, import_report_window, mixer_rename_window, stop_question, +6 more |
 | `app\src\kit.rs` | 1171 | card, heading, one_line, note, trouble, label, pair, field, form_menu, menu_group, +24 more |
-| `app\src\tray.rs` | 1160 | ShellApp, new |
+| `app\src\tray.rs` | 1162 | ShellApp, new |
 | `app\src\setup.rs` | 1066 | Platform, Outcome, Setup, Around, new, show |
 | `app\src\theme.rs` | 1007 | Palette, high_contrast, patterns, calm, fade_time, system_calm, sync_access, set, bg, panel, +70 more |
 | `app\src\app\controls.rs` | 998 | StartKind, ReplayFollow, replay_with_stream, start_in_background, is_starting, poll_starts, live_output_running, set_output_mode, has_output_switch, output_switch, +6 more |
@@ -113,7 +113,7 @@ files is the most expensive thing a task can do.
 | `app\src\starter_stingers.rs` | 112 | StarterStinger, is_playing_from, use_in |
 | `app\src\app\remote_tick.rs` | 104 | tick_remote |
 | `app\src\app\scene_save.rs` | 100 | Outcome, SceneSaveWorker, start, save, flush, drain_outcomes |
-| `app\src\app\tiktok_tick.rs` | 76 | ensure_tiktok, tiktok_tick, save_settings |
+| `app\src\app\tiktok_tick.rs` | 85 | ensure_tiktok, poll_tiktok_chat, tiktok_tick, save_settings |
 | `app\src\app\audio_devices.rs` | 54 | audio_slot, strip_audio_slot, device_notice_toasts |
 | `app\build.rs` | 48 | Embeds the application icon and the Windows application manifest (Common Controls v6, Windows |
 | `app\src\brand.rs` | 36 | window_icon, logo_texture |
@@ -497,7 +497,7 @@ files is the most expensive thing a task can do.
 | file | lines | what it holds |
 |---|---:|---|
 | `crates\ferrous-tiktok\src\live\panel\view.rs` | 2988 | View, like, gift, Act, GiftAction, draw, repost_ui, Rows, row |
-| `crates\ferrous-tiktok\src\live\panel.rs` | 2363 | ChatSettings, Tab, Portrait, new, of, LiveChat, is_connected, is_watching, is_live, connect, +3 more |
+| `crates\ferrous-tiktok\src\live\panel.rs` | 2371 | ChatSettings, Tab, Portrait, new, of, LiveChat, is_connected, is_watching, is_live, connect, +3 more |
 | `crates\ferrous-tiktok\src\service\session.rs` | 1438 | DockSettings, used_title, DockConfig, AccountState, is_ready, username, needs_sign_in, LiveStatus, ChatStatus, ChatStats, +26 more |
 | `crates\ferrous-tiktok\src\dock.rs` | 1155 | TikTokDock, new, tiktok_enabled, is_ready, username, is_live, is_starting, needs_sign_in, request_start, cancel_start, +7 more |
 | `crates\ferrous-tiktok\src\live\conn.rs` | 696 | LiveRoom, connect, drain |

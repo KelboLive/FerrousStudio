@@ -17,6 +17,15 @@ impl FerrousApp {
         self.tiktok = crate::tiktok::TikTok::new(ctx);
     }
 
+    /// Takes in what the TikTok LIVE chat received. Also runs while the window is hidden: only
+    /// drawing used to do it, so a minimised window filled the queue (4,096 events) and lost the rest,
+    /// gifts and diamonds included.
+    pub fn poll_tiktok_chat(&mut self) {
+        if let Some(t) = &mut self.tiktok {
+            t.chat.poll();
+        }
+    }
+
     /// Once a frame: start the stream when its TikTok LIVE room is ready, end the room when the stream
     /// stops, and keep the dock's settings saved.
     pub(super) fn tiktok_tick(&mut self) {
