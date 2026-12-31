@@ -253,6 +253,7 @@ pub struct Skipped {
     pub reason: String,
 }
 
+/// Machine and FFmpeg facts recorded with an auto-tune result.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HostInfo {
     pub os: String,

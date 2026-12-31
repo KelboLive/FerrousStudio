@@ -284,6 +284,7 @@ static MAPS: std::sync::LazyLock<parking_lot_free::Cache> =
 mod parking_lot_free {
     use std::sync::{Arc, Mutex};
 
+    /// Lock-protected cache of transition maps.
     #[derive(Default)]
     pub struct Cache(pub Mutex<Vec<super::MapEntry>>);
 

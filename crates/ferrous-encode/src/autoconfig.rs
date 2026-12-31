@@ -5,12 +5,14 @@ use ferrous_core::{EncoderSettings, RateControl, Settings};
 
 use crate::catalog::{Codec, EncoderInfo, Vendor};
 
+/// What the recommendation optimises for: streaming or recording.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Goal {
     Streaming,
     Recording,
 }
 
+/// Inputs for picking an encoder, output size, frame rate and bitrate.
 #[derive(Clone, Debug)]
 pub struct Inputs<'a> {
     pub goal: Goal,
@@ -25,6 +27,7 @@ pub struct Inputs<'a> {
     pub platform_max_kbps: u32,
 }
 
+/// Chosen output size, frame rate, encoder settings and the reasons for them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Recommendation {
     pub base: (u32, u32),
@@ -85,6 +88,7 @@ fn ideal_kbps(w: u32, h: u32, fps: u32) -> u32 {
     (4000.0 * px * motion).round() as u32
 }
 
+/// Picks encoder, output size, frame rate and bitrate from the inputs.
 pub fn recommend(i: &Inputs<'_>) -> Recommendation {
     let mut notes = Vec::new();
     let base = i.display;

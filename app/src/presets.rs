@@ -12,6 +12,7 @@
 
 use ferrous_core::{RateControl, RecordingFormat, Settings};
 
+/// A built-in settings preset.
 pub struct Preset {
     pub id: &'static str,
     pub name: &'static str,
@@ -69,14 +70,17 @@ impl Preset {
     }
 }
 
+/// All built-in presets.
 pub fn all() -> &'static [Preset] {
     PRESETS
 }
 
+/// Finds a preset by id.
 pub fn find(id: &str) -> Option<&'static Preset> {
     PRESETS.iter().find(|preset| preset.id == id)
 }
 
+/// The built-in preset table.
 pub static PRESETS: &[Preset] = &[
     Preset {
         id: "twitch_1080p60",

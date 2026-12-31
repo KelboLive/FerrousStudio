@@ -34,7 +34,9 @@ use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::CloseFrame;
 use tungstenite::{Message, WebSocket};
 
+/// Default port for the obs-websocket-compatible server.
 pub const DEFAULT_PORT: u16 = 4455;
+/// Protocol version reported to clients.
 pub const RPC_VERSION: u64 = 1;
 
 /// How long a new connection has to finish its TLS and WebSocket handshakes.
@@ -56,32 +58,52 @@ pub struct TlsConfig {
 
 /// obs-websocket request status codes used here.
 pub mod status {
+    /// Request succeeded.
     pub const SUCCESS: u16 = 100;
+    /// Request had no request type.
     pub const MISSING_REQUEST_TYPE: u16 = 203;
+    /// Unknown request type.
     pub const UNKNOWN_REQUEST_TYPE: u16 = 204;
+    /// Generic request error.
     pub const GENERIC_ERROR: u16 = 205;
+    /// A required request field was missing.
     pub const MISSING_REQUEST_FIELD: u16 = 300;
+    /// A request field was invalid.
     pub const INVALID_REQUEST_FIELD: u16 = 400;
+    /// Output is already running.
     pub const OUTPUT_RUNNING: u16 = 500;
+    /// Output is not running.
     pub const OUTPUT_NOT_RUNNING: u16 = 501;
+    /// Studio Mode is not active.
     pub const STUDIO_MODE_NOT_ACTIVE: u16 = 506;
+    /// Requested resource was not found.
     pub const RESOURCE_NOT_FOUND: u16 = 600;
 }
 
 /// Event subscription categories (obs-websocket `EventSubscription`).
 pub mod intent {
+    /// General events.
     pub const GENERAL: u64 = 1 << 0;
+    /// Scene events.
     pub const SCENES: u64 = 1 << 2;
+    /// Input (source) events.
     pub const INPUTS: u64 = 1 << 3;
+    /// Transition events.
     pub const TRANSITIONS: u64 = 1 << 4;
+    /// Output events.
     pub const OUTPUTS: u64 = 1 << 6;
+    /// Scene item events.
     pub const SCENE_ITEMS: u64 = 1 << 7;
+    /// User-interface events.
     pub const UI: u64 = 1 << 10;
+    /// All event subscription categories.
     pub const ALL: u64 = (1 << 11) - 1;
 }
 
+/// A remote reply: JSON value, or a status code and message.
 pub type Reply = Result<Value, (u16, String)>;
 
+/// One request handed from the socket thread to the engine.
 pub struct RemoteCall {
     pub request_type: String,
     pub data: Value,
@@ -123,6 +145,7 @@ struct Client {
     tx: Sender<(u64, String)>,
 }
 
+/// obs-websocket-compatible server on its own thread.
 pub struct RemoteServer {
     port: u16,
     tls: bool,
@@ -235,6 +258,7 @@ impl RemoteServer {
         })
     }
 
+    /// Port the server is bound to.
     pub fn port(&self) -> u16 {
         self.port
     }
@@ -244,6 +268,7 @@ impl RemoteServer {
         self.tls
     }
 
+    /// Number of connected clients.
     pub fn client_count(&self) -> usize {
         self.connected.load(Ordering::Relaxed)
     }

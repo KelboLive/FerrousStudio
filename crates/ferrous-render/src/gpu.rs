@@ -65,6 +65,7 @@ impl CanvasTarget {
     /// arrays with this; a renderer only ever allocates the targets it composes.
     pub const SLOTS: usize = 3;
 
+    /// Stable index: Program 0, Preview 1, Vertical 2.
     pub fn index(self) -> usize {
         match self {
             CanvasTarget::Program => 0,
@@ -1086,16 +1087,19 @@ impl EncoderGroupOptions {
         }
     }
 
+    /// Sets whether the encoder uses dynamic bitrate.
     pub const fn with_dynamic_bitrate(mut self, dynamic: bool) -> Self {
         self.dynamic_bitrate = dynamic;
         self
     }
 
+    /// Sets the packet queue capacity.
     pub const fn with_queue_capacity(mut self, capacity: usize) -> Self {
         self.queue_capacity = capacity;
         self
     }
 
+    /// Sets the queue overflow policy.
     pub const fn with_overflow(mut self, overflow: ferrous_nvenc::share::OverflowPolicy) -> Self {
         self.overflow = overflow;
         self
@@ -2793,6 +2797,7 @@ fn settle(queue: &wgpu::Queue) {
     let _ = queue;
 }
 
+/// GPU compositor (wgpu/DX12) for the canvases.
 pub struct GpuCompositor {
     pub(crate) device: wgpu::Device,
     queue: wgpu::Queue,
@@ -3148,6 +3153,7 @@ impl GpuCompositor {
         self.software
     }
 
+    /// Creates a compositor for a `width` x `height` canvas.
     pub fn new(width: u32, height: u32) -> anyhow::Result<Self> {
         // Tests create devices on many threads at once; see `DEVICE_CREATION_LOCK`.
         #[cfg(test)]
@@ -3583,6 +3589,7 @@ impl GpuCompositor {
         self.on_window
     }
 
+    /// Current canvas size.
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
     }
@@ -3734,6 +3741,7 @@ impl GpuCompositor {
         Ok(())
     }
 
+    /// Number of cached source textures.
     pub fn cached_textures(&self) -> usize {
         self.cache.len()
     }
@@ -3939,11 +3947,13 @@ impl GpuCompositor {
         }
     }
 
+    /// Adapter LUID; always `None` off Windows.
     #[cfg(not(windows))]
     pub fn adapter_luid(&self) -> Option<i64> {
         None
     }
 
+    /// Name of the adapter in use.
     pub fn adapter_name(&self) -> &str {
         &self.adapter_name
     }
@@ -4482,6 +4492,7 @@ impl GpuCompositor {
         key
     }
 
+    /// Composes `layers` into one picture.
     pub fn compose(&mut self, layers: &[Layer<'_>]) -> VideoFrame {
         self.compose_into(layers, Vec::new(), false)
     }

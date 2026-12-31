@@ -50,6 +50,7 @@ pub enum OutputPhase {
 }
 
 impl OutputPhase {
+    /// Lowercase name for this phase.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Starting => "starting",
@@ -97,6 +98,7 @@ pub enum StopStatus {
 }
 
 impl StopStatus {
+    /// Lowercase name for this stop status.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Stopped => "stopped",
@@ -105,6 +107,7 @@ impl StopStatus {
         }
     }
 
+    /// Lifecycle phase this stop status corresponds to.
     pub fn phase(self) -> OutputPhase {
         match self {
             Self::Stopped => OutputPhase::Stopped,
@@ -144,6 +147,7 @@ pub enum StopOutcome {
 }
 
 impl StopOutcome {
+    /// Lowercase name for this stop outcome.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Stopped => "stopped",
@@ -218,6 +222,7 @@ impl StopReport {
         matches!(self.status, StopStatus::Stopped | StopStatus::Cancelled)
     }
 
+    /// Lifecycle phase for this stop report.
     pub fn phase(&self) -> OutputPhase {
         self.status.phase()
     }
@@ -339,6 +344,7 @@ pub struct StartCancel {
 }
 
 impl StartCancel {
+    /// Creates an uncanceled start-cancellation token.
     pub fn new() -> Self {
         Self::default()
     }
@@ -348,6 +354,7 @@ impl StartCancel {
         self.cancelled.store(true, Ordering::Release);
     }
 
+    /// Whether cancellation was requested.
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }

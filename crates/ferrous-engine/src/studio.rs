@@ -115,10 +115,12 @@ fn program_name(scenes: &SceneCollection) -> Option<String> {
 }
 
 impl StudioState {
+    /// Whether Studio Mode is on.
     pub fn enabled(&self) -> bool {
         self.enabled
     }
 
+    /// Name of the preview scene, if any.
     pub fn preview(&self) -> Option<&str> {
         self.preview.as_deref()
     }

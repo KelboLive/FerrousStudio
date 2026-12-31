@@ -40,6 +40,7 @@ pub trait PictureDecoder {
     ) -> anyhow::Result<()>;
 }
 
+/// Native decoder running on its own thread.
 pub struct NativeDecoder {
     /// Transport bytes plus the local receive time of the message that carried them.
     tx: Option<Sender<(Vec<u8>, u64)>>,
@@ -50,6 +51,7 @@ pub struct NativeDecoder {
 }
 
 impl NativeDecoder {
+    /// Starts the decoder thread.
     pub fn start(
         w: u32,
         h: u32,

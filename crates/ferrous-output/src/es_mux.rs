@@ -14,6 +14,7 @@ pub enum EsKind {
 }
 
 impl EsKind {
+    /// The `EsKind` for an FFmpeg format name, if known.
     pub fn from_format(f: &str) -> Option<Self> {
         match f {
             "h264" => Some(Self::H264),
@@ -48,6 +49,7 @@ pub struct EsMux {
 }
 
 impl EsMux {
+    /// Creates a muxer for `kind` at `fps` and `size`.
     pub fn new(kind: EsKind, fps: u32, size: (u32, u32)) -> Self {
         Self {
             kind,

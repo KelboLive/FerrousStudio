@@ -41,6 +41,7 @@ use crate::gpu_path::{GpuPath, MAX_CONSECUTIVE_FAILURES};
 use crate::native::{Decoded, PictureDecoder};
 use crate::tsdemux::{AccessUnit, VideoCodec};
 
+/// Media Foundation hardware decoder.
 pub struct MfDecoder {
     /// The device, the transform and the manager that binds one to the other; replaced when the
     /// compositor turns out to draw on another adapter (see `repair_adapter`).
@@ -158,6 +159,7 @@ fn size_attr(w: u32, h: u32) -> u64 {
 }
 
 impl MfDecoder {
+    /// Creates a decoder for `codec` at `w` x `h`.
     pub fn new(codec: VideoCodec, w: u32, h: u32) -> anyhow::Result<Self> {
         // SAFETY: plain initialisation calls. Already initialised on this thread is fine (S_FALSE).
         unsafe {

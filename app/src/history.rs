@@ -31,6 +31,7 @@ const CHECK_EVERY: Duration = Duration::from_millis(150);
 /// channel's id, name and volume.
 pub type Faders = Vec<(String, String, f32)>;
 
+/// Undo/redo history of scene collections and faders.
 pub struct History {
     /// The faders as they are now; see [`History::note_faders`].
     faders: Faders,
@@ -221,6 +222,7 @@ fn describe_items(old: &[SceneItem], new: &[SceneItem]) -> String {
 }
 
 impl History {
+    /// Creates history seeded with the current collection.
     pub fn new(now: &SceneCollection) -> Self {
         Self {
             undo: Vec::new(),
@@ -304,10 +306,12 @@ impl History {
         self.settle(now);
     }
 
+    /// Whether an undo step is available.
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
 
+    /// Whether a redo step is available.
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }
@@ -322,6 +326,7 @@ impl History {
         self.step(now, prev, true)
     }
 
+    /// Restores the next snapshot into `now`.
     pub fn redo(&mut self, now: &mut SceneCollection) -> bool {
         self.settle(now);
         let Some(next) = self.redo.pop() else {

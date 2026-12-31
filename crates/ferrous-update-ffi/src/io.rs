@@ -16,10 +16,12 @@ pub(crate) const MAX_SIGNATURE_BYTES: u64 = 4096;
 /// The hash reads in chunks of this size, so memory use does not depend on the file size.
 pub(crate) const HASH_CHUNK: usize = 256 * 1024;
 
+/// A failed update check: an FFI error code plus a human-readable message.
 #[derive(Debug)]
 pub struct Fail(pub FerrousUpdateCode, pub String);
 
 impl Fail {
+    /// Builds a `Fail` from a code and message.
     pub fn new(code: FerrousUpdateCode, message: impl Into<String>) -> Self {
         Fail(code, message.into())
     }
@@ -99,6 +101,7 @@ pub fn read_bounded(path: &Path, max: u64, what: &str) -> Result<Vec<u8>, Fail> 
     Ok(bytes)
 }
 
+/// Lowercase hex encoding of `bytes`.
 pub fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -109,6 +112,7 @@ pub fn hex(bytes: &[u8]) -> String {
     s
 }
 
+/// Lowercase hex SHA-256 digest of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }

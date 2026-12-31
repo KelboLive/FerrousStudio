@@ -22,6 +22,7 @@ const DEFAULT_FONTS: &[&str] = &[
     "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
 ];
 
+/// Resolves a font name or path to a font file, if found.
 pub fn resolve_font(font: &str) -> Option<PathBuf> {
     let f = font.trim();
     if !f.is_empty() {
@@ -43,6 +44,7 @@ pub fn resolve_font(font: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// How text is rendered: size, colours, alignment and wrap width.
 pub struct TextStyleConfig {
     pub size: f32,
     pub bgra: [u8; 4],
@@ -164,6 +166,7 @@ pub fn render_text(font: &Font, text: &str, st: &TextStyleConfig) -> VideoFrame 
 /// that the read now happens on the watcher thread, not on the render thread.
 const RELOAD_EVERY: Duration = Duration::from_secs(1);
 
+/// A text source, optionally re-reading a file.
 pub struct TextSource {
     font: Font,
     style: TextStyleConfig,
@@ -178,6 +181,7 @@ pub struct TextSource {
 }
 
 impl TextSource {
+    /// Creates a text source, resolving its font.
     pub fn new(
         text: &str,
         from_file: Option<PathBuf>,

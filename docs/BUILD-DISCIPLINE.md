@@ -1,6 +1,6 @@
 # Build discipline
 
-Measured on this machine (2026-12-08), because the numbers decide the rules:
+Measured on this machine (2026-12-08, release row re-measured 2026-12-31), because the numbers decide the rules:
 
 | command | time | when |
 |---|---:|---|
@@ -8,9 +8,9 @@ Measured on this machine (2026-12-08), because the numbers decide the rules:
 | `cargo test -p <crate>` (dev) | ~40 s first time, seconds after | unit tests for the crate you changed |
 | `cargo nextest run -p <crate>` | similar, better output | preferred for test runs (installed) |
 | `cargo test --workspace` | ~7 min | **once per batch**, not per task |
-| `cargo build -p ferrous --release` | **2 m 47 s** | only when a screenshot, bench or probe needs the binary |
+| `cargo build -p ferrous --release` | **~7 m 56 s** (fat LTO, 2026-12-31) | only when a screenshot, bench or probe needs the binary |
 
-The ratio is the point: a release build costs **~100×** a `cargo check`. A task that verifies each
+The ratio is the point: a release build costs **~280×** a `cargo check`. A task that verifies each
 edit with a release build spends almost all of its time linking.
 
 ## Rules
@@ -43,9 +43,17 @@ edit -> pwsh -File tools/verify.ps1 -Crate <crate>   (check, test, clippy, fmt, 
      -> (batch) screenshots / probes / benches
 ```
 
-`tools/verify.ps1 -Full` is the merge equivalent (workspace clippy, fmt, tests, doc gates).
+`tools/verify.ps1 -Full` is the merge equivalent (workspace clippy, fmt, tests, doc gates) but
+**not** CI-equivalent: CI additionally runs actionlint, `python -m unittest discover -s tools`,
+`cargo machete`, `cargo deny check`, `cargo doc` and nextest plus doc tests (see `CONTRIBUTING.md`).
 
 The merge adds `cargo test --workspace` and `cargo clippy --workspace` once, on a quiet machine.
+
+**CI release LTO override:** `.github/workflows/windows.yml` (build job) sets
+`CARGO_PROFILE_RELEASE_LTO` to `thin` on `refs/tags/v*` and `off` otherwise, and
+`CARGO_PROFILE_RELEASE_CODEGEN_UNITS` to `1` / `16` respectively, overriding the local
+`lto = "fat"` in `Cargo.toml` — so a CI release build is not bit-identical in optimisation to a
+local fat-LTO build.
 
 ## sccache (installed 2026-12-08; opt-in since 2026-12-09)
 

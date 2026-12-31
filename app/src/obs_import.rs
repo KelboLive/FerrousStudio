@@ -52,6 +52,7 @@ impl Found {
     }
 }
 
+/// The OBS import wizard.
 pub struct Wizard {
     install: Option<ObsInstall>,
     found: Vec<Found>,
@@ -65,6 +66,7 @@ pub struct Wizard {
 }
 
 impl Wizard {
+    /// Opens the wizard, detecting an OBS install.
     pub fn open() -> Self {
         Self::with(ferrous_core::import_obs::detect())
     }
@@ -104,6 +106,7 @@ impl Wizard {
         self.done = true;
     }
 
+    /// Draws the wizard; returns what it decided.
     pub fn ui(&mut self, ctx: &egui::Context, prefs: Prefs) -> Outcome {
         let mut eric = std::mem::replace(&mut self.eric, Eric::new(1));
         let out = if self.done {

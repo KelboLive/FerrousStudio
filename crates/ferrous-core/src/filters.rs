@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+/// Saved audio-filter settings (processing lives in `ferrous-audio`). Serialized with a `kind` tag.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AudioFilter {
@@ -117,6 +118,7 @@ fn bg_fps() -> u32 {
     20
 }
 
+/// Saved video-filter settings (processing lives in `ferrous-render`). Serialized with a `kind` tag.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum VideoFilter {
@@ -227,5 +229,7 @@ impl<T> Filter<T> {
     }
 }
 
+/// Ordered, enabled-flagged audio filters for one source or mixer channel.
 pub type AudioFilters = Vec<Filter<AudioFilter>>;
+/// Ordered, enabled-flagged video filters for one scene item.
 pub type VideoFilters = Vec<Filter<VideoFilter>>;

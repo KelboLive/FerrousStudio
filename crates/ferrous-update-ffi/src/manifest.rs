@@ -21,6 +21,7 @@ pub(crate) const MAX_URL_CHARS: usize = 2048;
 /// An asset larger than this (16 GiB) is not a plausible installer.
 pub(crate) const MAX_ASSET_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
+/// A parsed update manifest.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Manifest {
     pub schema: String,
@@ -32,6 +33,7 @@ pub struct Manifest {
     pub assets: Vec<Asset>,
 }
 
+/// One downloadable asset in a manifest (OS, arch, kind, URL, size, hash).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Asset {
     pub os: String,

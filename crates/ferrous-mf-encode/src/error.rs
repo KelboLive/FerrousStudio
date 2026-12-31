@@ -27,6 +27,7 @@ pub enum ErrorClass {
 }
 
 impl ErrorClass {
+    /// Lowercase name for the error class.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Device => "device",
@@ -43,6 +44,7 @@ impl fmt::Display for ErrorClass {
     }
 }
 
+/// Failure from the Media Foundation encoder probe/encode path.
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
     #[error("{0}")]
@@ -63,6 +65,7 @@ pub enum Error {
 }
 
 impl Error {
+    /// Which class this error belongs to.
     pub fn class(&self) -> ErrorClass {
         match self {
             Self::Device(_) => ErrorClass::Device,
@@ -93,4 +96,5 @@ impl Error {
     }
 }
 
+/// Result alias for this crate's `Error`.
 pub type Result<T> = std::result::Result<T, Error>;

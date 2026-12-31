@@ -13,6 +13,7 @@ struct Utilization {
     memory: u32,
 }
 
+/// NVML handle for GPU utilisation, clocks and encoder sessions.
 pub struct Nvml {
     // Keeps the library loaded while the function pointers are in use.
     _lib: libloading::Library,
@@ -58,6 +59,7 @@ impl Drop for Nvml {
 unsafe impl Send for Nvml {}
 
 impl Nvml {
+    /// Loads nvml.dll and opens the first GPU, or `None` if unavailable.
     pub fn new() -> Option<Self> {
         // SAFETY: loading NVIDIA's driver library and looking up its documented C entry points.
         unsafe {

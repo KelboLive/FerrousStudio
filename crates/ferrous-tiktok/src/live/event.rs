@@ -4,6 +4,7 @@ use prost::Message;
 
 use super::proto;
 
+/// A viewer in the live room.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Viewer {
     pub id: i64,
@@ -55,6 +56,7 @@ pub struct GiftInfo {
     pub diamonds: u32,
 }
 
+/// An interpreted live-room event from the room connection.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// Joined the room (it exists and is live).

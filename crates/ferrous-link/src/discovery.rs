@@ -11,11 +11,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::protocol::CodecKind;
 
+/// Multicast group for sender discovery.
 pub const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 77);
+/// UDP port for sender discovery.
 pub const PORT: u16 = 47777;
 
 type Ifaces = Vec<(Ipv4Addr, Option<Ipv4Addr>)>;
 
+/// A sender's discovery announcement.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Announcement {
     pub ember_link: u32,
@@ -55,6 +58,7 @@ pub fn names_match(a: &Announcement, typed: &str) -> bool {
 }
 
 impl Announcement {
+    /// `host:port` for this announcement.
     pub fn address(&self) -> String {
         format!("{}:{}", self.host, self.port)
     }

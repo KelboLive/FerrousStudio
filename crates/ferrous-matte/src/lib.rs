@@ -13,6 +13,7 @@ pub const SIZE: usize = 192;
 
 static MODEL: &[u8] = include_bytes!("../../../assets/models/pphumanseg_2023mar.onnx");
 
+/// Runs the embedded person-segmentation model to produce a foreground mask.
 pub struct Segmenter {
     plan: Arc<TypedRunnableModel>,
     /// Reused network input (CHW, normalised).
@@ -20,6 +21,7 @@ pub struct Segmenter {
 }
 
 impl Segmenter {
+    /// Loads the embedded ONNX model into a runnable plan.
     pub fn new() -> anyhow::Result<Self> {
         let plan = tract_onnx::onnx()
             .model_for_read(&mut &MODEL[..])?

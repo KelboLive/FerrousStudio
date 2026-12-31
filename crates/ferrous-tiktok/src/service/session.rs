@@ -106,6 +106,7 @@ impl DockSettings {
     }
 }
 
+/// Configuration for the TikTok dock.
 #[derive(Debug, Clone, Default)]
 pub struct DockConfig {
     /// Where to remember a running room so a crash can't leave it open.
@@ -197,6 +198,7 @@ pub struct ChatStats {
     pub gifts: u32,
 }
 
+/// A point-in-time snapshot of live-chat state.
 #[cfg(feature = "live")]
 #[derive(Debug, Clone, Default)]
 pub struct ChatSnapshot {

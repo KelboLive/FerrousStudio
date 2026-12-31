@@ -144,6 +144,7 @@ pub fn gpu_capture() -> bool {
     GPU_CAPTURE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// A picture (and optionally audio) source the engine can poll.
 pub trait Source: Send {
     /// Latest frame, or `None` if nothing has arrived yet.
     fn latest_frame(&mut self) -> Option<VideoFrame>;

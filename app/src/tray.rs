@@ -801,6 +801,7 @@ pub struct ShellApp {
 }
 
 impl ShellApp {
+    /// Wraps `FerrousApp` with tray and window handling.
     pub fn new(cc: &eframe::CreationContext<'_>, inner: FerrousApp) -> Self {
         let close_to_tray = cc
             .storage

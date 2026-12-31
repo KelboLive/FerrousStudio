@@ -10,6 +10,7 @@ use windows::Win32::System::Performance::{
     PDH_HQUERY, PDH_MORE_DATA,
 };
 
+/// One GPU sample: per-process engine use, Ferrous's own engines, and VRAM.
 pub struct GpuSample {
     pub per_pid: HashMap<u32, f32>,
     /// Ferrous's own use per engine type ("3D", "Copy", ...), busiest queue of each type.
@@ -18,6 +19,7 @@ pub struct GpuSample {
     pub vram_per_pid: HashMap<u32, u64>,
 }
 
+/// PDH query for GPU engine use and VRAM, Windows only.
 pub struct GpuCounters {
     query: PDH_HQUERY,
     engine: PDH_HCOUNTER,
@@ -128,6 +130,7 @@ unsafe fn read_array(
 }
 
 impl GpuCounters {
+    /// Opens the PDH query and adds the GPU counters.
     pub fn new() -> Result<Self, String> {
         unsafe {
             let mut query = PDH_HQUERY::default();
@@ -173,6 +176,7 @@ impl GpuCounters {
         }
     }
 
+    /// Collects one sample, or `None` if collection failed.
     pub fn sample(&mut self) -> Option<GpuSample> {
         unsafe {
             if PdhCollectQueryData(self.query) != 0 {

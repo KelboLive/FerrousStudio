@@ -17,12 +17,14 @@ pub struct PushFrame {
     pub payload: Vec<u8>,
 }
 
+/// Keepalive message for a room.
 #[derive(Clone, PartialEq, Message)]
 pub struct Heartbeat {
     #[prost(uint64, tag = "1")]
     pub room_id: u64,
 }
 
+/// Request to enter a live room.
 #[derive(Clone, PartialEq, Message)]
 pub struct EnterRoom {
     #[prost(int64, tag = "1")]
@@ -46,6 +48,7 @@ pub struct Response {
     pub needs_ack: bool,
 }
 
+/// A method plus its protobuf payload.
 #[derive(Clone, PartialEq, Message)]
 pub struct Envelope {
     #[prost(string, tag = "1")]
@@ -54,6 +57,7 @@ pub struct Envelope {
     pub payload: Vec<u8>,
 }
 
+/// A TikTok user as sent on the wire.
 #[derive(Clone, PartialEq, Message)]
 pub struct User {
     #[prost(int64, tag = "1")]
@@ -80,6 +84,7 @@ pub struct Identity {
     pub moderator: bool,
 }
 
+/// A chat message from the room.
 #[derive(Clone, PartialEq, Message)]
 pub struct Chat {
     #[prost(message, optional, tag = "2")]
@@ -90,6 +95,7 @@ pub struct Chat {
     pub identity: Option<Identity>,
 }
 
+/// A like event from the room.
 #[derive(Clone, PartialEq, Message)]
 pub struct Like {
     #[prost(int32, tag = "2")]
@@ -100,12 +106,14 @@ pub struct Like {
     pub user: Option<User>,
 }
 
+/// Image URLs (avatar, gift panel picture).
 #[derive(Clone, PartialEq, Message)]
 pub struct Image {
     #[prost(string, repeated, tag = "1")]
     pub urls: Vec<String>,
 }
 
+/// Details of a gift: picture, icon and diamond value.
 #[derive(Clone, PartialEq, Message)]
 pub struct GiftDetails {
     /// The gift's picture as shown in TikTok's gift panel.
@@ -122,6 +130,7 @@ pub struct GiftDetails {
     pub name: String,
 }
 
+/// A gift sent in the room.
 #[derive(Clone, PartialEq, Message)]
 pub struct Gift {
     #[prost(int32, tag = "2")]
@@ -138,6 +147,7 @@ pub struct Gift {
     pub details: Option<GiftDetails>,
 }
 
+/// A member joining or leaving the room.
 #[derive(Clone, PartialEq, Message)]
 pub struct Member {
     #[prost(message, optional, tag = "2")]
@@ -146,6 +156,7 @@ pub struct Member {
     pub action: i32,
 }
 
+/// A social action (follow, share) in the room.
 #[derive(Clone, PartialEq, Message)]
 pub struct Social {
     #[prost(message, optional, tag = "2")]
@@ -154,6 +165,7 @@ pub struct Social {
     pub action: i64,
 }
 
+/// Viewer counts for the room.
 #[derive(Clone, PartialEq, Message)]
 pub struct RoomUserSeq {
     #[prost(int64, tag = "3")]
@@ -162,6 +174,7 @@ pub struct RoomUserSeq {
     pub total_viewers: i64,
 }
 
+/// A room control action.
 #[derive(Clone, PartialEq, Message)]
 pub struct Control {
     #[prost(int32, tag = "2")]

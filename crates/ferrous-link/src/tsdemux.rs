@@ -10,6 +10,7 @@ const PACKET: usize = 188;
 /// A picture bigger than this is not a picture (it would be a hostile stream growing the buffer).
 const MAX_ACCESS_UNIT: usize = 32 << 20;
 
+/// Hardware video codec carried in the stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoCodec {
     H264,
@@ -23,6 +24,7 @@ pub struct AccessUnit {
     pub data: Vec<u8>,
 }
 
+/// MPEG-TS demultiplexer: bytes in, access units out.
 #[derive(Default)]
 pub struct Demuxer {
     /// Bytes received that don't yet make a whole packet.
@@ -38,6 +40,7 @@ pub struct Demuxer {
 }
 
 impl Demuxer {
+    /// Creates an empty demultiplexer.
     pub fn new() -> Self {
         Self::default()
     }

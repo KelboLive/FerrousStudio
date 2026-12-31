@@ -41,6 +41,7 @@ pub(super) struct View {
 }
 
 impl View {
+    /// Canvas point to screen position.
     pub fn screen(&self, x: f32, y: f32) -> Pos2 {
         self.rect.min + Vec2::new(x, y) * self.scale
     }
@@ -447,6 +448,7 @@ pub(super) struct BarItem {
 }
 
 impl BarItem {
+    /// Creates a floating action-bar item.
     pub fn new(icon: impl Into<Option<Icon>>, text: &'static str, tip: &'static str) -> Self {
         Self {
             icon: icon.into(),
@@ -457,11 +459,13 @@ impl BarItem {
         }
     }
 
+    /// Marks this item as the active one.
     pub fn lit(mut self, lit: bool) -> Self {
         self.lit = lit;
         self
     }
 
+    /// Enables or disables this item.
     pub fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self

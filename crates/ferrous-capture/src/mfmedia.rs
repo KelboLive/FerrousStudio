@@ -194,6 +194,7 @@ fn stamps_cpu_wanted(gpu_capture: bool, gpu_wanted: bool, gpu_frame_published: b
     !gpu_capture || !gpu_wanted || gpu_frame_published
 }
 
+/// A media file source via Media Foundation.
 pub struct MfMediaSource {
     publish: Publish,
     alive: Arc<AtomicBool>,

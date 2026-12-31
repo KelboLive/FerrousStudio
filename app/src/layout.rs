@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::theme;
 
+/// A dockable panel in the main window.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, PartialOrd, Ord)]
 pub enum Dock {
     Preview,
@@ -41,6 +42,7 @@ pub enum Dock {
     Custom(u32),
 }
 
+/// All built-in docks.
 pub const ALL: [Dock; 13] = [
     Dock::Preview,
     Dock::Vertical,
@@ -58,6 +60,7 @@ pub const ALL: [Dock; 13] = [
 ];
 
 impl Dock {
+    /// Stable string id for this dock.
     pub fn id(self) -> &'static str {
         match self {
             Dock::Preview => "preview",
@@ -76,6 +79,7 @@ impl Dock {
             Dock::Custom(_) => "custom",
         }
     }
+    /// Display title for this dock.
     pub fn title(self) -> &'static str {
         match self {
             Dock::Preview => "Preview",
@@ -111,6 +115,7 @@ impl Dock {
 
 // ------------------------------------------------------------------ presets
 
+/// A saved dock arrangement preset.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Preset {
     /// OBS's arrangement: the picture on top, then Scenes, Sources, Audio Mixer, Scene Transitions
@@ -135,6 +140,7 @@ pub enum Preset {
     SimpleNarrow,
 }
 
+/// Presets offered in the layout menu.
 pub const PRESETS: [Preset; 5] = [
     Preset::Ferrous,
     Preset::Classic,
@@ -198,6 +204,7 @@ pub const MIXER_COLUMN_MIN_W: f32 = crate::mixer::STRIP_MIN_W + 2.0 * theme::SPA
 pub const OLD_LAYOUT_NAME: &str = "Before the redesign";
 
 impl Preset {
+    /// Menu label for this preset.
     pub fn label(self) -> &'static str {
         match self {
             Preset::Ferrous => "Ferrous Studio (default)",
@@ -216,6 +223,7 @@ impl Preset {
         matches!(self, Preset::Narrow | Preset::SimpleNarrow)
     }
 
+    /// Builds the dock tree for this preset.
     pub fn build(self) -> DockState<Dock> {
         let mut s = DockState::new(vec![Dock::Preview]);
         let t = s.main_surface_mut();
@@ -283,6 +291,7 @@ impl Preset {
 
 // ------------------------------------------------------------------- layout
 
+/// Dock layout: tree plus reopen anchors.
 pub struct Layout {
     pub tree: DockState<Dock>,
     /// Where a closed dock goes back to: a dock it shared a panel with.
@@ -382,6 +391,7 @@ impl Layout {
         l
     }
 
+    /// Creates a layout from a preset.
     pub fn from_preset(p: Preset) -> Self {
         Self {
             tree: p.build(),
@@ -456,14 +466,17 @@ impl Layout {
         self.mark_dirty();
     }
 
+    /// Where `d` is, if it is open.
     pub fn find(&self, d: Dock) -> Option<TabPath> {
         self.tree.find_tab(&d)
     }
 
+    /// Whether `d` is currently open.
     pub fn is_open(&self, d: Dock) -> bool {
         self.find(d).is_some()
     }
 
+    /// Whether `d` is in a floating window.
     pub fn is_floating(&self, d: Dock) -> bool {
         self.find(d).is_some_and(|p| !p.surface.is_main())
     }
@@ -496,6 +509,7 @@ impl Layout {
             .collect()
     }
 
+    /// Records which dock `d` reopens beside.
     pub fn set_anchor(&mut self, d: Dock, mate: Dock) {
         if self.anchors.insert(d, mate) != Some(mate) {
             self.mark_dirty();
@@ -512,6 +526,7 @@ impl Layout {
         }
     }
 
+    /// Closes `d` if it may be closed.
     pub fn close(&mut self, d: Dock) {
         if !self.can_close(d) {
             return;
@@ -615,6 +630,7 @@ impl Layout {
         }
     }
 
+    /// Number of floating windows with a dock.
     #[cfg(test)]
     pub fn window_count(&self) -> usize {
         self.tree
@@ -648,6 +664,7 @@ pub fn serialize(tree: &DockState<Dock>) -> String {
     ron::to_string(tree).unwrap_or_default()
 }
 
+/// Parses a serialized dock tree.
 pub fn parse(s: &str) -> Option<DockState<Dock>> {
     ron::from_str(s).ok()
 }

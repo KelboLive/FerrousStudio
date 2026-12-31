@@ -59,6 +59,7 @@ pub enum HandleKind {
 }
 
 impl HandleKind {
+    /// All handles, in index order.
     pub const ALL: [HandleKind; 9] = [
         HandleKind::N,
         HandleKind::NE,
@@ -71,6 +72,7 @@ impl HandleKind {
         HandleKind::Rotate,
     ];
 
+    /// Stable index of this handle.
     pub fn index(self) -> usize {
         match self {
             HandleKind::N => 0,
@@ -102,6 +104,7 @@ impl HandleKind {
         }
     }
 
+    /// Whether this is a corner handle (resizes both axes).
     pub fn is_corner(self) -> bool {
         matches!(
             self,
@@ -109,6 +112,7 @@ impl HandleKind {
         )
     }
 
+    /// Whether this is the rotation handle.
     pub fn is_rotate(self) -> bool {
         self == HandleKind::Rotate
     }
@@ -406,10 +410,12 @@ impl HandleDrag {
         self.original
     }
 
+    /// The handle being dragged.
     pub fn handle(&self) -> HandleKind {
         self.handle
     }
 
+    /// What the drag does (resize or crop).
     pub fn mode(&self) -> HandleMode {
         self.mode
     }

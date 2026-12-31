@@ -1,5 +1,6 @@
 //! Every video encoder Ferrous knows how to drive, with the knobs each exposes.
 
+/// Video codec an encoder produces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Codec {
     H264,
@@ -8,6 +9,7 @@ pub enum Codec {
 }
 
 impl Codec {
+    /// Display name for the codec.
     pub fn label(self) -> &'static str {
         match self {
             Codec::H264 => "H.264",
@@ -17,6 +19,7 @@ impl Codec {
     }
 }
 
+/// Who implements the encoder, or which hardware family it uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Vendor {
     Software,
@@ -31,6 +34,7 @@ pub enum Vendor {
 }
 
 impl Vendor {
+    /// Display name for the vendor.
     pub fn label(self) -> &'static str {
         match self {
             Vendor::Software => "Software (CPU)",
@@ -42,11 +46,13 @@ impl Vendor {
             Vendor::Vulkan => "Vulkan Video",
         }
     }
+    /// Whether this vendor runs on hardware (anything but the software encoder).
     pub fn is_hardware(self) -> bool {
         !matches!(self, Vendor::Software)
     }
 }
 
+/// Static description of one FFmpeg encoder and the presets it exposes.
 #[derive(Clone, Debug)]
 pub struct EncoderInfo {
     /// FFmpeg encoder name.
@@ -58,6 +64,7 @@ pub struct EncoderInfo {
 }
 
 impl EncoderInfo {
+    /// Human-readable name: vendor, codec and FFmpeg encoder name.
     pub fn display_name(&self) -> String {
         format!(
             "{} {} ({})",
@@ -128,6 +135,7 @@ pub static ENCODERS: &[EncoderInfo] = &[
     enc!("libaom-av1", Av1, Software, AOM_PRESETS, "6"),
 ];
 
+/// Looks up a catalog encoder by its FFmpeg name.
 pub fn find(name: &str) -> Option<&'static EncoderInfo> {
     ENCODERS.iter().find(|e| e.name == name)
 }

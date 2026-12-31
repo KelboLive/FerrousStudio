@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime};
 use crate::catalog::{EncoderInfo, ENCODERS};
 use crate::ffmpeg;
 
+/// Result of test-encoding every catalog encoder with this FFmpeg.
 #[derive(Clone, Debug)]
 pub struct ProbeResult {
     pub ffmpeg_version: String,
@@ -44,6 +45,7 @@ impl ProbeResult {
     }
 }
 
+/// Which audio codecs this FFmpeg build supports.
 #[derive(Clone, Debug, Default)]
 pub struct AudioSupport {
     pub opus: bool,
@@ -232,6 +234,7 @@ pub struct Fingerprint {
 }
 
 impl Fingerprint {
+    /// Identity of the FFmpeg binary at `ffmpeg`, for cache invalidation.
     pub fn of(ffmpeg: &Path) -> Self {
         let canonical = std::fs::canonicalize(ffmpeg).unwrap_or_else(|_| ffmpeg.to_path_buf());
         let meta = std::fs::metadata(ffmpeg).ok();
@@ -278,6 +281,7 @@ impl ProbeHandle {
         }
     }
 
+    /// Fingerprint of the FFmpeg this probe ran against.
     pub fn fingerprint(&self) -> &Fingerprint {
         &self.fingerprint
     }

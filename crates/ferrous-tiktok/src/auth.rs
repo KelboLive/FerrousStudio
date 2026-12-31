@@ -17,6 +17,7 @@ use url::Url;
 use crate::api::{DEFAULT_BASE, USER_AGENT};
 use crate::error::{Error, Result};
 
+/// Browser-based login flow: open `url`, then wait for the local callback.
 pub struct LoginFlow {
     /// Open this in the user's browser.
     pub url: String,

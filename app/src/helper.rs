@@ -37,6 +37,7 @@ pub enum Severity {
 }
 
 impl Severity {
+    /// Short label for this severity.
     pub fn label(self) -> &'static str {
         match self {
             Self::Blocker => "Fix first",
@@ -45,6 +46,7 @@ impl Severity {
         }
     }
 
+    /// Theme colour for this severity.
     pub fn color(self) -> egui::Color32 {
         match self {
             Self::Blocker => theme::live(),
@@ -67,6 +69,7 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
+    /// All settings tabs, in display order.
     #[cfg(test)]
     pub const ALL: [SettingsTab; 6] = [
         Self::Stream,
@@ -89,6 +92,7 @@ impl SettingsTab {
         }
     }
 
+    /// Display label for this tab.
     pub fn label(self) -> &'static str {
         match self {
             Self::Stream => "Stream",
@@ -1284,6 +1288,7 @@ pub fn eric_panel_with(
 /// An icon, its colour, and the word a screen reader says for them.
 pub type Mark = (Icon, egui::Color32, &'static str);
 
+/// Icon, colour and spoken label for a severity.
 pub fn severity_mark(severity: Severity) -> Mark {
     let icon = match severity {
         Severity::Blocker => Icon::Block,

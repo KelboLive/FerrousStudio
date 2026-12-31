@@ -1633,6 +1633,7 @@ fn capture_thread(
     unsafe { RoUninitialize() };
 }
 
+/// A Windows Graphics Capture source (window, display or game).
 pub struct WgcSource {
     shared: Shared,
     session: Option<Session>,
@@ -1858,6 +1859,7 @@ impl WgcSource {
         )
     }
 
+    /// Starts capturing the window matching `title_contains`.
     pub fn window(
         title_contains: &str,
         window_id: Option<&WindowId>,
@@ -2174,6 +2176,7 @@ enum Found {
 }
 
 impl GameSource {
+    /// Captures a game by program name.
     pub fn new(
         program: &str,
         cursor: bool,
@@ -2537,6 +2540,7 @@ unsafe extern "system" fn collect_monitor(
     BOOL(1)
 }
 
+/// Lists all monitors.
 pub fn list_monitors() -> Vec<MonitorInfo> {
     let mut monitors: Vec<MonitorInfo> = Vec::new();
     // SAFETY: the callback only appends to `monitors`, which outlives the call.
@@ -2620,6 +2624,7 @@ fn info_of(w: &Window) -> Option<WindowInfo> {
     })
 }
 
+/// Lists all valid windows.
 pub fn list_windows() -> Vec<WindowInfo> {
     Window::enumerate()
         .unwrap_or_default()
@@ -2629,6 +2634,7 @@ pub fn list_windows() -> Vec<WindowInfo> {
         .collect()
 }
 
+/// Lists up to `limit` capturable windows; second value says whether more exist.
 pub fn list_capture_windows(limit: usize) -> (Vec<WindowInfo>, bool) {
     let mut windows: Vec<WindowInfo> = Window::enumerate()
         .unwrap_or_default()

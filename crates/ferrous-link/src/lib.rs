@@ -50,6 +50,7 @@ pub use receiver::{LinkReceiver, LinkSession, ReceiverStats};
 pub use sender::{LinkSender, SenderStats};
 pub use timing::LatencySummary;
 
+/// Default Link TCP port.
 pub const DEFAULT_PORT: u16 = 47778;
 
 /// How long a consumer's request for pixels is honoured before the GPU preference is re-asserted

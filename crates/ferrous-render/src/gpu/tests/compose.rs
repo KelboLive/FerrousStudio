@@ -106,6 +106,7 @@ fn share_random_scenes(seed: u64, said: bool) -> Result<(), String> {
         /// xorshift: a fixed sequence, so a failure repeats.
         pub struct Rng(pub u64);
         impl Rng {
+            /// Deterministic value in `[0, n)` (xorshift).
             pub fn below(&mut self, n: u64) -> u64 {
                 self.0 ^= self.0 << 13;
                 self.0 ^= self.0 >> 7;

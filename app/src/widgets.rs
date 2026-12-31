@@ -9,6 +9,7 @@ use eframe::egui::{self, Color32, CornerRadius, Vec2};
 use crate::icons::{self, Icon};
 use crate::theme;
 
+/// Formats a duration as `HH:MM:SS`.
 pub fn fmt_duration(d: std::time::Duration) -> String {
     let s = d.as_secs();
     format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
@@ -31,6 +32,7 @@ pub struct Toolbar {
 /// compact control row, and a little air under it.
 pub const TOOLBAR_HEIGHT: f32 = theme::ROW_GAP + theme::CONTROL_HEIGHT_COMPACT + theme::SPACE_XS;
 
+/// Draws a dock toolbar row.
 pub fn toolbar(ui: &mut egui::Ui, count: usize, add: impl FnOnce(&mut egui::Ui, &Toolbar)) {
     let line = ui.available_rect_before_wrap();
     ui.painter().hline(
@@ -174,6 +176,7 @@ impl Toolbar {
     }
 }
 
+/// Draws a section heading.
 pub fn section_title(ui: &mut egui::Ui, text: &str) {
     ui.add_space(theme::SPACE_XS);
     theme::label(ui, text);

@@ -3,6 +3,7 @@
 //! a new receiver starts on `PAT + PMT + keyframe` instead of mid-GOP (where
 //! its decoder would have no parameters and show nothing).
 
+/// MPEG-TS packet size in bytes.
 pub const PACKET: usize = 188;
 
 /// What the sender needs to know about one 188-byte packet.

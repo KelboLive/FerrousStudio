@@ -98,6 +98,7 @@ impl Shared {
 /// How often a hidden camera's picture is renewed, so what it shows first when it comes back is recent.
 const HIDDEN_FPS: u32 = 1;
 
+/// A camera source via Media Foundation.
 pub struct MfCamSource {
     shared: Shared,
     alive: Arc<AtomicBool>,

@@ -1321,6 +1321,7 @@ fn run(
 // Public source
 // ---------------------------------------------------------------------------
 
+/// Captures one display with DXGI Desktop Duplication.
 pub struct DxgiDisplaySource {
     shared: Arc<Shared>,
     stop: Arc<AtomicBool>,
@@ -1369,6 +1370,7 @@ impl DxgiDisplaySource {
         self.shared.published.load(Ordering::Relaxed)
     }
 
+    /// Starts capturing monitor `index`.
     pub fn monitor(
         index: usize,
         display_id: Option<ferrous_core::DisplayId>,

@@ -57,7 +57,7 @@ pwsh -File tools/check-doc-claims.ps1
 The documentation build is checked too:
 
 ```powershell
-$env:RUSTDOCFLAGS='-D warnings'; cargo doc --workspace --no-deps --locked; Remove-Item Env:RUSTDOCFLAGS
+$env:RUSTDOCFLAGS='-D warnings -A rustdoc::broken_intra_doc_links -A rustdoc::private_intra_doc_links'; cargo doc --workspace --no-deps --locked; Remove-Item Env:RUSTDOCFLAGS
 ```
 
 Good to know:

@@ -16,6 +16,7 @@ use crate::scene::{
     Transition, TransitionKind,
 };
 
+/// Counts and skipped-item notes from importing one OBS scene collection.
 #[derive(Debug, Default)]
 pub struct ImportReport {
     pub scenes: usize,

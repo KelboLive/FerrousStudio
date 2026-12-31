@@ -81,6 +81,7 @@ pub fn parse_signature(file: &[u8]) -> Result<Signature, Fail> {
     })
 }
 
+/// A manifest whose signature verified, plus the key and hash used.
 pub struct Verified {
     pub manifest: Manifest,
     pub key_id: String,

@@ -8,6 +8,7 @@ use ferrous_encode::autoconfig::{self, Goal, Inputs};
 use crate::settings_ui::ProbeState;
 use crate::{kit, sheet, theme};
 
+/// What the autoconfig wizard decided.
 pub enum Outcome {
     Open,
     Cancel,
@@ -15,6 +16,7 @@ pub enum Outcome {
     Apply(Box<Settings>),
 }
 
+/// The autoconfig wizard.
 pub struct Wizard {
     base: Settings,
     goal: Goal,
@@ -25,6 +27,7 @@ pub struct Wizard {
 }
 
 impl Wizard {
+    /// Creates the wizard from current settings.
     pub fn new(current: &Settings) -> Self {
         Self {
             base: current.clone(),
@@ -36,6 +39,7 @@ impl Wizard {
         }
     }
 
+    /// Draws the wizard; returns what it decided.
     pub fn show(
         &mut self,
         ctx: &egui::Context,

@@ -50,6 +50,7 @@ impl Kind {
         Kind::Window,
     ];
 
+    /// Display title for this source kind.
     pub fn title(&self) -> String {
         match self {
             Kind::AppAudio => "Application Audio".into(),
@@ -181,6 +182,7 @@ pub enum Outcome {
     Close,
 }
 
+/// State of the Add Source dialog.
 pub struct State {
     pub open: bool,
     /// Show the sources that are already in a scene, instead of new ones.
@@ -216,6 +218,7 @@ impl State {
         self.picked.filter(|_| self.open && self.old)
     }
 
+    /// Opens the dialog fresh, keeping only its visibility.
     pub fn open(&mut self) {
         *self = Self {
             open: true,

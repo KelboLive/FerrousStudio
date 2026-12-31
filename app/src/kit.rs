@@ -713,26 +713,31 @@ pub struct Unit {
 }
 
 impl Unit {
+    /// Percent unit (stored x 100, no decimals).
     pub const PERCENT: Unit = Unit {
         scale: 100.0,
         decimals: 0,
         suffix: "%",
     };
+    /// Decibel unit (one decimal).
     pub const DB: Unit = Unit {
         scale: 1.0,
         decimals: 1,
         suffix: " dB",
     };
+    /// Degrees unit (no decimals).
     pub const DEGREES: Unit = Unit {
         scale: 1.0,
         decimals: 0,
         suffix: "\u{b0}",
     };
+    /// Milliseconds unit (no decimals).
     pub const MS: Unit = Unit {
         scale: 1.0,
         decimals: 0,
         suffix: " ms",
     };
+    /// Plain unit with the given decimals and no suffix.
     pub const fn plain(decimals: usize) -> Unit {
         Unit {
             scale: 1.0,
@@ -740,6 +745,7 @@ impl Unit {
             suffix: "",
         }
     }
+    /// Unit with the given suffix and no decimals.
     pub const fn of(suffix: &'static str) -> Unit {
         Unit {
             scale: 1.0,

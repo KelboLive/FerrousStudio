@@ -46,6 +46,7 @@ pub use crate::service::{DockConfig, DockSettings, REAUTH, SHUTDOWN_END_WAIT};
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
 const ACCESS_URL: &str = "https://tiktok.com/falcon/live_g/live_access_pc_apply/result/index.html?id=GL6399433079641606942&lang=en-US";
 
+/// The TikTok dock: login, category search and live controls.
 pub struct TikTokDock {
     ctx: egui::Context,
     service: Arc<TikTokService>,
@@ -68,6 +69,7 @@ pub struct TikTokDock {
 }
 
 impl TikTokDock {
+    /// Creates the dock for the given token store, settings and config.
     pub fn new(
         ctx: egui::Context,
         rt: tokio::runtime::Handle,
@@ -105,6 +107,7 @@ impl TikTokDock {
 
     // ───────────────────────── host-facing API ─────────────────────────
 
+    /// Whether TikTok streaming is enabled in settings.
     pub fn tiktok_enabled(&self) -> bool {
         self.service.settings().enabled
     }
@@ -119,6 +122,7 @@ impl TikTokDock {
         self.service.snapshot().account.username()
     }
 
+    /// Whether a stream is currently live.
     pub fn is_live(&self) -> bool {
         self.service.snapshot().status == crate::service::LiveStatus::Live
     }

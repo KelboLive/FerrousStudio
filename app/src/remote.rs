@@ -66,12 +66,14 @@ pub const REQUESTS: &[&str] = &[
     "BroadcastCustomEvent",
 ];
 
+/// A running obs-websocket-compatible server.
 pub struct Remote {
     pub server: RemoteServer,
     pub calls: crossbeam_channel::Receiver<RemoteCall>,
     pub config: ferrous_core::RemoteSettings,
 }
 
+/// Starts the remote server for `cfg`.
 pub fn start(
     cfg: &ferrous_core::RemoteSettings,
     ctx: &eframe::egui::Context,
@@ -118,6 +120,7 @@ fn input_kind(src: &SourceConfig) -> std::borrow::Cow<'static, str> {
 }
 
 impl FerrousApp {
+    /// Handles one remote request, returning its reply.
     pub fn handle_remote(&mut self, rt: &str, d: &Value) -> Res {
         let n = self.scenes.scenes.len();
         let scene_idx =

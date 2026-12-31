@@ -19,12 +19,14 @@ use crate::helper::{
     Advice as EricAdvice, Fix as EricFix, SettingsTab as EricTab, Severity as EricSeverity,
 };
 
+/// What is about to start.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Record,
     Stream,
 }
 
+/// How serious a preflight finding is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
 pub enum Severity {
     /// Starting would fail or produce something useless.
@@ -47,6 +49,7 @@ pub enum Fix {
 }
 
 impl Fix {
+    /// Button label for this fix.
     pub fn label(&self) -> &'static str {
         match self {
             Fix::Settings("stream") => "Open Stream settings",
@@ -61,6 +64,7 @@ impl Fix {
     }
 }
 
+/// One preflight finding.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Check {
     pub severity: Severity,
@@ -97,6 +101,7 @@ pub struct ItemInfo {
     pub video: bool,
 }
 
+/// Inputs for a preflight run.
 pub struct Inputs<'a> {
     pub kind: Kind,
     pub settings: &'a Settings,
@@ -112,6 +117,7 @@ pub struct Inputs<'a> {
     pub folder_ok: bool,
 }
 
+/// Runs all preflight checks over `i`.
 pub fn run(i: &Inputs) -> Vec<Check> {
     use Severity::{Error, Warn};
     let mut out = Vec::new();
@@ -309,6 +315,7 @@ pub fn free_bytes(dir: &Path) -> Option<u64> {
     (ok != 0).then_some(avail)
 }
 
+/// Free bytes on the filesystem holding `dir`.
 #[cfg(not(windows))]
 pub fn free_bytes(dir: &Path) -> Option<u64> {
     let mut d = dir;
@@ -452,6 +459,7 @@ pub enum ProbeResult {
 }
 
 impl ProbeResult {
+    /// User-facing text for this result.
     #[cfg(test)]
     pub fn text(&self) -> &str {
         match self {
@@ -461,6 +469,7 @@ impl ProbeResult {
         }
     }
 
+    /// Whether this result passed.
     pub fn is_ok(&self) -> bool {
         matches!(self, Self::Ok(_))
     }
@@ -481,6 +490,7 @@ pub struct Probe {
 }
 
 impl Probe {
+    /// Display title for this probe.
     pub fn title(&self) -> &'static str {
         match self.name {
             "encoder" => "Encoder",
@@ -510,6 +520,7 @@ pub enum EncoderVerdict {
     },
 }
 
+/// Result of a TCP connect probe.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnectOutcome {
     Connected,
@@ -518,9 +529,13 @@ pub enum ConnectOutcome {
     Error(String),
 }
 
+/// Tests one encoder; returns its verdict.
 pub type EncoderTest = dyn Fn() -> EncoderVerdict + Send + Sync;
+/// Connects to `host:port` within `timeout`.
 pub type Connector = dyn Fn(&str, u16, Duration) -> ConnectOutcome + Send + Sync;
+/// Free bytes on the output disk.
 pub type DiskFree = dyn Fn() -> Option<u64> + Send + Sync;
+/// Taps the microphone level.
 pub type MicTap = dyn Fn() -> f32 + Send + Sync;
 
 /// Everything the probe runner needs from the shell. All methods return owned snapshots or
@@ -611,6 +626,7 @@ impl Job {
         self.rows()
     }
 
+    /// Whether every probe has reported.
     pub fn finished(&self) -> bool {
         self.slots.iter().all(Option::is_some)
     }
@@ -948,6 +964,7 @@ fn encoder_result(encoder: &str, preset: &str, verdict: EncoderVerdict) -> Probe
 // ---------------------------------------------------------------------------------------------
 // Destination and the local port
 
+/// A stream destination parsed for probing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Destination {
     pub host: String,
@@ -1226,6 +1243,7 @@ fn secret_values(s: &Settings) -> Vec<String> {
     out
 }
 
+/// Replaces `secrets` and passphrases in `text` with `<redacted>`.
 pub fn redact(text: &str, secrets: &[String]) -> String {
     let mut out = text.to_string();
     for secret in secrets {

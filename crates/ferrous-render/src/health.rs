@@ -44,6 +44,7 @@ pub struct DeviceHealth {
 }
 
 impl DeviceHealth {
+    /// Creates a shared device-health tracker.
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
@@ -142,6 +143,7 @@ pub struct ForceLoss {
 }
 
 impl ForceLoss {
+    /// Parses a `first[,every]` forced-loss schedule.
     pub fn parse(text: &str) -> Option<Self> {
         let mut parts = text.trim().split(',');
         let first: u64 = parts.next()?.trim().parse().ok().filter(|n| *n >= 1)?;
@@ -267,6 +269,7 @@ pub struct LossGuard {
 }
 
 impl LossGuard {
+    /// Creates a guard watching `health` and a forced-loss schedule.
     pub fn new(health: Option<Arc<DeviceHealth>>, force: Option<ForceLoss>) -> Self {
         Self {
             health: health.into_iter().collect(),
@@ -335,8 +338,10 @@ pub struct RebuildPolicy {
 impl RebuildPolicy {
     /// More than 3 losses within 30 s.
     pub const DEFAULT_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+    /// Default maximum losses tolerated inside the window.
     pub const DEFAULT_MAX: usize = 3;
 
+    /// Creates a policy with the given window and maximum.
     pub fn new(window: std::time::Duration, max: usize) -> Self {
         Self {
             window,
@@ -359,6 +364,7 @@ impl RebuildPolicy {
         custom.unwrap_or_else(|| Self::new(Self::DEFAULT_WINDOW, Self::DEFAULT_MAX))
     }
 
+    /// Parses a `seconds,max` rebuild policy.
     pub fn parse(text: &str) -> Option<Self> {
         let (secs, max) = text.split_once(',')?;
         let secs: u64 = secs.trim().parse().ok()?;

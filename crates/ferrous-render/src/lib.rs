@@ -44,6 +44,7 @@ pub use shared::{SharedPreview, SharedPreviewFormat, SharedPreviewLifetime, MAX_
 pub use usage::{process_usage, ProcessUsage};
 pub use wgpu;
 
+/// A composed picture with per-layer CPU/GPU timings.
 pub struct Composed {
     pub frame: VideoFrame,
     /// Per layer, same order as the input.
@@ -429,6 +430,7 @@ fn expand_ms(keep: Option<&[bool]>, ms: Vec<f32>) -> Vec<f32> {
         .collect()
 }
 
+/// Which compositor implementation is active.
 pub enum Backend {
     Cpu(Compositor),
     Gpu(Box<GpuCompositor>),
@@ -1719,6 +1721,7 @@ impl Memo {
     }
 }
 
+/// One layer to compose: a frame, its placement and its filters.
 #[derive(Clone, Copy)]
 pub struct Layer<'a> {
     pub frame: &'a VideoFrame,
@@ -1747,6 +1750,7 @@ pub struct Sprite {
     pub invert: bool,
 }
 
+/// CPU compositor.
 pub struct Compositor {
     width: u32,
     height: u32,

@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 use crate::manifest::{Asset, Manifest, CHANNELS};
 use crate::verify::Verified;
 
+/// The running build an update is checked for: OS, arch and preferred asset kind.
 pub struct Target {
     pub os: String,
     pub arch: String,
@@ -57,6 +58,7 @@ fn select<'a>(m: &'a Manifest, t: &Target) -> Option<&'a Asset> {
     }
 }
 
+/// Decides, from a verified manifest, whether an update is available for `t` and returns the JSON verdict.
 pub fn evaluate(
     current: &semver::Version,
     client_channel: &str,

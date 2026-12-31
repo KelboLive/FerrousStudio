@@ -94,6 +94,7 @@ struct Slot {
     seq: u64,
 }
 
+/// D3D11 shared-texture ring for the GPU path.
 pub struct Ring {
     slots: Vec<Slot>,
     size: (u32, u32),
@@ -148,6 +149,7 @@ pub(crate) fn adapter_luid(device: &ID3D11Device) -> windows::core::Result<i64> 
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl Ring {
+    /// Creates a ring of `w` x `h` textures.
     pub fn new(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
@@ -230,6 +232,7 @@ impl Ring {
         })
     }
 
+    /// Ring texture size.
     pub fn size(&self) -> (u32, u32) {
         self.size
     }

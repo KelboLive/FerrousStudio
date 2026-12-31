@@ -13,6 +13,7 @@ pub fn parse(keys: &str) -> Result<HotKey, String> {
     HotKey::from_str(&normalised).map_err(|e| e.to_string())
 }
 
+/// Global hotkey registration and dispatch.
 pub struct Hotkeys {
     manager: Option<GlobalHotKeyManager>,
     events: std::sync::mpsc::Receiver<GlobalHotKeyEvent>,

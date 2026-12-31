@@ -286,20 +286,24 @@ fn dock_card(ui: &mut egui::Ui, l: &mut Layout, d: Dock, title: &str, size: Vec2
 #[derive(Default, Clone)]
 pub struct History(VecDeque<f32>);
 
+/// Maximum samples kept (60 s at 4 Hz).
 pub const HISTORY_LEN: usize = 240; // 60 s at 4 Hz
 
 impl History {
+    /// Appends a sample, dropping the oldest past `HISTORY_LEN`.
     pub fn push(&mut self, v: f32) {
         self.0.push_back(v);
         while self.0.len() > HISTORY_LEN {
             self.0.pop_front();
         }
     }
+    /// Most recent sample, or 0.0 if empty.
     pub fn last(&self) -> f32 {
         self.0.back().copied().unwrap_or(0.0)
     }
 }
 
+/// Draws `h` as a filled sparkline.
 pub fn sparkline(ui: &mut egui::Ui, h: &History, max: f32, col: Color32, size: Vec2) {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter_at(rect);
@@ -352,6 +356,7 @@ pub fn sparkline(ui: &mut egui::Ui, h: &History, max: f32, col: Color32, size: V
 pub struct Smooth(HashMap<String, f32>);
 
 impl Smooth {
+    /// Eased value for `key`, moving toward `target`.
     pub fn get(&mut self, key: &str, target: f32) -> f32 {
         // A bad reading (NaN/infinite, e.g. a division before the first system sample) must not
         // poison the average for good: show 0 for it and start over from the next good one.
@@ -435,6 +440,7 @@ pub struct StatsData {
     pub destinations: Vec<(String, bool, bool, f32, u64, u64)>,
 }
 
+/// Inputs for the Stats dock.
 pub struct StatsInput<'a> {
     pub status: &'a EngineStatus,
     pub sys: &'a Snapshot,
@@ -2205,6 +2211,7 @@ fn output_rows(s: &StatsInput<'_>) -> Vec<view::OutputRow> {
     rows
 }
 
+/// Draws the Stats dock.
 pub fn stats_dock(
     ui: &mut egui::Ui,
     s: &StatsInput<'_>,
@@ -2448,6 +2455,7 @@ pub fn stats_dock(
 
 // ---------------------------------------------------------------- performance
 
+/// Per-source performance history for the Performance dock.
 #[derive(Default)]
 pub struct PerfState {
     cpu: HashMap<u64, History>,
@@ -2463,6 +2471,7 @@ pub struct PerfState {
     open: Option<u64>,
 }
 
+/// One row of the Performance dock.
 pub struct PerfRow {
     pub id: u64,
     pub scene: String,
@@ -2478,6 +2487,7 @@ fn ms_to_core_pct(ms: f32, fps: f32) -> f32 {
     ms * fps / 10.0
 }
 
+/// Draws the Performance dock.
 #[allow(clippy::too_many_arguments)]
 pub fn perf_dock(
     ui: &mut egui::Ui,

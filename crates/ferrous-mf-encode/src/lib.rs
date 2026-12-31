@@ -46,6 +46,7 @@ pub enum Rate {
     Quality(u8),
 }
 
+/// Encoder configuration: codec, sizes, frame rate and rate control.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub codec: Codec,
@@ -85,6 +86,7 @@ pub struct OwnedPacket {
 }
 
 impl OwnedPacket {
+    /// Borrowed view of this owned packet.
     pub fn as_packet(&self) -> Packet<'_> {
         Packet {
             data: &self.data,

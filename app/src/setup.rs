@@ -18,6 +18,7 @@ use crate::settings_ui::ProbeState;
 use crate::sheet::{self, Head, Tile};
 use crate::{kit, theme};
 
+/// Where the user goes live.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Platform {
     Twitch,
@@ -107,6 +108,7 @@ enum Page {
     Results(BenchReport),
 }
 
+/// What the setup wizard decided.
 pub enum Outcome {
     Open,
     /// Bring an OBS setup over instead.
@@ -118,6 +120,7 @@ pub enum Outcome {
     Apply(Box<Settings>),
 }
 
+/// The first-run setup wizard.
 pub struct Setup {
     page: Page,
     /// Where they go live, in the order it was picked.
@@ -168,6 +171,7 @@ fn pick_encoders(working: &[&'static EncoderInfo]) -> Vec<&'static EncoderInfo> 
 }
 
 impl Setup {
+    /// Creates the wizard from current settings.
     pub fn new(current: &Settings) -> Self {
         let mut places: Vec<Platform> = Vec::new();
         let names = std::iter::once(current.stream.service.as_str())
@@ -361,6 +365,7 @@ impl Setup {
         self.page = Page::Running(prog);
     }
 
+    /// Draws the wizard; returns what it decided.
     pub fn show(
         &mut self,
         ctx: &egui::Context,

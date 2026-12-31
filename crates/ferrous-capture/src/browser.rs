@@ -1204,6 +1204,7 @@ impl Wanted {
 /// How long a changed setting has to rest before the page follows: an address is typed letter by letter.
 const SETTLE: Duration = Duration::from_millis(600);
 
+/// A web page rendered as a source.
 pub struct BrowserSource {
     latest: Arc<Mutex<Option<VideoFrame>>>,
     /// Advances only when a decoded screencast/snapshot picture is published. Chromium sends a
@@ -1269,6 +1270,7 @@ impl CaptureSize {
         }
     }
 
+    /// Current (even-clamped) size.
     pub fn get(&self) -> (u32, u32) {
         self.0.lock().0
     }
@@ -1305,6 +1307,7 @@ fn gpu_env_forces_cdp() -> bool {
 }
 
 impl BrowserSource {
+    /// Starts rendering `url` at the given size and frame rate.
     pub fn start(
         url: &str,
         width: u32,

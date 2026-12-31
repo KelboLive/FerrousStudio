@@ -116,7 +116,13 @@ def scan_app() -> list[tuple[str, int, str]]:
             items = extract_public_items(file_path)
             
             results.append((str(rel_path), lines, items))
-    
+
+    # app/build.rs sits outside src/ but is still app source an agent may need.
+    build_rs = APP_DIR / "build.rs"
+    if build_rs.exists():
+        results.append((str(build_rs.relative_to(REPO_ROOT)), count_lines(build_rs),
+                        extract_public_items(build_rs)))
+
     results.sort(key=lambda x: x[1], reverse=True)
     return results
 

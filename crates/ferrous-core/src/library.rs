@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{SceneCollection, Settings};
 
+/// Which profile and scene collection are active.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Active {
     pub profile: String,
@@ -28,6 +29,7 @@ impl Default for Active {
     }
 }
 
+/// Profiles and scene collections stored under one config root.
 #[derive(Clone)]
 pub struct Library {
     root: PathBuf,
@@ -227,6 +229,7 @@ impl Library {
     }
 }
 
+/// Which kind of library entry a name refers to: a profile or a collection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Profile,

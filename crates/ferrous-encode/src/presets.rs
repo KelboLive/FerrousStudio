@@ -8,6 +8,7 @@ use ferrous_core::{
 
 use crate::catalog::{Codec, EncoderInfo, Vendor};
 
+/// Quality/load trade-off level for a recording preset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
     /// Slowest practical preset, lowest quantiser: the cleanest picture.
@@ -21,6 +22,7 @@ pub enum Level {
 }
 
 impl Level {
+    /// All levels, in display order.
     pub const ALL: [Level; 4] = [
         Level::MaxQuality,
         Level::Balanced,
@@ -28,6 +30,7 @@ impl Level {
         Level::Small,
     ];
 
+    /// Display name for the level.
     pub fn label(self) -> &'static str {
         match self {
             Level::MaxQuality => "Max quality",
@@ -37,6 +40,7 @@ impl Level {
         }
     }
 
+    /// One-sentence description of the level for the UI.
     pub fn blurb(self) -> &'static str {
         match self {
             Level::MaxQuality => "Slowest preset and lowest quantiser. Cleanest picture, highest load and biggest files.",

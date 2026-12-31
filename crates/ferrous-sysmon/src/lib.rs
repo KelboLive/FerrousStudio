@@ -20,6 +20,7 @@ use std::time::Duration;
 use parking_lot::{Condvar, Mutex};
 use sysinfo::{Disks, Pid, ProcessesToUpdate, System};
 
+/// CPU, memory, GPU and VRAM use for one process.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProcStats {
     /// Percent of one core (can exceed 100 on multi-threaded processes).
@@ -30,6 +31,7 @@ pub struct ProcStats {
     pub vram_bytes: Option<u64>,
 }
 
+/// One system-monitor sample: system and per-process stats.
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     /// 0–100, all cores.
@@ -59,6 +61,7 @@ pub struct Snapshot {
     pub disk_free: Option<u64>,
 }
 
+/// Background sampler publishing `Snapshot`s; parked when inactive.
 pub struct SystemMonitor {
     snapshot: Arc<Mutex<Snapshot>>,
     watched: Arc<Mutex<HashSet<u32>>>,
@@ -264,6 +267,7 @@ impl SystemMonitor {
         }
     }
 
+    /// Latest snapshot.
     pub fn snapshot(&self) -> Snapshot {
         self.snapshot.lock().clone()
     }
@@ -283,6 +287,7 @@ impl SystemMonitor {
         }
     }
 
+    /// Whether sampling is currently on.
     pub fn is_active(&self) -> bool {
         *self.active.0.lock()
     }

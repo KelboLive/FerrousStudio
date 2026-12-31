@@ -79,6 +79,7 @@ pub fn is_sign_in_popup(url: &str) -> bool {
         .any(|p| host == *p || host.ends_with(&format!(".{p}")))
 }
 
+/// Opens `url` in the system browser.
 pub fn open_external(url: &str) {
     #[cfg(windows)]
     {
@@ -254,12 +255,15 @@ pub struct WebDocks;
 
 #[cfg(not(windows))]
 impl WebDocks {
+    /// No-op: no embedded browser off Windows.
     pub fn reload(&mut self, _id: u32) {}
 
+    /// No error off Windows.
     pub fn error(&self, _id: u32) -> Option<&str> {
         None
     }
 
+    /// No-op: no embedded browser off Windows.
     pub fn sync(
         &mut self,
         _ctx: &egui::Context,

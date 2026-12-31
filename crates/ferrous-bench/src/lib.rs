@@ -28,8 +28,10 @@ use ferrous_encode::autoconfig::{self, Goal};
 use ferrous_encode::{ffmpeg, EncoderInfo};
 use ferrous_render::{Layer, Renderer};
 
+/// Default upload endpoint for the speed test.
 pub const DEFAULT_UPLOAD_URL: &str = "https://speed.cloudflare.com/__up";
 
+/// Measured sustained frame rate for one encoder at a size and frame rate.
 #[derive(Clone, Debug)]
 pub struct EncoderResult {
     pub encoder: &'static EncoderInfo,
@@ -41,6 +43,7 @@ pub struct EncoderResult {
 }
 
 impl EncoderResult {
+    /// Whether the encoder kept up, with 10% headroom for the rest of the app.
     pub fn realtime(&self) -> bool {
         // 10% headroom for the rest of the app.
         self.achieved_fps >= self.target_fps as f32 * 1.1
@@ -203,6 +206,7 @@ pub fn bench_upload(url: &str, secs: f32) -> anyhow::Result<u32> {
     Ok((body.sent as f32 * 8.0 / 1000.0 / elapsed.max(0.1)) as u32)
 }
 
+/// Full benchmark: encoder results, compositor timings, upload speed and ingests.
 #[derive(Clone, Debug, Default)]
 pub struct BenchReport {
     pub encoders: Vec<EncoderResult>,
@@ -214,6 +218,7 @@ pub struct BenchReport {
     pub ingests: Vec<ingest::IngestResult>,
 }
 
+/// Recommended output size, frame rate and encoder settings.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Recommendation {
     pub output: (u32, u32),

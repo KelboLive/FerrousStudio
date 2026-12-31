@@ -104,6 +104,7 @@ const COLOUR_BT709_LIMITED: u8 = 1;
 pub struct ConfigHash(u64);
 
 impl ConfigHash {
+    /// Stable hash of a config, for registry keys and logs.
     pub fn of(config: &Config) -> Self {
         let mut d = Digest::new();
         d.byte(HASH_VERSION);
@@ -145,6 +146,7 @@ impl ConfigHash {
         Self(d.0)
     }
 
+    /// The hash's raw 64-bit value.
     pub const fn raw(self) -> u64 {
         self.0
     }
@@ -226,9 +228,12 @@ pub struct AttachOptions {
 }
 
 impl AttachOptions {
+    /// Default per-consumer queue capacity.
     pub const DEFAULT_QUEUE_CAPACITY: usize = 8;
+    /// Largest per-consumer queue capacity.
     pub const MAX_QUEUE_CAPACITY: usize = 1024;
 
+    /// Default attach options.
     pub const fn new() -> Self {
         Self {
             queue_capacity: Self::DEFAULT_QUEUE_CAPACITY,
@@ -237,16 +242,19 @@ impl AttachOptions {
         }
     }
 
+    /// Sets the per-consumer queue capacity.
     pub const fn with_queue_capacity(mut self, capacity: usize) -> Self {
         self.queue_capacity = capacity;
         self
     }
 
+    /// Sets what happens when a consumer queue is full.
     pub const fn with_overflow(mut self, overflow: OverflowPolicy) -> Self {
         self.overflow = overflow;
         self
     }
 
+    /// Marks the output as changing bitrate while running (cannot share a session).
     pub const fn with_dynamic_bitrate(mut self, dynamic: bool) -> Self {
         self.dynamic_bitrate = dynamic;
         self
@@ -321,6 +329,7 @@ impl OwnedPacket {
         }
     }
 
+    /// The packet's encoded bytes.
     pub fn data(&self) -> &[u8] {
         &self.data
     }
@@ -331,10 +340,12 @@ impl OwnedPacket {
         Arc::clone(&self.data)
     }
 
+    /// Number of encoded bytes.
     pub fn len(&self) -> usize {
         self.data.len()
     }
 
+    /// Whether the packet has no bytes.
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
     }
@@ -472,6 +483,7 @@ impl fmt::Debug for Consumer {
 }
 
 impl Consumer {
+    /// This consumer's id in the hub.
     pub fn id(&self) -> u64 {
         self.slot.id
     }
@@ -487,6 +499,7 @@ impl Consumer {
         self.slot.recv_timeout(timeout)
     }
 
+    /// Packets waiting in this consumer's queue.
     pub fn queue_len(&self) -> usize {
         self.slot.len()
     }
@@ -496,10 +509,12 @@ impl Consumer {
         self.slot.dropped()
     }
 
+    /// Packets this consumer has received.
     pub fn received(&self) -> u64 {
         self.slot.received.load(Ordering::Relaxed)
     }
 
+    /// Whether this consumer has been detached.
     pub fn is_closed(&self) -> bool {
         self.slot.is_closed()
     }
@@ -679,6 +694,7 @@ pub struct ConsumerHub {
 }
 
 impl ConsumerHub {
+    /// Creates a hub for one shared session config.
     pub fn new(config: Config, idle_grace: Option<Duration>) -> Self {
         Self {
             hash: ConfigHash::of(&config),
@@ -701,14 +717,17 @@ impl ConsumerHub {
         *self.control.lock() = Some(control);
     }
 
+    /// Stable hash of the hub's config.
     pub fn config_hash(&self) -> ConfigHash {
         self.hash
     }
 
+    /// Number of consumers attached to the hub.
     pub fn consumer_count(&self) -> usize {
         self.state.lock().consumers.len()
     }
 
+    /// Whether the hub has no live session.
     pub fn is_closed(&self) -> bool {
         self.state.lock().closed
     }
@@ -955,6 +974,7 @@ impl<G: GroupMeta> Default for SessionRegistry<G> {
 }
 
 impl<G: GroupMeta> SessionRegistry<G> {
+    /// Creates an empty session registry.
     pub fn new() -> Self {
         Self {
             groups: Mutex::new(HashMap::new()),
@@ -1023,10 +1043,12 @@ impl<G: GroupMeta> SessionRegistry<G> {
         removed
     }
 
+    /// Number of groups in the registry.
     pub fn len(&self) -> usize {
         self.groups.lock().values().map(Vec::len).sum()
     }
 
+    /// Whether the registry has no groups.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

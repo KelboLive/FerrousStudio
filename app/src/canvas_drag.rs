@@ -60,6 +60,7 @@ pub struct SnapTarget {
 }
 
 impl SnapTarget {
+    /// Creates a snap target.
     pub fn new(
         axis: Axis,
         value: f32,
@@ -146,6 +147,7 @@ impl SnapSet {
         }
     }
 
+    /// All snap targets collected so far.
     pub fn targets(&self) -> &[SnapTarget] {
         &self.targets
     }

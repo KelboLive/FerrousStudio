@@ -647,6 +647,7 @@ impl Conversions {
         Ok(ring)
     }
 
+    /// The conversion key this group was built for.
     pub fn key(&self) -> ConversionKey {
         self.key
     }

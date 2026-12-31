@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use ferrous_core::{EncoderSettings, RateControl};
 use ferrous_encode::{args, catalog, ffmpeg};
 
+/// Footage used for comparison trials.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Source {
     /// The built-in test scene.
@@ -25,6 +26,7 @@ pub enum Source {
     Clip(PathBuf),
 }
 
+/// Size, frame rate, duration and source for a comparison run.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Spec {
     pub width: u32,
@@ -35,12 +37,14 @@ pub struct Spec {
     pub source: Source,
 }
 
+/// One encoder configuration to try in a comparison.
 #[derive(Clone, Debug)]
 pub struct Trial {
     pub label: String,
     pub encoder: EncoderSettings,
 }
 
+/// Measured frame rate, bitrate and quality scores for one trial.
 #[derive(Clone, Debug)]
 pub struct TrialResult {
     pub label: String,
@@ -83,10 +87,12 @@ impl TrialResult {
     }
 }
 
+/// SSIM (0..1) expressed in dB, capped at 60.
 pub fn ssim_db(ssim: f32) -> f32 {
     (-10.0 * (1.0 - ssim.clamp(0.0, 0.999_999)).log10()).min(60.0)
 }
 
+/// Best-quality, best-value and lightest trials, by index.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Picks {
     /// Index of the best-looking trial that still keeps up in real time.
@@ -284,18 +290,22 @@ fn number_after(text: &str, key: &str) -> Option<f32> {
         .ok()
 }
 
+/// Extracts the SSIM `All:` value from FFmpeg stderr.
 pub fn parse_ssim(stderr: &str) -> Option<f32> {
     number_after(stderr, " All:")
 }
 
+/// Extracts the average PSNR from FFmpeg stderr.
 pub fn parse_psnr(stderr: &str) -> Option<f32> {
     number_after(stderr, "average:")
 }
 
+/// Extracts the VMAF score from FFmpeg stderr.
 pub fn parse_vmaf(stderr: &str) -> Option<f32> {
     number_after(stderr, "VMAF score: ")
 }
 
+/// Progress event from a comparison run.
 #[derive(Clone, Debug)]
 pub enum Event {
     Preparing,

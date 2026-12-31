@@ -17,6 +17,7 @@ pub struct Lut3d {
 }
 
 impl Lut3d {
+    /// Parses a `.cube` 3D LUT from text.
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         let mut size = 0usize;
         let mut data = Vec::new();
@@ -49,6 +50,7 @@ impl Lut3d {
         Ok(Self { size, data })
     }
 
+    /// Loads a `.cube` 3D LUT from a file.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         Self::parse(&std::fs::read_to_string(path)?)
     }
@@ -112,6 +114,7 @@ fn map_pixels(frame: &VideoFrame, f: impl Fn(&mut [u8]) + Sync) -> VideoFrame {
     VideoFrame::new(frame.width, frame.height, data)
 }
 
+/// Keys out `key_rgb`, with similarity, smoothness and spill control.
 pub fn chroma_key(
     frame: &VideoFrame,
     key_rgb: [u8; 3],
@@ -240,6 +243,7 @@ pub fn scroll(frame: &VideoFrame, dx: f32, dy: f32) -> VideoFrame {
     VideoFrame::new(frame.width, frame.height, out)
 }
 
+/// Applies a LUT, blended by `amount` (0..1).
 pub fn apply_lut(frame: &VideoFrame, lut: &Lut3d, amount: f32) -> VideoFrame {
     let a = amount.clamp(0.0, 1.0);
     map_pixels(frame, |px| {

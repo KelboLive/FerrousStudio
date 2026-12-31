@@ -17,6 +17,7 @@ use crate::codec::{self, LosslessEncoder};
 use crate::discovery::{self, Announcement};
 use crate::protocol::{self, kind, Cipher, CodecKind, Hello};
 
+/// Configuration for a Link sender.
 #[derive(Clone, Debug)]
 pub struct SenderConfig {
     pub name: String,
@@ -332,6 +333,7 @@ impl SocketEstimate {
     /// the estimate, short enough that a sustained stall is visible in a few seconds.
     pub const SMOOTHING: f64 = 0.3;
 
+    /// Creates an empty socket throughput estimate.
     pub fn new() -> Self {
         Self {
             delivered: 0.0,
@@ -438,10 +440,12 @@ impl QualityState {
         self.floor.load(Ordering::Relaxed)
     }
 
+    /// Number of quality down-steps taken.
     pub fn down_steps(&self) -> u64 {
         self.down_steps.load(Ordering::Relaxed)
     }
 
+    /// Number of quality up-steps taken.
     pub fn up_steps(&self) -> u64 {
         self.up_steps.load(Ordering::Relaxed)
     }
@@ -1108,6 +1112,7 @@ enum Video {
 
 type Clients = Arc<Mutex<Vec<Client>>>;
 
+/// The sending end of a Link connection.
 pub struct LinkSender {
     pub port: u16,
     /// Loopback address of this sender's own listener, used to wake a blocked accept on stop (C14).
@@ -1460,6 +1465,7 @@ fn released() -> &'static Mutex<Vec<(u16, Instant)>> {
 }
 
 impl LinkSender {
+    /// Starts a sender from `cfg`, picking a free port if needed.
     pub fn start(cfg: SenderConfig) -> anyhow::Result<Self> {
         // The configured port, or the default one, or the next free one so
         // several links can coexist. A sender being replaced (an encoder

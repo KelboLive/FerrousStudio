@@ -9,6 +9,7 @@ use crate::icons::{self, Icon};
 use crate::kit;
 use crate::theme;
 
+/// A command the command palette can run.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
     ToggleRecording,
@@ -37,6 +38,7 @@ pub enum Cmd {
     EricCheck,
 }
 
+/// One searchable palette entry.
 #[derive(Clone, Debug)]
 pub struct Item {
     pub cmd: Cmd,
@@ -47,6 +49,7 @@ pub struct Item {
 }
 
 impl Item {
+    /// Creates an entry.
     pub fn new(cmd: Cmd, label: impl Into<String>, group: &'static str, words: &str) -> Self {
         Self {
             cmd,
@@ -57,6 +60,7 @@ impl Item {
     }
 }
 
+/// The command palette overlay.
 #[derive(Default)]
 pub struct Palette {
     pub open: bool,
@@ -66,6 +70,7 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// Opens or closes the palette, resetting the query.
     pub fn toggle(&mut self) {
         self.open = !self.open;
         self.query.clear();

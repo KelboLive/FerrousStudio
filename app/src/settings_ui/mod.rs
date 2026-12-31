@@ -52,6 +52,7 @@ use capability::*;
 use home::*;
 use pages::*;
 
+/// State of the startup encoder probe.
 #[derive(Clone)]
 pub enum ProbeState {
     Running,
@@ -59,6 +60,7 @@ pub enum ProbeState {
     Failed(String),
 }
 
+/// Shared handle to the probe state.
 pub type SharedProbe = Arc<Mutex<ProbeState>>;
 
 /// How long a row click keeps its destination ringed.
@@ -170,6 +172,7 @@ pub fn start_probe(ffmpeg_setting: &str, ctx: egui::Context) -> SharedProbe {
 
 // ---------------------------------------------------------------- the recommendation (capability)
 
+/// The Settings dialog.
 pub struct SettingsWindow {
     pub open: bool,
     draft: Settings,
@@ -236,6 +239,7 @@ pub struct SettingsWindow {
     pub work_area: Option<Vec2>,
 }
 
+/// What the Settings dialog decided.
 pub enum SettingsAction {
     None,
     /// Boxed: returned every frame, and Settings is large.
@@ -245,6 +249,7 @@ pub enum SettingsAction {
 }
 
 impl SettingsWindow {
+    /// Creates an empty Settings dialog.
     pub fn new() -> Self {
         Self {
             open: false,
@@ -280,6 +285,7 @@ impl SettingsWindow {
         }
     }
 
+    /// Opens the dialog on `current` with scene names.
     pub fn open_with(&mut self, current: &Settings, scenes: &ferrous_core::SceneCollection) {
         self.scenes = scenes
             .scenes
@@ -382,6 +388,7 @@ impl SettingsWindow {
         self.focus_search = false;
     }
 
+    /// Shows the dialog if open; returns its decision.
     pub fn show(&mut self, ctx: &egui::Context, probe: &ProbeState) -> SettingsAction {
         let mut action = SettingsAction::None;
         if !self.open {

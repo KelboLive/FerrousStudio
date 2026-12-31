@@ -16,7 +16,9 @@ use pakery_crypto::{
 };
 use pakery_spake2::{PartyA, PartyAState, PartyB, PartyBState, Spake2Ciphersuite, Spake2Output};
 
+/// Sender identity for the SPAKE2 handshake.
 pub const ID_A: &[u8] = b"ferrous-sender";
+/// Receiver identity for the SPAKE2 handshake.
 pub const ID_B: &[u8] = b"ferrous-receiver";
 
 /// Pinned suite for protocol v4. It mirrors `pakery_crypto::Spake2Ristretto255`: defining it here
@@ -33,7 +35,9 @@ impl Spake2Ciphersuite for LinkSuite {
     const N_BYTES: &'static [u8] = &SPAKE2_N_COMPRESSED;
 }
 
+/// Sender-side SPAKE2 state.
 pub struct SenderState(PartyAState<LinkSuite>);
+/// Receiver-side SPAKE2 state.
 pub struct ReceiverState(PartyBState<LinkSuite>);
 
 /// The shared result. `confirmation` is this side's MAC; `verify_peer` checks the other side's.
@@ -44,6 +48,7 @@ pub struct Output {
 }
 
 impl Output {
+    /// Verifies the peer's confirmation MAC.
     pub fn verify_peer(&self, mac: &[u8]) -> anyhow::Result<()> {
         self.inner
             .verify_peer_confirmation(mac)
@@ -83,10 +88,12 @@ pub fn start_receiver(pin: &str, aad: &[u8]) -> anyhow::Result<(Vec<u8>, Receive
     Ok((packet, ReceiverState(state)))
 }
 
+/// Finishes the sender side of the handshake.
 pub fn finish_sender(state: SenderState, peer: &[u8]) -> anyhow::Result<Output> {
     Ok(output(state.0.finish(peer)?))
 }
 
+/// Finishes the receiver side of the handshake.
 pub fn finish_receiver(state: ReceiverState, peer: &[u8]) -> anyhow::Result<Output> {
     Ok(output(state.0.finish(peer)?))
 }

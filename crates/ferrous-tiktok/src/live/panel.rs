@@ -122,6 +122,7 @@ struct Repost {
     confirmed_at: Option<Instant>,
 }
 
+/// Which kinds of live-chat rows the panel shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Tab {
     #[default]
@@ -568,6 +569,7 @@ fn shrink(bytes: &[u8], side: u32) -> Option<egui::ColorImage> {
     ))
 }
 
+/// The live-chat panel: watches a room and shows its events.
 pub struct LiveChat {
     pub settings: ChatSettings,
     workflow: Workflow,
@@ -629,6 +631,7 @@ pub struct LiveChat {
 }
 
 impl LiveChat {
+    /// Creates the panel for the given chat settings.
     pub fn new(ctx: egui::Context, rt: tokio::runtime::Handle, settings: ChatSettings) -> Self {
         Self {
             settings,
@@ -675,6 +678,7 @@ impl LiveChat {
         }
     }
 
+    /// Whether the panel is connected to a room.
     pub fn is_connected(&self) -> bool {
         self.room.is_some()
     }
@@ -732,6 +736,7 @@ impl LiveChat {
         self.watching = user;
     }
 
+    /// Leaves the current room and resets the panel.
     pub fn disconnect(&mut self) {
         self.room = None;
         self.state = State::Off;

@@ -94,6 +94,7 @@ pub struct GroupMap {
 }
 
 impl GroupMap {
+    /// The identity group map: origin at (0, 0), scale 1.0.
     pub const IDENTITY: GroupMap = GroupMap {
         x: 0.0,
         y: 0.0,

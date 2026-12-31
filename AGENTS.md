@@ -1,6 +1,6 @@
 # AGENTS.md: notes for an AI collaborator
 
-Read `docs/CODE-MAP.md` **first** — one row per source file with its size and public items. Use it to find the right file before grepping the whole repository. Then read `docs/ARCHITECTURE.md`.
+Read `docs/CODE-MAP.md` **first** — one row per source file with its size and public items. Use it to find the right file before grepping the whole repository. Then read `docs/ARCHITECTURE.md`. For navigation, testing patterns and symptom routing, see `docs/AGENT-GUIDE.md`.
 
 Ferrous Studio is a Windows recording and streaming app in Rust. `app/` is the window (egui); `crates/` is the engine (capture, drawing, NVENC and FFmpeg outputs, sound, Ferrous Link). Work happens on `ui/modern-shell`, the default branch; `main` is the older 1.1.4 line.
 

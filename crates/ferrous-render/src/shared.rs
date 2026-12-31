@@ -51,6 +51,7 @@ impl SharedPreviewFormat {
         }
     }
 
+    /// The wgpu texture format for this format.
     pub fn wgpu(self) -> wgpu::TextureFormat {
         match self {
             SharedPreviewFormat::Bgra8 => wgpu::TextureFormat::Bgra8Unorm,
@@ -58,6 +59,7 @@ impl SharedPreviewFormat {
         }
     }
 
+    /// Bytes per pixel.
     pub fn bytes_per_pixel(self) -> u32 {
         match self {
             SharedPreviewFormat::Bgra8 => 4,
@@ -65,6 +67,7 @@ impl SharedPreviewFormat {
         }
     }
 
+    /// Short label ("BGRA8" or "RGBA16F").
     pub fn label(self) -> &'static str {
         match self {
             SharedPreviewFormat::Bgra8 => "BGRA8",
@@ -126,6 +129,7 @@ impl SharedPreviewLifetime {
         self.consumers.load(Ordering::Acquire)
     }
 
+    /// Releases one lease on this target.
     pub fn release(&self) {
         let mut current = self.users.load(Ordering::Acquire);
         loop {
@@ -144,10 +148,12 @@ impl SharedPreviewLifetime {
         }
     }
 
+    /// Whether any lease is held.
     pub fn in_use(&self) -> bool {
         self.users.load(Ordering::Acquire) > 0
     }
 
+    /// Number of leases held.
     pub fn users(&self) -> usize {
         self.users.load(Ordering::Acquire)
     }
@@ -351,6 +357,7 @@ mod dx12 {
     }
 
     impl SharedCanvas {
+        /// Creates a shared canvas texture of `size`.
         pub fn new(
             device: &wgpu::Device,
             size: (u32, u32),
@@ -556,6 +563,7 @@ mod dx12 {
     }
 
     impl SharedCanvasRing {
+        /// Creates a ring of shared canvases of `size`.
         pub fn new(
             device: &wgpu::Device,
             size: (u32, u32),
@@ -620,6 +628,7 @@ mod dx12 {
             slot.signal == 0 || !slot.held()
         }
 
+        /// VRAM used by all ring slots.
         pub fn vram_bytes(&self) -> u64 {
             u64::from(self.width)
                 * u64::from(self.height)
@@ -633,6 +642,7 @@ mod dx12 {
             self.waits
         }
 
+        /// Whether the ring's lease is in use.
         pub fn in_use(&self) -> bool {
             self.lifetime.in_use()
         }
@@ -664,10 +674,12 @@ mod dx12 {
             self.lifetime.consumers() > 0
         }
 
+        /// Texture view for ring `slot`.
         pub fn slot_view(&self, slot: usize) -> &wgpu::TextureView {
             &self.slots[slot].canvas.view
         }
 
+        /// Texture for ring `slot`.
         pub fn slot_texture(&self, slot: usize) -> &wgpu::Texture {
             &self.slots[slot].canvas.texture
         }

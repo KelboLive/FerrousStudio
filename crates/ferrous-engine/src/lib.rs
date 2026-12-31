@@ -960,6 +960,7 @@ pub struct WindowPreview {
     pub serial: u64,
 }
 
+/// One CPU preview picture handed to the shell.
 pub struct PreviewFrame {
     pub width: u32,
     pub height: u32,
@@ -1052,6 +1053,7 @@ fn combined_preview_serial(shared: &Shared) -> u64 {
     h
 }
 
+/// Notification sent from the engine to the shell (info, error, studio-mode changes).
 #[derive(Clone, Debug)]
 pub enum EngineEvent {
     Info(String),
@@ -1089,6 +1091,7 @@ pub struct StudioSnapshot {
     pub recovering: bool,
 }
 
+/// Live state of one output (recording, stream, virtual camera).
 #[derive(Clone, Debug, Default)]
 pub struct OutputStatus {
     pub active: bool,
@@ -1125,6 +1128,7 @@ pub struct OutputStatus {
     pub last_stop: Option<StopReport>,
 }
 
+/// Snapshot of engine health and output states for the shell.
 #[derive(Clone, Debug, Default)]
 pub struct EngineStatus {
     pub render_ms: f32,
@@ -2525,6 +2529,7 @@ fn install_scenes(
     true
 }
 
+/// Owns the render loop, audio and soundboard engines, and the event channel.
 pub struct Engine {
     shared: Arc<Shared>,
     audio: Arc<AudioEngine>,

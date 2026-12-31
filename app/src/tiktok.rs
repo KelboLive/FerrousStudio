@@ -13,6 +13,7 @@ use ferrous_tiktok::{
     DockConfig, DockSettings, MemoryStore, RtmpCredentials, TikTokDock, TokenStore,
 };
 
+/// TikTok dock and live-chat state for the app.
 pub struct TikTok {
     pub dock: TikTokDock,
     /// The TikTok LIVE Chat dock: chat, gifts, follows and live numbers from the room.
@@ -95,6 +96,7 @@ pub fn saved_enabled() -> bool {
 }
 
 impl TikTok {
+    /// Creates the TikTok state, or `None` if unavailable.
     pub fn new(ctx: &egui::Context) -> Option<Self> {
         // The dock's network work runs on a small runtime of its own, off the UI thread.
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -145,6 +147,7 @@ impl TikTok {
         })
     }
 
+    /// Whether TikTok streaming is enabled.
     pub fn enabled(&self) -> bool {
         self.dock.tiktok_enabled()
     }

@@ -22,6 +22,7 @@ impl Adapter {
     /// NVIDIA's PCI vendor ID (0x10DE): the adapter this crate exists to get *off*.
     pub const VENDOR_NVIDIA: u32 = 0x10DE;
 
+    /// Whether this adapter is NVIDIA (vendor 0x10DE).
     pub fn is_nvidia(&self) -> bool {
         self.vendor_id == Self::VENDOR_NVIDIA
     }

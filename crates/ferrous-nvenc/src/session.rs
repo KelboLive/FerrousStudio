@@ -164,6 +164,7 @@ impl SessionGroup {
         &self.config
     }
 
+    /// Stable hash of the session's config, used as a registry key.
     pub fn config_hash(&self) -> ConfigHash {
         self.hash
     }
@@ -192,6 +193,7 @@ impl SessionGroup {
         }
     }
 
+    /// Number of consumers attached to this session.
     pub fn consumer_count(&self) -> usize {
         self.hub.consumer_count()
     }
@@ -239,14 +241,17 @@ impl SessionGroup {
         }
     }
 
+    /// Asks the encoder for a keyframe at the next picture.
     pub fn force_keyframe(&self) {
         self.control.force_keyframe();
     }
 
+    /// Whether the session is still usable.
     pub fn is_alive(&self) -> bool {
         !self.hub.is_closed() && self.control.is_alive()
     }
 
+    /// Live stats for this session, if it has started.
     pub fn stats(&self) -> Option<Arc<Stats>> {
         self.control.with(|e| Arc::clone(&e.stats))
     }

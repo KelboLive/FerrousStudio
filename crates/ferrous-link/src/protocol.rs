@@ -23,11 +23,17 @@ pub const PROTO_VERSION: u32 = 4;
 pub const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 
 pub mod kind {
+    /// Authentication message kind.
     pub const AUTH: u8 = 1;
+    /// Video message kind.
     pub const VIDEO: u8 = 2;
+    /// Encoded-stream message kind.
     pub const STREAM: u8 = 3;
+    /// Audio message kind.
     pub const AUDIO: u8 = 4;
+    /// Ping message kind.
     pub const PING: u8 = 5;
+    /// Pong message kind.
     pub const PONG: u8 = 6;
     /// The picture hasn't changed since the last frame: `[u64 timestamp_ms]`.
     pub const REPEAT: u8 = 7;
@@ -43,6 +49,7 @@ pub mod kind {
     pub const WANT_KEY: u8 = 8;
 }
 
+/// Wire codec: JPEG, lossless, or encoded stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CodecKind {
     Jpeg,
@@ -109,6 +116,7 @@ pub struct Cipher {
 }
 
 impl Cipher {
+    /// Creates a cipher; `None` key means plaintext.
     pub fn new(key: Option<[u8; 32]>, direction: u8) -> Self {
         Self {
             aead: key.map(|k| ChaCha20Poly1305::new(&Key::from(k))),
@@ -125,6 +133,7 @@ impl Cipher {
         n
     }
 
+    /// Seals `body` and returns the wire bytes.
     pub fn seal(&mut self, body: Vec<u8>) -> anyhow::Result<Vec<u8>> {
         let mut buf = body;
         self.seal_region(&mut buf, 0)?;
@@ -258,6 +267,7 @@ pub struct MessageWriter<W: Write> {
 }
 
 impl<W: Write> MessageWriter<W> {
+    /// Creates a batched writer over `w`.
     pub fn new(w: W) -> Self {
         Self {
             inner: w,
@@ -268,6 +278,7 @@ impl<W: Write> MessageWriter<W> {
         }
     }
 
+    /// Seals and stages one message.
     pub fn send(&mut self, cipher: &mut Cipher, body: &[u8]) -> anyhow::Result<()> {
         // One record, in place: reserve the length, copy the body in once (it arrives borrowed, so
         // this is the single copy that makes `[len][body]` contiguous), seal over it, fill the len.
@@ -346,6 +357,7 @@ pub fn write_raw(w: &mut impl Write, body: &[u8]) -> std::io::Result<()> {
     w.write_all(&record)
 }
 
+/// Reads one length-prefixed raw record.
 pub fn read_raw(r: &mut impl Read) -> anyhow::Result<Vec<u8>> {
     read_raw_limited(r, MAX_MESSAGE)
 }
@@ -410,6 +422,7 @@ pub fn read_raw_limited(r: &mut impl Read, max: usize) -> anyhow::Result<Vec<u8>
     Ok(body)
 }
 
+/// Prefixes `payload` with its `kind` byte.
 pub fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(payload.len() + 1);
     v.push(kind);

@@ -40,6 +40,7 @@ pub enum FailureClass {
 }
 
 impl FailureClass {
+    /// Lowercase name for this failure class.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Device => "device",
@@ -190,6 +191,7 @@ impl OutputStats {
         out
     }
 
+    /// Current output bitrate in kbps.
     pub fn bitrate_kbps(&self) -> f32 {
         f32::from_bits(self.bitrate_kbps_bits.load(Ordering::Relaxed))
     }
@@ -280,6 +282,7 @@ impl OutputStats {
         f32::from_bits(self.speed_bits.load(Ordering::Relaxed))
     }
 
+    /// First error recorded for this output, if any.
     pub fn error(&self) -> Option<String> {
         self.error.lock().clone()
     }

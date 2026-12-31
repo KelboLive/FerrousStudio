@@ -61,6 +61,7 @@ impl Drop for StopEvent {
     }
 }
 
+/// Captures one running program's audio.
 pub struct AppAudioSource {
     stop: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
@@ -69,6 +70,7 @@ pub struct AppAudioSource {
 }
 
 impl AppAudioSource {
+    /// Starts capturing the audio of the named running program.
     pub fn start(process: &str, sink: AudioSink) -> anyhow::Result<Self> {
         let pid = pid_for(process).ok_or_else(|| anyhow::anyhow!("\"{process}\" isn't running"))?;
         Self::start_pid(pid, sink)

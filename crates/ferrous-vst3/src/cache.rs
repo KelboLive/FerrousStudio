@@ -26,6 +26,7 @@ const VERSION: u32 = 1;
 /// The cache is an optimisation, never a source of truth: more entries than this, or a file
 /// bigger than this, is not read (and the file is rewritten from what fits).
 pub const MAX_ENTRIES: usize = 512;
+/// Largest cache file read; bigger files are rewritten from what fits.
 pub const MAX_BYTES: u64 = 512 * 1024;
 
 /// Where the cache lives: `FERROUS_VST3_CACHE` if set (tests, portable copies, a helper process),
@@ -218,10 +219,12 @@ impl Cache {
         pruned
     }
 
+    /// Number of cached entries.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
+    /// Whether the cache has no entries.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

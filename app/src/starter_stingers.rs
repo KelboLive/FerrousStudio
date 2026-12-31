@@ -4,6 +4,7 @@
 use ferrous_core::{Transition, TransitionKind};
 use std::path::{Path, PathBuf};
 
+/// A built-in stinger transition.
 pub struct StarterStinger {
     pub id: &'static str,
     pub name: &'static str,
@@ -14,6 +15,7 @@ pub struct StarterStinger {
     video: &'static [u8],
 }
 
+/// All built-in stingers.
 pub const STINGERS: &[StarterStinger] = &[
     StarterStinger {
         id: "molten",
@@ -50,6 +52,7 @@ impl StarterStinger {
         folder.join(format!("{}.webm", self.id))
     }
 
+    /// Whether `path` is this stinger's written file.
     pub fn is_playing_from(&self, path: &Path) -> bool {
         path == self.path_in(&folder())
     }

@@ -301,6 +301,7 @@ pub mod win {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Records the caption-button zones for this frame.
     pub fn set_zones(zones: Zones) {
         state().get_or_insert_default().zones = zones;
     }

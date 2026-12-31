@@ -23,6 +23,7 @@ use crate::protocol::{self, kind, Cipher, CodecKind, Hello};
 use crate::quality::{LinkQuality, QualityWindow};
 use crate::timing::{Clock, FrameStamp, LatencySummary, LatencyWindow, DISPLAY_LATE_US};
 
+/// Callback for decoded audio samples.
 pub type AudioSink = Arc<dyn Fn(&[f32]) + Send + Sync>;
 
 /// What a receiver is doing right now, as a UI must show it.
@@ -435,6 +436,7 @@ impl ReceiverStats {
         self.timing_enabled.store(on, Ordering::Relaxed);
     }
 
+    /// Whether receive-path timing is enabled.
     pub fn timing_enabled(&self) -> bool {
         self.timing_enabled.load(Ordering::Relaxed)
     }
@@ -1489,6 +1491,7 @@ impl Timeline {
     }
 }
 
+/// The receiving end of a Link connection.
 pub struct LinkReceiver {
     pub stats: Arc<ReceiverStats>,
     timeline: Arc<Mutex<Timeline>>,
@@ -1628,6 +1631,7 @@ impl Default for HandshakeLimiter {
 }
 
 impl HandshakeLimiter {
+    /// Creates an empty handshake rate limiter.
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
@@ -1843,6 +1847,7 @@ fn wait_unless_stopped(delay: Duration, stop: &AtomicBool) -> bool {
 }
 
 impl LinkReceiver {
+    /// Starts a receiver for `target` with the given PIN.
     pub fn start(target: &str, pin: &str, ffmpeg: PathBuf, audio: Option<AudioSink>) -> Self {
         discovery::start_listening();
         let stats = Arc::new(ReceiverStats::default());

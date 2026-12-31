@@ -134,6 +134,7 @@ struct UpdateInstall {
     phase: &'static str,
 }
 
+/// The main application state.
 pub struct FerrousApp {
     pub(crate) engine: Engine,
     pub(crate) settings: Settings,
@@ -446,6 +447,7 @@ fn sync_min_inner_size(ctx: &egui::Context, zoom: f32, sent_for: f32, floor: Vec
 }
 
 impl FerrousApp {
+    /// Creates the app from the eframe context.
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         work_area: Option<Vec2>,

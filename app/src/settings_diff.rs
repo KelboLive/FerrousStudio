@@ -65,6 +65,7 @@ pub enum Section {
 }
 
 impl Section {
+    /// Display label for this settings section.
     pub fn label(&self) -> &str {
         match self {
             Self::General => "General",
@@ -294,6 +295,7 @@ pub struct Baseline {
 static BASELINE_IDS: AtomicU64 = AtomicU64::new(1);
 
 impl Baseline {
+    /// Snapshots `settings` as a diff baseline.
     pub fn capture(settings: &Settings) -> Self {
         Self {
             id: BASELINE_IDS.fetch_add(1, Ordering::Relaxed),
@@ -307,6 +309,7 @@ impl Baseline {
         self.id
     }
 
+    /// The snapshot as a JSON value.
     pub fn value(&self) -> &Value {
         &self.value
     }
@@ -316,6 +319,7 @@ impl Baseline {
         &self.settings
     }
 
+    /// JSON value at a dot path in the snapshot.
     pub fn value_at(&self, path: &str) -> Option<&Value> {
         value_at(&self.value, path)
     }
@@ -375,6 +379,7 @@ impl CachedDiff {
         self.changes = changes;
     }
 
+    /// Number of times the diff was rebuilt (test only).
     #[cfg(test)]
     pub fn rebuilds(&self) -> u64 {
         self.rebuilds
@@ -446,6 +451,7 @@ impl std::fmt::Display for Summary {
     }
 }
 
+/// Counts changes per section.
 pub fn summary(changes: &[Change]) -> Summary {
     let mut sections: Vec<(Section, usize)> = Vec::new();
     for change in changes {
@@ -1200,6 +1206,7 @@ pub fn field_value(field: &Field, settings: &Value) -> String {
     }
 }
 
+/// One settings search hit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit<'a> {
     pub field: &'a Field,
@@ -1210,6 +1217,7 @@ pub struct Hit<'a> {
     pub score: u8,
 }
 
+/// Search hits plus a near-miss suggestion.
 #[derive(Clone, Debug)]
 pub struct SearchResults<'a> {
     pub hits: Vec<Hit<'a>>,

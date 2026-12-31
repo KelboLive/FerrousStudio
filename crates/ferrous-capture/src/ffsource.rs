@@ -26,6 +26,7 @@ use parking_lot::Mutex;
 
 use crate::{AudioSink, Source};
 
+/// What an FFmpeg-backed source reads: a media file or a capture device.
 pub enum Input<'a> {
     Media {
         input: &'a str,
@@ -442,6 +443,7 @@ impl FramePool {
     }
 }
 
+/// A source driven by an FFmpeg subprocess.
 pub struct FfmpegSource {
     latest: Arc<Mutex<Option<VideoFrame>>>,
     /// Pictures delivered so far (see [`Source::frame_serial`]).
@@ -455,6 +457,7 @@ pub struct FfmpegSource {
 }
 
 impl FfmpegSource {
+    /// Starts FFmpeg for `input`, optionally forwarding audio.
     pub fn start(
         ffmpeg_path: &Path,
         mut input: Input<'_>,

@@ -256,6 +256,7 @@ pub fn browser_capture_size(native: (u32, u32), scale: (f32, f32)) -> (u32, u32)
     )
 }
 
+/// Horizontal alignment for a text source.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TextAlign {
     #[default]
@@ -327,6 +328,7 @@ pub enum ScaleFilter {
 }
 
 impl ScaleFilter {
+    /// Every scale filter, in UI order.
     pub const ALL: [ScaleFilter; 6] = [
         Self::Auto,
         Self::Point,
@@ -376,6 +378,7 @@ pub enum BlendMode {
 }
 
 impl BlendMode {
+    /// Every blend mode, in UI order.
     pub const ALL: [BlendMode; 7] = [
         Self::Normal,
         Self::Additive,
@@ -691,6 +694,7 @@ impl Transform {
     }
 }
 
+/// One source placed on a scene's canvas, with its transform and filters.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SceneItem {
     /// Unique within the collection; sources are cached by id so two scenes
@@ -762,6 +766,7 @@ pub struct ItemTransition {
     pub ms: u32,
 }
 
+/// How a single item animates in or out when its scene changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemTransitionKind {
@@ -776,6 +781,7 @@ pub enum ItemTransitionKind {
 }
 
 impl ItemTransitionKind {
+    /// Every item transition kind, in UI order.
     pub const ALL: [ItemTransitionKind; 6] = [
         Self::Fade,
         Self::SlideLeft,
@@ -926,6 +932,7 @@ fn track1() -> u32 {
     1
 }
 
+/// A named set of placed sources on one canvas.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Scene {
     pub name: String,
@@ -940,6 +947,7 @@ pub struct Scene {
     pub transition: Option<Transition>,
 }
 
+/// One item's placement on the vertical (9:16) canvas.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VerticalPlacement {
     pub item_id: u64,
@@ -1141,6 +1149,7 @@ fn item_heap_bytes(item: &SceneItem) -> usize {
         + audio_filter_vec_bytes(&item.audio_filters)
 }
 
+/// Direction a swipe or slide transition moves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransitionDirection {
     Left,
@@ -1149,6 +1158,7 @@ pub enum TransitionDirection {
     Down,
 }
 
+/// How the program scene changes to the next scene.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TransitionKind {
@@ -1206,6 +1216,7 @@ pub enum MatteLayout {
 }
 
 impl MatteLayout {
+    /// Every matte layout, in UI order.
     pub const ALL: [MatteLayout; 3] = [Self::Luma, Self::Horizontal, Self::Vertical];
 
     /// A short display name for the matte layout, for the UI.
@@ -1266,6 +1277,7 @@ impl TransitionKind {
     }
 }
 
+/// A scene transition: its kind and duration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Transition {
     pub kind: TransitionKind,
@@ -1307,6 +1319,7 @@ impl Default for Transition {
     }
 }
 
+/// All scenes in one collection, plus the live scene and the default transition.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SceneCollection {
     pub scenes: Vec<Scene>,

@@ -7,8 +7,10 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+/// Twitch ingest server list endpoint.
 pub const TWITCH_INGESTS_URL: &str = "https://ingest.twitch.tv/ingests";
 
+/// One Twitch ingest server.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ingest {
     pub name: String,
@@ -20,6 +22,7 @@ pub struct Ingest {
     pub backup: bool,
 }
 
+/// Measured reachability and bandwidth for one ingest server.
 #[derive(Clone, Debug)]
 pub struct IngestResult {
     pub ingest: Ingest,
@@ -63,6 +66,7 @@ pub fn parse_twitch(json: &str) -> anyhow::Result<Vec<Ingest>> {
         .collect())
 }
 
+/// Fetches the Twitch ingest server list.
 pub fn fetch_twitch() -> anyhow::Result<Vec<Ingest>> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(10)))
@@ -163,6 +167,7 @@ pub fn rank(ingests: Vec<Ingest>, samples: usize) -> Vec<IngestResult> {
     results
 }
 
+/// Ranking score for an ingest result; lower is better.
 pub fn score(r: &IngestResult) -> f32 {
     match (r.rtt_ms, r.ingest.backup) {
         (Some(rtt), false) => {
@@ -174,6 +179,7 @@ pub fn score(r: &IngestResult) -> f32 {
     }
 }
 
+/// Sorts ingest results best first by score.
 pub fn sort(results: &mut [IngestResult]) {
     results.sort_by(|a, b| score(a).total_cmp(&score(b)));
 }

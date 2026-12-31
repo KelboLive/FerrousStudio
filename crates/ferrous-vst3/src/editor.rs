@@ -27,9 +27,11 @@ pub(crate) struct EditorHandle {
 }
 
 impl EditorHandle {
+    /// Whether the plugin editor window is open.
     pub fn is_open(&self) -> bool {
         self.open.load(Ordering::Relaxed)
     }
+    /// Shows and foregrounds the editor window.
     pub fn focus(&self) {
         let h = HWND(self.hwnd.load(Ordering::Relaxed) as *mut _);
         unsafe {
@@ -37,6 +39,7 @@ impl EditorHandle {
             let _ = SetForegroundWindow(h);
         }
     }
+    /// Closes the editor window.
     pub fn close(&self) {
         let h = HWND(self.hwnd.load(Ordering::Relaxed) as *mut _);
         if !h.0.is_null() {

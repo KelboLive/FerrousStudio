@@ -43,6 +43,7 @@ pub use recovery::{
 };
 pub use stats::{classify_failure, FailureClass, OutputFailure, OutputStats};
 
+/// One shared audio chunk (float samples).
 pub type AudioChunk = Arc<Vec<f32>>;
 
 /// One audio track handed to an output: the mixer's chunks plus the mixer's count of chunks it
@@ -76,6 +77,7 @@ impl From<Receiver<AudioChunk>> for AudioFeed {
     }
 }
 
+/// Where an output goes: a file, a stream URL, or a segment directory.
 #[derive(Clone, Debug)]
 pub enum Target {
     File {
@@ -93,6 +95,7 @@ pub enum Target {
     },
 }
 
+/// Everything needed to start an output.
 #[derive(Clone, Debug)]
 pub struct OutputConfig {
     pub ffmpeg: PathBuf,
@@ -854,6 +857,7 @@ const STALL_POLL: Duration = Duration::from_millis(250);
 /// final `wait`, but not by a meaningful amount.
 #[cfg(not(test))]
 pub const STOP_BOUND: Duration = Duration::from_secs(17);
+/// Worst case a stop may take (17 s in production, 2 s in tests).
 #[cfg(test)]
 pub const STOP_BOUND: Duration = Duration::from_secs(2);
 

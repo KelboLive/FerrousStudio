@@ -12,9 +12,11 @@ use eframe::egui::{self, FontData, FontDefinitions, FontFamily};
 
 /// Family names registered here and used by `theme::font_*`.
 pub const UI: &str = "ferrous-ui";
+/// Display font family name.
 pub const DISPLAY: &str = "ferrous-display";
 /// Large numbers only: it holds the digits and what a number is written with.
 pub const NUMBERS: &str = "ferrous-numbers";
+/// Monospace font family name.
 pub const MONO: &str = "ferrous-mono";
 
 const REGULAR: &[&str] = &[

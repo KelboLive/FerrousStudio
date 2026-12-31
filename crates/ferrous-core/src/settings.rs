@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+/// How an encoder decides bitrate vs quality.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RateControl {
     /// Constant bitrate: what streaming services expect.
@@ -22,6 +23,7 @@ pub enum RateControl {
 }
 
 impl RateControl {
+    /// Every rate-control mode, in UI order.
     pub const ALL: [RateControl; 4] = [Self::Cbr, Self::Vbr, Self::Quality, Self::Cqp];
     /// A short display name for the rate control, for the UI.
     pub fn label(self) -> &'static str {
@@ -49,6 +51,7 @@ pub enum EncoderEffort {
 }
 
 impl EncoderEffort {
+    /// Every encoder-effort level, in UI order.
     pub const ALL: [EncoderEffort; 3] = [Self::Auto, Self::Quality, Self::Balanced];
 
     /// The lowercase name used in the settings file.
@@ -70,6 +73,7 @@ impl EncoderEffort {
     }
 }
 
+/// Encoder choice and rate-control settings for one output.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EncoderSettings {
@@ -239,6 +243,7 @@ pub fn preset_correction(encoder: &str, preset: &str) -> Option<&'static str> {
     (!family.presets.contains(&preset)).then_some(family.default)
 }
 
+/// Audio codec for a recording or replay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AudioCodec {
     Aac,
@@ -248,6 +253,7 @@ pub enum AudioCodec {
 }
 
 impl AudioCodec {
+    /// Every audio codec, in UI order.
     pub const ALL: [AudioCodec; 4] = [Self::Aac, Self::Opus, Self::Flac, Self::Pcm];
     /// A short display name for the codec, for the UI.
     pub fn label(self) -> &'static str {
@@ -260,6 +266,7 @@ impl AudioCodec {
     }
 }
 
+/// Container format for recordings and replays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecordingFormat {
     Mkv,
@@ -271,6 +278,7 @@ pub enum RecordingFormat {
 }
 
 impl RecordingFormat {
+    /// Every recording format, in UI order.
     pub const ALL: [RecordingFormat; 6] = [
         Self::Mkv,
         Self::Mp4,
@@ -377,6 +385,7 @@ pub enum OutputMode {
 }
 
 impl OutputMode {
+    /// Every output mode, in UI order.
     pub const ALL: [OutputMode; 3] = [Self::Landscape, Self::Vertical, Self::Both];
 
     /// The label a settings control shows.
@@ -432,6 +441,7 @@ impl OutputMode {
     }
 }
 
+/// Which renderer to compose with: GPU when available, or CPU only.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RendererMode {
     /// GPU when an adapter is available, otherwise CPU.
@@ -440,6 +450,7 @@ pub enum RendererMode {
     Cpu,
 }
 
+/// Canvas, output size, frame rate and renderer settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VideoSettings {
@@ -524,6 +535,7 @@ impl Default for VideoSettings {
     }
 }
 
+/// Where and how the primary stream is sent.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StreamSettings {
@@ -551,6 +563,7 @@ impl Default for StreamSettings {
     }
 }
 
+/// Where and how recordings are written.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RecordSettings {
@@ -603,6 +616,7 @@ impl Default for RecordSettings {
     }
 }
 
+/// Desktop/mic capture devices, volumes, mutes and filters.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioSettings {
@@ -714,6 +728,7 @@ fn default_replay_secs() -> u32 {
     30
 }
 
+/// Replay-buffer length, format and stream-following behaviour.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReplaySettings {
@@ -844,6 +859,7 @@ impl HotkeyAction {
     }
 }
 
+/// One key binding: the keys and the action they trigger.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Hotkey {
     /// e.g. "Ctrl+Shift+R", "F9".
@@ -1043,6 +1059,7 @@ impl SettingsMigration {
     }
 }
 
+/// All user settings for one profile.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -1230,6 +1247,7 @@ impl Default for SoundboardSettings {
     }
 }
 
+/// Whether a dock is docked to the layout, floating, or hidden.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DockState {
     Docked,
@@ -1420,6 +1438,7 @@ impl Default for UiSettings {
     }
 }
 
+/// How a Ferrous Link output encodes pictures for receivers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "codec", rename_all = "snake_case")]
 pub enum LinkCodec {
@@ -1446,6 +1465,7 @@ fn default_link_preset() -> u8 {
     6
 }
 
+/// What a Ferrous Link output sends: the program output, a scene, or one source.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LinkSourceTarget {
@@ -1454,6 +1474,7 @@ pub enum LinkSourceTarget {
     Source { name: String },
 }
 
+/// One Ferrous Link output: target, codec, size, rate and port.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LinkOutputSettings {
@@ -1839,6 +1860,7 @@ impl Settings {
     }
 }
 
+/// Which canvas a destination streams: the main (landscape) or vertical canvas.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Canvas {
     #[default]

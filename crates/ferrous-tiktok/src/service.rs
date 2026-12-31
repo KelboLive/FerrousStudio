@@ -58,6 +58,7 @@ impl std::fmt::Debug for RtmpCredentials {
     }
 }
 
+/// Parameters for starting a live session.
 #[derive(Debug, Clone, Default)]
 pub struct LiveParams {
     pub title: String,
@@ -66,6 +67,7 @@ pub struct LiveParams {
     pub mature: bool,
 }
 
+/// A TikTok LIVE session managed through the Streamlabs client.
 pub struct TikTokLive {
     client: StreamlabsClient,
     session: Option<LiveSession>,
@@ -73,6 +75,7 @@ pub struct TikTokLive {
 }
 
 impl TikTokLive {
+    /// Creates a session manager with no active session.
     pub fn new(client: StreamlabsClient) -> Self {
         Self {
             client,
@@ -128,6 +131,7 @@ impl TikTokLive {
         Ok(true)
     }
 
+    /// Whether a session is currently active.
     pub fn is_live(&self) -> bool {
         self.session.is_some()
     }

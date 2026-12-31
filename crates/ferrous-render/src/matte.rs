@@ -35,6 +35,7 @@ struct Shared {
     params: Mutex<(u32, f32)>,
 }
 
+/// Background-removal worker on its own thread.
 pub struct MatteWorker {
     shared: Arc<Shared>,
     stop: Arc<AtomicBool>,
@@ -44,6 +45,7 @@ pub struct MatteWorker {
 }
 
 impl MatteWorker {
+    /// Starts the worker thread.
     pub fn start() -> Self {
         let shared = Arc::new(Shared::default());
         let stop = Arc::new(AtomicBool::new(false));
@@ -75,10 +77,12 @@ impl MatteWorker {
         self.shared.wake.notify_one();
     }
 
+    /// Latest matte mask, if one is ready.
     pub fn mask(&self) -> Option<Arc<Mask>> {
         self.shared.mask.lock().clone()
     }
 
+    /// Last worker error, if any.
     pub fn error(&self) -> Option<String> {
         self.shared.error.lock().clone()
     }

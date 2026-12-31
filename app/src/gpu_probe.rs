@@ -28,6 +28,7 @@ pub struct UiGpuProbe {
 }
 
 impl UiGpuProbe {
+    /// Creates an empty GPU timestamp probe.
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner::default())),

@@ -163,6 +163,7 @@ unsafe impl Send for Module {}
 unsafe impl Sync for Module {}
 
 impl Module {
+    /// Loads a VST3 bundle's binary and its factory.
     pub fn load(bundle: &Path) -> anyhow::Result<Arc<Module>> {
         let bin = module_binary(bundle)
             .ok_or_else(|| anyhow!("{} has no binary for this platform", bundle.display()))?;
@@ -299,10 +300,12 @@ fn wstr(b: &[TChar]) -> String {
     String::from_utf16_lossy(&b[..n].iter().map(|c| *c as u16).collect::<Vec<_>>())
 }
 
+/// Uppercase hex form of a VST3 class id.
 pub fn tuid_hex(t: &TUID) -> String {
     t.iter().map(|b| format!("{:02X}", *b as u8)).collect()
 }
 
+/// Parses a 32-character hex string into a VST3 class id.
 pub fn hex_tuid(s: &str) -> Option<TUID> {
     if s.len() != 32 {
         return None;
@@ -1241,6 +1244,7 @@ impl Plugin {
         self.shared.edits.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Reported latency in samples from the processor.
     pub fn latency_samples(&self) -> u32 {
         unsafe { self.processor.getLatencySamples() }
     }

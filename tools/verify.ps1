@@ -13,7 +13,9 @@
     Per-crate mode runs `cargo check`, `cargo test`, `cargo clippy --all-targets` and
     `cargo fmt --check` for that package only, then the doc gates (generated indexes,
     doc claims, links, file size). -Full runs the workspace clippy and test suites plus
-    the doc gates. Steps run in order and stop at the first failure, printing which gate
+    the doc gates. -Full is NOT CI-equivalent: CI additionally runs actionlint,
+    `python -m unittest discover -s tools`, `cargo machete`, `cargo deny check`,
+    `cargo doc` and nextest plus doc tests (see CONTRIBUTING.md). Steps run in order and stop at the first failure, printing which gate
     failed and how to fix it. Nothing is written except by the generators in --check
     mode (which never write).
 

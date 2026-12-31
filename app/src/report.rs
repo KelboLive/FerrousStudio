@@ -31,11 +31,13 @@ pub struct State {
 }
 
 impl State {
+    /// Opens the diagnostic report dialog.
     pub fn open(&mut self) {
         self.open = true;
         self.error = None;
     }
 
+    /// Path of the last saved report bundle.
     pub fn saved_path(&self) -> Option<&Path> {
         self.saved.as_deref()
     }

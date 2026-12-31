@@ -280,6 +280,7 @@ pub enum Turn {
 }
 
 impl Turn {
+    /// Turn for a display rotation.
     pub fn of(rotation: DXGI_MODE_ROTATION) -> Self {
         match rotation {
             DXGI_MODE_ROTATION_ROTATE90 => Self::Quarter,
@@ -356,6 +357,7 @@ fn bytes(b: &ID3DBlob) -> &[u8] {
 }
 
 impl ToneMapper {
+    /// Creates a tone mapper for `device` with the given peak white level.
     pub fn new(device: &ID3D11Device, white_nits: f32) -> Result<Self, BoxError> {
         Self::with_turn(device, Some(white_nits), Turn::None)
     }

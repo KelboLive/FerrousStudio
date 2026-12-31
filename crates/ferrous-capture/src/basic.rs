@@ -11,9 +11,11 @@ use ferrous_core::{FramePool, VideoFrame};
 
 use crate::Source;
 
+/// A solid-colour source.
 pub struct ColorSource(VideoFrame);
 
 impl ColorSource {
+    /// Creates a solid `width` x `height` frame of `bgra`.
     pub fn new(width: u32, height: u32, bgra: [u8; 4]) -> Self {
         Self(VideoFrame::solid(width.max(1), height.max(1), bgra))
     }
@@ -29,9 +31,11 @@ impl Source for ColorSource {
     }
 }
 
+/// A still image source.
 pub struct ImageSource(VideoFrame);
 
 impl ImageSource {
+    /// Loads an image file as a source.
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let img = image::open(path)
             .map_err(|e| anyhow::anyhow!("can't open image {}: {e}", path.display()))?
@@ -95,6 +99,7 @@ const BARS: [[u8; 4]; 7] = [
 ];
 
 impl TestPatternSource {
+    /// Creates a colour-bar test pattern.
     pub fn new(width: u32, height: u32) -> Self {
         let (width, height) = (width.max(16), height.max(16));
         let mut bars = vec![0u8; (width * height * 4) as usize];

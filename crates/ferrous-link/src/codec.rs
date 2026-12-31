@@ -45,6 +45,7 @@ pub fn nv12_bytes(w: u32, h: u32) -> Option<usize> {
     (n > 0 && n <= MAX_FRAME_BYTES).then_some(n)
 }
 
+/// Parses a frame header: timestamp, width, height, payload.
 pub fn parse_header(p: &[u8]) -> Option<(u64, u32, u32, &[u8])> {
     if p.len() < 16 {
         return None;
@@ -115,6 +116,7 @@ pub struct JpegEncoder {
 }
 
 impl JpegEncoder {
+    /// Creates a 4:2:0 JPEG encoder.
     pub fn new() -> anyhow::Result<Self> {
         Self::with_chroma(false)
     }
@@ -309,6 +311,7 @@ pub struct JpegDecoder {
 }
 
 impl JpegDecoder {
+    /// Creates a JPEG decoder.
     pub fn new() -> anyhow::Result<Self> {
         Ok(Self {
             d: turbojpeg::Decompressor::new()?,
@@ -318,6 +321,7 @@ impl JpegDecoder {
         })
     }
 
+    /// Decodes one JPEG into a frame of `w` x `h`.
     pub fn decode(&mut self, jpeg: &[u8], w: u32, h: u32) -> Option<VideoFrame> {
         let size = frame_bytes(w, h)?;
         let head = self.d.read_header(jpeg).ok()?;

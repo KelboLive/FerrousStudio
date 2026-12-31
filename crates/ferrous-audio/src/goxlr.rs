@@ -16,6 +16,7 @@ pub struct GoxlrChannel {
     pub loopback: bool,
 }
 
+/// A detected GoXLR / GoXLR Mini and the channels Ferrous can use from it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GoxlrDevice {
     /// The Mini has four faders instead of the full unit's four plus two, but exposes the same

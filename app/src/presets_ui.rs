@@ -37,6 +37,7 @@ struct Run {
     vmaf_note: String,
 }
 
+/// The presets and benchmark window.
 pub struct PresetsUi {
     pub open: bool,
     save_name: String,
@@ -132,6 +133,7 @@ pub fn quick_row(
 }
 
 impl PresetsUi {
+    /// Shows the presets window if open.
     pub fn show(&mut self, ctx: &egui::Context, settings: &mut Settings, probe: &ProbeState) {
         if !self.open {
             return;

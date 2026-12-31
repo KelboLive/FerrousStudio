@@ -33,14 +33,17 @@ pub struct SourceActivity {
 }
 
 impl SourceActivity {
+    /// Source is shown and its audio is wanted.
     pub const VISIBLE: Self = Self {
         video: true,
         audio: true,
     };
+    /// Source is hidden but its audio is wanted.
     pub const AUDIO_ONLY: Self = Self {
         video: false,
         audio: true,
     };
+    /// Source is neither shown nor heard.
     pub const HIDDEN: Self = Self {
         video: false,
         audio: false,
@@ -70,6 +73,7 @@ pub struct ActivityGate {
 }
 
 impl ActivityGate {
+    /// Creates a gate that wants both video and audio.
     pub fn new() -> Self {
         Self {
             video: AtomicBool::new(true),
@@ -102,11 +106,13 @@ impl ActivityGate {
         self.video() == activity.video && self.audio() == activity.audio
     }
 
+    /// Whether video is currently wanted.
     #[inline]
     pub fn video(&self) -> bool {
         self.video.load(Ordering::Relaxed)
     }
 
+    /// Whether audio is currently wanted.
     #[inline]
     pub fn audio(&self) -> bool {
         self.audio.load(Ordering::Relaxed)

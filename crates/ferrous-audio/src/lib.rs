@@ -74,7 +74,9 @@ use loudness::LoudnessTap;
 pub use loudness::{Loudness, LoudnessSnapshot, MASTER_SLOT, SILENCE_FLOOR_LUFS};
 pub use resample::SincResampler;
 
+/// Mixer sample rate: 48 kHz.
 pub const SAMPLE_RATE: u32 = 48_000;
+/// Mixer channel count: stereo.
 pub const CHANNELS: usize = 2;
 /// 10 ms of audio per chunk.
 pub const CHUNK_FRAMES: usize = 480;
@@ -1733,6 +1735,7 @@ struct Subscriber {
     dropped: Arc<AtomicU64>,
 }
 
+/// Owns the mixer and its device/mix threads; dropping it stops them.
 pub struct AudioEngine {
     pub mixer: Arc<Mixer>,
     subscribers: Arc<Mutex<Vec<Subscriber>>>,

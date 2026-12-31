@@ -32,6 +32,7 @@ pub struct Palette {
     pub on_accent: Color32,
 }
 
+/// All colour palettes, in menu order.
 pub static PALETTES: &[Palette] = &[
     Palette {
         id: "graphite",
@@ -169,18 +170,21 @@ fn index_of(id: &str) -> usize {
     PALETTES.iter().position(|t| t.id == id).unwrap_or(1)
 }
 
+/// Background colour for the active palette.
 pub fn bg() -> Color32 {
     if high_contrast() {
         return Color32::BLACK;
     }
     p().bg
 }
+/// Panel colour for the active palette.
 pub fn panel() -> Color32 {
     if high_contrast() {
         return rgb(0x0a0a0a);
     }
     p().panel
 }
+/// Raised surface colour for the active palette.
 pub fn surface() -> Color32 {
     if high_contrast() {
         return rgb(0x1c1c1c);
@@ -194,30 +198,35 @@ pub fn surface() -> Color32 {
 pub fn pill_new_fill() -> Color32 {
     surface()
 }
+/// Border colour for the active palette.
 pub fn border() -> Color32 {
     if high_contrast() {
         return rgb(0xbdbdbd);
     }
     p().border
 }
+/// Primary text colour for the active palette.
 pub fn text() -> Color32 {
     if high_contrast() {
         return Color32::WHITE;
     }
     p().text
 }
+/// Muted text colour for the active palette.
 pub fn muted() -> Color32 {
     if high_contrast() {
         return rgb(0xd4d4d4);
     }
     p().muted
 }
+/// Accent colour for the active palette.
 pub fn accent() -> Color32 {
     if high_contrast() {
         return p().accent.lerp_to_gamma(Color32::WHITE, 0.25);
     }
     p().accent
 }
+/// Second accent colour for the active palette.
 pub fn accent2() -> Color32 {
     p().accent2
 }
@@ -457,27 +466,35 @@ pub fn raise(painter: &egui::Painter, rect: egui::Rect, radius: f32) {
 /// [`ok`], [`warn`] and [`live`].
 pub mod hue {
     use super::{rgb, Color32};
+    /// Blue identity hue.
     pub fn blue() -> Color32 {
         rgb(0x7fa8ff)
     }
+    /// Cyan identity hue.
     pub fn cyan() -> Color32 {
         rgb(0x33cbe8)
     }
+    /// Teal identity hue.
     pub fn teal() -> Color32 {
         rgb(0x4fd6c4)
     }
+    /// Violet identity hue.
     pub fn violet() -> Color32 {
         rgb(0xb592ff)
     }
+    /// Pink identity hue.
     pub fn pink() -> Color32 {
         rgb(0xff7a96)
     }
+    /// Amber identity hue.
     pub fn amber() -> Color32 {
         rgb(0xf7b955)
     }
+    /// Green identity hue.
     pub fn green() -> Color32 {
         rgb(0x46d992)
     }
+    /// Grey identity hue.
     pub fn grey() -> Color32 {
         rgb(0xa9aebb)
     }
@@ -608,15 +625,19 @@ pub fn label(ui: &mut egui::Ui, name: &str) {
     );
 }
 
+/// Live (on-air) colour.
 pub fn live() -> Color32 {
     rgb(0xff5347)
 }
+/// Recording colour.
 pub fn rec() -> Color32 {
     rgb(0xff5347)
 }
+/// Success colour.
 pub fn ok() -> Color32 {
     rgb(0x46d992)
 }
+/// Warning colour.
 pub fn warn() -> Color32 {
     rgb(0xf7c95a)
 }
@@ -632,12 +653,15 @@ pub fn on_warn() -> Color32 {
 // They deliberately sit outside the status set above (`ok`/`warn`/`live` stay put, they are ink on
 // chrome); a meter reads as one palette with the Qt app, and its zones are also distinguishable by
 // position and by the hold tick, so colour is never the only cue.
+/// Good zone of the mixer meter ramp.
 pub fn meter_good() -> Color32 {
     rgb(0x37e0a0)
 }
+/// Warning zone of the mixer meter ramp.
 pub fn meter_warn() -> Color32 {
     rgb(0xffc04d)
 }
+/// Bad zone of the mixer meter ramp.
 pub fn meter_bad() -> Color32 {
     rgb(0xff4d6d)
 }
@@ -677,6 +701,7 @@ pub fn on(c: Color32) -> Color32 {
     }
 }
 
+/// Applies fonts, theme and text styles to `ctx`.
 pub fn apply(ctx: &egui::Context) {
     crate::fonts::install(ctx);
     ctx.set_theme(egui::Theme::Dark);
@@ -797,6 +822,7 @@ pub fn in_dock<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Whether the current drawing is inside a dock.
 pub fn is_in_dock() -> bool {
     IN_DOCK.with(|c| c.get())
 }

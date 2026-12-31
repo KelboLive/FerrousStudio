@@ -14,6 +14,7 @@ pub struct Progress {
     pub recording: bool,
 }
 
+/// Result of a tour step.
 pub enum TourEvent {
     Stay,
     /// Finished or skipped; don't show it again.
@@ -128,6 +129,7 @@ pub const FAQ: &[(&str, &str)] = &[
     ("I want more controls", "Open the View menu and pick Advanced. Everything you had is waiting there: more panels, studio mode, transitions, filters and more. You can switch back at any time."),
 ];
 
+/// Shows the searchable Troubleshooting window.
 pub fn troubleshooting(ctx: &egui::Context, open: &mut bool, filter: &mut String) {
     let mut is_open = *open;
     egui::Window::new("Troubleshooting")

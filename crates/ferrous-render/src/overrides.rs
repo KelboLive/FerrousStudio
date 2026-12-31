@@ -73,6 +73,7 @@ pub struct TransformOverrides {
 }
 
 impl TransformOverrides {
+    /// Creates an empty override map.
     pub fn new() -> Self {
         Self::default()
     }
@@ -83,10 +84,12 @@ impl TransformOverrides {
         self.generation
     }
 
+    /// Whether no overrides are live.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
+    /// Number of live overrides.
     pub fn len(&self) -> usize {
         self.entries.len()
     }

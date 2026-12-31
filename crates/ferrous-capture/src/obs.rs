@@ -313,6 +313,7 @@ fn placeholder(width: u32, height: u32) -> VideoFrame {
     VideoFrame::new(width, height, data)
 }
 
+/// A source backed by an OBS plugin.
 pub struct ObsPluginSource {
     inner: Arc<Mutex<Inner>>,
     pending: Arc<Mailbox>,
@@ -321,6 +322,7 @@ pub struct ObsPluginSource {
 }
 
 impl ObsPluginSource {
+    /// Starts an OBS plugin source.
     pub fn start(
         type_id: &str,
         settings: &str,

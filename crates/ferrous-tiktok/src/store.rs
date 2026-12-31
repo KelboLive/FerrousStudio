@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use crate::error::Error;
 use crate::error::Result;
 
+/// Storage for the TikTok auth token.
 pub trait TokenStore: Send + Sync {
     fn load(&self) -> Result<Option<String>>;
     fn save(&self, token: &str) -> Result<()>;
@@ -38,6 +39,7 @@ pub struct KeyringStore {
 
 #[cfg(feature = "keyring-store")]
 impl KeyringStore {
+    /// Creates a keyring-backed token store for `service`/`account`.
     pub fn new(service: &str, account: &str) -> Result<Self> {
         Ok(Self {
             entry: keyring::Entry::new(service, account)

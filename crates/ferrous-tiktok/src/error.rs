@@ -4,6 +4,7 @@
 
 use thiserror::Error;
 
+/// TikTok integration errors.
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("Network error: {0}")]
@@ -40,4 +41,5 @@ pub enum Error {
     Store(String),
 }
 
+/// Result alias for TikTok operations.
 pub type Result<T> = std::result::Result<T, Error>;

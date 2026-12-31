@@ -50,11 +50,12 @@ The doc comment tells you the file's purpose without reading the implementation.
 
 ### Rustdoc Comments
 
-`ferrous-core` and `ferrous-audio` document every public function with `///`. The engine-side crates —
-`ferrous-render`, `ferrous-engine`, `ferrous-capture`, `ferrous-output` and `ferrous-link` — document
-most public functions, with some gaps. `ferrous-nvenc` is only partially documented (its `sys.rs` is
-auto-generated from FFmpeg's headers), as is `ferrous-bench`. A doc comment tells you what a function
-does without reading the body; where one is missing, the name and body are the guide.
+Every public item (`pub fn`, `struct`, `enum`, `trait`, `type`, `const`, `static`) in `app/src` and
+every crate carries a `///` doc, except the auto-generated `crates/ferrous-nvenc/src/sys.rs`
+(bindgen from FFmpeg's nv-codec-headers), which cannot be hand-documented. A doc comment tells you
+what an item does without reading the body. The 2026-12-31 sweep that made this true used a
+local `undoc.py` scanner (matches `pub fn|struct|enum|trait|type|const|static`, skips `#[...]`
+attributes, flags items whose preceding line is not `///`); expect 0 undocumented per crate.
 
 ## Understanding the Architecture
 
@@ -72,13 +73,13 @@ Sizes are total `src/` lines, measured from the tree:
 
 | Crate | Purpose | Size (src lines) |
 |-------|---------|------|
-| `ferrous-core` | Settings, scene, frame types | ~11k |
-| `ferrous-render` | GPU/CPU compositing | ~29k |
-| `ferrous-engine` | Engine orchestration | ~20k |
-| `ferrous-capture` | Screen/window capture | ~20k |
-| `ferrous-output` | Recording/streaming | ~10k |
-| `ferrous-audio` | Audio mixing/capture | ~7k |
-| `app` | egui window | ~63k |
+| `ferrous-core` | Settings, scene, frame types | ~11.5k |
+| `ferrous-render` | GPU/CPU compositing | ~30.7k |
+| `ferrous-engine` | Engine orchestration | ~21.5k |
+| `ferrous-capture` | Screen/window capture | ~21.4k |
+| `ferrous-output` | Recording/streaming | ~10.3k |
+| `ferrous-audio` | Audio mixing/capture | ~7.6k |
+| `app` | egui window | ~67.5k |
 
 Sizes are `src/` lines measured from the tree; `docs/CODE-MAP.md` has the per-file counts.
 
@@ -123,7 +124,8 @@ For how the crates fit together and the data flow from capture to output, read `
 1. **Identify the crate** using CODE-MAP.md
 2. **Check if a module exists** for your feature
 3. **Add to existing module** if it fits, or create new module
-4. **Add tests** in the crate's test directory
+4. **Add tests**: unit tests in the same file (`#[cfg(test)] mod tests`); integration tests in
+   `tests/` (or `src/tests/` for large crates) — see [Testing Patterns](#testing-patterns)
 5. **Update docs** (module-level doc, rustdoc comments)
 
 ### New Crates
@@ -204,6 +206,10 @@ pwsh -File tools/verify.ps1 -Crate ferrous-engine
 # Merge: workspace clippy, fmt and tests, then the doc gates
 pwsh -File tools/verify.ps1 -Full
 ```
+
+`-Full` is **not** CI-equivalent: CI additionally runs actionlint, `python -m unittest discover -s
+tools`, `cargo machete`, `cargo deny check`, `cargo doc` and nextest plus doc tests. The complete
+list is in `CONTRIBUTING.md`; run those before pushing a merge-ready change.
 
 The doc gates it runs (generated indexes up to date, doc claims, links, file size)
 are also enforced in CI, so a stale `docs/CODE-MAP.md` or `docs/ENV-VARS.md` fails

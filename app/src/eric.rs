@@ -115,6 +115,7 @@ pub enum Eyes {
     Squeezed,
 }
 
+/// Eric's mouth shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mouth {
     Smile,
@@ -125,6 +126,7 @@ pub enum Mouth {
     Small,
 }
 
+/// Eric's status light.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Light {
     Ok,
@@ -209,6 +211,7 @@ pub struct Pose {
 }
 
 impl Pose {
+    /// Neutral pose for `mood`.
     pub const fn rest(mood: Mood) -> Self {
         Self {
             mood,
@@ -232,6 +235,7 @@ pub fn shows_detail(rect: Rect) -> bool {
     rect.height() >= DETAIL_MIN_PX
 }
 
+/// The animated mascot drawn in the helper panels.
 #[derive(Clone, Debug)]
 pub struct Eric {
     rng: u64,
@@ -272,6 +276,7 @@ impl Default for Eric {
 }
 
 impl Eric {
+    /// Creates Eric with the given animation seed.
     pub fn new(seed: u64) -> Self {
         Self {
             // Mixing the seed once keeps 0 as usable as any other value.

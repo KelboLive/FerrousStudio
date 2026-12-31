@@ -40,16 +40,22 @@ use ferrous_audio::{Levels, LoudnessSnapshot, Mixer};
 use crate::icons::{self, Icon};
 use crate::theme;
 
+/// Meter floor in dB.
 pub const MIN_DB: f32 = -60.0;
 /// OBS "fast" decay rate.
 pub const DECAY_DB_PER_S: f32 = 20.53;
+/// How long a peak hold stays before decaying.
 pub const HOLD_S: f32 = 1.5;
+/// How long the clip indicator stays lit.
 pub const CLIP_S: f32 = 2.0;
+/// Smoothing time constant for the RMS meter.
 pub const RMS_TAU_S: f32 = 0.3;
+/// Smoothing time constant for the fader readout.
 pub const FADER_TAU_S: f32 = 0.07;
 /// Highest fader gain (+6 dB).
 pub const MAX_GAIN: f32 = 2.0;
 
+/// Linear amplitude to dB (`-inf` at silence).
 pub fn lin_to_db(v: f32) -> f32 {
     if v <= 1e-7 {
         f32::NEG_INFINITY
@@ -58,6 +64,7 @@ pub fn lin_to_db(v: f32) -> f32 {
     }
 }
 
+/// dB to linear amplitude.
 pub fn db_to_lin(db: f32) -> f32 {
     if db == f32::NEG_INFINITY {
         0.0
@@ -71,6 +78,7 @@ pub fn gain_to_pos(gain: f32) -> f32 {
     (gain.clamp(0.0, MAX_GAIN) / MAX_GAIN).cbrt()
 }
 
+/// Fader position (0..1) to gain, on the cubic curve.
 pub fn pos_to_gain(pos: f32) -> f32 {
     pos.clamp(0.0, 1.0).powi(3) * MAX_GAIN
 }
@@ -182,6 +190,7 @@ impl Strip {
         self.step(levels, gain, dt);
     }
 
+    /// Whether the clip indicator is still lit.
     pub fn clipping(&self) -> bool {
         self.clip_age < CLIP_S
     }
@@ -1049,6 +1058,7 @@ pub fn fader(
     }
 }
 
+/// Formats a gain as a dB string.
 pub fn fmt_db(gain: f32) -> String {
     let db = lin_to_db(gain);
     if db == f32::NEG_INFINITY || db < -95.0 {
@@ -1191,11 +1201,13 @@ pub mod loudness {
 
     /// Loudness presets, in the order the chip cycles them.
     pub const LOUDNESS_STREAMING_TARGET: i32 = -14;
+    /// Broadcast loudness target in LUFS.
     pub const LOUDNESS_BROADCAST_TARGET: i32 = -23;
     /// The Custom preset starts here; dragging its number replaces it.
     pub const LOUDNESS_CUSTOM_DEFAULT: i32 = -18;
     /// The range the Custom number may take, in LUFS.
     pub const LOUDNESS_TARGET_MIN: i32 = -40;
+    /// Highest Custom loudness target in LUFS.
     pub const LOUDNESS_TARGET_MAX: i32 = -5;
     /// "On target" is ±1 LU around the target (the same band the meter draws).
     pub const LOUDNESS_ON_TARGET_LU: f32 = 1.0;
@@ -1207,6 +1219,7 @@ pub mod loudness {
     pub const LOUDNESS_FRESH_MS: u64 = 5_000;
     /// The meter's domain, LUFS: the target range plus the silence floor.
     pub const LOUDNESS_MIN_LUFS: f32 = -40.0;
+    /// Top of the loudness meter domain in LUFS.
     pub const LOUDNESS_MAX_LUFS: f32 = 0.0;
 
     /// Stable id for the persisted target/preset pair. It lives in egui's persisted
@@ -1223,6 +1236,7 @@ pub mod loudness {
     }
 
     impl LoudnessPreset {
+        /// Index of this preset in the chip cycle.
         pub fn index(self) -> u8 {
             match self {
                 Self::Streaming => 0,
@@ -1270,6 +1284,7 @@ pub mod loudness {
     }
 
     impl LoudnessTarget {
+        /// The preset this target currently selects.
         pub fn preset(self) -> LoudnessPreset {
             LoudnessPreset::from_index(self.preset_index)
         }
@@ -1308,17 +1323,20 @@ pub mod loudness {
             self.preset_index = LoudnessPreset::Custom.index();
         }
 
+        /// Loads the persisted loudness target, if any.
         pub fn load(ctx: &egui::Context) -> Self {
             let saved: Option<Self> =
                 ctx.data_mut(|d| d.get_persisted(egui::Id::new(LOUDNESS_TARGET_ID)));
             saved.unwrap_or_default()
         }
 
+        /// Persists this loudness target.
         pub fn store(self, ctx: &egui::Context) {
             ctx.data_mut(|d| d.insert_persisted(egui::Id::new(LOUDNESS_TARGET_ID), self));
         }
     }
 
+    /// How the current loudness reading compares to target.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum LoudnessState {
         OnTarget,
@@ -1842,6 +1860,7 @@ pub mod loudness {
 /// Smallest and largest width one channel strip may take. The floor is arithmetic: the narrow
 /// rack (scale, meters, fader) plus the card's padding.
 pub const STRIP_MIN_W: f32 = 96.0;
+/// Widest a channel strip may take.
 pub const STRIP_MAX_W: f32 = 200.0;
 /// From this width a strip has its colour tile, wide meters and a full-size fader cap.
 const STRIP_WIDE_W: f32 = 126.0;
@@ -1867,6 +1886,7 @@ const METER_W: f32 = 7.0;
 const METER_W_WIDE: f32 = 10.0;
 /// The fader column: as wide as its cap.
 pub const FADER_COL_W: f32 = 26.0;
+/// Fader column width for wide strips.
 pub const FADER_COL_W_WIDE: f32 = 36.0;
 /// The dB scale's label column, right-aligned.
 pub const SCALE_COL_W: f32 = 20.0;

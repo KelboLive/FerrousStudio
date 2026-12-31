@@ -75,18 +75,21 @@ const fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> GUID {
 }
 
 // GUIDs are `static const` in the header (not exported by the DLL), so they are spelled out here.
+/// NVENC GUID for H.264.
 pub const CODEC_H264: GUID = guid(
     0x6bc82762,
     0x4e63,
     0x4ca4,
     [0xaa, 0x85, 0x1e, 0x50, 0xf3, 0x21, 0xf6, 0xbf],
 );
+/// NVENC GUID for HEVC.
 pub const CODEC_HEVC: GUID = guid(
     0x790cdc88,
     0x4522,
     0x4d7b,
     [0x94, 0x25, 0xbd, 0xa9, 0x97, 0x5f, 0x76, 0x03],
 );
+/// NVENC GUID for AV1.
 pub const CODEC_AV1: GUID = guid(
     0x0a352289,
     0x0aa7,
@@ -108,6 +111,7 @@ fn same(a: &GUID, b: &GUID) -> bool {
     a.Data1 == b.Data1 && a.Data2 == b.Data2 && a.Data3 == b.Data3 && a.Data4 == b.Data4
 }
 
+/// Codec an NVENC session encodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Codec {
     H264,
@@ -116,6 +120,7 @@ pub enum Codec {
 }
 
 impl Codec {
+    /// NVENC GUID for this codec.
     pub fn guid(self) -> GUID {
         match self {
             Codec::H264 => CODEC_H264,
@@ -138,6 +143,7 @@ pub enum Rate {
     Cqp(u8),
 }
 
+/// NVENC session configuration: codec, sizes, frame rate and rate control.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub codec: Codec,
@@ -776,6 +782,7 @@ pub struct Stats {
 }
 
 impl Stats {
+    /// Records a failure: logs it, stores the message, and marks the session failed.
     pub fn fail(&self, e: impl std::fmt::Display) {
         log::error!("GPU encoder: {e}");
         *self.error.lock() = e.to_string();

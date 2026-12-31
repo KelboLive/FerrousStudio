@@ -5,6 +5,7 @@ use serde::{de::DeserializeOwned, Deserialize};
 
 use crate::error::{Error, Result};
 
+/// Default Streamlabs API base URL.
 pub const DEFAULT_BASE: &str = "https://streamlabs.com/api/v5/slobs";
 
 /// Streamlabs' private desktop API expects its own client's user agent.
@@ -14,6 +15,7 @@ pub(crate) const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) A
 /// The API returns 500 for category queries longer than this many characters.
 const MAX_CATEGORY_QUERY_CHARS: usize = 25;
 
+/// Account information returned by the Streamlabs API.
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct AccountInfo {
     #[serde(default)]
@@ -24,16 +26,19 @@ pub struct AccountInfo {
     pub can_be_live: bool,
 }
 
+/// A Streamlabs user.
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct User {
     pub username: Option<String>,
 }
 
+/// The signed-in application's status.
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct ApplicationStatus {
     pub status: Option<String>,
 }
 
+/// A TikTok category (game or "Other").
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct Category {
     pub full_name: String,
@@ -51,6 +56,7 @@ impl Category {
     }
 }
 
+/// Request to start a TikTok LIVE stream.
 #[derive(Debug, Clone)]
 pub struct StartRequest {
     pub title: String,
@@ -111,10 +117,12 @@ pub struct StreamlabsClient {
 }
 
 impl StreamlabsClient {
+    /// Creates a client against the default base URL.
     pub fn new(token: &str) -> Result<Self> {
         Self::with_base(token, DEFAULT_BASE)
     }
 
+    /// Creates a client against a custom base URL.
     pub fn with_base(token: &str, base: impl Into<String>) -> Result<Self> {
         let mut auth = header::HeaderValue::from_str(&format!("Bearer {token}"))
             .map_err(|_| Error::Login("token contains invalid characters".into()))?;

@@ -21,6 +21,7 @@
 
 use rayon::prelude::*;
 
+/// Planar YUV layout for converted frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum YuvLayout {
     /// Y plane, then interleaved UV at half resolution.
@@ -30,6 +31,7 @@ pub enum YuvLayout {
 }
 
 impl YuvLayout {
+    /// FFmpeg pixel format name for this layout.
     pub fn ffmpeg_pix_fmt(self) -> &'static str {
         match self {
             YuvLayout::Nv12 => "nv12",
@@ -38,6 +40,7 @@ impl YuvLayout {
     }
 }
 
+/// Byte size of one YUV420 frame at `w` x `h`.
 pub fn frame_bytes(w: u32, h: u32) -> usize {
     (w * h + 2 * (w / 2) * (h / 2)) as usize
 }
@@ -146,10 +149,12 @@ impl Converter {
         }
     }
 
+    /// Destination size this converter writes.
     pub fn output_size(&self) -> (u32, u32) {
         self.dst
     }
 
+    /// Source size this converter expects.
     pub fn input_size(&self) -> (u32, u32) {
         self.src
     }
@@ -177,6 +182,7 @@ impl Converter {
         (same || fused).then_some(nv12.as_slice())
     }
 
+    /// Byte size of one converted output frame.
     pub fn output_bytes(&self) -> usize {
         frame_bytes(self.dst.0, self.dst.1)
     }
@@ -641,6 +647,7 @@ mod tests {
             ((s[0] + 2) >> 2, (s[1] + 2) >> 2, (s[2] + 2) >> 2)
         }
 
+        /// One-shot BGRA to YUV conversion; destination is rounded to even dimensions.
         pub fn convert(
             src: (u32, u32),
             dst: (u32, u32),
