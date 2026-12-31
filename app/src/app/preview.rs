@@ -1467,7 +1467,14 @@ impl FerrousApp {
         let held = ui.input(super::selection::click_modifiers);
         let extend = held.shift || held.ctrl || held.command;
         let grip_at = |c: &super::selection::Target, cp: Pos2| {
-            let hits = grips_of(c, scale, mode);
+            // Grips of a source hanging off the canvas are clamped into the
+            // pane, so they stay grabbable; the drag still reads the pointer.
+            let hits = crate::canvas_handles::clamp_to_pane(
+                grips_of(c, scale, mode),
+                rect.min,
+                scale,
+                avail,
+            );
             crate::canvas_handles::hit_test(&hits, cp)
         };
 
@@ -1768,7 +1775,14 @@ impl FerrousApp {
                 src,
                 ..chosen.clone()
             };
-            let hits = grips_of(&shown, view.scale, mode);
+            // Same clamping as the press hit-test, so the drawn grips sit
+            // where the pointer can actually grab them.
+            let hits = grips::clamp_to_pane(
+                grips_of(&shown, view.scale, mode),
+                view.rect.min,
+                view.scale,
+                view.pane,
+            );
             if chosen.set {
                 let map = dragging.map(Drag::map);
                 for (_, _, src, t) in &chosen.leaves {

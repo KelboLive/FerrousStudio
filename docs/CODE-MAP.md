@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 357
-**Total lines:** 267,353
+**Total lines:** 267,437
 
 ## app
 
@@ -15,13 +15,13 @@ files is the most expensive thing a task can do.
 | `app\src\settings_diff.rs` | 3418 | Section, label, tab_key, Cost, interrupts, detail, FieldValue, Change, Baseline, capture, +27 more |
 | `app\src\mixer.rs` | 3302 | lin_to_db, db_to_lin, gain_to_pos, pos_to_gain, db_to_meter, Strip, step, tick, clipping, needs_frame, +46 more |
 | `app\src\app\mod.rs` | 2945 | FerrousApp, new, poll_hotkeys, start_update_install, shape_layout, perform |
-| `app\src\app\preview.rs` | 2163 | Drag, Marquee, needs_preview_repaint, layout_for_mode_change, set_canvas_layout, share_window_device, gpu_preview_override, register_window_preview, picture_rect, preview_is_live, +11 more |
+| `app\src\app\preview.rs` | 2177 | Drag, Marquee, needs_preview_repaint, layout_for_mode_change, set_canvas_layout, share_window_device, gpu_preview_override, register_window_preview, picture_rect, preview_is_live, +11 more |
 | `app\src\app\sources.rs` | 1960 | SourceAction, MenuState, menu_text, menu_danger, transform_menu, source_menu, source_look, sources_dock, make_source, new_source, +6 more |
 | `app\src\update.rs` | 1942 | Asset, Release, Verification, Outcome, Checker, start, check_now, poll, InstallEvent, start_install |
 | `app\src\helper.rs` | 1912 | Severity, label, color, SettingsTab, key, Fix, hint, is_none, Advice, EngineStatus, +10 more |
 | `app\src\preflight.rs` | 1909 | Kind, Severity, Fix, label, Check, ItemInfo, Inputs, run, per_hour_gb, folder_writable, +29 more |
 | `app\src\settings_ui\mod.rs` | 1797 | ProbeState, SharedProbe, start_probe, SettingsWindow, SettingsAction, new, open_with, rebase_baseline, open_at, open_at_setting, +2 more |
-| `app\src\canvas_handles.rs` | 1629 | HandleKind, index, fraction, is_corner, is_rotate, HandleMode, HandleHit, edges_collapsed, box_rect, handles_for, +24 more |
+| `app\src\canvas_handles.rs` | 1697 | HandleKind, index, fraction, is_corner, is_rotate, HandleMode, HandleHit, edges_collapsed, box_rect, handles_for, +25 more |
 | `app\src\layout.rs` | 1535 | Dock, id, title, is_canvas, Preset, is_tall, label, build, Layout, load, +26 more |
 | `app\src\eric.rs` | 1330 | Prefs, from_settings, motion, Mood, tilt, Eyes, Mouth, Light, React, Face, +12 more |
 | `app\src\app\dialogs.rs` | 1311 | report_window, add_source_window, projector_window, resize_confirm_window, source_projector_window, session_prompt_window, obs_wizard_window, import_report_window, mixer_rename_window, stop_question, +6 more |
@@ -496,7 +496,7 @@ files is the most expensive thing a task can do.
 | file | lines | what it holds |
 |---|---:|---|
 | `crates\ferrous-tiktok\src\live\panel\view.rs` | 2864 | View, like, gift, Act, draw, repost_ui, Rows, row |
-| `crates\ferrous-tiktok\src\live\panel.rs` | 2091 | ChatSettings, Tab, Portrait, new, of, LiveChat, is_connected, is_watching, is_live, connect, +3 more |
+| `crates\ferrous-tiktok\src\live\panel.rs` | 2093 | ChatSettings, Tab, Portrait, new, of, LiveChat, is_connected, is_watching, is_live, connect, +3 more |
 | `crates\ferrous-tiktok\src\service\session.rs` | 1436 | DockSettings, used_title, DockConfig, AccountState, is_ready, username, needs_sign_in, LiveStatus, ChatStatus, ChatStats, +26 more |
 | `crates\ferrous-tiktok\src\dock.rs` | 1151 | TikTokDock, new, tiktok_enabled, is_ready, username, is_live, is_starting, needs_sign_in, request_start, cancel_start, +7 more |
 | `crates\ferrous-tiktok\src\live\conn.rs` | 696 | LiveRoom, connect, drain |

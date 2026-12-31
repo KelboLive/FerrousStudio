@@ -113,7 +113,7 @@ a default.
 | `FERROUS_TEST_MEDIA` | `crates\ferrous-capture\src\mfmedia.rs:1197`, `crates\ferrous-capture\src\mfmedia.rs:1277` |
 | `FERROUS_TEST_MEDIA_DIR` | `crates\ferrous-capture\src\mfmedia.rs:1366` |
 | `FERROUS_TEST_PROPS` | `crates\ferrous-obs\tests\host_requests.rs:171`, `crates\ferrous-obs\tests\host_requests.rs:193`, `crates\ferrous-obs\tests\host_requests.rs:225` |
-| `FERROUS_UPDATE_CHANNEL` | `app\src\update.rs:578` |
-| `FERROUS_UPDATE_MANIFEST_URL` | `app\src\update.rs:605` |
+| `FERROUS_UPDATE_CHANNEL` | `app\src\update.rs:585` |
+| `FERROUS_UPDATE_MANIFEST_URL` | `app\src\update.rs:612` |
 | `FERROUS_VST3_CACHE` | `crates\ferrous-vst3\src\cache.rs:35` |
 | `FERROUS_VST3_PATH` | `app\src\vst3_ui.rs:49` |

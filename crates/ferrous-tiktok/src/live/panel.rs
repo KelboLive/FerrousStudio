@@ -1131,9 +1131,11 @@ impl LiveChat {
         let animate = self.animate;
         let width = ui.available_width();
 
-        // Row heights depend on the width and the text scale. When either changes, let the rendered
-        // window measure everything again.
-        if (self.feed_width - width).abs() > 0.5 || (self.feed_scale - k).abs() > 0.001 {
+        // Row heights depend on the width and the text scale. Re-measure everything only once
+        // the width has moved well past the last invalidation: clearing on every resize frame
+        // makes row_heights fall back to estimates each frame, so rows jump while dragging.
+        // Rendered rows re-measure themselves below, so the window converges without this.
+        if (self.feed_width - width).abs() > 16.0 || (self.feed_scale - k).abs() > 0.01 {
             self.feed_width = width;
             self.feed_scale = k;
             for item in &mut self.feed {

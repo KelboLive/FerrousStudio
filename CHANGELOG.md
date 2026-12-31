@@ -10,6 +10,8 @@ Newest first. What changed for people using the app. Older entries link to work 
 - **Updates install in-app.** When a signed update offers a downloadable asset for this build, the notification now has an **Update now** button that downloads, verifies (size and SHA-256, re-checked before launch) and installs the update right away — installer builds silently, portable builds by swapping files on restart — instead of only opening the release page. Releases with no asset for this build still just open the release page.
 - **The Link detail card shows more of what the sender already tracks.** JPEG Links now show the GPU-YCbCr vs BGRA source split (whether pictures are really taking the zero-copy path), and every Link shows the total pictures sent since start.
 - **Device rate conversion sounds cleaner.** Converting between 44.1 kHz and 48 kHz devices now uses a windowed-sinc resampler instead of linear interpolation: measured flat to within 2 % at 10 kHz (linear interpolation droops about 8 %) and at least 40 dB of aliasing suppression when converting down. The cost is a fixed half-millisecond of lookahead delay.
+- **Canvas corner handles stay reachable when a source hangs off the canvas.** On the vertical canvas (and anywhere a source extends past the picture), the corner grips are now clamped into the pane instead of falling off the visible area, so they can still be grabbed and resized; the drag still follows the pointer exactly.
+- **TikTok LIVE chat no longer jitters while resizing the dock.** Row heights are only re-measured once the dock width has moved well past the last re-measure, instead of on every resize frame, so chat text stays put while dragging.
 
 ## v1.3.1 - 2026-12-31
 

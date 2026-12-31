@@ -242,6 +242,38 @@ pub fn hit_test(hits: &[HandleHit], pointer: Pos2) -> Option<HandleKind> {
         .map(|best| best.3)
 }
 
+/// Move grips whose centre would fall outside `pane` (screen pixels) onto the
+/// pane's edge, so a source hanging off the canvas still has reachable
+/// corners. `origin` is the canvas rect's top-left in screen pixels and
+/// `scale` is screen points per canvas pixel. Radii and drawn halves are
+/// unchanged, so the grab area follows the drawn grip; the drag itself still
+/// reads the raw pointer, so resizing stays accurate.
+pub fn clamp_to_pane(hits: [HandleHit; 9], origin: Pos2, scale: f32, pane: Rect) -> [HandleHit; 9] {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    // Keep the largest grip (the rotate knob) fully inside the pane.
+    let inset = 12.0;
+    if pane.width() <= 2.0 * inset || pane.height() <= 2.0 * inset {
+        return hits;
+    }
+    let inner = pane.shrink(inset);
+    hits.map(|mut h| {
+        let screen = origin + h.center.to_vec2() * scale;
+        let clamped = Pos2::new(
+            screen.x.clamp(inner.left(), inner.right()),
+            screen.y.clamp(inner.top(), inner.bottom()),
+        );
+        h.center = Pos2::new(
+            (clamped.x - origin.x) / scale,
+            (clamped.y - origin.y) / scale,
+        );
+        h
+    })
+}
+
 /// The grip under a pointer for one box and mode in a single call.
 #[cfg(test)]
 pub fn handle_at(
@@ -955,6 +987,42 @@ mod tests {
     fn anchor_of(t: Transform, handle: HandleKind, src: (u32, u32)) -> (f32, f32) {
         let (fx, fy) = handle.fraction();
         t.point(src.0, src.1, 1.0 - fx, 1.0 - fy)
+    }
+
+    #[test]
+    fn clamp_to_pane_keeps_off_canvas_grips_reachable() {
+        // A source hanging 40 canvas px above the canvas top: its top grips
+        // would draw above the pane. Scale 0.5, canvas rect at (100, 100).
+        let hits = handles_for(
+            rect(-40.0, -40.0, 200.0, 200.0),
+            0.0,
+            0.5,
+            HandleMode::Resize,
+        );
+        let pane = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0));
+        let clamped = clamp_to_pane(hits, pos2(100.0, 100.0), 0.5, pane);
+        let top = clamped.iter().find(|h| h.kind == HandleKind::NW).unwrap();
+        // Screen y would be 100 - 20 = 80, inside the pane already; use a
+        // source hanging further off so the grip lands above the pane.
+        assert!(close(top.center.y, -40.0));
+        let hits = handles_for(
+            rect(-40.0, -260.0, 200.0, 200.0),
+            0.0,
+            0.5,
+            HandleMode::Resize,
+        );
+        let clamped = clamp_to_pane(hits, pos2(100.0, 100.0), 0.5, pane);
+        let nw = clamped.iter().find(|h| h.kind == HandleKind::NW).unwrap();
+        // Screen y = 100 - 130 = -30, clamped to the pane's top inset (12).
+        assert!(close(nw.center.y, (12.0 - 100.0) / 0.5));
+        // The bottom-right grip is inside the pane and untouched.
+        let se = clamped.iter().find(|h| h.kind == HandleKind::SE).unwrap();
+        assert!(close(se.center.x, 160.0) && close(se.center.y, -60.0));
+        // Radii survive clamping.
+        assert!(nw.radius > 0.0);
+        // A pane too small for the inset is left alone.
+        let tiny = Rect::from_min_size(pos2(0.0, 0.0), vec2(20.0, 20.0));
+        assert_eq!(clamp_to_pane(hits, pos2(100.0, 100.0), 0.5, tiny), hits);
     }
 
     #[test]
