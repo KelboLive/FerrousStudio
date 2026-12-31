@@ -106,6 +106,14 @@ struct Publish {
     /// What the engine needs (AUDIT-CAPTURE finding 5). Hidden + audio-monitored deselects the video
     /// stream; hidden + unmonitored pauses the reader.
     activity: Arc<crate::ActivityGate>,
+    /// Playback requests queued from the UI (pause, seek, restart), drained by the playback thread.
+    control: Arc<Mutex<Vec<crate::MediaControl>>>,
+    /// Current sample time in 100 ns units (the file clock, including loop passes).
+    position: Arc<AtomicI64>,
+    /// Total file length in 100 ns units, once the end has been seen. 0 = unknown.
+    duration: Arc<AtomicI64>,
+    /// Paused by the user (not merely hidden).
+    paused: Arc<AtomicBool>,
     epoch: Instant,
 }
 
@@ -120,7 +128,35 @@ impl Publish {
             serial: Arc::new(AtomicU64::new(0)),
             last_sample_time: Arc::new(AtomicI64::new(i64::MIN)),
             activity: Arc::new(crate::ActivityGate::new()),
+            control: Arc::default(),
+            position: Arc::new(AtomicI64::new(0)),
+            duration: Arc::new(AtomicI64::new(0)),
+            paused: Arc::new(AtomicBool::new(false)),
             epoch: Instant::now(),
+        }
+    }
+
+    /// Takes any queued playback requests, in order.
+    fn take_controls(&self) -> Vec<crate::MediaControl> {
+        std::mem::take(&mut *self.control.lock())
+    }
+
+    /// Converts a file position to Media Foundation's 100 ns units.
+    fn seek_100ns(target: Duration) -> i64 {
+        target.as_secs() as i64 * 10_000_000 + target.subsec_nanos() as i64 / 100
+    }
+
+    /// The playback state for the properties controls.
+    fn media_state(&self) -> crate::MediaState {
+        crate::MediaState {
+            position: Duration::from_nanos(
+                self.position.load(Ordering::Relaxed).max(0) as u64 * 100,
+            ),
+            duration: match self.duration.load(Ordering::Relaxed) {
+                d if d > 0 => Some(Duration::from_nanos(d as u64 * 100)),
+                _ => None,
+            },
+            paused: self.paused.load(Ordering::Relaxed),
         }
     }
 
@@ -334,6 +370,18 @@ impl Source for MfMediaSource {
 
     fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
+    }
+
+    fn media_control(&mut self, control: crate::MediaControl) -> bool {
+        // Under the wake lock so a playback thread paused or waiting sees the request at once.
+        let _held = self.wake.0.lock();
+        self.publish.control.lock().push(control);
+        self.wake.1.notify_all();
+        true
+    }
+
+    fn media_state(&self) -> Option<crate::MediaState> {
+        Some(self.publish.media_state())
     }
 }
 
@@ -565,6 +613,65 @@ impl Player {
             VIDEO
         };
         while !stop.load(Ordering::Relaxed) {
+            // Playback requests from the properties controls. A pause waits here, holding the
+            // reader exactly where it is; a seek repositions it and restarts the pacing clock.
+            for control in publish.take_controls() {
+                match control {
+                    crate::MediaControl::TogglePause => {
+                        let paused = !publish.paused.load(Ordering::Relaxed);
+                        publish.paused.store(paused, Ordering::Relaxed);
+                        if paused {
+                            let mut guard = wake.0.lock();
+                            while publish.paused.load(Ordering::Relaxed)
+                                && !stop.load(Ordering::Relaxed)
+                            {
+                                let _ = wake.1.wait_for(&mut guard, Duration::from_millis(50));
+                            }
+                        }
+                    }
+                    crate::MediaControl::Restart => {
+                        // Seek to the start through the same path as an explicit seek.
+                        let pos = Publish::seek_100ns(Duration::ZERO);
+                        let seek = unsafe {
+                            self.reader.SetCurrentPosition(
+                                &GUID::zeroed(),
+                                &windows::Win32::System::Com::StructuredStorage::PROPVARIANT::from(
+                                    pos,
+                                ),
+                            )
+                        };
+                        if seek.is_ok() {
+                            publish.paused.store(false, Ordering::Relaxed);
+                            base = 0;
+                            origin = started.elapsed();
+                            pass_end = 0;
+                            video_done = false;
+                            audio_done = self.audio_index.is_none();
+                            pacer.reset();
+                        }
+                    }
+                    crate::MediaControl::Seek(target) => {
+                        let pos = Publish::seek_100ns(target);
+                        let seek = unsafe {
+                            self.reader.SetCurrentPosition(
+                                &GUID::zeroed(),
+                                &windows::Win32::System::Com::StructuredStorage::PROPVARIANT::from(
+                                    pos,
+                                ),
+                            )
+                        };
+                        if seek.is_ok() {
+                            publish.paused.store(false, Ordering::Relaxed);
+                            base = 0;
+                            origin = started.elapsed();
+                            pass_end = 0;
+                            video_done = false;
+                            audio_done = self.audio_index.is_none();
+                            pacer.reset();
+                        }
+                    }
+                }
+            }
             // Video work follows visibility (AUDIT-CAPTURE finding 5). With neither video nor audio
             // wanted, stop reading: no decode, no copy, and the file clock pauses. An audio-monitored
             // hidden source keeps the audio stream selected and deselects video, so Media Foundation
@@ -613,6 +720,7 @@ impl Player {
                     Some(&mut sample),
                 )?
             };
+            publish.position.store(time, Ordering::Relaxed);
             if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
                 bail!("the file can't be read any further");
             }
@@ -634,6 +742,9 @@ impl Player {
                     video_done = true;
                 }
                 if audio_done && (video_done || !self.video_selected) {
+                    if publish.duration.load(Ordering::Relaxed) == 0 && pass_end > 0 {
+                        publish.duration.store(pass_end, Ordering::Relaxed);
+                    }
                     if !looping {
                         // Finished: the last picture stays on screen until the source is dropped.
                         wait_for_stop(stop, wake);
@@ -1018,6 +1129,14 @@ unsafe fn read_floats(sample: &IMFSample, out: &mut Vec<f32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seek_100ns_converts_seconds_and_fraction() {
+        assert_eq!(Publish::seek_100ns(Duration::ZERO), 0);
+        assert_eq!(Publish::seek_100ns(Duration::from_secs(1)), 10_000_000);
+        assert_eq!(Publish::seek_100ns(Duration::from_millis(1500)), 15_000_000);
+        assert_eq!(Publish::seek_100ns(Duration::from_nanos(1_500_000)), 15_000);
+    }
 
     #[test]
     fn the_gpu_path_needs_a_consumer_and_cpu_planes_are_added_on_request() {

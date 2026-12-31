@@ -117,6 +117,7 @@ mod browser_capture_size_tests {
             mixer: Arc::new(Mixer::default()),
             events,
             retry: Arc::new(Mutex::new(HashSet::new())),
+            media_controls: Arc::new(Mutex::new(Vec::new())),
             link_receivers: Arc::new(Mutex::new(HashMap::new())),
             canvas,
             vertical_canvas,

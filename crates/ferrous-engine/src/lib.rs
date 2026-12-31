@@ -2335,6 +2335,10 @@ struct Shared {
     shared_preview_support: Mutex<SharedPreviewSupport>,
     /// Sources the UI asked to retry (a plugin host that gave up). Drained by `sync_sources`.
     source_retry: Arc<Mutex<HashSet<u64>>>,
+    /// Playback requests (pause/seek/restart) for media sources, drained by `sync_sources`.
+    media_controls: Arc<Mutex<Vec<(u64, ferrous_capture::MediaControl)>>>,
+    /// Latest playback position of each media source, published by the render thread.
+    media_state: Mutex<HashMap<u64, ferrous_capture::MediaState>>,
     /// Running Link receivers by scene item id. The render thread publishes them from
     /// `sync_sources`; the UI thread reads the quality window through [`Engine::link_receivers`].
     link_receivers: Arc<Mutex<LinkReceivers>>,
@@ -3372,6 +3376,8 @@ impl Engine {
             shared_preview_support: Mutex::new(SharedPreviewSupport::default()),
             studio_preview_ring: AtomicBool::new(false),
             source_retry: Arc::new(Mutex::new(HashSet::new())),
+            media_controls: Arc::new(Mutex::new(Vec::new())),
+            media_state: Mutex::new(HashMap::new()),
             link_receivers: Arc::new(Mutex::new(HashMap::new())),
             shared_preview_leases: Mutex::new(HashMap::new()),
             frame_times: Mutex::new(std::collections::VecDeque::with_capacity(FRAME_HISTORY)),
@@ -4107,6 +4113,28 @@ impl Engine {
             self.shared.source_retry.lock().insert(id);
         }
         known
+    }
+
+    /// Queues a playback request (pause/seek/restart) for a media source. The render thread
+    /// applies it on its next source sync, so this never blocks. Returns false when no such
+    /// item is on any scene.
+    pub fn media_control(&self, id: u64, control: ferrous_capture::MediaControl) -> bool {
+        let known = self
+            .shared
+            .scenes
+            .lock()
+            .scenes
+            .iter()
+            .any(|s| s.items.iter().any(|i| i.id == id));
+        if known {
+            self.shared.media_controls.lock().push((id, control));
+        }
+        known
+    }
+
+    /// Latest playback position of a media source, when the render thread has reported one.
+    pub fn media_state(&self, id: u64) -> Option<ferrous_capture::MediaState> {
+        self.shared.media_state.lock().get(&id).copied()
     }
 
     /// Running Ferrous Link outputs: name, port, live stats.
@@ -7034,6 +7062,7 @@ fn render_loop(
         mixer: audio.mixer.clone(),
         events: shared.events.clone(),
         retry: shared.source_retry.clone(),
+        media_controls: shared.media_controls.clone(),
         link_receivers: shared.link_receivers.clone(),
         canvas: (video.base_width, video.base_height),
         vertical_canvas: vertical.as_ref().map(|(size, _)| *size),
@@ -9691,7 +9720,12 @@ fn render_loop(
             }
             let mut info = shared.source_info.lock();
             info.clear();
+            let mut states = shared.media_state.lock();
+            states.clear();
             for (id, c) in &cache {
+                if let Some(state) = c.source.as_ref().and_then(|s| s.media_state()) {
+                    states.insert(*id, state);
+                }
                 // A source that is recovering (a restarted plugin host) reports through `status`, so
                 // the UI shows "attempt N/5" instead of a dead source.
                 let status = c.source.as_ref().and_then(|s| s.status());
@@ -11893,6 +11927,8 @@ struct SourceEnv {
     events: Sender<EngineEvent>,
     /// Scene items the UI asked to retry; drained here, on the render thread.
     retry: Arc<Mutex<HashSet<u64>>>,
+    /// Playback requests for media sources; drained here, on the render thread.
+    media_controls: Arc<Mutex<Vec<(u64, ferrous_capture::MediaControl)>>>,
     /// Running Link receivers by scene item id, so the UI thread can read their quality window.
     link_receivers: Arc<Mutex<LinkReceivers>>,
     /// The program canvas (base resolution), for resolving vertical layouts.
@@ -12169,6 +12205,16 @@ fn sync_sources_with_video(
     let mut resumed = false;
     // A retry the UI asked for: the source restarts itself (a plugin host that gave up), so the
     // engine neither drops nor recreates it and the held picture survives.
+    // Playback requests for media sources (pause/seek/restart), applied on the render thread.
+    let controls: Vec<(u64, ferrous_capture::MediaControl)> =
+        env.media_controls.lock().drain(..).collect();
+    for (id, control) in controls {
+        if let Some(s) = cache.get_mut(&id).and_then(|c| c.source.as_mut()) {
+            if s.media_control(control) {
+                log::info!("source {id}: media control {control:?}");
+            }
+        }
+    }
     let retry: Vec<u64> = env.retry.lock().drain().collect();
     for id in retry {
         if let Some(s) = cache.get_mut(&id).and_then(|c| c.source.as_mut()) {

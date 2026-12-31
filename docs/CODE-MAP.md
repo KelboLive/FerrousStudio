@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 358
-**Total lines:** 268,711
+**Total lines:** 269,203
 
 ## app
 
@@ -38,9 +38,9 @@ files is the most expensive thing a task can do.
 | `app\src\settings_ui\pages\hotkeys.rs` | 738 | process_hotkey_capture, hotkeys_tab, CaptureResult, is_modifier_token, normalize_chord, canonical_key, validate_chord, capture_into, key_token, hotkey_issues, +1 more |
 | `app\src\history.rs` | 734 | Faders, History, new, reset, note_faders, faders, undo_label, redo_label, due, observe, +7 more |
 | `app\src\settings_ui\a11y.rs` | 656 | Settings UI accessibility: screen reader support and keyboard navigation. |
+| `app\src\app\properties.rs` | 634 | properties_dock, properties_contents, PropsPart |
 | `app\src\app\selection.rs` | 632 | Placed, Target, click_modifiers, around, map_between, locked_deep_in, is_group, selection, is_selected, select_only, +17 more |
 | `app\src\app\mixer_dock.rs` | 614 | mixer_dock |
-| `app\src\app\properties.rs` | 583 | properties_dock, properties_contents, PropsPart |
 | `app\src\app\dock.rs` | 562 | apply_dock_scrub, dock, dock_contents, dock_area, header_bar, DockViewer |
 | `app\src\presets_ui.rs` | 543 | PresetsUi, quick_row, show |
 | `app\src\add_source.rs` | 541 | Kind, title, look, has_picture, key, of, Existing, Outcome, State, looking_at, +3 more |
@@ -160,12 +160,12 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-capture\src\browser.rs` | 3993 | find_browser, wait_after, wait, failed, BrowserSource, CaptureSize, set, get, start, start_auto, +1 more |
 | `crates\ferrous-capture\src\wgc.rs` | 3404 | process_name_of, CloseReport, close_report, OpenReport, open_report, WgcSource, monitor, window, GameSource, new, +3 more |
 | `crates\ferrous-capture\src\dxgi.rs` | 2135 | PointerUpdate, DxgiDisplaySource, last_pointer, latest_cursor, monitor |
-| `crates\ferrous-capture\src\mfmedia.rs` | 1407 | MfMediaSource, start |
+| `crates\ferrous-capture\src\mfmedia.rs` | 1526 | MfMediaSource, start |
+| `crates\ferrous-capture\src\ffsource.rs` | 1404 | Input, needs_ffmpeg_for_alpha, input_args, parse_output_size, FfmpegSource, start, list_video_devices, list_audio_devices, parse_dshow_devices |
 | `crates\ferrous-capture\src\mfcam.rs` | 1294 | MfCamSource, start, MfSession, list_cameras, friendly_name_of_path, FramePacer, new, reset, due |
-| `crates\ferrous-capture\src\ffsource.rs` | 1162 | Input, needs_ffmpeg_for_alpha, input_args, parse_output_size, FfmpegSource, start, list_video_devices, list_audio_devices, parse_dshow_devices |
 | `crates\ferrous-capture\src\cursor.rs` | 1122 | CursorImage, CursorOverlay, CursorSource, new, poll |
 | `crates\ferrous-capture\src\obs.rs` | 985 | ObsPluginSource, start, host |
-| `crates\ferrous-capture\src\lib.rs` | 899 | LinkSource, quality, reset_quality, PluginSource, AudioSink, SourceNotice, NoticeSink, SourceContext, set_gpu_capture, gpu_capture, +19 more |
+| `crates\ferrous-capture\src\lib.rs` | 931 | LinkSource, quality, reset_quality, PluginSource, AudioSink, SourceNotice, NoticeSink, SourceContext, set_gpu_capture, gpu_capture, +21 more |
 | `crates\ferrous-capture\src\gpu_convert.rs` | 772 | GpuPublish, sdr_709_ok, Held, HeldQueue, len, reap, push, GpuOut, new, publish, +8 more |
 | `crates\ferrous-capture\src\webview_host.rs` | 684 | WebViewHost, start, latest_gpu_frame, frame_serial, is_alive |
 | `crates\ferrous-capture\src\hdr.rs` | 674 | hdr_display, hdr_display_for, hdr_white_of, display_targets, Turn, of, size, ToneMapper, new, with_turn, +4 more |
@@ -232,8 +232,8 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-engine\src\lib.rs` | 13479 | SourcePerf, LinkReceiverQuality, LinkReceiverState, LinkQualityError, LinkQualitySource, LinkReceivers, LinkSenderStats, PreviewConfig, SharedPreviewConfig, SharedPreviewSupport, +119 more |
-| `crates\ferrous-engine\src\tests\scene.rs` | 2149 | Scene engine tests. |
+| `crates\ferrous-engine\src\lib.rs` | 13525 | SourcePerf, LinkReceiverQuality, LinkReceiverState, LinkQualityError, LinkQualitySource, LinkReceivers, LinkSenderStats, PreviewConfig, SharedPreviewConfig, SharedPreviewSupport, +121 more |
+| `crates\ferrous-engine\src\tests\scene.rs` | 2150 | Scene engine tests. |
 | `crates\ferrous-engine\src\tests\output.rs` | 824 | Output engine tests. |
 | `crates\ferrous-engine\src\logging.rs` | 763 | log_dir, log_path, init, scrub |
 | `crates\ferrous-engine\src\tests\preview.rs` | 689 | Preview engine tests. |
@@ -242,7 +242,7 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-engine\src\tests\encoder.rs` | 564 | Encoder engine tests. |
 | `crates\ferrous-engine\src\studio.rs` | 529 | forced_available, StudioError, StudioChange, TakePlan, StudioState, program_index, enabled, preview, index_in, enable, +6 more |
 | `crates\ferrous-engine\src\perf.rs` | 437 | PerfLog, new, ui, nv12_consumers, bgra_consumers, scene_links, pipeline, main_canvas, gpu_passes, gpu_segments, +1 more |
-| `crates\ferrous-engine\src\tests\capture.rs` | 416 | Capture engine tests. |
+| `crates\ferrous-engine\src\tests\capture.rs` | 417 | Capture engine tests. |
 | `crates\ferrous-engine\src\tests\settings.rs` | 357 | Settings engine tests. |
 | `crates\ferrous-engine\src\transition.rs` | 154 | duration_frames, progress, kind_name, TransitionStatus |
 | `crates\ferrous-engine\src\tests\misc.rs` | 58 | Misc engine tests. |

@@ -144,6 +144,28 @@ pub fn gpu_capture() -> bool {
     GPU_CAPTURE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// A playback request for a media source (pause, seek, restart).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaControl {
+    /// Pause if playing, resume if paused.
+    TogglePause,
+    /// Jump to this position from the start of the file.
+    Seek(std::time::Duration),
+    /// Jump back to the start and play.
+    Restart,
+}
+
+/// Where a media source is in its file, for the properties controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaState {
+    /// Position from the start of the file.
+    pub position: std::time::Duration,
+    /// Total length, when the source knows it.
+    pub duration: Option<std::time::Duration>,
+    /// Paused by the user (not merely hidden).
+    pub paused: bool,
+}
+
 /// A picture (and optionally audio) source the engine can poll.
 pub trait Source: Send {
     /// Latest frame, or `None` if nothing has arrived yet.
@@ -220,6 +242,16 @@ pub trait Source: Send {
     /// close a device or otherwise block. The default keeps the previous behaviour for sources
     /// whose video and audio cannot be separated (plugins, Link, OBS's host transport).
     fn set_activity(&mut self, _activity: SourceActivity) {}
+    /// Handles a playback request for a media source. Returns false when the source does not
+    /// play media files. Implementations only queue the request and wake their own thread;
+    /// the actual seek or pause happens on the playback thread.
+    fn media_control(&mut self, _control: MediaControl) -> bool {
+        false
+    }
+    /// Where a media source is in its file, when it can tell. `None` for non-media sources.
+    fn media_state(&self) -> Option<MediaState> {
+        None
+    }
 }
 
 /// Build the source described by `config`, sharing resources through `ctx`.

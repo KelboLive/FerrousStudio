@@ -393,6 +393,17 @@ pub fn input_args(input: &Input<'_>) -> Vec<String> {
     a
 }
 
+/// Inserts input seeking (`-ss` before `-i`) so a relaunch jumps to `seek`.
+fn insert_seek(args: &mut Vec<String>, seek: Duration) {
+    if seek <= Duration::ZERO {
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "-i") {
+        args.insert(i, format!("{:.3}", seek.as_secs_f64()));
+        args.insert(i, "-ss".into());
+    }
+}
+
 /// Finds "WxH" in the rawvideo output stream line FFmpeg prints at startup.
 pub fn parse_output_size(line: &str) -> Option<(u32, u32)> {
     if !(line.contains("Video: rawvideo") && line.contains("bgra")) {
@@ -443,6 +454,97 @@ impl FramePool {
     }
 }
 
+/// Owned form of [`Input`], kept so a media source can relaunch FFmpeg after a seek or pause.
+#[derive(Clone)]
+enum OwnedInput {
+    Media {
+        input: String,
+        looping: bool,
+        hw_decode: bool,
+        fps: u32,
+        source_fps: Option<u32>,
+    },
+    Device {
+        device: String,
+        resolution: Option<[u32; 2]>,
+        fps: Option<u32>,
+        canvas_fps: u32,
+        audio_device: Option<String>,
+    },
+}
+
+impl OwnedInput {
+    fn from_input(input: &Input<'_>) -> Self {
+        match input {
+            Input::Media {
+                input,
+                looping,
+                hw_decode,
+                fps,
+                source_fps,
+            } => Self::Media {
+                input: input.to_string(),
+                looping: *looping,
+                hw_decode: *hw_decode,
+                fps: *fps,
+                source_fps: *source_fps,
+            },
+            Input::Device {
+                device,
+                resolution,
+                fps,
+                canvas_fps,
+                audio_device,
+            } => Self::Device {
+                device: device.to_string(),
+                resolution: *resolution,
+                fps: *fps,
+                canvas_fps: *canvas_fps,
+                audio_device: audio_device.map(str::to_string),
+            },
+        }
+    }
+
+    fn to_input(&self) -> Input<'_> {
+        match self {
+            Self::Media {
+                input,
+                looping,
+                hw_decode,
+                fps,
+                source_fps,
+            } => Input::Media {
+                input,
+                looping: *looping,
+                hw_decode: *hw_decode,
+                fps: *fps,
+                source_fps: *source_fps,
+            },
+            Self::Device {
+                device,
+                resolution,
+                fps,
+                canvas_fps,
+                audio_device,
+            } => Input::Device {
+                device,
+                resolution: *resolution,
+                fps: *fps,
+                canvas_fps: *canvas_fps,
+                audio_device: audio_device.as_deref(),
+            },
+        }
+    }
+}
+
+/// Shared state kept across relaunches (the picture and serial survive a seek).
+struct Shared {
+    latest: Arc<Mutex<Option<VideoFrame>>>,
+    serial: Arc<AtomicU64>,
+    alive: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+}
+
 /// A source driven by an FFmpeg subprocess.
 pub struct FfmpegSource {
     latest: Arc<Mutex<Option<VideoFrame>>>,
@@ -450,19 +552,36 @@ pub struct FfmpegSource {
     serial: Arc<AtomicU64>,
     alive: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
-    child: Arc<Mutex<Child>>,
+    child: Arc<Mutex<Option<Child>>>,
     threads: Vec<JoinHandle<()>>,
     /// Devices are restarted by the engine when they die; finished files aren't.
     restart_on_exit: bool,
+    /// How to relaunch a media file (devices have no playback controls).
+    restart: Option<(std::path::PathBuf, OwnedInput, Option<AudioSink>)>,
+    paused: Arc<AtomicBool>,
+    /// Wall-clock start of the current run and the file position it started at.
+    base: Arc<Mutex<(Instant, Duration)>>,
 }
 
 impl FfmpegSource {
     /// Starts FFmpeg for `input`, optionally forwarding audio.
     pub fn start(
         ffmpeg_path: &Path,
-        mut input: Input<'_>,
+        input: Input<'_>,
         audio: Option<AudioSink>,
     ) -> anyhow::Result<Self> {
+        Self::launch(ffmpeg_path, input, audio, Duration::ZERO, None)
+    }
+
+    /// Launches FFmpeg, reusing `shared` state when relaunching after a seek or pause.
+    fn launch(
+        ffmpeg_path: &Path,
+        mut input: Input<'_>,
+        audio: Option<AudioSink>,
+        seek: Duration,
+        shared: Option<Shared>,
+    ) -> anyhow::Result<Self> {
+        let restart_audio = audio.clone();
         let info = match &input {
             Input::Media { input, .. } => probe_media(ffmpeg_path, input),
             Input::Device { audio_device, .. } => MediaInfo {
@@ -489,6 +608,7 @@ impl FfmpegSource {
             .map(|s| s.to_string())
             .collect();
         let mut from = input_args(&input);
+        insert_seek(&mut from, seek);
         if let Alpha::Beside(decoder) = info.alpha {
             // Decoding on the graphics card would take the decoder's place.
             if let Some(i) = from.iter().position(|a| a == "-hwaccel") {
@@ -524,12 +644,21 @@ impl FfmpegSource {
             .map_err(|e| anyhow::anyhow!("couldn't launch FFmpeg: {e}"))?;
         let stdout = child.stdout.take().expect("piped");
         let stderr = child.stderr.take().expect("piped");
-        let child = Arc::new(Mutex::new(child));
+        let child = Arc::new(Mutex::new(Some(child)));
 
-        let latest: Arc<Mutex<Option<VideoFrame>>> = Arc::default();
-        let serial = Arc::new(AtomicU64::new(0));
-        let alive = Arc::new(AtomicBool::new(true));
-        let stop = Arc::new(AtomicBool::new(false));
+        let Shared {
+            latest,
+            serial,
+            alive,
+            stop,
+        } = shared.unwrap_or_else(|| Shared {
+            latest: Arc::default(),
+            serial: Arc::new(AtomicU64::new(0)),
+            alive: Arc::new(AtomicBool::new(true)),
+            stop: Arc::new(AtomicBool::new(false)),
+        });
+        alive.store(true, Ordering::Relaxed);
+        stop.store(false, Ordering::Relaxed);
         let (size_tx, size_rx) = crossbeam_channel::bounded::<(u32, u32)>(1);
         let errors: Arc<Mutex<Vec<String>>> = Arc::default();
 
@@ -655,6 +784,13 @@ impl FfmpegSource {
             }));
         }
 
+        let restart = matches!(input, Input::Media { .. }).then(|| {
+            (
+                ffmpeg_path.to_path_buf(),
+                OwnedInput::from_input(&input),
+                restart_audio,
+            )
+        });
         Ok(Self {
             latest,
             serial,
@@ -663,7 +799,63 @@ impl FfmpegSource {
             child,
             threads,
             restart_on_exit,
+            restart,
+            paused: Arc::new(AtomicBool::new(false)),
+            base: Arc::new(Mutex::new((Instant::now(), seek))),
         })
+    }
+
+    /// Current file position, from the run's start plus the seek it began at.
+    fn position(&self) -> Duration {
+        let (started, base) = *self.base.lock();
+        if self.paused.load(Ordering::Relaxed) {
+            base
+        } else {
+            base + started.elapsed()
+        }
+    }
+
+    /// Stops the current FFmpeg run and joins its threads, keeping shared state.
+    fn halt(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(child) = self.child.lock().as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+
+    fn relaunch(&mut self, seek: Duration) -> bool {
+        let Some((path, owned, audio)) = self.restart.clone() else {
+            return false;
+        };
+        self.halt();
+        let shared = Shared {
+            latest: self.latest.clone(),
+            serial: self.serial.clone(),
+            alive: self.alive.clone(),
+            stop: self.stop.clone(),
+        };
+        match Self::launch(&path, owned.to_input(), audio, seek, Some(shared)) {
+            Ok(mut next) => {
+                self.child = std::mem::replace(&mut next.child, Arc::new(Mutex::new(None)));
+                self.threads = std::mem::take(&mut next.threads);
+                self.restart_on_exit = next.restart_on_exit;
+                self.restart = next.restart.take();
+                self.base = std::mem::replace(
+                    &mut next.base,
+                    Arc::new(Mutex::new((Instant::now(), Duration::ZERO))),
+                );
+                self.paused.store(false, Ordering::Relaxed);
+                true
+            }
+            Err(e) => {
+                log::warn!("media relaunch failed: {e}");
+                false
+            }
+        }
     }
 }
 
@@ -677,19 +869,59 @@ impl Source for FfmpegSource {
     }
 
     fn is_alive(&self) -> bool {
-        !self.restart_on_exit || self.alive.load(Ordering::Relaxed)
+        // A user pause stops the subprocess on purpose: not a death the engine should recreate.
+        self.paused.load(Ordering::Relaxed)
+            || !self.restart_on_exit
+            || self.alive.load(Ordering::Relaxed)
+    }
+
+    fn media_control(&mut self, control: crate::MediaControl) -> bool {
+        if self.restart.is_none() {
+            return false;
+        }
+        match control {
+            crate::MediaControl::TogglePause => {
+                if self.paused.load(Ordering::Relaxed) {
+                    let at = self.position();
+                    self.relaunch(at)
+                } else {
+                    let at = self.position();
+                    self.halt();
+                    self.paused.store(true, Ordering::Relaxed);
+                    *self.base.lock() = (Instant::now(), at);
+                    true
+                }
+            }
+            crate::MediaControl::Seek(target) => self.relaunch(target),
+            crate::MediaControl::Restart => self.relaunch(Duration::ZERO),
+        }
+    }
+
+    fn media_state(&self) -> Option<crate::MediaState> {
+        self.restart.as_ref()?;
+        Some(crate::MediaState {
+            position: self.position(),
+            duration: None,
+            paused: self.paused.load(Ordering::Relaxed),
+        })
     }
 
     fn pids(&self) -> Vec<u32> {
-        vec![self.child.lock().id()]
+        self.child
+            .lock()
+            .as_ref()
+            .map(|child| vec![child.id()])
+            .unwrap_or_default()
     }
 }
 
 impl Drop for FfmpegSource {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        let _ = self.child.lock().kill();
-        let _ = self.child.lock().wait();
+        if let Some(child) = self.child.lock().as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
@@ -806,6 +1038,16 @@ mod tests {
             };
             assert!(!said.contains("Unrecognized option"), "{scheme}: {said}");
         }
+    }
+
+    #[test]
+    fn insert_seek_places_ss_before_i() {
+        let mut args = vec!["-re".into(), "-i".into(), "clip.mp4".into()];
+        insert_seek(&mut args, Duration::from_secs_f64(12.5));
+        assert_eq!(args, vec!["-re", "-ss", "12.500", "-i", "clip.mp4"]);
+        let mut args = vec!["-re".into(), "-i".into(), "clip.mp4".into()];
+        insert_seek(&mut args, Duration::ZERO);
+        assert_eq!(args, vec!["-re", "-i", "clip.mp4"]);
     }
 
     /// A UDP address nobody sends to: FFmpeg listens there for ever if it is let.

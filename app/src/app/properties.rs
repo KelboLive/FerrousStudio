@@ -43,6 +43,8 @@ impl FerrousApp {
         let monitors = self.monitors.clone();
         let windows = self.windows.clone();
         let live_chain = self.engine.mixer().channel(&format!("source-{id}"));
+        let media_state = self.engine.media_state(id);
+        let media_action = std::cell::Cell::new(None::<ferrous_capture::MediaControl>);
         let scene_name = self.edit_scene().name.clone();
         let Some(item) = self.item_mut(id) else {
             return;
@@ -384,6 +386,52 @@ impl FerrousApp {
                             kit::switch(ui, looping, "Loop");
                             kit::switch(ui, hw_decode, "Hardware decoding");
                         });
+                        if let Some(state) = media_state {
+                            let fmt = |d: std::time::Duration| {
+                                let s = d.as_secs();
+                                if s >= 3600 {
+                                    format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+                                } else {
+                                    format!("{}:{:02}", s / 60, s % 60)
+                                }
+                            };
+                            kit::card(ui, |ui| {
+                                let total = state
+                                    .duration
+                                    .map(|d| format!(" / {}", fmt(d)))
+                                    .unwrap_or_default();
+                                kit::note(ui, &format!("{} {}{}", fmt(state.position), total, if state.paused { " (paused)" } else { "" }));
+                                kit::pair(
+                                    ui,
+                                    |ui| {
+                                        if kit::button(ui, None, if state.paused { "Resume" } else { "Pause" }).clicked() {
+                                            media_action.set(Some(ferrous_capture::MediaControl::TogglePause));
+                                        }
+                                    },
+                                    |ui| {
+                                        if kit::button(ui, None, "Restart").clicked() {
+                                            media_action.set(Some(ferrous_capture::MediaControl::Restart));
+                                        }
+                                    },
+                                );
+                                if let Some(duration) = state.duration {
+                                    let mut seek = state.position.as_secs_f32();
+                                    let resp = kit::slider(
+                                        ui,
+                                        "Position",
+                                        &mut seek,
+                                        0.0..=duration.as_secs_f32(),
+                                        kit::Unit::plain(0),
+                                        None,
+                                    );
+                                    if resp.drag_stopped() {
+                                        media_action.set(Some(ferrous_capture::MediaControl::Seek(
+                                            std::time::Duration::from_secs_f32(seek),
+                                        )));
+                                    }
+                                }
+                            });
+                        }
                     }
                     SourceConfig::TestPattern { width, height } => {
                         kit::size(ui, width, height, (7680, 4320));
@@ -427,6 +475,9 @@ impl FerrousApp {
                 );
             }
         });
+        if let Some(action) = media_action.get() {
+            self.engine.media_control(id, action);
+        }
         if enable_browser_gpu_collection {
             let mut changed = 0;
             for source in self
