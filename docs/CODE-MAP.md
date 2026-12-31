@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 358
-**Total lines:** 269,203
+**Total lines:** 269,215
 
 ## app
 
@@ -73,10 +73,10 @@ files is the most expensive thing a task can do.
 | `app\src\app\source_rows.rs` | 324 | Row, rows, RowDrag, Drop, drop_at, drag_rows |
 | `app\src\settings_ui\widgets.rs` | 323 | rule, footer_text, Btn, button, button_named, button_content_x, button_icon_named, icon_button_at, paint_icon_button, focus_mark |
 | `app\src\settings_ui\encoder.rs` | 322 | preset_after_switch, preset_row_hover, encoder_editor |
+| `app\src\app\menus.rs` | 320 | top_bar |
 | `app\src\app\transform_win.rs` | 317 | edit_transform_window |
 | `app\src\diagnostics.rs` | 313 | Inputs, save |
 | `app\src\tiktok.rs` | 309 | TikTok, saved_enabled, new, enabled, request_start, cancel_start, poll_start, watch_stream, live_since, persist, +4 more |
-| `app\src\app\menus.rs` | 308 | top_bar |
 | `app\src\app\canvas_switch.rs` | 299 | canvas_switch_owner, SwitchWidths, of, fit, fit_header, header_room, canvas_output_switch_ui, apply_output_pick, canvas_edit_switch_ui |
 | `app\src\settings_ui\output.rs` | 296 | output_consequence, output_consequence_for, output_mode_name, output_session_count, output_sessions_text, output_apply_toast, output_sentence, output_needs_vertical |
 | `app\src\app\mixer.rs` | 295 | mixer_strip_row, channel_look, channel_monitors, set_channel_monitor, group_peak, group_header_horizontal, group_header_vertical, mute_button, monitor_button, channel_menu_button |

@@ -15,6 +15,7 @@ Newest first. What changed for people using the app. Older entries link to work 
 - **Two new video filters: Invert and Sharpen.** Invert flips every colour (alpha unchanged). Sharpen is an unsharp mask with an amount slider from 0 to 2 (default 0.5), identity at 0. Both run on the GPU when the compositor is active and on the CPU otherwise, using the same formula.
 - **Recording markers write a chapter file.** While recording, the Controls dock has an **Add marker** button (and a bindable **Add Recording Marker** hotkey). On stop, markers are written beside the recording as `<name>.chapters.txt` in YouTube chapter format (`HH:MM:SS Title`), one line per marker.
 - **New Clock source.** Shows the current local time (24-hour or 12-hour), a countdown from a set length (holds at zero), or a stopwatch counting up, rendered with the same font, colour, outline and alignment controls as Text. The picture only re-renders when the displayed second changes.
+- **A “Buy me a coffee” link in the Help menu.** The bottom of Help now has a quiet entry that opens the developer's Buy Me a Coffee page in the browser.
 - **Media sources can be paused, seeked and restarted.** The Media properties now show the playback position with Pause/Resume and Restart buttons, and a position slider when the file length is known. Works on both the in-process Media Foundation backend and the FFmpeg fallback (which relaunches at the target position).
 
 ## v1.3.1 - 2026-12-31

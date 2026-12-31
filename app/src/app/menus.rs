@@ -6,6 +6,9 @@
 use super::sources::SourceAction;
 use super::*;
 
+/// The author's Buy Me a Coffee page, offered quietly at the bottom of the Help menu.
+const COFFEE_URL: &str = "https://buymeacoffee.com/kelbolive";
+
 impl FerrousApp {
     pub(super) fn top_bar(&mut self, ui: &mut egui::Ui) {
         // One 28 pt chrome row (docs/archive/UI-POLISH.md §6.2): equal menu padding, the
@@ -215,6 +218,15 @@ impl FerrousApp {
                 ui.separator();
                 if ui.add(egui::Button::new(menu_text(Icon::Download, "Check for updates…")).shortcut_text(crate::update::CURRENT)).on_hover_text("Asks GitHub for the latest release.").clicked() {
                     self.update_check.check_now(ui.ctx());
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .button(menu_text(Icon::Heart, "Buy me a coffee"))
+                    .on_hover_text("Support the developer. Opens in your browser; nothing is charged in the app.")
+                    .clicked()
+                {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(COFFEE_URL));
                     ui.close();
                 }
             });
