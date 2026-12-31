@@ -86,7 +86,7 @@ jobs:
           # GitHub's 10 GB cache limit, and one-off keys would evict the set the next build needs.
           save-if: ${{ github.ref == 'refs/heads/ui/modern-shell' }}
 
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2
         with:
           tool: cargo-deny
 
@@ -96,7 +96,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2
         with:
           tool: cargo-machete
 
@@ -146,7 +146,7 @@ jobs:
           asset: ${{ env.FFMPEG_ASSET }}
           sha256: ${{ env.FFMPEG_SHA256 }}
 
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2
         with:
           tool: nextest
 
@@ -309,7 +309,7 @@ jobs:
           name: FerrousStudio-windows-x64
           path: release
 
-      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
+      - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           name: Ferrous Studio ${{ env.APP_VERSION }}
           body_path: docs/RELEASE_NOTES.md
