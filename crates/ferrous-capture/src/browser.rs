@@ -2149,7 +2149,7 @@ impl Source for BrowserSource {
         self.alive.load(Ordering::Relaxed)
     }
 
-    /// The page follows a changed setting by itself (see [`SETTLE`]).
+    /// The page follows a changed setting by itself (see `SETTLE`).
     fn update(&mut self, config: &ferrous_core::SourceConfig) -> bool {
         let ferrous_core::SourceConfig::Browser {
             url,

@@ -242,8 +242,8 @@ const BATCH_MAX_HOLD: Duration = Duration::from_millis(20);
 ///   copy + allocation) per message.
 ///
 /// The batch boundary is the picture record (`VIDEO`/`STREAM`/`REPEAT`), which is what makes a
-/// frame one write. Audio is the only record that waits for it — bounded by [`BATCH_MAX_BYTES`] and
-/// [`BATCH_MAX_HOLD`] so audio-only stretches still leave the buffer on their own. Order is never
+/// frame one write. Audio is the only record that waits for it — bounded by `BATCH_MAX_BYTES` and
+/// `BATCH_MAX_HOLD` so audio-only stretches still leave the buffer on their own. Order is never
 /// changed: staged records are written in the order they were sent.
 pub struct MessageWriter<W: Write> {
     inner: W,

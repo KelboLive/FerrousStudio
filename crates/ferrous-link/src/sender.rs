@@ -281,7 +281,7 @@ fn adapt_enabled() -> bool {
 /// Filled from the sender's existing gauges: `delivered` is the delta of bytes the client writers
 /// actually accepted (`SenderStats::wire_bytes`, staged or written), `offered` the delta of bytes the
 /// broadcaster queued (`SenderStats::bytes_sent`), both per connected client; the queue terms are the
-/// depths [`sample_queues`] already reads.
+/// depths `sample_queues` already reads.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SocketSample {
     /// Bytes the client writers put on the wire this window, per client.
@@ -290,11 +290,11 @@ pub struct SocketSample {
     pub offered_bps: f64,
     /// Longest a single record write blocked in this window, milliseconds.
     pub blocked_ms: u64,
-    /// The **ordered queue** as a fraction of the codec's [`queue_budget`]. Staged record bytes
+    /// The **ordered queue** as a fraction of the codec's `queue_budget`. Staged record bytes
     /// (`SenderStats::staged_bytes`) are deliberately not folded in — see
     /// [`SenderStats::ordered_queue_frac`].
     pub queue_frac: f64,
-    /// Every connected client's video deque is at [`VIDEO_QUEUE`] (the newest-wins path is shedding).
+    /// Every connected client's video deque is at `VIDEO_QUEUE` (the newest-wins path is shedding).
     pub video_saturated: bool,
 }
 
@@ -391,9 +391,9 @@ impl SocketEstimate {
 /// The adaptive quality band: the user's setting is the ceiling, [`adaptive_quality_floor`] the floor,
 /// and the controller walks inside it with hysteresis.
 ///
-/// Steps down after [`CONGESTED_TICKS`] consecutive congested seconds, by [`QUALITY_DOWN_STEP`]; a
+/// Steps down after `CONGESTED_TICKS` consecutive congested seconds, by `QUALITY_DOWN_STEP`; a
 /// `Neutral` sample resets both streaks, so an alternating signal never moves quality at all. It only
-/// climbs after [`CLEAN_HOLD_TICKS`] consecutive clean seconds, then by [`QUALITY_UP_STEP`] a second.
+/// climbs after `CLEAN_HOLD_TICKS` consecutive clean seconds, then by `QUALITY_UP_STEP` a second.
 /// `Neutral` samples between steps keep it planted, which is what makes a link that sits on a
 /// threshold settle rather than oscillate.
 pub struct QualityState {
@@ -587,7 +587,7 @@ pub struct SenderStats {
     /// [`SenderStats::frames_skipped`] (AUDIT-LINK-FULL L13, the "the consumer never asked" event).
     pub frames_skipped_in_flight: AtomicU64,
     /// Pictures that had already been queued for an encode worker and were displaced by a newer
-    /// picture because the JPEG job queue ([`JPEG_JOB_QUEUE`]) was full. The dropped sequence is
+    /// picture because the JPEG job queue (`JPEG_JOB_QUEUE`) was full. The dropped sequence is
     /// answered with an empty entry so the wire order still advances. The other half of
     /// [`SenderStats::frames_skipped`] (AUDIT-LINK-FULL L13, the "queued picture replaced" event).
     pub frames_encode_shed: AtomicU64,
@@ -721,12 +721,12 @@ pub struct SenderStats {
     /// Highest depth one client's ordered queue reached in a sample, in bytes (the max the audit
     /// asks for alongside the sum). Unit: bytes.
     pub queue_bytes_max: AtomicU64,
-    /// Video pictures waiting in the per-client drop-newest deques (at most [`VIDEO_QUEUE`] each),
+    /// Video pictures waiting in the per-client drop-newest deques (at most `VIDEO_QUEUE` each),
     /// summed over clients. Sampled as above. Unit: frames.
     pub queue_frames: AtomicU32,
     /// Highest summed video-deque depth seen in a sample. Unit: frames.
     pub queue_frames_max: AtomicU32,
-    /// Clients cut because their ordered queue passed [`queue_budget`] (each cut is a disconnect
+    /// Clients cut because their ordered queue passed `queue_budget` (each cut is a disconnect
     /// the receiver sees). Counts alongside [`SenderStats::frames_dropped`].
     pub queue_cuts: AtomicU64,
     /// The **kernel** send buffer of the newest accepted connection, bytes, as the OS reports it
@@ -851,7 +851,7 @@ impl SenderStats {
 /// been sent yet, so a receiver that falls behind gets the newest picture
 /// instead of a growing backlog (that backlog was what made latency climb to
 /// hundreds of milliseconds). Everything else (audio, pongs, the hardware
-/// codec's byte stream) is queued in order, bounded by [`queue_budget`].
+/// codec's byte stream) is queued in order, bounded by `queue_budget`.
 struct Client {
     tx: Sender<Arc<Vec<u8>>>,
     queued: Arc<AtomicU64>,
@@ -878,7 +878,7 @@ const AUDIO_BYTES_PER_SEC: u64 = 48_000 * 2 * 2;
 /// How much may wait in a receiver's ordered queue before it is cut: for a Hardware link **2 s of
 /// its video plus 1 s of audio**; for JPEG/Lossless only audio uses this queue, so **2 s of PCM**.
 /// Only what cannot be dropped or reordered is queued here (the Hardware codec's MPEG-TS, audio
-/// and PONGs); JPEG/Lossless video uses [`VIDEO_QUEUE`]'s drop-newest slot and never counts
+/// and PONGs); JPEG/Lossless video uses `VIDEO_QUEUE`'s drop-newest slot and never counts
 /// against this. The old 48 MB cap was ~19 s of video at 20 Mbps: a merely slow receiver kept
 /// showing 19-second-old pictures before it was disconnected. At ~2-3 s it is cut (and reconnects,
 /// waiting for a keyframe via `stream_wait`) while its picture is still nearly live. VBR averages
@@ -1071,7 +1071,7 @@ fn record_encode_shed(stats: &SenderStats) {
 }
 
 /// Queues `job` for an encoder worker, dropping the **oldest droppable** picture when more than
-/// [`JPEG_JOB_QUEUE`] are waiting. Returns the dropped job, whose sequence still has to be answered
+/// `JPEG_JOB_QUEUE` are waiting. Returns the dropped job, whose sequence still has to be answered
 /// with an empty entry (`link-order` skips it) so `next` advances.
 ///
 /// Why this cannot reorder: each job keeps the sequence it was dispatched with, the orderer emits
@@ -1113,7 +1113,7 @@ pub struct LinkSender {
     /// Loopback address of this sender's own listener, used to wake a blocked accept on stop (C14).
     wake_addr: SocketAddr,
     pub stats: Arc<SenderStats>,
-    /// See [`queue_budget`]: the ordered-queue cap for this codec/bitrate. It moves with a hot
+    /// See `queue_budget`: the ordered-queue cap for this codec/bitrate. It moves with a hot
     /// audio on/off ([`LinkSender::apply`]) because audio is part of the budget.
     queue_budget: Arc<AtomicU64>,
     frames: Sender<(VideoFrame, u64)>,
@@ -1250,7 +1250,7 @@ fn codec_kind(c: &LinkCodec) -> CodecKind {
 }
 
 /// Queues `body` for every receiver, in order, without blocking. Only a
-/// receiver that has stalled (over its [`queue_budget`]) is dropped.
+/// receiver that has stalled (over its `queue_budget`) is dropped.
 fn broadcast(clients: &Clients, stats: &SenderStats, budget: u64, body: Vec<u8>) {
     let body = Arc::new(body);
     let len = body.len() as u64;
@@ -1346,7 +1346,7 @@ fn broadcast_stream(
     stats.clients.store(cs.len() as u32, Ordering::Relaxed);
 }
 
-/// Queues a video frame for every receiver (see [`VIDEO_QUEUE`]).
+/// Queues a video frame for every receiver (see `VIDEO_QUEUE`).
 /// Returns true if any receiver needs a keyframe (lossless only).
 fn broadcast_video(clients: &Clients, stats: &SenderStats, body: Vec<u8>, kind: Video) -> bool {
     let body = Arc::new(body);
@@ -1623,7 +1623,7 @@ impl LinkSender {
                 // frame, so throughput scales with cores while every frame
                 // is one simple JPEG; an orderer sends them strictly in order.
                 // Like obs-teleport (a goroutine per frame on every core): all cores but one.
-                // The wait queue is small and newest-wins ([`JPEG_JOB_QUEUE`]): a burst is absorbed,
+                // The wait queue is small and newest-wins (`JPEG_JOB_QUEUE`): a burst is absorbed,
                 // an encoder that is slower than the source sheds old pictures instead of parking
                 // them (and `frames_skipped` shows it).
                 let workers = ferrous_core::cpu::software_worker_count(16);

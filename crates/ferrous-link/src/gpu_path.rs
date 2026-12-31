@@ -1,6 +1,6 @@
 //! AUDIT-LINK-FULL C8/L9: keeping a hardware Link's pictures on the GPU is decided **per picture**.
 //!
-//! [`crate::mfdec`] decodes into a Direct3D texture and can publish it as a shared BGRA texture the
+//! `crate::mfdec` decodes into a Direct3D texture and can publish it as a shared BGRA texture the
 //! compositor draws without a read-back. That used to be a one-shot decision: a single failed
 //! publication set a flag for the whole session, the adapter was fixed when the decoder was built,
 //! and any [`crate::LinkReceiver::latest_frame`] call (a consumer that needs readable pixels)
@@ -8,14 +8,14 @@
 //!
 //! This module is that decision, made explicit and reversible:
 //!
-//! * [`GpuPath::wants_gpu`] is asked for **every picture**. A picture that cannot be published is
+//! * `GpuPath::wants_gpu` is asked for **every picture**. A picture that cannot be published is
 //!   read back into memory (the CPU path) and the next picture tries the GPU again.
-//! * The retry schedule is [`retry_delay`]: the next picture, then 250 ms, 500 ms, 1 s and 2 s.
+//! * The retry schedule is `retry_delay`: the next picture, then 250 ms, 500 ms, 1 s and 2 s.
 //!   [`MAX_CONSECUTIVE_FAILURES`] (six) failures in a row stop the attempts for the session - logged
 //!   once, counted, and published through [`statuses`], never a silent permanent downgrade.
 //! * The decoder's device is compared with the compositor's LUID for every picture. A mismatch (the
 //!   engine could not answer when the decoder opened, or the compositor rebuilt its device on
-//!   another adapter) is repaired at the next keyframe - [`GpuPath::rebuild_wanted`] - so nothing is
+//!   another adapter) is repaired at the next keyframe - `GpuPath::rebuild_wanted` - so nothing is
 //!   pinned at build and no stale choice is ever held.
 //! * The published counters are what the engine copies into its status: pictures on the GPU and in
 //!   memory, slot-busy fallbacks (not a GPU fault), device failures, direct blits versus slot copies
@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-/// Consecutive failures after which the session stops trying the GPU path (see [`retry_delay`]).
+/// Consecutive failures after which the session stops trying the GPU path (see `retry_delay`).
 pub const MAX_CONSECUTIVE_FAILURES: u32 = 6;
 
 /// How long after a failure the GPU path is tried again, by the number of consecutive failures.
@@ -190,7 +190,7 @@ impl GpuPath {
         self.slot_busy += 1;
     }
 
-    /// Publishing (or rebuilding) failed. Counts towards the give-up on [`retry_delay`]'s schedule.
+    /// Publishing (or rebuilding) failed. Counts towards the give-up on `retry_delay`'s schedule.
     pub(crate) fn failed(&mut self, now: Instant, why: String) {
         self.failures += 1;
         self.consecutive = self.consecutive.saturating_add(1);
@@ -270,7 +270,7 @@ impl GpuPath {
     }
 }
 
-/// Forces the pre-L10 copy path (`Mode::Copy` in [`crate::mfdec`]) for GPU pictures made from now on:
+/// Forces the pre-L10 copy path (`Mode::Copy` in `crate::mfdec`) for GPU pictures made from now on:
 /// the video processor converts into a private BGRA texture and the ring copies it into the slot.
 ///
 /// This is a **measurement switch**, not a setting: `link_gpu_bench ab` uses it to price the copy

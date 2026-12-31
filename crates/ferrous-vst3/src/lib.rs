@@ -14,7 +14,7 @@
 //! [`scan::scan_dirs`] is the incremental directory scan: an unchanged bundle
 //! is published from the versioned cache in [`cache`] without loading its
 //! binary, a changed one is loaded and remembered, a removed one is pruned.
-//! [`scan`] loads one bundle unconditionally (what the app's helper process
+//! [`scan()`] loads one bundle unconditionally (what the app's helper process
 //! uses). A module loads only when a plugin is actually instantiated.
 
 // Casts that look redundant here aren't on Windows (the SDK's integer

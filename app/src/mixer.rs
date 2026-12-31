@@ -21,7 +21,7 @@
 //!   column beside the meter, two 7 pt gradient meters and one right-aligned dB
 //!   readout. Fixed rows and columns are what line every strip's fader up and keep
 //!   the scale from reflowing while a meter moves;
-//! - [`master_loudness`] draws the master's plain-language loudness verdict
+//! - `master_loudness` draws the master's plain-language loudness verdict
 //!   (`Stream volume: good`, `… too quiet`, `… a little loud`,
 //!   `no sound yet`), the ±1 LU target band with its notch, the target chip, the
 //!   peaks warning and the limiter row; the raw INT/TP/LRA numbers live behind its
@@ -204,7 +204,7 @@ impl Strip {
         }
     }
 
-    /// The next frame would paint something different: a bar moved at least [`move_threshold`] dB,
+    /// The next frame would paint something different: a bar moved at least `move_threshold` dB,
     /// a hold line is falling, the clip light is pulsing or the fader is still easing.
     ///
     /// A settled meter answers `false`, which is what lets the window sleep with the mixer open:
@@ -1249,7 +1249,7 @@ pub mod loudness {
     }
 
     /// The master loudness target: a preset (Streaming -14, Broadcast -23) or a
-    /// Custom number. Persisted through [`LoudnessTarget::load`]/[`store`] so a
+    /// Custom number. Persisted through [`LoudnessTarget::load`]/`store` so a
     /// click is remembered across restarts without a new settings file.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     #[serde(default)]

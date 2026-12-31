@@ -182,7 +182,7 @@ pub struct MultiviewTile<'a> {
     /// The cell's rectangle in the sheet, in sheet pixels: `[x, y, width, height]`.
     pub cell: [u32; 4],
     /// The caller's per-tile serial: a new value redraws this cell even when every layer input
-    /// compares equal (the [`SideMemo`] rule, per cell).
+    /// compares equal (the `SideMemo` rule, per cell).
     pub serial: u64,
     /// The tile's picture. A one-item scene has one layer; the transform already places it in
     /// `cell` (sheet pixels), so the sheet's prepare sees the sheet as its canvas.
@@ -368,7 +368,7 @@ pub struct PipelineCounters {
     /// Live in-process encoder sessions on this compositor (gauge). With B1 one conversion group
     /// may run more than one session (stream + record with different profiles at the same size).
     pub encoder_sessions: u64,
-    /// Canvas -> encoder BGRA slot copies from [`GpuCompositor::feed_encoders`] (work). One per
+    /// Canvas -> encoder BGRA slot copies from `GpuCompositor::feed_encoders` (work). One per
     /// conversion group per composited frame (P0-2 / D1-A), or none in the D1-B slot-sharing
     /// prototype ([`Self::encoder_direct_composes`]); the shared-preview blit is not included, so
     /// `encoder_slot_copies / encoder_groups` is the copies per group.
@@ -3529,7 +3529,7 @@ impl GpuCompositor {
     /// when its queue is empty. A rebuild dropped the old compositor without ever polling it again,
     /// so every rebuild kept one dead device's memory and shared NT handles (M2 stage 2's failing
     /// resource acceptance). This runs that poll once, on the rebuild path only: it waits at most
-    /// [`TEARDOWN_POLL_TIMEOUT`] for the dead device's queue and never runs on a frame.
+    /// `TEARDOWN_POLL_TIMEOUT` for the dead device's queue and never runs on a frame.
     ///
     /// The shell's own (lent) device is never destroyed or polled here: egui owns it.
     pub fn teardown_after_loss(&self) -> DeviceTeardown {

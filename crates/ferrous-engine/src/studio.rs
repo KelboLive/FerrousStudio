@@ -28,7 +28,7 @@
 use ferrous_core::SceneCollection;
 
 /// Whether this build contains the render half of studio mode: the target-aware ring and the
-/// preview compose ([`docs/archive/PLAN-STUDIO-RENDER.md`]).
+/// preview compose (`docs/archive/PLAN-STUDIO-RENDER.md`).
 ///
 /// Availability is not a build fact any more: the engine reports the preview target as available
 /// once its renderer can host a shared ring (`Shared::studio_preview_ring`), which a CPU fallback

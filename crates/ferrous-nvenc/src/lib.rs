@@ -34,7 +34,7 @@
 //!
 //! The encoder logs the chosen identity **once per session** when its first packet is collected:
 //! profile, settings, first-packet latency, session hash and conversion-group id
-//! ([`Config::session_settings`], [`Config::profile_label`]). Nothing is logged per frame.
+//! (`Config::session_settings`, [`Config::profile_label`]). Nothing is logged per frame.
 
 #[cfg(windows)]
 pub mod encoder;
@@ -303,7 +303,7 @@ impl Config {
     }
 
     /// Number of NV12 textures an output's ring holds: B-frames + look-ahead + 2, floored at
-    /// [`MIN_INPUT_POOL`] (3).
+    /// `MIN_INPUT_POOL` (3).
     ///
     /// The two constants are not slack: one texture is the picture being submitted (mapped for
     /// `nvEncEncodePicture`) and one is the oldest picture whose bitstream is still being collected
@@ -317,7 +317,7 @@ impl Config {
     /// The latency knobs this configuration actually uses, including the `FERROUS_NVENC_LOOKAHEAD`
     /// override and the pool size it implies. This is the same set of values the encoder passes to
     /// NVENC; it is part of the once-per-session line the encoder logs when its first packet
-    /// arrives (see [`Config::session_settings`]).
+    /// arrives (see `Config::session_settings`).
     pub fn latency_settings(&self) -> LatencySettings {
         let env = std::env::var("FERROUS_NVENC_LOOKAHEAD").ok();
         self.latency_settings_with(env.as_deref())
@@ -355,7 +355,7 @@ impl Config {
     /// otherwise.
     ///
     /// [Replay](TargetProfile::Replay) applies the live knobs with a shorter GOP, so it reports
-    /// `live` here; the GOP is part of [`Config::session_settings`] and makes the replay cadence
+    /// `live` here; the GOP is part of `Config::session_settings` and makes the replay cadence
     /// visible. A hand-built config that mixes the knobs is honestly reported as `custom`.
     pub fn profile_label(&self) -> &'static str {
         if self.lookahead && self.multipass && self.b_ref {
@@ -367,7 +367,7 @@ impl Config {
         }
     }
 
-    /// [`Config::session_settings`] with the environment override supplied, for tests.
+    /// `Config::session_settings` with the environment override supplied, for tests.
     ///
     /// This is the *requested* line (no GPU, so no driver limits); the session itself logs the
     /// [`AppliedConfig`] built with them, which is the same strings plus any cap the driver applied.
@@ -635,7 +635,7 @@ pub(crate) fn tuning_name() -> &'static str {
 /// ([`ConfigHash`](crate::share::ConfigHash) hashes the knobs), which is what lets a stream and a
 /// recording encode at their documented settings while sharing one NV12 conversion ring (B1).
 ///
-/// [`ferrous-engine`]'s `zero_copy_config` is the one place encoders are constructed, and applies
+/// `ferrous-engine`'s `zero_copy_config` is the one place encoders are constructed, and applies
 /// exactly one of these per output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TargetProfile {
@@ -679,9 +679,9 @@ impl TargetProfile {
 
 /// A snapshot of the latency/quality trade-off in effect for one [`Config`].
 ///
-/// [`LatencySettings::Display`] is the latency part of the encoder's once-per-session line:
+/// [`LatencySettings`] is the latency part of the encoder's once-per-session line:
 /// look-ahead depth, B-frames, multipass and the NV12 input pool size, so a log shows why an output
-/// has the latency it has. [`Config::session_settings`] adds the rate control, preset and GOP.
+/// has the latency it has. `Config::session_settings` adds the rate control, preset and GOP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LatencySettings {
     /// Effective look-ahead depth in frames; 0 means off.
@@ -733,7 +733,7 @@ pub(crate) const fn input_pool_size_for(lookahead: u32, bframes: u32) -> usize {
 }
 
 /// The depth a shared ring must have for the sessions that are open on it: the **largest** pool any
-/// of them asked for, floored at [`MIN_INPUT_POOL`] (E9).
+/// of them asked for, floored at `MIN_INPUT_POOL` (E9).
 ///
 /// Not the sum: sessions share the slots, and the claim rule lets any session encode from any slot
 /// that no submission reads and every cursor has passed, so one session's in-flight pictures never
@@ -764,7 +764,7 @@ pub struct Stats {
     /// The NVENC session is open and may be handed pictures (E5).
     ///
     /// The session opens on the encoder thread, not on the thread that attaches the output: until
-    /// this is set the render thread gets "not ready" from [`GpuEncoder::feed`] instead of a stall,
+    /// this is set the render thread gets "not ready" from [`crate::encoder::GpuEncoder::feed`] instead of a stall,
     /// and the output's start waits for it off the render thread (see `Stats::accepts_frames`).
     pub opened: AtomicBool,
     pub failed: AtomicBool,

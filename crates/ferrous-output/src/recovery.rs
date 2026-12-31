@@ -10,7 +10,7 @@
 //!   device is worth another attempt; a bad path, a full disk or an unsupported codec is not, and
 //!   retrying it forever would only fill the event log.
 //!
-//! The classification itself is the existing taxonomy in [`crate::stats`]; nothing here invents a
+//! The classification itself is the existing taxonomy in `crate::stats`; nothing here invents a
 //! new error string.
 
 use std::ffi::OsString;

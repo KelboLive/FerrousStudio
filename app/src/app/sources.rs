@@ -1771,7 +1771,7 @@ impl FerrousApp {
         Some(id)
     }
 
-    /// Adds a ready-made source to the scene being edited: the tail of [`add_source_kind`], shared
+    /// Adds a ready-made source to the scene being edited: the tail of `add_source_kind`, shared
     /// with "Paste image as source" and the other callers that already have a `SourceConfig`.
     fn add_configured_source(&mut self, name: String, cfg: SourceConfig) -> u64 {
         let target = self.edit_index();

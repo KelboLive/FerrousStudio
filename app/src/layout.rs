@@ -160,7 +160,7 @@ pub fn is_tall(window: egui::Vec2) -> bool {
 /// * The right column holds the Controls stack and the Mixer: the widest Controls label at the
 ///   11 pt shrink floor is "Start Streaming" (≈ 120 pt with the icon gutter), the footer stacks
 ///   itself below 220, and the Mixer's one strip plus padding needs 109, so
-///   [`CONTROLS_COLUMN_MIN_W`].
+///   `CONTROLS_COLUMN_MIN_W`.
 /// * The Ferrous preset gives the left column 19 % of the dock area (the window minus the dock
 ///   area's two 12 pt paddings): `0.19 × (1014 − 24) = 188.1`, i.e. the toolbar's own minimum with
 ///   no margin. A 12 pt margin for sub-pixel rounding puts the breakpoint below where the normal

@@ -8,7 +8,7 @@
 //! single-threaded input scaler is out of the loop.
 //!
 //! Scaling here is a separable triangle filter widened by the scale factor
-//! ([`Axis`]) — the bilinear family, and not affected by the output scale
+//! (`Axis`) — the bilinear family, and not affected by the output scale
 //! filter: when a better filter is selected the canvas scale moves to the
 //! compositor's NV12 pass (`GpuCompositor::set_nv12_size`/`set_nv12_filter`),
 //! which hands this converter a finished picture at the output size and

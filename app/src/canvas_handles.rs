@@ -2,7 +2,7 @@
 //!
 //! This is the handle half of the canvas editor: [`canvas_drag`](crate::canvas_drag)
 //! owns moving and snapping, this module owns the eight grips and the rotate
-//! knob. It reuses that module's [`CanvasKind`], [`Guide`], [`GuideKind`],
+//! knob. It reuses that module's [`CanvasKind`], [`Guide`], `GuideKind`,
 //! [`Axis`] and [`SnapTarget`] vocabulary, and the same "canvas pixels
 //! everywhere, screen pixels only at the edges" rule, so a caller writes one
 //! `Transform` either way.

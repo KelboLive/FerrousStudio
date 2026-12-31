@@ -403,7 +403,7 @@ fn open_append(path: &Path) -> io::Result<File> {
 
 /// Best-effort removal of secret values from free text.
 ///
-/// Handles the field names in [`SECRET_FIELDS`] when they appear as JSON
+/// Handles the field names in `SECRET_FIELDS` when they appear as JSON
 /// (`"key": "value"`), as `key=value`, or as `key: value`, including a `vault_key` style suffix.
 /// The value is replaced with `<redacted>` and everything else is left alone.
 ///

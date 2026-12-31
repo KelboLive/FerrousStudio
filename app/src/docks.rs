@@ -2586,11 +2586,11 @@ pub fn perf_dock(
 /// sheet ring, and this dock draws that one texture as N cells.
 ///
 /// The dock owns its tile config (one tile per scene by default, tile size `canvas / 4`, fit
-/// `contain`, 30 fps) and builds the engine's [`MultiviewGrid`] from it as a pure function. It has
+/// `contain`, 30 fps) and builds the engine's `MultiviewGrid` from it as a pure function. It has
 /// no timer: the app repaints on the engine's frame notification, which is also the sheet's
 /// cadence.
 ///
-/// [`MultiviewDock::sync`] is the only writer: it applies the request, or withdraws it, from the caller's
+/// `MultiviewDock::sync` is the only writer: it applies the request, or withdraws it, from the caller's
 /// `visible` and `present_sheet`. The window that draws it is `app/multiview.rs`.
 pub mod multiview {
     use eframe::egui::{self, Pos2, Rect};
@@ -2786,7 +2786,7 @@ pub mod multiview {
         ///
         /// `visible` is the shell's own (tab current, not minimised/hidden/on screen);
         /// `present_sheet` is its answer to "can this shell draw the tile sheet" (see
-        /// [`MultiviewView::present_sheet`]). The painter ([`multiview_dock`]) calls this never: it
+        /// [`MultiviewView::present_sheet`]). The painter (`multiview_dock`) calls this never: it
         /// writes nothing, so the shell keeps both calls in one place and the dock cannot open a
         /// grid for a picture nobody draws.
         ///

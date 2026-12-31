@@ -408,10 +408,10 @@ impl Host {
 
     /// Sends a command and waits for its reply.
     ///
-    /// One request/reply pair at a time: the caller holds [`Host::exchange`] across the write and the
+    /// One request/reply pair at a time: the caller holds `Host::exchange` across the write and the
     /// wait, so two threads can never interleave a pair (the shared reply channel would otherwise let
     /// one take the other's reply, or the engine worker's settings update take a properties reply).
-    /// The exchange lock is held for at most [`REQUEST_TIMEOUT`] and never while blocking on anything
+    /// The exchange lock is held for at most `REQUEST_TIMEOUT` and never while blocking on anything
     /// else, so it cannot join a lock cycle with the worker.
     pub fn request(&self, cmd: &Command_) -> anyhow::Result<Reply> {
         let mut exchange = self.exchange.lock();

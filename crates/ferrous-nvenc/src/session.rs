@@ -6,7 +6,7 @@
 //!   for the whole session, not per output;
 //! * [`SessionGroup::attach_consumer`], which gives an output a [`Consumer`] with its own bounded
 //!   packet queue, and [`Consumer::detach`], which leaves the group;
-//! * [`NvencRegistry`], a map from [`ConfigHash`] to live groups so a second output with the same
+//! * [`crate::share::SessionRegistry`], a map from [`crate::share::ConfigHash`] to live groups so a second output with the same
 //!   sleeping settings joins instead of opening another session.
 //!
 //! Since B1 the session does not own the picture it encodes: [`SessionGroup::new_on_ring`] builds

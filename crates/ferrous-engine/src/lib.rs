@@ -1080,7 +1080,7 @@ impl From<StudioChange> for EngineEvent {
 /// index in the same collection) and whether the GPU is rebuilding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StudioSnapshot {
-    /// The engine publishes a preview target the shell can display ([`studio::studio_available`]).
+    /// The engine publishes a preview target the shell can display (`Engine::studio_available`).
     pub available: bool,
     pub enabled: bool,
     pub preview: Option<(usize, String)>,
@@ -3403,8 +3403,8 @@ impl Engine {
     /// output ever spans a pipeline transition.
     ///
     /// The **in-place** fields (R7 follow-up: `fps`, the base canvas size, the vertical canvas and
-    /// the flags in [`VideoActions`]) are *not* refused while an output is live and never restart
-    /// anything: this method publishes them into [`Shared::video`] and the render loop applies the
+    /// the flags in `VideoActions`) are *not* refused while an output is live and never restart
+    /// anything: this method publishes them into `Shared::video` and the render loop applies the
     /// diff at its next frame boundary. A resize the compositor cannot take under a live encoder or
     /// shared ring defers there (the loop retries) rather than moving a surface out from under it.
     /// The engine does not serialise a start running on another thread against an apply beyond the
@@ -3669,7 +3669,7 @@ impl Engine {
     /// is the vertical renderer's program target: its ring is allocated at the vertical canvas
     /// size, on its own compositor.
     ///
-    /// Cheap and asynchronous, like [`Self::set_shared_preview`]: the render thread creates or
+    /// Cheap and asynchronous, like [`Self::set_preview_config`]: the render thread creates or
     /// retires the ring on its next frame, at the canvas size of the frame. Turning a target off
     /// ends the engine's publication hold; a ring a consumer still holds lives until it releases.
     pub fn set_shared_target(&self, target: CanvasTarget, cfg: Option<SharedPreviewConfig>) {
@@ -4045,7 +4045,7 @@ impl Engine {
     /// The sender half of the Link telemetry. [`SenderStats`] now also carries the ordered-queue
     /// budget (`queue_budget_bytes`) and the codec facts (`SenderStats::codec`: kind, full chroma,
     /// wire size, advertised fps). The receiver half is [`Engine::link_receivers`]; use
-    /// [`Engine::link_telemetry`] to read both lists in one call.
+    /// `Engine::link_telemetry` to read both lists in one call.
     pub fn link_stats(&self) -> Vec<LinkSenderStats> {
         self.shared
             .links
@@ -4098,7 +4098,7 @@ impl Engine {
     /// it closes. Cheap and safe to call every UI frame.
     ///
     /// `FERROUS_GPU_STATS=1` (or `FERROUS_PERF_LOG=1`) forces them on for the whole process: this
-    /// call then cannot turn them off (see [`timings_wanted`]), so the evidence tooling keeps its
+    /// call then cannot turn them off (see `timings_wanted`), so the evidence tooling keeps its
     /// numbers however the shell's docks happen to be arranged. While they are off
     /// [`EngineStatus::gpu_ms`] is `None` and no number is fabricated.
     pub fn set_gpu_timestamps(&self, active: bool) {

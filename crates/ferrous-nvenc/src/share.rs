@@ -8,7 +8,7 @@
 //!
 //! ## What can be shared, and what cannot (D5)
 //!
-//! [`ConfigHash`] covers only settings that change the compressed pictures:
+//! [`crate::share::ConfigHash`] covers only settings that change the compressed pictures:
 //!
 //! * codec;
 //! * input and output size;
@@ -24,11 +24,11 @@
 //! Deliberately **excluded** from the hash, because they are per-consumer:
 //!
 //! * `keyframe_interval_frames` — a replay buffer needs a shorter GOP than a stream even when the
-//!   pictures are otherwise identical. The hash ignores it, but [`ConsumerHub::attach`] requires
+//!   pictures are otherwise identical. The hash ignores it, but [`crate::share::ConsumerHub::attach`] requires
 //!   the consumer's cadence to equal the session's; the registry therefore keeps a separate
 //!   session for a different cadence instead of reusing one it cannot serve.
 //! * dynamic bitrate — it changes the rate controller while running, so it is not representable in
-//!   [`Config`] and cannot be shared. [`AttachOptions::dynamic_bitrate`] makes `attach` reject it;
+//!   [`Config`] and cannot be shared. [`crate::share::AttachOptions::dynamic_bitrate`] makes `attach` reject it;
 //!   the engine must keep such an output on its own (legacy) encoder.
 //!
 //! `b_ref` is included conservatively even where the GPU or codec would ignore it: two configs that
@@ -36,14 +36,14 @@
 //!
 //! ## Threading and ownership
 //!
-//! * The encoder thread calls [`ConsumerHub::publish`] from the NVENC sink. `publish` only copies
-//!   the packet once (into an [`OwnedPacket`] shared by every consumer) and appends to each queue
+//! * The encoder thread calls [`crate::share::ConsumerHub::publish`] from the NVENC sink. `publish` only copies
+//!   the packet once (into an [`crate::share::OwnedPacket`] shared by every consumer) and appends to each queue
 //!   under a short mutex; it **never waits for a consumer**, so a slow muxer cannot stall encoding.
-//! * Each [`Consumer`] may be drained from any thread (normally the output's muxer thread).
+//! * Each [`crate::share::Consumer`] may be drained from any thread (normally the output's muxer thread).
 //! * `detach` is a control-path operation. It does not join the encoder thread; it asks the session
 //!   to stop asynchronously. The last detach (or the idle grace expiring) does that, and the session
 //!   is closed when its worker thread exits.
-//! * Queues are bounded by [`AttachOptions::queue_capacity`]. When full, the policy is to drop the
+//! * Queues are bounded by [`crate::share::AttachOptions::queue_capacity`]. When full, the policy is to drop the
 //!   oldest or the newest packet and count it; the queue length never grows past the bound.
 //!
 //! ## Stopping without losing the tail (E3)
@@ -56,10 +56,10 @@
 //! The order is therefore:
 //!
 //! 1. the output's lease asks the drain thread to stop (`AtomicBool`);
-//! 2. the drain calls [`Consumer::finish`], which asks the last consumer's session to flush
+//! 2. the drain calls [`crate::share::Consumer::finish`], which asks the last consumer's session to flush
 //!    **without closing this queue**, and keeps receiving;
 //! 3. the flush's packets arrive through the still-open queue, in order;
-//! 4. once the producer has ended — or [`FLUSH_BOUND`] expires — the drain detaches, and only then
+//! 4. once the producer has ended — or [`crate::share::FLUSH_BOUND`] expires — the drain detaches, and only then
 //!    is the queue closed.
 //!
 //! With several consumers on one session only the last one finishes it; the others stop as soon as

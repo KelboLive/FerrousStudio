@@ -38,7 +38,7 @@ pub type AudioSink = Arc<dyn Fn(&[f32]) + Send + Sync>;
 ///   (re)connect, or the keyframe a lossless/hardware link needs. The transport is fine; the picture
 ///   is not there yet, so the UI must not claim it is.
 /// * [`LinkSession::Stalled`] — the session object still exists but nothing has arrived for
-///   [`STALL_AFTER`]; `connected` is false in this state. If data resumes inside [`SESSION_SILENCE`]
+///   `STALL_AFTER`; `connected` is false in this state. If data resumes inside `SESSION_SILENCE`
 ///   the receiver returns to Live with the same session; otherwise it ends and reconnects.
 /// * [`LinkSession::Reconnecting`] — between sessions, including the backoff wait. `retry_in_ms()`
 ///   says how long until the next attempt.
@@ -201,7 +201,7 @@ pub struct ReceiverStats {
     /// `audio_chunks_played` the ones handed to the sink; `audio_late_chunks` the ones whose mapped
     /// due time had already passed on arrival (they play immediately, which is a *shorter* hold, not
     /// a drop); `audio_underruns` the times the sink was starved for more than
-    /// [`AUDIO_UNDERRUN_AFTER_US`], with `audio_silence_ms` their total length. The current queue
+    /// `AUDIO_UNDERRUN_AFTER_US`, with `audio_silence_ms` their total length. The current queue
     /// span is `audio_buffer_ms` — the buffer depth a soak plots over time to see clock drift.
     pub audio_chunks_received: AtomicU64,
     pub audio_chunks_played: AtomicU64,
@@ -218,7 +218,7 @@ pub struct ReceiverStats {
     /// the audio's scheduled offset from the picture is `audio_hold_ms` by construction.
     pub audio_late_play_ms: AtomicU32,
     /// Clock drift between the two ends from the queue-depth slope over the last
-    /// [`AUDIO_DRIFT_WINDOW_US`], ppm (positive = the queue is growing). Only meaningful after the
+    /// `AUDIO_DRIFT_WINDOW_US`, ppm (positive = the queue is growing). Only meaningful after the
     /// first minute and on a link whose queue is actually occupied; the 30-minute pair run is the
     /// measurement that decides whether a correction is needed.
     pub audio_drift_ppm: AtomicI32,
@@ -474,7 +474,7 @@ impl ReceiverStats {
         }
     }
 
-    /// A session is up and the transport delivered something within [`STALL_AFTER`]. False while
+    /// A session is up and the transport delivered something within `STALL_AFTER`. False while
     /// stalled, reconnecting, stopped, and before the first session.
     pub fn is_live(&self) -> bool {
         matches!(
@@ -519,7 +519,7 @@ impl ReceiverStats {
         }
     }
 
-    /// Nothing has arrived for [`STALL_AFTER`] but the session still exists: report it immediately
+    /// Nothing has arrived for `STALL_AFTER` but the session still exists: report it immediately
     /// instead of waiting out the 3 s session deadline (C10). `connected` goes false here.
     pub(crate) fn mark_stalled(&self) {
         if self.state.load(Ordering::Relaxed) == LinkSession::Live.as_u8() {
@@ -1046,7 +1046,7 @@ fn timeline_cap_step(current: usize, target: usize) -> usize {
 static CAP_CLAMP_OFF: AtomicBool = AtomicBool::new(false);
 
 /// Turns the ring clamp off (`Some(false)`) or back to the shipping rule (`None`/`Some(true)`), for
-/// an A/B of the "one drop instead of one fallback" trade. Read by [`Timeline::cap_limit`].
+/// an A/B of the "one drop instead of one fallback" trade. Read by `Timeline::cap_limit`.
 pub fn set_cap_clamp_for_measurement(on: Option<bool>) {
     CAP_CLAMP_OFF.store(matches!(on, Some(false)), Ordering::Relaxed);
 }
@@ -1772,7 +1772,7 @@ fn is_transient_failure(e: &anyhow::Error) -> bool {
     }
 }
 
-/// The attempt number that maps to the 2 s cap in [`retry_delay`]; a permanent failure starts there
+/// The attempt number that maps to the 2 s cap in `retry_delay`; a permanent failure starts there
 /// so it is retried once every 2 s instead of four times a second.
 const SLOW_ATTEMPT: u32 = 4;
 
@@ -1818,7 +1818,7 @@ fn retry_delay(attempt: u32, fast: bool, jitter_bp: i32) -> Duration {
     Duration::from_millis(jittered.max(25) as u64)
 }
 
-/// A deterministic pseudo-random ±20 % for [`retry_delay`], from the clock and the attempt number.
+/// A deterministic pseudo-random ±20 % for `retry_delay`, from the clock and the attempt number.
 fn jitter_bp(attempt: u32) -> i32 {
     let seed = protocol::now_us()
         .wrapping_mul(6_364_136_223_846_793_005)
@@ -2617,12 +2617,12 @@ fn run_audio(line: Arc<AudioLine>, stop: Arc<AtomicBool>) {
 }
 
 /// Counts an underrun the first time the sink has been starved for longer than
-/// [`AUDIO_UNDERRUN_AFTER_US`], and remembers when the silence began so its length is added when the
+/// `AUDIO_UNDERRUN_AFTER_US`, and remembers when the silence began so its length is added when the
 /// next call plays.
 ///
 /// **The underrun policy is deliberate: silence, counted.** Nothing is repeated and nothing is
 /// stretched: a repeated sample is a DC step (a click) and a hold is a tone, while the mixer's own
-/// 60 ms queue covers anything shorter than [`AUDIO_UNDERRUN_AFTER_US`]. The next chunk is scheduled
+/// 60 ms queue covers anything shorter than `AUDIO_UNDERRUN_AFTER_US`. The next chunk is scheduled
 /// on the same absolute clock, so the audio resumes in sync; the gap is reported here instead of
 /// being silent in both senses.
 fn open_underrun(line: &Arc<AudioLine>, now: u64) {
@@ -3443,7 +3443,7 @@ impl BodyPool {
 /// Reads length-prefixed records while keeping partial framing across deadline wake-ups.
 ///
 /// The session has to wake up *before* it gives up, so it can publish [`LinkSession::Stalled`] at
-/// [`STALL_AFTER`] instead of waiting out the 3 s session deadline (C10). The generic
+/// `STALL_AFTER` instead of waiting out the 3 s session deadline (C10). The generic
 /// `protocol::read_raw_interruptible` cannot report "the deadline passed" without losing the bytes of
 /// a half-read record, so this keeps them: a timeout returns `Ok(None)` and the next call resumes
 /// exactly where the last one stopped.

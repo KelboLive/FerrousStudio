@@ -257,7 +257,7 @@ impl Discovery {
         }
     }
 
-    /// An instance of `id`, waiting up to [`WAIT_BOUND`] for the scan to publish it. This is the
+    /// An instance of `id`, waiting up to `WAIT_BOUND` for the scan to publish it. This is the
     /// only place a caller can block on discovery, and only when it needs the plugin right now.
     pub fn instance(
         self: &Arc<Self>,

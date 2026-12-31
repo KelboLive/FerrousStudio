@@ -881,7 +881,7 @@ struct QueuedPacket {
     ready: Instant,
 }
 
-/// Hands compressed video to an output started with [`Output::start_encoded`]. Cheap to clone.
+/// Hands compressed video to an output started with `Output::start_encoded`. Cheap to clone.
 #[derive(Clone)]
 pub struct PacketSink {
     tx: Sender<VideoIn>,
@@ -1200,7 +1200,7 @@ impl Output {
         Self::start_with(cfg, audio, None, Some(cancel))
     }
 
-    /// [`start_encoded`](Self::start_encoded) with a handle to the external encoder's existing
+    /// `start_encoded` with a handle to the external encoder's existing
     /// force-keyframe control.
     ///
     /// For a zero-copy NVENC output this is normally a closure over

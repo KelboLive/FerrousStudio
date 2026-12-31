@@ -486,7 +486,7 @@ pub fn create_source(
 /// One display, as the capture path and the shell see it.
 ///
 /// `index` is the value `SourceConfig::DisplayCapture`/`DxgiDisplayCapture` stores in
-/// `monitor_index` (it follows the same [`wgc::list_monitors`] order as the capture path).
+/// `monitor_index` (it follows the same `wgc::list_monitors` order as the capture path).
 /// `index` is positional and must not be treated as an identity: a saved source stores the id
 /// [`MonitorInfo::display_id`] returns. `id`/`device_name` (`\\.\DISPLAY1`) are the GDI names and
 /// are the weakest tier of that id; `name` is the user-facing monitor name when Windows reports

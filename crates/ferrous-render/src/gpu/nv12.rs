@@ -66,7 +66,7 @@ impl GpuCompositor {
     /// The filter used when [`Self::set_nv12_size`] scales the canvas (the scene item scaler's
     /// choice, applied to the output). `Auto` and `Bilinear` keep the single bilinear tap this pass
     /// has always used, so the default output is unchanged; `Area` selects the area/box filter,
-    /// which applies the 2:1 rule (Q1, [`Nv12Filter::resolved`]).
+    /// which applies the 2:1 rule (Q1, `Nv12Filter::resolved`).
     pub fn set_nv12_filter(&mut self, filter: ferrous_core::ScaleFilter) {
         if self.nv12_filter == filter {
             return;

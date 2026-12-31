@@ -6,8 +6,8 @@
 //! the silent retarget this exists to prevent.
 //!
 //! These functions take plain snapshots (no Windows types, no I/O), so the topology and reorder
-//! proofs run on any machine in CI. The Windows enumerations in [`crate::wgc`],
-//! [`crate::dxgi`] and [`crate::mfcam`] build the snapshots and open the entry a pick names.
+//! proofs run on any machine in CI. The Windows enumerations in `crate::wgc`,
+//! `crate::dxgi` and `crate::mfcam` build the snapshots and open the entry a pick names.
 
 use ferrous_core::{DisplayId, WindowId};
 

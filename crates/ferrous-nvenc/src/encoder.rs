@@ -269,7 +269,7 @@ impl GpuEncoder {
     /// **The session itself opens on the encoder thread** (E5). This call wires the queue, the
     /// startup gate ([`Stats::opened`]) and the worker, and returns: the render thread can start
     /// handing it pictures at once, and gets "not ready" (a discarded frame, repeated) until the
-    /// session is up. See [`Worker::open`] for what moved off the caller's thread.
+    /// session is up. See `Worker::open` for what moved off the caller's thread.
     pub fn new_on_ring(
         ring: Arc<Conversions>,
         config: Config,
@@ -389,7 +389,7 @@ impl GpuEncoder {
     /// sent for `pts` (a static scene, or the encoder was behind), the previous one is encoded again,
     /// so the video stays exactly one frame per tick and in step with the audio.
     ///
-    /// A link that holds static frames instead sends an [`Job::Idle`]: the receiver keeps the last
+    /// A link that holds static frames instead sends an `Job::Idle`: the receiver keeps the last
     /// picture and the GPU does nothing.
     pub fn tick(&mut self, pts: u64) {
         if !self.stats.accepts_frames() {
@@ -432,7 +432,7 @@ impl GpuEncoder {
         // thread that held them (E9).
     }
 
-    /// Whether this encoder holds its last picture on unchanged frames (see [`Job::Idle`]).
+    /// Whether this encoder holds its last picture on unchanged frames (see `Job::Idle`).
     pub fn hold_static(&self) -> bool {
         self.hold_static
     }

@@ -375,7 +375,7 @@ pub(crate) struct Lifecycle {
     phase: AtomicU8,
     stop: Mutex<Option<StopReport>>,
     events: (Sender<OutputEvent>, Receiver<OutputEvent>),
-    /// The replay ring's last directory reading (see [`REPLAY_USAGE_REFRESH`]). Only a
+    /// The replay ring's last directory reading (see `REPLAY_USAGE_REFRESH`). Only a
     /// [`Target::Replay`] output ever fills it.
     replay: Mutex<ReplayUsageCache>,
 }
@@ -411,7 +411,7 @@ impl Lifecycle {
     }
 
     /// The replay ring's contents from the cache, refreshed at most once per
-    /// [`REPLAY_USAGE_REFRESH`]. This is what a status snapshot reads: it never walks the directory
+    /// `REPLAY_USAGE_REFRESH`. This is what a status snapshot reads: it never walks the directory
     /// on every call, only on the first call after the interval.
     fn replay_usage(&self, dir: &Path) -> (u32, u64) {
         self.replay_usage_with(dir, false)
@@ -556,7 +556,7 @@ impl OutputHandle {
 
     /// The replay ring's current contents, or `None` for a file/stream output.
     ///
-    /// **Cached for display.** The directory is read at most once per [`REPLAY_USAGE_REFRESH`]
+    /// **Cached for display.** The directory is read at most once per `REPLAY_USAGE_REFRESH`
     /// (2 s) and the cached reading is served in between, so a status snapshot read every frame does
     /// not walk the ring. A decision that needs the exact figure (the terminal report) goes through
     /// `final_bytes`, which reads fresh. The first call, and the first after a stop, read from disk.

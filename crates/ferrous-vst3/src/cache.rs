@@ -269,7 +269,7 @@ impl Cache {
     }
 }
 
-/// [`record_editor`] against an explicit cache file. `true` when the file was rewritten.
+/// `record_editor` against an explicit cache file. `true` when the file was rewritten.
 pub fn record_editor_at(path: &Path, bundle: &Path, cid: &str, has_editor: bool) -> bool {
     let Some(stamp) = Stamp::of_bundle(bundle) else {
         return false;

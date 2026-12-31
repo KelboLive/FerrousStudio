@@ -32,9 +32,9 @@
 //! * **BGRA slots** ([`BGRA_SLOTS`], three): the D3D12 compositor copies (or composes) the canvas
 //!   into one, then signals [`Conversions::ready_fence`] with the frame's [`Pending::value`]. The
 //!   conversion thread waits for that value on its D3D11 context, blits, then signals
-//!   [`Conversions::free_fence`] so the render thread can reuse the slot.
+//!   `Conversions::free_fence` so the render thread can reuse the slot.
 //! * **NV12 slots** (`depth`, at least the largest session's `input_pool_size()`, never fewer than
-//!   [`MIN_INPUT_POOL`](crate::MIN_INPUT_POOL)): each holds one converted picture (`value`) and a
+//!   `MIN_INPUT_POOL`: each holds one converted picture (`value`) and a
 //!   reader count (`refs`). The conversion thread writes one, then signals
 //!   [`Conversions::resolved_fence`] at the frame value.
 //! * **Cursors**: one per session, the *oldest frame it may still read*. It stays on the last
@@ -45,7 +45,7 @@
 //! ## Lifetime protocol (the precise contract)
 //!
 //! Writing a slot (conversion thread, one writer):
-//! 1. The slot is picked by [`Conversions::claim_slot`]: `refs == 0` and (never used, or
+//! 1. The slot is picked by `Conversions::claim_slot`: `refs == 0` and (never used, or
 //!    `slot.value < min(cursor over live sessions)`).
 //! 2. `VideoProcessorBlt` writes the slot, then `slot.value = frame` (release store) and the
 //!    `resolved` fence is signalled at `frame`. Signal order on the D3D11 context (blit → signals)
@@ -56,7 +56,7 @@
 //!    session's pool is full, so a packet is guaranteed) — that releases slots the conversion
 //!    thread may be waiting for. The render thread never waits.
 //! 2. Find the slot whose `value == frame`. If none, the conversion thread dropped the frame (no
-//!    slot was free within [`SLOT_WAIT`]); the session repeats its last picture instead.
+//!    slot was free within `SLOT_WAIT`); the session repeats its last picture instead.
 //! 3. `acquire(slot)`: `refs += 1`, *then* `cursor = frame`. The order matters: the cursor is what
 //!    lets the writer reuse older slots, so it must not move before the reference exists. Leaving
 //!    it *on* `frame` is what keeps the last picture safe from repeats.
@@ -77,7 +77,7 @@
 //!
 //! The conversion thread never blocks the render thread: [`Conversions::begin`] refuses a frame
 //! when no BGRA slot is free, and the render thread skips that frame (the existing "encoder is
-//! behind" policy, counted as `stalled`). The conversion thread waits at most [`SLOT_WAIT`] for a
+//! behind" policy, counted as `stalled`). The conversion thread waits at most `SLOT_WAIT` for a
 //! free NV12 slot, then resolves the frame with no picture; sessions then repeat. Waiting forever
 //! would deadlock with a session that is itself waiting for that conversion, so the wait is bounded
 //! by design. A session also bounds its own wait for `resolved` (see the encoder's crate docs).
@@ -697,7 +697,7 @@ impl Conversions {
     /// Releases a claim and shrinks the ring back to the next largest one.
     ///
     /// Only the tail is dropped, and only slots the converter could already overwrite (no submission
-    /// reads them, every live cursor has moved past them) — see [`Roster::shrink_to`]. A slot that
+    /// reads them, every live cursor has moved past them) — see `Roster::shrink_to`. A slot that
     /// cannot be freed stops the shrink, so the ring stays dense and no session keeps reading a slot
     /// that is gone.
     pub fn release_depth(&self, id: u64) {
