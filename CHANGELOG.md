@@ -6,6 +6,7 @@ Newest first. What changed for people using the app. Older entries link to work 
 ## Unreleased
 
 - **Rendering fixes from a pipeline bug sweep.** A Studio take now swaps preview and program (the old program becomes the preview); cutting mid-transition ends the blend at once instead of blending into the new scene. A full-canvas opaque layer with a blend mode (Multiply, Screen, …) is blended correctly instead of passing through raw, the shared preview can no longer be overwritten while a consumer is still sampling the previous frame, and held GPU capture frames keep their fence alive after a capture resize instead of dropping the shared GPU path. Empty scene collections no longer crash the render loop, and several invalid-input paths (odd NV12 sizes, zero-size frames, zero-scale groups) are now guarded instead of panicking.
+- **GPU capture stays safe when the graphics card stalls or a window resizes.** A decoded picture whose conversion never finishes is now kept held instead of being released back to the decoder mid-conversion, and HDR tone-mapping no longer reuses a shader view for a recycled texture of a different size. Hand-edited scene files with non-finite or non-positive transforms are repaired on load instead of producing a broken placement.
 
 ## v1.3.0 - 2026-12-30
 

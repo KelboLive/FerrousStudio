@@ -188,7 +188,13 @@ impl HeldQueue {
     /// the caller fails the GPU path over to its CPU copy.
     pub(crate) fn push(&mut self, ctx: &ID3D11DeviceContext, held: Held) -> anyhow::Result<()> {
         if self.held.len() >= MAX_HELD {
-            self.wait_for_room(ctx)?;
+            if let Err(e) = self.wait_for_room(ctx) {
+                // Keep the sample held even though the caller is failing the GPU path: the
+                // blit may still be reading it, and dropping it here would let the decoder
+                // reuse the surface mid-conversion. It is reaped once the query completes.
+                self.held.push_back(held);
+                return Err(e);
+            }
         }
         self.held.push_back(held);
         Ok(())

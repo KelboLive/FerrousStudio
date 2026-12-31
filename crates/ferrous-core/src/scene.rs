@@ -450,6 +450,28 @@ impl Default for Transform {
     }
 }
 
+fn sanitize_transform(t: &mut Transform) {
+    if !t.x.is_finite() {
+        t.x = 0.0;
+    }
+    if !t.y.is_finite() {
+        t.y = 0.0;
+    }
+    if !t.scale_x.is_finite() || t.scale_x <= 0.0 {
+        t.scale_x = 1.0;
+    }
+    if !t.scale_y.is_finite() || t.scale_y <= 0.0 {
+        t.scale_y = 1.0;
+    }
+    if !t.opacity.is_finite() {
+        t.opacity = 1.0;
+    }
+    t.opacity = t.opacity.clamp(0.0, 1.0);
+    if !t.rotation.is_finite() {
+        t.rotation = 0.0;
+    }
+}
+
 impl Transform {
     /// Size of the source on the canvas once cropped and scaled.
     pub fn output_size(&self, src_w: u32, src_h: u32) -> (f32, f32) {
@@ -1802,10 +1824,11 @@ impl SceneCollection {
         Ok(c)
     }
 
-    /// Parses a collection document and applies only the schema and group checks: a newer
+    /// Parses a collection document and applies the schema, group and transform checks: a newer
     /// `schema_version` is refused by name, bad group links are repaired, a group that breaks a v1
-    /// restriction is a path-named error, and `schema_version` is brought in step with the content.
-    /// Nothing else is repaired (the FFI validates ids and clamps `current` itself).
+    /// restriction is a path-named error, bad transforms are sanitised, and `schema_version` is
+    /// brought in step with the content. Nothing else is repaired (the FFI validates ids and
+    /// clamps `current` itself).
     pub fn parse_checked(text: &str) -> anyhow::Result<Self> {
         crate::groups::check_schema_version(text)?;
         let mut c: Self = serde_json::from_str(text)?;
@@ -1813,8 +1836,23 @@ impl SceneCollection {
             log::warn!("scene groups: {note}");
         }
         c.validate_groups().map_err(anyhow::Error::msg)?;
+        c.sanitize_transforms();
         c.sync_schema_version();
         Ok(c)
+    }
+
+    /// Repairs hand-edited transforms the draw paths only guard against, so a bad file cannot
+    /// produce a zero/negative-scale or non-finite placement: non-finite positions and rotation
+    /// become 0, non-finite or non-positive scales become 1.0, and opacity is clamped to 0..=1.
+    fn sanitize_transforms(&mut self) {
+        for scene in &mut self.scenes {
+            for item in &mut scene.items {
+                sanitize_transform(&mut item.transform);
+            }
+            for placement in &mut scene.vertical {
+                sanitize_transform(&mut placement.transform);
+            }
+        }
     }
 
     /// The document as pretty JSON, with `schema_version` set to what its content needs (2 only
@@ -1862,6 +1900,30 @@ mod tests {
         let e = SceneCollection::load(&dir.join("e.json")).unwrap();
         assert_eq!((e.scenes.len(), e.current), (1, 0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loading_sanitises_hand_edited_transforms() {
+        let mut c = SceneCollection::default();
+        c.add_item(
+            "Cam",
+            SourceConfig::TestPattern {
+                width: 640,
+                height: 360,
+            },
+        );
+        let t = &mut c.scenes[0].items[0].transform;
+        t.scale_x = -2.0;
+        t.scale_y = 0.0;
+        t.opacity = 2.5;
+        t.rotation = 45.0;
+        let json = serde_json::to_string(&c).unwrap();
+        let loaded = SceneCollection::from_json_str(&json).unwrap();
+        let t = &loaded.scenes[0].items[0].transform;
+        assert_eq!(
+            (t.scale_x, t.scale_y, t.opacity, t.rotation),
+            (1.0, 1.0, 1.0, 45.0)
+        );
     }
 
     #[test]

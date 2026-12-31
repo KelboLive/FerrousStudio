@@ -305,8 +305,9 @@ pub struct ToneMapper {
     cbuf: ID3D11Buffer,
     out: Option<(u32, u32, ID3D11Texture2D, ID3D11RenderTargetView)>,
     staging: Option<(u32, u32, ID3D11Texture2D)>,
-    /// The source texture last seen and its view (WGC reuses a small texture pool).
-    srv: Option<(*mut c_void, ID3D11ShaderResourceView)>,
+    /// The source texture last seen and its view (WGC reuses a small texture pool), keyed by
+    /// pointer and size: a recycled pointer for a differently-sized texture must not reuse it.
+    srv: Option<(*mut c_void, u32, u32, ID3D11ShaderResourceView)>,
     /// SDR white in nits; `None` for a picture that is not HDR and only needs turning.
     white_nits: Option<f32>,
     turn: Turn,
@@ -463,12 +464,12 @@ impl ToneMapper {
         unsafe {
             let key = windows::core::Interface::as_raw(src);
             let srv = match &self.srv {
-                Some((k, v)) if *k == key => v.clone(),
+                Some((k, kw, kh, v)) if *k == key && *kw == w && *kh == h => v.clone(),
                 _ => {
                     let mut srv = None;
                     device.CreateShaderResourceView(src, None, Some(&mut srv))?;
                     let srv = srv.ok_or("no HDR source view")?;
-                    self.srv = Some((key, srv.clone()));
+                    self.srv = Some((key, w, h, srv.clone()));
                     srv
                 }
             };
