@@ -557,6 +557,9 @@ mod gpu_display_tests {
     }
 }
 
+// `CursorOverlay` and `cursor_transform` are Windows-only in `ferrous-capture`; without this the
+// crate's tests could not be built anywhere else.
+#[cfg(windows)]
 mod cursor_overlay_tests {
     use super::*;
 

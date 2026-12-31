@@ -4797,8 +4797,8 @@ impl Control {
         };
         // The vertical companion finalises on its own thread and never gates the main file's
         // completion below (same "its failure must not kill the main recording" rule as a mid-
-        // recording failure, req #3).
-        if let Some(v_out) = v_out {
+        // recording failure, req #3). The *join* does wait for it, because it reads that file.
+        let vertical_finalise = v_out.map(|v_out| {
             let events = self.shared.events.clone();
             let shared = self.shared.clone();
             let flush = flush.clone();
@@ -4821,8 +4821,8 @@ impl Control {
                         )));
                     }
                 }
-            });
-        }
+            })
+        });
         let Some(out) = out else {
             // A recording that already stopped for good (a permanent failure or the last recovery)
             // left its segments on disk: join them, still off the caller's thread.
@@ -4830,7 +4830,10 @@ impl Control {
                 let shared = self.shared.clone();
                 let _ = thread::Builder::new()
                     .name("recording-join".into())
-                    .spawn(move || join_finished_recording(&shared, join));
+                    .spawn(move || {
+                        await_vertical_finalise(vertical_finalise);
+                        join_finished_recording(&shared, join);
+                    });
             }
             return finished(Ok(()));
         };
@@ -4862,6 +4865,7 @@ impl Control {
             // Post-processing continues after the stop is reported: joining reads and copies whole
             // files, which must never run on the render thread.
             if let Some(join) = join {
+                await_vertical_finalise(vertical_finalise);
                 join_finished_recording(&shared, join);
             }
         });
@@ -12564,6 +12568,20 @@ fn apply_joined_totals(
     updated
 }
 
+/// Waits for the vertical companion's finalise thread before its files are read.
+///
+/// The companion never gates the *stop* (req #3: its failure must not touch the main recording),
+/// but joining copies the companion's segments, and FFmpeg cannot concatenate a file the companion's
+/// own FFmpeg still has open: the join read a half-written Matroska file and failed, or found
+/// nothing to join and said nothing at all. Both are silent, so the wait happens here, after the
+/// stop has been reported. `stop_report` is bounded (the flush wait and FFmpeg's 15 s), so this is
+/// too. A panicked finalise is not worth failing the join for: its own thread reported it.
+fn await_vertical_finalise(handle: Option<thread::JoinHandle<()>>) {
+    if let Some(handle) = handle {
+        let _ = handle.join();
+    }
+}
+
 /// Joins a finished recording's recovered segments into `… (joined).mkv` (the M3 follow-up).
 ///
 /// Runs on a helper thread only: it probes whole files and copies them with FFmpeg's concat
@@ -12657,7 +12675,16 @@ fn join_finished_recording(shared: &Shared, target: RecordJoinTarget) {
                     joined.bytes
                 )));
             }
-            Ok(None) => {}
+            // The main had segments to join, so its companion should have had the same number. One
+            // file (or none) means a companion that never started or never reached the recovery:
+            // the segments on disk are the answer, and saying so beats silence.
+            Ok(None) => {
+                let _ = events.try_send(EngineEvent::Info(
+                    "Vertical recording: nothing to join (the companion has one segment or none); \
+                     the files that exist were kept"
+                        .into(),
+                ));
+            }
             Err(error) => {
                 let _ = events.try_send(EngineEvent::Error(format!(
                     "Vertical recording join failed: {error}"
@@ -12874,25 +12901,14 @@ fn supervise(shared: &Arc<Shared>, audio: &Arc<AudioEngine>) {
                     None
                 }
             };
-            if o.record_retry.is_none() {
-                // It stopped for good (non-recoverable or out of attempts): no path to report, but
-                // the segments that were written are joined now, on a helper thread.
-                o.record_path = None;
-                if let Some(join) = o.record_base.take() {
-                    let shared = Arc::clone(shared);
-                    let _ = thread::Builder::new()
-                        .name("recording-join".into())
-                        .spawn(move || join_finished_recording(&shared, join));
-                }
-            }
             // Whether the main recording is recovering or done, its vertical companion cannot keep
             // going on its own: it would write a file with no main counterpart, and a restart
             // starts a fresh pair (`Restart::Record` restarts both). Stop and finalise it here,
-            // off the render thread.
-            if let Some(v) = o.record_vertical.take() {
+            // off the render thread, and before the join below, which reads its files.
+            let vertical_finalise = o.record_vertical.take().and_then(|v| {
                 let v_path = o.record_vertical_path.take();
                 let events = shared.events.clone();
-                let _ = thread::Builder::new()
+                thread::Builder::new()
                     .name("vertical-record-stop".into())
                     .spawn(move || {
                         let result = v.stop();
@@ -12909,7 +12925,22 @@ fn supervise(shared: &Arc<Shared>, audio: &Arc<AudioEngine>) {
                                 )));
                             }
                         }
-                    });
+                    })
+                    .ok()
+            });
+            if o.record_retry.is_none() {
+                // It stopped for good (non-recoverable or out of attempts): no path to report, but
+                // the segments that were written are joined now, on a helper thread.
+                o.record_path = None;
+                if let Some(join) = o.record_base.take() {
+                    let shared = Arc::clone(shared);
+                    let _ = thread::Builder::new()
+                        .name("recording-join".into())
+                        .spawn(move || {
+                            await_vertical_finalise(vertical_finalise);
+                            join_finished_recording(&shared, join);
+                        });
+                }
             }
             retired.push(Retired {
                 out: rec,

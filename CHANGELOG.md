@@ -5,6 +5,10 @@ Newest first. What changed for people using the app. Older entries link to work 
 
 ## Unreleased
 
+- **A recovered 9:16 recording is joined reliably.** When a recording was interrupted and recovered, its vertical
+  companion was joined while its own FFmpeg still had the file open, so the join failed or found nothing, and
+  nothing said so. The join now waits for the companion to close, and says so when there is nothing to join.
+
 - Large TikTok gifts unfold cyan and rose wings around the gift artwork. Short docks keep a horizontal celebration. Reduced motion holds the wings still. Selected filters, questions and live totals have distinct accents.
 
 - Gift celebrations now show remaining time and queued gifts. **Later** rotates a celebration behind the next gift, **Skip** releases its receipt while keeping it available to thank, and **Thanked** removes it from the thank-you list.

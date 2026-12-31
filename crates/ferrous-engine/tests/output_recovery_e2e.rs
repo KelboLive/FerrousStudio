@@ -665,15 +665,31 @@ fn a_record_recovery_restarts_the_vertical_companion_too() {
     std::thread::sleep(Duration::from_secs(2));
     let mut events = Vec::new();
     engine.stop_recording();
-    wait_for("both recordings to finalise and join", || {
+    // Every step is named, and a timeout says which ones never arrived and what did: the join
+    // reading the companion's file before its own FFmpeg had closed it (fixed by
+    // `await_vertical_finalise`) looked exactly like a hang from here, twice in CI on 2026-12-31.
+    let steps = [
+        "Recording saved",
+        "Vertical recording saved",
+        "Recording joined",
+        "Vertical recording joined",
+    ];
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
         events.extend(engine.drain_events());
-        let saved = |needle: &str| events.iter().any(|e| format!("{e:?}").contains(needle));
-        (saved("Recording saved")
-            && saved("Vertical recording saved")
-            && saved("Recording joined")
-            && saved("Vertical recording joined"))
-        .then_some(())
-    });
+        let seen = |needle: &str| events.iter().any(|e| format!("{e:?}").contains(needle));
+        if steps.iter().all(|step| seen(step)) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let missing: Vec<&str> = steps.iter().copied().filter(|s| !seen(s)).collect();
+            panic!(
+                "timed out waiting for both recordings to finalise and join.\n  \
+                 never arrived: {missing:?}\n  the engine said: {events:#?}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     for (label, path) in [("main", &recovered), ("vertical", &recovered_vertical)] {
         let frames = video_frames(path);
         let duration = duration_secs(path);

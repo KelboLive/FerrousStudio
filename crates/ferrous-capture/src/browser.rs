@@ -1388,7 +1388,17 @@ impl BrowserSource {
             None
         };
 
-        let browser = if gpu.is_some() {
+        // The host, its field and every use of it are `#[cfg(windows)]`; this one was not, so the
+        // crate stopped compiling anywhere else. CI builds Windows only and never saw it. Nothing
+        // changes on Windows: off it, there is no host, so the browser path is always taken.
+        #[cfg(windows)]
+        let handed_off = gpu.is_some();
+        #[cfg(not(windows))]
+        let handed_off = {
+            let _ = gpu_path;
+            false
+        };
+        let browser = if handed_off {
             None
         } else {
             Some(SharedBrowser::acquire()?)
