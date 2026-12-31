@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 358
-**Total lines:** 268,075
+**Total lines:** 268,199
 
 ## app
 
@@ -232,7 +232,7 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-engine\src\lib.rs` | 13318 | SourcePerf, LinkReceiverQuality, LinkReceiverState, LinkQualityError, LinkQualitySource, LinkReceivers, LinkSenderStats, PreviewConfig, SharedPreviewConfig, SharedPreviewSupport, +117 more |
+| `crates\ferrous-engine\src\lib.rs` | 13376 | SourcePerf, LinkReceiverQuality, LinkReceiverState, LinkQualityError, LinkQualitySource, LinkReceivers, LinkSenderStats, PreviewConfig, SharedPreviewConfig, SharedPreviewSupport, +117 more |
 | `crates\ferrous-engine\src\tests\scene.rs` | 2149 | Scene engine tests. |
 | `crates\ferrous-engine\src\tests\output.rs` | 824 | Output engine tests. |
 | `crates\ferrous-engine\src\logging.rs` | 763 | log_dir, log_path, init, scrub |
@@ -241,8 +241,8 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-engine\src\links.rs` | 623 | ActiveLink, link_fps, link_sender_config, apply_link_settings, sync_links, spawn_link_restart, LinkEncoderFailures, note, given_up, note_dead_link_encoders, +3 more |
 | `crates\ferrous-engine\src\tests\encoder.rs` | 564 | Encoder engine tests. |
 | `crates\ferrous-engine\src\studio.rs` | 529 | forced_available, StudioError, StudioChange, TakePlan, StudioState, program_index, enabled, preview, index_in, enable, +6 more |
+| `crates\ferrous-engine\src\perf.rs` | 437 | PerfLog, new, ui, nv12_consumers, bgra_consumers, scene_links, pipeline, main_canvas, gpu_passes, gpu_segments, +1 more |
 | `crates\ferrous-engine\src\tests\capture.rs` | 416 | Capture engine tests. |
-| `crates\ferrous-engine\src\perf.rs` | 371 | PerfLog, new, ui, nv12_consumers, pipeline, main_canvas, gpu_passes, gpu_segments, frame |
 | `crates\ferrous-engine\src\tests\settings.rs` | 357 | Settings engine tests. |
 | `crates\ferrous-engine\src\transition.rs` | 154 | duration_frames, progress, kind_name, TransitionStatus |
 | `crates\ferrous-engine\src\tests\misc.rs` | 58 | Misc engine tests. |
