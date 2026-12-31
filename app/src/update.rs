@@ -253,7 +253,14 @@ fn check() -> Checked {
 /// Which asset kind this running copy wants: an installer copy has Inno's `unins000.exe` beside
 /// the exe; a portable copy does not. `None` (no exe path) takes the verifier's default order.
 fn install_kind() -> Option<&'static str> {
-    let exe = std::env::current_exe().ok()?;
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| kind_for_exe(&exe))
+}
+
+/// The asset kind for a running exe at `exe`: `installer` when Inno's `unins000.exe` sits beside
+/// it, `portable` otherwise.
+fn kind_for_exe(exe: &Path) -> Option<&'static str> {
     let installed = exe
         .parent()
         .is_some_and(|dir| dir.join("unins000.exe").is_file());
@@ -741,17 +748,10 @@ fn report(tx: &std::sync::mpsc::Sender<InstallEvent>, event: InstallEvent) {
     let _ = tx.send(event);
 }
 
-fn install(
-    release: &Release,
-    tx: &std::sync::mpsc::Sender<InstallEvent>,
-) -> Result<String, String> {
-    let Some(asset) = &release.asset else {
-        return Err(format!(
-            "Ferrous Studio {} has no downloadable asset for this build, so it cannot be \
-             installed from here. Open the release page instead.",
-            release.version
-        ));
-    };
+/// Guards on a verified manifest's asset before anything is downloaded: an https URL, a
+/// non-zero size and a 64-character hash. The manifest is signed, but a bad entry must still
+/// never reach the network or the installer.
+fn validate_asset(asset: &Asset) -> Result<(), String> {
     if !is_https_url(&asset.url) {
         return Err(
             "the signed manifest's asset URL is not an https:// URL, so it was not downloaded"
@@ -764,6 +764,21 @@ fn install(
                 .to_string(),
         );
     }
+    Ok(())
+}
+
+fn install(
+    release: &Release,
+    tx: &std::sync::mpsc::Sender<InstallEvent>,
+) -> Result<String, String> {
+    let Some(asset) = &release.asset else {
+        return Err(format!(
+            "Ferrous Studio {} has no downloadable asset for this build, so it cannot be \
+             installed from here. Open the release page instead.",
+            release.version
+        ));
+    };
+    validate_asset(asset)?;
     let folder = TempDir::create()
         .map_err(|e| format!("could not create a temporary folder for the update download: {e}"))?;
     let file = folder.0.join(if asset.kind == "portable" {
@@ -893,6 +908,16 @@ fn verify_asset(file: &Path, asset: &Asset) -> Result<(), String> {
     Ok(())
 }
 
+/// Inno Setup switches for a silent install: no prompts, no restart, and close running copies
+/// first so the files can be overwritten. The `[Run]` launch entry is `skipifsilent`, so the
+/// caller relaunches the new exe itself.
+const INSTALLER_SILENT_ARGS: [&str; 4] = [
+    "/VERYSILENT",
+    "/SUPPRESSMSGBOXES",
+    "/NORESTART",
+    "/CLOSEAPPLICATIONS",
+];
+
 fn install_installer(
     file: &Path,
     asset: &Asset,
@@ -909,12 +934,7 @@ fn install_installer(
     // Re-verify immediately before launching: the file sat on disk between the two checks.
     verify_asset(file, asset)?;
     let status = std::process::Command::new(file)
-        .args([
-            "/VERYSILENT",
-            "/SUPPRESSMSGBOXES",
-            "/NORESTART",
-            "/CLOSEAPPLICATIONS",
-        ])
+        .args(INSTALLER_SILENT_ARGS)
         .status()
         .map_err(|e| format!("could not start the installer: {e}"))?;
     if !status.success() {
@@ -938,24 +958,31 @@ fn install_installer(
 /// `Program Files\Ferrous Studio` location, if it now exists.
 fn installed_exe_path() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
-        if exe
-            .parent()
-            .is_some_and(|dir| dir.join("unins000.exe").is_file())
-        {
-            return Some(exe);
+        if let Some(own) = own_exe_if_installed(&exe) {
+            return Some(own);
         }
     }
     for var in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
         if let Ok(root) = std::env::var(var) {
-            let candidate = PathBuf::from(root)
-                .join("Ferrous Studio")
-                .join("Ferrous Studio.exe");
-            if candidate.is_file() {
+            if let Some(candidate) = program_files_exe(Path::new(&root)) {
                 return Some(candidate);
             }
         }
     }
     None
+}
+
+/// `exe` itself, when it sits beside Inno's `unins000.exe` (an installed copy).
+fn own_exe_if_installed(exe: &Path) -> Option<PathBuf> {
+    exe.parent()
+        .is_some_and(|dir| dir.join("unins000.exe").is_file())
+        .then(|| exe.to_path_buf())
+}
+
+/// `<root>\Ferrous Studio\Ferrous Studio.exe`, when it exists under a `Program Files` root.
+fn program_files_exe(root: &Path) -> Option<PathBuf> {
+    let candidate = root.join("Ferrous Studio").join("Ferrous Studio.exe");
+    candidate.is_file().then_some(candidate)
 }
 
 fn asset_version(asset: &Asset) -> String {
@@ -1305,8 +1332,24 @@ mod tests {
         base64::engine::general_purpose::STANDARD.encode(key.sign(bytes).to_bytes())
     }
 
-    /// A valid `ferrous.update/1` manifest for this host, as the bytes that get signed.
-    fn release_manifest(version: &str, channel: &str) -> String {
+    /// One asset entry for a manifest fixture, for this host unless `os`/`arch` say otherwise.
+    fn asset_json(kind: &str, os: &str, arch: &str) -> serde_json::Value {
+        serde_json::json!({
+            "os": os,
+            "arch": arch,
+            "kind": kind,
+            "url": format!("https://example.invalid/FerrousStudio-1.2.0-{kind}.bin"),
+            "size": 123456u64,
+            "sha256": "0".repeat(64),
+        })
+    }
+
+    /// A valid `ferrous.update/1` manifest with the given assets, as the bytes that get signed.
+    fn manifest_with_assets(
+        version: &str,
+        channel: &str,
+        assets: Vec<serde_json::Value>,
+    ) -> String {
         serde_json::json!({
             "schema": "ferrous.update/1",
             "version": version,
@@ -1314,16 +1357,42 @@ mod tests {
             "published_at": "2026-12-03T18:30:00Z",
             "notes_url": "https://example.invalid/notes",
             "min_supported": "1.0.0",
-            "assets": [{
-                "os": std::env::consts::OS,
-                "arch": std::env::consts::ARCH,
-                "kind": "installer",
-                "url": "https://example.invalid/setup.exe",
-                "size": 123456u64,
-                "sha256": "0".repeat(64),
-            }],
+            "assets": assets,
         })
         .to_string()
+    }
+
+    /// A valid `ferrous.update/1` manifest for this host, installer only, as the bytes that
+    /// get signed.
+    fn release_manifest(version: &str, channel: &str) -> String {
+        manifest_with_assets(
+            version,
+            channel,
+            vec![asset_json(
+                "installer",
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+            )],
+        )
+    }
+
+    /// Checks a signed fixture through `check_downloaded_kind` and returns the release it
+    /// reports (panicking on refusal).
+    fn checked_release(manifest: &str, kind: Option<&str>) -> Release {
+        let (key, key_hex) = test_key(7);
+        let signature = sign(&key, manifest.as_bytes());
+        let checked = check_downloaded_kind(
+            "1.1.6",
+            "stable",
+            &[(key_hex.as_str(), "test")],
+            manifest.as_bytes(),
+            signature.as_bytes(),
+            kind,
+        );
+        checked
+            .result
+            .expect("a signed fixture verifies")
+            .expect("a newer fixture is a release")
     }
 
     #[test]
@@ -1600,5 +1669,274 @@ mod tests {
         // rotation key generated 2026-12-31.
         assert!(ids.contains(&"364410d52fe9f547"));
         assert!(ids.contains(&"77be37c59bb991db"));
+    }
+
+    #[test]
+    fn the_preferred_kind_wins_when_both_assets_exist() {
+        let manifest = manifest_with_assets(
+            "1.2.0",
+            "stable",
+            vec![
+                asset_json("installer", std::env::consts::OS, std::env::consts::ARCH),
+                asset_json("portable", std::env::consts::OS, std::env::consts::ARCH),
+            ],
+        );
+        let release = checked_release(&manifest, Some("portable"));
+        let asset = release.asset.expect("portable asset selected");
+        assert_eq!(asset.kind, "portable");
+        assert!(asset.url.contains("-portable."));
+    }
+
+    #[test]
+    fn an_installer_preference_falls_back_to_portable() {
+        let manifest = manifest_with_assets(
+            "1.2.0",
+            "stable",
+            vec![asset_json(
+                "portable",
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+            )],
+        );
+        let release = checked_release(&manifest, Some("installer"));
+        let asset = release.asset.expect("fallback selects the portable asset");
+        assert_eq!(asset.kind, "portable");
+    }
+
+    #[test]
+    fn a_portable_preference_falls_back_to_installer() {
+        let manifest = manifest_with_assets(
+            "1.2.0",
+            "stable",
+            vec![asset_json(
+                "installer",
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+            )],
+        );
+        let release = checked_release(&manifest, Some("portable"));
+        let asset = release.asset.expect("fallback selects the installer asset");
+        assert_eq!(asset.kind, "installer");
+    }
+
+    #[test]
+    fn no_kind_prefers_the_installer() {
+        let manifest = manifest_with_assets(
+            "1.2.0",
+            "stable",
+            vec![
+                asset_json("portable", std::env::consts::OS, std::env::consts::ARCH),
+                asset_json("installer", std::env::consts::OS, std::env::consts::ARCH),
+            ],
+        );
+        let release = checked_release(&manifest, None);
+        let asset = release.asset.expect("an asset is selected");
+        assert_eq!(asset.kind, "installer");
+    }
+
+    #[test]
+    fn no_asset_for_this_build_when_no_kind_matches() {
+        // Only a Linux asset: neither the preferred kind nor the fallback can match.
+        let manifest = manifest_with_assets(
+            "1.2.0",
+            "stable",
+            vec![asset_json("installer", "linux", "x86_64")],
+        );
+        let release = checked_release(&manifest, Some("portable"));
+        assert_eq!(release.asset, None);
+        assert_eq!(release.version, "1.2.0");
+    }
+
+    #[test]
+    fn asset_version_parses_installer_and_portable_urls() {
+        let asset = |url: &str| Asset {
+            os: "windows".into(),
+            arch: "x86_64".into(),
+            kind: "installer".into(),
+            url: url.into(),
+            size: 1,
+            sha256: "0".repeat(64),
+        };
+        assert_eq!(
+            asset_version(&asset(
+                "https://github.com/KelboLive/FerrousStudio/releases/download/v1.3.1/FerrousStudio-1.3.1-Setup.exe"
+            )),
+            "1.3.1"
+        );
+        assert_eq!(
+            asset_version(&asset(
+                "https://example.invalid/FerrousStudio-1.3.1-portable-win64.zip"
+            )),
+            "1.3.1"
+        );
+        assert_eq!(
+            asset_version(&asset(
+                "https://example.invalid/FerrousStudio-1.2.0-beta.2-Setup.exe"
+            )),
+            "1.2.0-beta.2"
+        );
+        // A bare file name (no directory) still parses.
+        assert_eq!(
+            asset_version(&asset("FerrousStudio-2.0.0-Setup.exe")),
+            "2.0.0"
+        );
+    }
+
+    #[test]
+    fn is_https_url_accepts_only_plain_https() {
+        assert!(is_https_url("https://example.invalid/update.json"));
+        assert!(is_https_url("HTTPS://example.invalid/update.json"));
+        assert!(!is_https_url("http://example.invalid/update.json"));
+        assert!(!is_https_url("https://"));
+        assert!(!is_https_url("https://example.invalid/a b"));
+        assert!(!is_https_url("https://example.invalid/a\tb"));
+        assert!(!is_https_url("https:/example.invalid"));
+        assert!(!is_https_url(""));
+    }
+
+    #[test]
+    fn validate_asset_rejects_unusable_assets_before_download() {
+        let base = Asset {
+            os: "windows".into(),
+            arch: "x86_64".into(),
+            kind: "installer".into(),
+            url: "https://example.invalid/FerrousStudio-1.2.0-Setup.exe".into(),
+            size: 123,
+            sha256: "0".repeat(64),
+        };
+        assert!(validate_asset(&base).is_ok());
+        let mut bad = base.clone();
+        bad.url = "http://example.invalid/setup.exe".into();
+        assert!(validate_asset(&bad).unwrap_err().contains("not an https"));
+        bad = base.clone();
+        bad.size = 0;
+        assert!(validate_asset(&bad).unwrap_err().contains("no usable size"));
+        bad = base.clone();
+        bad.sha256 = "abc".into();
+        assert!(validate_asset(&bad).unwrap_err().contains("no usable size"));
+    }
+
+    #[test]
+    fn installer_silent_args_are_the_inno_setup_set() {
+        assert_eq!(
+            INSTALLER_SILENT_ARGS,
+            [
+                "/VERYSILENT",
+                "/SUPPRESSMSGBOXES",
+                "/NORESTART",
+                "/CLOSEAPPLICATIONS"
+            ]
+        );
+    }
+
+    #[test]
+    fn kind_for_exe_detects_installer_by_unins000() {
+        let dir = unique_temp_dir("ferrous-update-test").expect("temp dir");
+        let exe = dir.join("Ferrous Studio.exe");
+        assert_eq!(kind_for_exe(&exe), Some("portable"));
+        std::fs::write(dir.join("unins000.exe"), b"").expect("uninstaller marker");
+        assert_eq!(kind_for_exe(&exe), Some("installer"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn own_exe_and_program_files_exe_require_the_file_to_exist() {
+        let dir = unique_temp_dir("ferrous-update-test").expect("temp dir");
+        let exe = dir.join("Ferrous Studio.exe");
+        assert_eq!(own_exe_if_installed(&exe), None);
+        std::fs::write(dir.join("unins000.exe"), b"").expect("uninstaller marker");
+        assert_eq!(own_exe_if_installed(&exe), Some(exe.clone()));
+        assert_eq!(program_files_exe(&dir), None);
+        let pf = dir.join("Ferrous Studio");
+        std::fs::create_dir_all(&pf).expect("program files folder");
+        std::fs::write(pf.join("Ferrous Studio.exe"), b"").expect("program files exe");
+        assert_eq!(
+            program_files_exe(&dir),
+            Some(dir.join("Ferrous Studio").join("Ferrous Studio.exe"))
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn portable_swap_script_waits_copies_relaunches_and_cleans_up() {
+        let script = portable_swap_script(
+            4242,
+            Path::new(r"C:\Users\O'Brien\AppData\Local\Temp\staging"),
+            Path::new(r"C:\Games\Ferrous Studio"),
+            Path::new(r"C:\Games\Ferrous Studio\Ferrous Studio.exe"),
+        );
+        // The process wait comes first, then the copy, the relaunch, and cleanup.
+        let wait = script.find("Get-Process -Id 4242").expect("wait for pid");
+        let copy = script.find("Copy-Item").expect("copy step");
+        let launch = script.find("Start-Process").expect("relaunch step");
+        let cleanup = script.find("Remove-Item").expect("cleanup step");
+        assert!(wait < copy && copy < launch && launch < cleanup);
+        assert!(script.contains(r"'C:\Users\O''Brien\AppData\Local\Temp\staging'\*"));
+        assert!(script.contains(r"-Destination 'C:\Games\Ferrous Studio' -Recurse -Force"));
+        assert!(script.contains(r"-FilePath 'C:\Games\Ferrous Studio\Ferrous Studio.exe'"));
+    }
+
+    fn write_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut bytes = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut bytes));
+            let options = zip::write::SimpleFileOptions::default();
+            for (name, content) in entries {
+                writer.start_file(*name, options).expect("zip entry");
+                writer.write_all(content).expect("zip content");
+            }
+            writer.finish().expect("finish zip");
+        }
+        bytes
+    }
+
+    #[test]
+    fn extract_portable_writes_flat_files_and_subfolders() {
+        let dir = unique_temp_dir("ferrous-update-test").expect("temp dir");
+        let zip_path = dir.join("portable.zip");
+        std::fs::write(
+            &zip_path,
+            write_zip(&[
+                ("Ferrous Studio.exe", b"exe"),
+                ("assets/fonts/font.ttf", b"font"),
+            ]),
+        )
+        .expect("zip file");
+        let staging = dir.join("staging");
+        std::fs::create_dir(&staging).expect("staging");
+        extract_portable(&zip_path, &staging).expect("extract");
+        assert_eq!(
+            std::fs::read(staging.join("Ferrous Studio.exe")).expect("exe extracted"),
+            b"exe"
+        );
+        assert_eq!(
+            std::fs::read(staging.join("assets/fonts/font.ttf")).expect("font extracted"),
+            b"font"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn extract_portable_refuses_entries_that_escape_the_folder() {
+        let dir = unique_temp_dir("ferrous-update-test").expect("temp dir");
+        let zip_path = dir.join("portable.zip");
+        std::fs::write(&zip_path, write_zip(&[("../evil.txt", b"evil")])).expect("zip file");
+        let staging = dir.join("staging");
+        std::fs::create_dir(&staging).expect("staging");
+        let err = extract_portable(&zip_path, &staging).expect_err("traversal refused");
+        assert!(err.contains("outside the update folder"), "{err}");
+        assert!(!dir.join("evil.txt").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unique_temp_dirs_are_distinct() {
+        let first = unique_temp_dir("ferrous-update-test").expect("first");
+        let second = unique_temp_dir("ferrous-update-test").expect("second");
+        assert_ne!(first, second);
+        assert!(first.is_dir() && second.is_dir());
+        std::fs::remove_dir_all(&first).ok();
+        std::fs::remove_dir_all(&second).ok();
     }
 }
