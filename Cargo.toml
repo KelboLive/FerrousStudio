@@ -83,7 +83,10 @@ windows-future = "0.3.2"
 # path, but its picture is composited on the GPU and handed over as a shared texture, not decoded
 # over a socket. No bundle: it uses the Edge runtime already on every Windows 10/11 PC.
 webview2-com = "0.39"
-wgpu = "31"
+# Windows-only, DX12-only consumer (ferrous-render's shared preview). The default
+# features also build the Vulkan, Metal, GLES and WebGPU backends, which this
+# app can never select; keep only what shared.rs uses.
+wgpu = { version = "31", default-features = false, features = ["std", "dx12", "wgsl"] }
 wasapi = "0.28"
 fontdue = "0.9"
 global-hotkey = "0.11"
