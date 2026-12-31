@@ -1579,6 +1579,52 @@ fn link_backlog_row(st: &ferrous_link::SenderStats) -> LinkSenderRow {
     }
 }
 
+/// The JPEG source split: pictures encoded straight from the GPU's YCbCr (no BGRA read-back)
+/// against pictures encoded from a BGRA copy, e.g. `"1234 GPU YCbCr · 3 BGRA"`. Plain counts,
+/// like the other rows.
+fn link_source_line(gpu: u64, bgra: u64) -> String {
+    format!("{gpu} GPU YCbCr · {bgra} BGRA")
+}
+
+/// JPEG-only: which picture the encoder actually compressed. The counters never move for
+/// lossless or hardware Links, so those get no row rather than a `0 · 0`.
+fn link_source_row(st: &ferrous_link::SenderStats) -> Option<LinkSenderRow> {
+    let codec = st.codec()?;
+    if codec.kind != CodecKind::Jpeg {
+        return None;
+    }
+    Some(LinkSenderRow {
+        label: "Source",
+        value: link_source_line(
+            st.frames_from_gpu_yuv.load(Relaxed),
+            st.frames_from_bgra.load(Relaxed),
+        ),
+        note: Some("GPU YCbCr needs no read-back".into()),
+        tone: theme::text(),
+        hint: "Pictures the JPEG encoder compressed straight from the GPU's YCbCr (no BGRA \
+               read-back, no colour conversion) against pictures encoded from a BGRA copy. A \
+               rising BGRA count means the fallback, not the geometry: the GPU's YCbCr is not at \
+               the Link's size or layout, or another consumer needed the canvas pass."
+            .to_string(),
+    })
+}
+
+/// Pictures handed to the wire since start, once per picture however many receivers took it.
+/// The drop rows below are what never got here.
+fn link_sent_row(st: &ferrous_link::SenderStats) -> LinkSenderRow {
+    LinkSenderRow {
+        label: "Sent",
+        value: st.frames_sent.load(Relaxed).to_string(),
+        note: Some("pictures on the wire".into()),
+        tone: theme::text(),
+        hint: "Pictures this sender has broadcast since start, counted once per picture however \
+               many receivers took it. The rows below are the pictures that never got here: \
+               skipped by a busy encoder, shed from a full queue, or replaced in a receiver's \
+               newest-wins slot."
+            .to_string(),
+    }
+}
+
 /// One Link output's detail rows, in drawing order. Empty when the sender has not published its
 /// start facts: a defaulted [`ferrous_link::SenderStats`] is what a stopped (or never-started) Link
 /// looks like, and nothing here may invent a card for it. The dock only calls this for an entry of
@@ -1590,12 +1636,15 @@ fn link_sender_rows(
     if st.codec().is_none() {
         return Vec::new();
     }
-    let mut rows = Vec::with_capacity(9);
+    let mut rows = Vec::with_capacity(11);
     if let Some(row) = link_quality_row(st) {
         rows.push(row);
     }
     rows.push(link_throughput_row(st));
     rows.push(link_backlog_row(st));
+    if let Some(row) = link_source_row(st) {
+        rows.push(row);
+    }
     // The real worst-case backlog (AUDIT-LINK-FULL L1): what the app may hold + the kernel send
     // buffer + the receiving PC's kernel receive buffer. The third term only exists when this PC
     // also runs the receiver for this Link, so show `-` rather than a sum of invented zeros.
@@ -1689,12 +1738,14 @@ fn link_sender_rows(
                repeat message instead, counted as sent."
                 .to_string(),
     });
+    rows.push(link_sent_row(st));
     rows
 }
 
 /// One Link output's telemetry under the summary table: the adaptive quality, the sender's own
 /// throughput, the app backlog (queue + staged records), the worst-case backlog bound, the two
-/// newest-wins drop paths, the encode orderer, plus the codec the sender published. Everything here
+/// newest-wins drop paths, the encode orderer, the JPEG source split (GPU YCbCr vs BGRA) and the
+/// pictures sent, plus the codec the sender published. Everything here
 /// is a `SenderStats` field (and, for the bound, the matched receiver's own socket figure when this
 /// PC also receives it).
 fn link_detail(
@@ -3905,6 +3956,37 @@ mod tests {
         );
     }
 
+    /// The source split is JPEG-only: lossless and hardware Links never move the counters, so
+    /// they get no row rather than a `0 · 0`. The sent row is every codec's.
+    #[test]
+    fn the_source_row_is_jpeg_only_and_sent_counts_broadcasts() {
+        assert_eq!(link_source_line(1234, 3), "1234 GPU YCbCr · 3 BGRA");
+        let st = sender_fixture(CodecKind::Jpeg, 88, 88);
+        st.frames_from_gpu_yuv.store(1234, Relaxed);
+        st.frames_from_bgra.store(3, Relaxed);
+        st.frames_sent.store(1200, Relaxed);
+        let rows = link_sender_rows(&st, None);
+        let source = srow(&rows, "Source");
+        assert_eq!(source.value, "1234 GPU YCbCr · 3 BGRA");
+        assert_eq!(source.note.as_deref(), Some("GPU YCbCr needs no read-back"));
+        assert_eq!(source.tone, theme::text());
+        assert!(source.hint.contains("fallback"), "{}", source.hint);
+        let sent = srow(&rows, "Sent");
+        assert_eq!(sent.value, "1200");
+        assert_eq!(sent.note.as_deref(), Some("pictures on the wire"));
+
+        for kind in [CodecKind::Lossless, CodecKind::Stream] {
+            let st = sender_fixture(kind, 0, 0);
+            st.frames_sent.store(42, Relaxed);
+            let rows = link_sender_rows(&st, None);
+            assert!(
+                !rows.iter().any(|r| r.label == "Source"),
+                "{kind:?} has no source split"
+            );
+            assert_eq!(srow(&rows, "Sent").value, "42");
+        }
+    }
+
     /// The backlog row carries the staged bytes the adaptation leaves out of its congestion signal,
     /// and its note still says the per-receiver budget, slots, peak and cuts.
     #[test]
@@ -3967,12 +4049,14 @@ mod tests {
                 "Quality",
                 "Link",
                 "Backlog",
+                "Source",
                 "Queue bound",
                 "Skipped · newest wins",
                 "Skipped · queue full",
                 "Dropped · receiver behind",
                 "Orderer stalls",
                 "Unchanged · not re-encoded",
+                "Sent",
             ]
         );
         let lossless = sender_fixture(CodecKind::Lossless, 0, 0);
@@ -3991,8 +4075,9 @@ mod tests {
                 "Dropped · receiver behind",
                 "Orderer stalls",
                 "Unchanged · not re-encoded",
+                "Sent",
             ],
-            "a codec with no quality knob has no Quality row"
+            "a codec with no quality knob has no Quality or Source row"
         );
     }
 
