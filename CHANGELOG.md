@@ -3,6 +3,10 @@
 Newest first. What changed for people using the app. Older entries link to work logs that are now in
 [`docs/archive`](docs/archive/README.md).
 
+## Unreleased
+
+- **Updates install in-app.** When a signed update offers a downloadable asset for this build, the notification now has an **Update now** button that downloads, verifies (size and SHA-256, re-checked before launch) and installs the update right away — installer builds silently, portable builds by swapping files on restart — instead of only opening the release page. Releases with no asset for this build still just open the release page.
+
 ## v1.3.1 - 2026-12-31
 
 - **Update checks now work.** The update-signing key was lost, so a new key was generated and this build trusts both the old and the new key. The first signed `update-stable` feed will be published with this release, so Help → Check for updates can find newer versions instead of reporting that the feed is not published yet.

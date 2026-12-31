@@ -1,6 +1,7 @@
 # The update check
 
-Ferrous Studio can tell you about a new version. It never downloads or installs one. The code is in `app/src/update.rs`.
+Ferrous Studio can tell you about a new version and, when the signed manifest names a downloadable asset for this
+build, download and install it in-app. The code is in `app/src/update.rs`.
 
 It checks once when the app starts, unless you turn that off in **Settings → General**, and whenever you choose
 **Help → Check for updates…**.
@@ -10,8 +11,13 @@ It checks once when the app starts, unless you turn that off in **Settings → G
 1. The app fetches two small files from this repository's releases: `update.json`, which names the newest version, and
    `update.json.sig`, its signature.
 2. It checks the signature against a public key built into the app, before reading anything in the file.
-3. If the version is newer, it offers to open the release page. If anything is wrong, it says so. It never says "up to
-   date" when it couldn't check.
+3. If the version is newer and the manifest carries an installer or portable asset for this build, the toast offers
+   **Update now**: the asset is downloaded to a temporary file, its size and SHA-256 are verified with
+   `ferrous_update_verify_asset_json` (and re-verified immediately before launching), then the installer runs silently
+   or, for a portable copy, a helper swaps the files once the app exits. Any failure deletes the download and reports;
+   nothing is claimed installed until the installer exits successfully. If the manifest has no asset for this build,
+   the toast only offers to open the release page. If anything is wrong, it says so. It never says "up to date" when
+   it couldn't check.
 
 | Builds | Read from the release tagged |
 |---|---|
@@ -19,31 +25,29 @@ It checks once when the app starts, unless you turn that off in **Settings → G
 | Test versions, such as `1.3.0-beta.1` | `update-beta` |
 | `nightly` versions | `update-nightly` |
 
-**These releases have to exist.** Until `update-stable` is published for the first time, every check ends with "not
-published yet". At start-up that only goes in the log; from the Help menu the user sees it.
+**These releases have to exist.** `update-stable` was published for the first time with 1.3.1. Until a channel's
+release exists, every check ends with "not published yet". At start-up that only goes in the log; from the Help menu
+the user sees it.
 
 ## Publishing a new version
 
 This needs the private key, so only the owner can do it. Do it after the release itself is up, because the file lists the
 size and SHA-256 of the released files.
 
-1. Make the file. This reads the sizes and hashes from the published release:
+One command does the whole job — generate the file from the published release, sign its exact bytes, verify, refuse a
+downgrade or a duplicate, upload both files to the `update-stable` release (always marked pre-release, so it never
+shows as the latest version), then re-download the feed from the public URL and verify what shipped:
 
-   ```powershell
-   python tools/release.py update-json 1.2.0
-   ```
+```powershell
+pwsh -File tools/publish-update-feed.ps1 -Version 1.4.0
+```
 
-2. Sign it, then check the result:
+Use `-DryRun` to generate, sign and verify locally without uploading, and `-Force` to re-publish the same version
+(e.g. after a re-sign). The manifest is written outside the repository, under `D:\FerrousStudio-Pins\update\stable\`.
 
-   ```powershell
-   pwsh -File tools/update-manifest.ps1 Sign -ManifestPath update.json
-   pwsh -File tools/update-manifest.ps1 Verify -ManifestPath update.json
-   ```
-
-3. Upload `update.json` and `update.json.sig` together to the release tagged `update-stable`, replacing the old ones. Mark
-   that release as a pre-release, so it never shows as the latest version.
-
-Don't edit the file after signing it. Even an added empty line breaks the signature.
+Don't edit the file after signing it. Even an added empty line breaks the signature. The low-level steps the script
+wraps — `python tools/release.py update-json`, `tools/update-manifest.ps1 Sign` / `Verify` — are still available for
+debugging a failure.
 
 ## The key
 

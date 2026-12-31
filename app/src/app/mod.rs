@@ -125,6 +125,15 @@ fn hotkey_event(action: &HotkeyAction, pressed: bool) -> Option<HotkeyEvent> {
     }
 }
 
+/// An in-app update download/install in progress.
+struct UpdateInstall {
+    rx: std::sync::mpsc::Receiver<crate::update::InstallEvent>,
+    version: String,
+    downloaded: u64,
+    total: u64,
+    phase: &'static str,
+}
+
 pub struct FerrousApp {
     pub(crate) engine: Engine,
     pub(crate) settings: Settings,
@@ -182,6 +191,8 @@ pub struct FerrousApp {
     probe: SharedProbe,
     toasts: Vec<Toast>,
     update_check: crate::update::Checker,
+    /// An in-app install in progress: the worker's events plus the last progress shown.
+    update_install: Option<UpdateInstall>,
     drag: Option<Drag>,
     /// The transient placement `sync_drag_override` last published: (vertical, item). Kept so the
     /// end of a gesture can take exactly that entry away again; the engine also expires it.
@@ -572,6 +583,7 @@ impl FerrousApp {
             probe,
             toasts: Vec::new(),
             update_check: Default::default(),
+            update_install: None,
             drag: None,
             drag_override: None,
             multi: Vec::new(),
@@ -926,6 +938,75 @@ impl FerrousApp {
         }
     }
 
+    /// Starts an in-app install for a verified release, unless one is already running.
+    pub(super) fn start_update_install(
+        &mut self,
+        release: crate::update::Release,
+        ctx: &egui::Context,
+    ) {
+        if self.update_install.is_some() {
+            return;
+        }
+        let version = release.version.clone();
+        let rx = crate::update::start_install(release, ctx.clone());
+        self.update_install = Some(UpdateInstall {
+            rx,
+            version,
+            downloaded: 0,
+            total: 0,
+            phase: "Downloading",
+        });
+    }
+
+    /// Drains install progress once per frame. A successful install relaunches the app, so the
+    /// window closes once the worker reports done; a failure is a toast and the old version stays.
+    fn poll_update_install(&mut self, ctx: &egui::Context) {
+        let Some(install) = self.update_install.as_mut() else {
+            return;
+        };
+        let mut finished: Option<Result<String, String>> = None;
+        while let Ok(event) = install.rx.try_recv() {
+            match event {
+                crate::update::InstallEvent::Progress {
+                    downloaded,
+                    total,
+                    phase,
+                } => {
+                    install.downloaded = downloaded;
+                    install.total = total;
+                    install.phase = phase;
+                }
+                crate::update::InstallEvent::Done(outcome) => {
+                    finished = Some(outcome);
+                    break;
+                }
+            }
+        }
+        if let Some(outcome) = finished {
+            let version = install.version.clone();
+            self.update_install = None;
+            match outcome {
+                Ok(message) => {
+                    log::info!("update install: {message}");
+                    self.toast(message, false);
+                    // The installer (or portable helper) has already launched the new copy;
+                    // closing this one lets the helper finish the swap.
+                    let _ = version;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Err(reason) => {
+                    log::warn!("update install failed: {reason}");
+                    self.toast(
+                        format!("The update to Ferrous Studio {version} didn't install: {reason}"),
+                        true,
+                    );
+                }
+            }
+        } else if self.update_install.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+
     fn tick(&mut self, ctx: &egui::Context) {
         // Enumeration of monitors and a GoXLR is deferred past the first painted frame: the shell
         // draws from settings and the scene, not from either list. The second update already runs
@@ -978,12 +1059,16 @@ impl FerrousApp {
         if let Some(outcome) = self.update_check.poll() {
             match outcome.result {
                 Ok(Some(release)) => {
-                    let text = format!(
-                        "Ferrous Studio {} is available. You have {}.",
-                        release.version,
-                        crate::update::CURRENT
-                    );
-                    self.toast_open(text, format!("Get {}", release.version), release.url);
+                    if release.asset.is_some() {
+                        self.toast_update(release);
+                    } else {
+                        let text = format!(
+                            "Ferrous Studio {} is available. You have {}.",
+                            release.version,
+                            crate::update::CURRENT
+                        );
+                        self.toast_open(text, format!("Get {}", release.version), release.url);
+                    }
                 }
                 Ok(None) if outcome.manual => {
                     self.toast(
@@ -1003,6 +1088,7 @@ impl FerrousApp {
                 }
             }
         }
+        self.poll_update_install(ctx);
         // Auto "fit to screen" for new captures bigger than the canvas.
         let (cw, ch) = self.canvas_size();
         let pending: Vec<u64> = self.pending_fit.iter().copied().collect();
@@ -2065,6 +2151,7 @@ impl eframe::App for FerrousApp {
         self.history_tick(&ctx);
         self.add_source_window(&ctx);
         self.report_window(&ctx);
+        self.update_install_window(&ctx);
         self.toasts_overlay(&ctx);
         self.custom_docks_window(&ctx);
         // Last, once everything that could cover a page has been drawn.

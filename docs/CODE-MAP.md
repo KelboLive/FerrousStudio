@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 357
-**Total lines:** 266,062
+**Total lines:** 266,691
 
 ## app
 
@@ -14,19 +14,19 @@ files is the most expensive thing a task can do.
 | `app\src\docks.rs` | 4667 | preview_menu, view_menu, History, push, last, sparkline, Smooth, get, retain, fmt_bytes, +34 more |
 | `app\src\settings_diff.rs` | 3418 | Section, label, tab_key, Cost, interrupts, detail, FieldValue, Change, Baseline, capture, +27 more |
 | `app\src\mixer.rs` | 3302 | lin_to_db, db_to_lin, gain_to_pos, pos_to_gain, db_to_meter, Strip, step, tick, clipping, needs_frame, +46 more |
-| `app\src\app\mod.rs` | 2858 | FerrousApp, new, poll_hotkeys, shape_layout, perform |
+| `app\src\app\mod.rs` | 2945 | FerrousApp, new, poll_hotkeys, start_update_install, shape_layout, perform |
 | `app\src\app\preview.rs` | 2159 | Drag, Marquee, needs_preview_repaint, layout_for_mode_change, set_canvas_layout, share_window_device, gpu_preview_override, register_window_preview, picture_rect, preview_is_live, +11 more |
 | `app\src\app\sources.rs` | 1960 | SourceAction, MenuState, menu_text, menu_danger, transform_menu, source_menu, source_look, sources_dock, make_source, new_source, +6 more |
 | `app\src\helper.rs` | 1912 | Severity, label, color, SettingsTab, key, Fix, hint, is_none, Advice, EngineStatus, +10 more |
 | `app\src\preflight.rs` | 1909 | Kind, Severity, Fix, label, Check, ItemInfo, Inputs, run, per_hour_gb, folder_writable, +29 more |
 | `app\src\settings_ui\mod.rs` | 1797 | ProbeState, SharedProbe, start_probe, SettingsWindow, SettingsAction, new, open_with, rebase_baseline, open_at, open_at_setting, +2 more |
 | `app\src\canvas_handles.rs` | 1629 | HandleKind, index, fraction, is_corner, is_rotate, HandleMode, HandleHit, edges_collapsed, box_rect, handles_for, +24 more |
+| `app\src\update.rs` | 1604 | Asset, Release, Verification, Outcome, Checker, start, check_now, poll, InstallEvent, start_install |
 | `app\src\layout.rs` | 1535 | Dock, id, title, is_canvas, Preset, is_tall, label, build, Layout, load, +26 more |
 | `app\src\eric.rs` | 1330 | Prefs, from_settings, motion, Mood, tilt, Eyes, Mouth, Light, React, Face, +12 more |
-| `app\src\app\dialogs.rs` | 1241 | report_window, add_source_window, projector_window, resize_confirm_window, source_projector_window, session_prompt_window, obs_wizard_window, import_report_window, mixer_rename_window, stop_question, +5 more |
+| `app\src\app\dialogs.rs` | 1289 | report_window, add_source_window, projector_window, resize_confirm_window, source_projector_window, session_prompt_window, obs_wizard_window, import_report_window, mixer_rename_window, stop_question, +6 more |
 | `app\src\kit.rs` | 1159 | card, heading, one_line, note, trouble, label, pair, field, form_menu, menu_group, +24 more |
 | `app\src\tray.rs` | 1159 | ShellApp, new |
-| `app\src\update.rs` | 1131 | Release, Verification, Outcome, Checker, start, check_now, poll |
 | `app\src\setup.rs` | 1061 | Platform, Outcome, Setup, Around, new, show |
 | `app\src\app\controls.rs` | 994 | StartKind, ReplayFollow, replay_with_stream, start_in_background, is_starting, poll_starts, live_output_running, set_output_mode, has_output_switch, output_switch, +6 more |
 | `app\src\theme.rs` | 969 | Palette, high_contrast, patterns, calm, fade_time, system_calm, sync_access, set, bg, panel, +69 more |
@@ -102,6 +102,7 @@ files is the most expensive thing a task can do.
 | `app\src\settings_ui\pages\audio.rs` | 147 | audio_tab, goxlr_section |
 | `app\src\app\webdocks.rs` | 139 | custom_dock |
 | `app\src\covered.rs` | 134 | covered, watch |
+| `app\src\app\toasts.rs` | 133 | Toast, ToastAction, toast_undo, toast_closed, toast_tall_layout, toast_update, toast_open, toast |
 | `app\src\job.rs` | 127 | install_kill_on_exit |
 | `app\src\icon_table.rs` | 125 | Icon |
 | `app\src\app\edit_history.rs` | 122 | undo_edit, redo_edit, history_tick |
@@ -109,7 +110,6 @@ files is the most expensive thing a task can do.
 | `app\src\app\hooks.rs` | 119 | helpers |
 | `app\src\starter_sounds.rs` | 116 | seed_once |
 | `app\src\startup.rs` | 113 | init, enabled, window_shown, app_ready, begin_frame, end_frame |
-| `app\src\app\toasts.rs` | 112 | Toast, ToastAction, toast_undo, toast_closed, toast_tall_layout, toast_open, toast |
 | `app\src\starter_stingers.rs` | 109 | StarterStinger, is_playing_from, use_in |
 | `app\src\app\remote_tick.rs` | 104 | tick_remote |
 | `app\src\app\scene_save.rs` | 100 | Outcome, SceneSaveWorker, start, save, flush, drain_outcomes |

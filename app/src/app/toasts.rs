@@ -27,6 +27,8 @@ pub(super) enum ToastAction {
     Reopen(crate::layout::Dock),
     /// Switch to the stacked layout for a tall window.
     TallLayout,
+    /// Download and install the verified release in-app.
+    UpdateNow(crate::update::Release),
 }
 
 impl FerrousApp {
@@ -66,6 +68,25 @@ impl FerrousApp {
             action: Some(ToastAction::TallLayout),
             at: Instant::now(),
         });
+    }
+
+    /// A verified release with a downloadable asset: "Update now" installs it in-app.
+    pub(super) fn toast_update(&mut self, release: crate::update::Release) {
+        let text = format!(
+            "Ferrous Studio {} is available. You have {}.",
+            release.version,
+            crate::update::CURRENT
+        );
+        self.toasts.retain(|t| t.text != text || t.action.is_some());
+        self.toasts.push(Toast {
+            text,
+            detail: None,
+            error: false,
+            action: Some(ToastAction::UpdateNow(release)),
+            at: Instant::now(),
+        });
+        let extra = self.toasts.len().saturating_sub(5);
+        self.toasts.drain(..extra);
     }
 
     pub(super) fn toast_open(&mut self, text: impl Into<String>, label: String, url: String) {

@@ -309,11 +309,14 @@ Signing the binaries does **not** make that feed trustworthy:
 - The published SHA-256 in a release note helps a human who compares it, but it
   is not checked by the app, and it lives on the same channel as the download.
 
-**Implemented 2026-12-07, notify-only.** The update check now fetches the
+**Implemented 2026-12-07; in-app download/install added 2026-12-31.** The update check fetches the
 **signed update manifest** (`ferrous.update/1`) and its detached Ed25519
 signature from the channel, verifies the signature over the **exact bytes** with
-a public key compiled into the shell, and reports (no asset download, no
-install, no auto-open). The feed key is separate from the Authenticode
+a public key compiled into the shell, and reports. When the manifest carries a
+downloadable asset for this build, the toast's **Update now** button downloads
+it, verifies size and SHA-256 with `ferrous_update_verify_asset_json`, re-verifies
+immediately before launching, and installs silently (installer) or by file swap
+(portable). The feed key is separate from the Authenticode
 certificate: `D:\FerrousStudio-Pins\signing\update-ed25519.key`, key id
 `77be37c59bb991db` (rotation key, generated 2026-12-31; the original key
 `364410d52fe9f547` was lost and is kept trusted only so old manifests still
@@ -322,14 +325,14 @@ product, version, channel, notes_url and each asset's URL, size and SHA-256.
 See [`UPDATE-CHANNEL.md`](UPDATE-CHANNEL.md) for the key, endpoints, signer
 commands and rotation.
 
-What remains is the **download/install half**: the shell downloads no asset and
-has no install path, so the check can only notify. Enabling it needs the asset
-download plus `ferrous_update_verify_asset_json`, a re-check before launch, and
-the owner's written approval (`PRODUCT-DECISIONS.md` #8). Do **not** reuse the
-Authenticode PFX for manifests: keep the two keys separate so a build-machine
-compromise cannot forge update metadata, and rotating one does not rotate the
-other. Until auto-download exists, the SHA-256 in the release note is still the
-end-to-end check for a human who downloads the installer.
+The **download/install half** is implemented in `app/src/update.rs`
+(`start_install` / `install_installer` / `install_portable`): download to a
+temporary file, verify with `ferrous_update_verify_asset_json`, re-check before
+launch, hand only verified paths to the installer, delete and report on any
+error. Do **not** reuse the Authenticode PFX for manifests: keep the two keys
+separate so a build-machine compromise cannot forge update metadata, and
+rotating one does not rotate the other. The SHA-256 in the release note remains
+the end-to-end check for a human who downloads the installer by hand.
 
 ## Honest limits
 

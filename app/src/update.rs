@@ -1,11 +1,17 @@
-//! Update check: reads the **signed** `ferrous.update/1` manifest for this build's channel.
+//! Update check and in-app install: reads the **signed** `ferrous.update/1` manifest for this
+//! build's channel, and, on consent, downloads and installs the asset it names.
 //!
-//! The check is **notify-only**. It fetches `update.json` and its detached Ed25519 signature
-//! `update.json.sig` (two GETs, one 10 s deadline), writes both to a temporary folder **byte for
-//! byte**, and hands the two files to `ferrous-update-ffi`, which verifies the signature over those
-//! exact bytes *before* it parses anything. Only a verified manifest is compared with this build by
-//! semver precedence. Nothing is downloaded, installed or launched: the only follow-up is the
-//! existing "Get x" action, which opens the verified manifest's `notes_url`.
+//! The check fetches `update.json` and its detached Ed25519 signature `update.json.sig` (two GETs,
+//! one 10 s deadline), writes both to a temporary folder **byte for byte**, and hands the two files
+//! to `ferrous-update-ffi`, which verifies the signature over those exact bytes *before* it parses
+//! anything. Only a verified manifest is compared with this build by semver precedence, and only a
+//! verified manifest's asset is ever downloaded. A release with no asset for this build still
+//! offers the notes page; a release with an asset offers "Update now", which downloads the asset
+//! to a shell-owned temporary file, verifies its size and SHA-256 with
+//! `ferrous_update_verify_asset_json`, re-verifies immediately before launching it, and only then
+//! hands it to the installer (or, for a portable copy, to a detached helper that swaps the files
+//! once this process exits). Any failure deletes the download and reports; nothing is claimed
+//! installed until the installer exits successfully.
 //!
 //! The check runs on a helper thread so the window never waits on the network, and its result is
 //! shown as an ordinary toast (the same message style as recording and encoding notices). The check
@@ -18,6 +24,7 @@
 
 use std::cmp::Ordering;
 use std::ffi::{c_char, CStr, CString};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -61,6 +68,23 @@ const MAX_SIGNATURE_BYTES: u64 = 4 * 1024;
 /// The running version, from `Cargo.toml` (see the workspace version).
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
+/// One downloadable asset from a verified manifest.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Asset {
+    /// `windows`, `linux` or `macos`.
+    pub os: String,
+    /// `x86_64` or `aarch64`.
+    pub arch: String,
+    /// `installer` (Inno Setup) or `portable` (zip of the app folder).
+    pub kind: String,
+    /// The `https://` download URL, from the signed manifest.
+    pub url: String,
+    /// The exact byte count the download must have.
+    pub size: u64,
+    /// The SHA-256 of the asset, hex.
+    pub sha256: String,
+}
+
 /// A published release newer than the running build.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
@@ -72,6 +96,9 @@ pub struct Release {
     pub channel: String,
     /// The client is below the manifest's `min_supported` version.
     pub mandatory: bool,
+    /// The asset for this build, when the verifier selected one. `None` means the manifest is
+    /// newer but has no installer or portable asset for this OS and architecture.
+    pub asset: Option<Asset>,
 }
 
 /// What the signature check said about the manifest, if one was fetched at all.
@@ -211,18 +238,31 @@ fn check() -> Checked {
         Err(reason) => return Checked::failed(reason),
     };
     // The manifest bytes are untouched: they are written as received and verified as those bytes.
-    // Our own JSON parser is never pointed at the manifest.
-    check_downloaded(
+    // Our own JSON parser is never pointed at the manifest. Prefer the asset kind this copy was
+    // installed as; if the manifest has none for that kind, fall back to the other one.
+    check_downloaded_kind(
         CURRENT,
         channel,
         &TRUSTED_UPDATE_KEYS,
         &manifest,
         &signature,
+        install_kind(),
     )
+}
+
+/// Which asset kind this running copy wants: an installer copy has Inno's `unins000.exe` beside
+/// the exe; a portable copy does not. `None` (no exe path) takes the verifier's default order.
+fn install_kind() -> Option<&'static str> {
+    let exe = std::env::current_exe().ok()?;
+    let installed = exe
+        .parent()
+        .is_some_and(|dir| dir.join("unins000.exe").is_file());
+    Some(if installed { "installer" } else { "portable" })
 }
 
 /// Verifies already-downloaded bytes against `keys`, then compares the verified version with
 /// `current_text`. This is the seam the tests drive, with their own signing key.
+#[cfg(test)]
 fn check_downloaded(
     current_text: &str,
     channel: &str,
@@ -230,15 +270,47 @@ fn check_downloaded(
     manifest: &[u8],
     signature: &[u8],
 ) -> Checked {
-    let verdict = match verify_downloaded(current_text, channel, keys, manifest, signature) {
-        Ok(verdict) => verdict,
-        Err(reason) => {
-            return Checked {
-                result: Err(reason.clone()),
-                verification: Verification::Refused { reason },
+    check_downloaded_kind(current_text, channel, keys, manifest, signature, None)
+}
+
+fn check_downloaded_kind(
+    current_text: &str,
+    channel: &str,
+    keys: &[(&str, &str)],
+    manifest: &[u8],
+    signature: &[u8],
+    kind: Option<&str>,
+) -> Checked {
+    let mut verdict =
+        match verify_downloaded(current_text, channel, keys, manifest, signature, kind) {
+            Ok(verdict) => verdict,
+            Err(reason) => {
+                return Checked {
+                    result: Err(reason.clone()),
+                    verification: Verification::Refused { reason },
+                }
+            }
+        };
+    // The preferred kind had no asset: try the other kind before giving up on in-app install.
+    if verdict.reason == "no_asset_for_this_build" && kind.is_some() {
+        let other = if kind == Some("installer") {
+            "portable"
+        } else {
+            "installer"
+        };
+        if let Ok(candidate) = verify_downloaded(
+            current_text,
+            channel,
+            keys,
+            manifest,
+            signature,
+            Some(other),
+        ) {
+            if candidate.reason == "update_available" {
+                verdict = candidate;
             }
         }
-    };
+    }
     let verification = Verification::Verified {
         key_id: verdict.key_id.clone(),
         manifest_sha256: verdict.manifest_sha256.clone(),
@@ -255,8 +327,8 @@ fn check_downloaded(
     }
 }
 
-/// The verifier's answer (`ferrous_update_check_json`) for the selected asset, as far as the notify
-/// path uses it. Unknown fields are ignored, exactly like the manifest's own schema.
+/// The verifier's answer (`ferrous_update_check_for_json`) for the selected asset. Unknown fields
+/// are ignored, exactly like the manifest's own schema.
 #[derive(Debug, Deserialize)]
 struct Verdict {
     reason: String,
@@ -267,6 +339,8 @@ struct Verdict {
     notes_url: String,
     key_id: String,
     manifest_sha256: String,
+    #[serde(default)]
+    asset: Option<Asset>,
 }
 
 /// Why the verifier did not produce a verdict.
@@ -286,6 +360,7 @@ fn verify_downloaded(
     keys: &[(&str, &str)],
     manifest: &[u8],
     signature: &[u8],
+    kind: Option<&str>,
 ) -> Result<Verdict, String> {
     let folder = TempDir::create()
         .map_err(|e| format!("could not create a temporary folder for the update manifest: {e}"))?;
@@ -299,7 +374,7 @@ fn verify_downloaded(
 
     let mut last_bad_signature = None;
     for (key, _) in keys {
-        match call_verifier(current, channel, &manifest_path, &signature_path, key) {
+        match call_verifier(current, channel, &manifest_path, &signature_path, key, kind) {
             Ok(verdict) => return Ok(verdict),
             Err(VerifierFailure::BadSignature(message)) => last_bad_signature = Some(message),
             Err(VerifierFailure::Fatal(reason)) => return Err(reason),
@@ -315,7 +390,8 @@ fn verify_downloaded(
     ))
 }
 
-/// Calls `ferrous_update_check_json` (the verifier's C ABI, linked in) on two files. The result is
+/// Calls `ferrous_update_check_for_json` (the verifier's C ABI, linked in) on two files, asking
+/// for this build's OS and architecture and, when `kind` is set, that asset kind. The result is
 /// the verifier's JSON document, parsed only now that the bytes have been verified.
 fn call_verifier(
     current: &str,
@@ -323,6 +399,7 @@ fn call_verifier(
     manifest: &Path,
     signature: &Path,
     key: &str,
+    kind: Option<&str>,
 ) -> Result<Verdict, VerifierFailure> {
     let current = c_string(current, "the running version")?;
     let channel = c_string(channel, "the update channel")?;
@@ -335,17 +412,21 @@ fn call_verifier(
         "the signature path",
     )?;
     let key = c_string(key, "the update public key")?;
+    let kind = c_string(kind.unwrap_or(""), "the asset kind")?;
 
     let mut out: *mut c_char = std::ptr::null_mut();
     // SAFETY: every argument is a live NUL-terminated CString for the duration of the call, and
     // `out` is writable storage for one pointer. The callee copies everything it keeps.
     let code = unsafe {
-        ferrous_update_ffi::ferrous_update_check_json(
+        ferrous_update_ffi::ferrous_update_check_for_json(
             current.as_ptr(),
             channel.as_ptr(),
             manifest.as_ptr(),
             signature.as_ptr(),
             key.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            kind.as_ptr(),
             &mut out,
         )
     };
@@ -430,15 +511,37 @@ fn interpret(
             .to_string()
     };
     match verdict.reason.as_str() {
-        "update_available" | "no_asset_for_this_build" => {
+        "update_available" => {
             if order != Ordering::Greater || !verdict.newer {
                 return Err(disagreement());
             }
+            // A downloadable release must carry the asset the verifier selected; without it
+            // there is nothing to install, so refuse rather than offer a dead button.
+            let Some(asset) = verdict.asset.clone() else {
+                return Err(
+                    "the update verifier reported an update but selected no asset for this build"
+                        .to_string(),
+                );
+            };
             Ok(Some(Release {
                 version: verdict.version.clone(),
                 url: verdict.notes_url.clone(),
                 channel: verdict.channel.clone(),
                 mandatory: verdict.mandatory,
+                asset: Some(asset),
+            }))
+        }
+        "no_asset_for_this_build" => {
+            if order != Ordering::Greater || !verdict.newer {
+                return Err(disagreement());
+            }
+            // Newer, but nothing downloadable for this build: the notes page is all there is.
+            Ok(Some(Release {
+                version: verdict.version.clone(),
+                url: verdict.notes_url.clone(),
+                channel: verdict.channel.clone(),
+                mandatory: verdict.mandatory,
+                asset: None,
             }))
         }
         "up_to_date" => {
@@ -601,6 +704,372 @@ fn describe_network_error(error: &ureq::Error, what: &str, url: &str) -> String 
         ),
         _ => format!("couldn't download the {what} from {url}: {error}"),
     }
+}
+
+/// One step of an in-app install, for the progress dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallEvent {
+    /// Bytes downloaded so far out of the asset's expected size, and what is happening.
+    Progress {
+        downloaded: u64,
+        total: u64,
+        phase: &'static str,
+    },
+    /// Finished: `Ok` carries a plain-language summary; `Err` is why nothing was installed.
+    Done(Result<String, String>),
+}
+
+/// Starts downloading and installing `release` on a helper thread. The caller polls the returned
+/// receiver once per frame; the thread wakes the UI on every event. Only a release carrying a
+/// verified asset can be installed.
+pub fn start_install(
+    release: Release,
+    ctx: eframe::egui::Context,
+) -> std::sync::mpsc::Receiver<InstallEvent> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("update install".into())
+        .spawn(move || {
+            let outcome = install(&release, &tx);
+            let _ = tx.send(InstallEvent::Done(outcome));
+            ctx.request_repaint();
+        });
+    rx
+}
+
+fn report(tx: &std::sync::mpsc::Sender<InstallEvent>, event: InstallEvent) {
+    let _ = tx.send(event);
+}
+
+fn install(
+    release: &Release,
+    tx: &std::sync::mpsc::Sender<InstallEvent>,
+) -> Result<String, String> {
+    let Some(asset) = &release.asset else {
+        return Err(format!(
+            "Ferrous Studio {} has no downloadable asset for this build, so it cannot be \
+             installed from here. Open the release page instead.",
+            release.version
+        ));
+    };
+    if !is_https_url(&asset.url) {
+        return Err(
+            "the signed manifest's asset URL is not an https:// URL, so it was not downloaded"
+                .to_string(),
+        );
+    }
+    if asset.size == 0 || asset.sha256.len() != 64 {
+        return Err(
+            "the signed manifest's asset has no usable size or hash, so it was not downloaded"
+                .to_string(),
+        );
+    }
+    let folder = TempDir::create()
+        .map_err(|e| format!("could not create a temporary folder for the update download: {e}"))?;
+    let file = folder.0.join(if asset.kind == "portable" {
+        "FerrousStudio-portable.zip"
+    } else {
+        "FerrousStudio-Setup.exe"
+    });
+    download_asset(asset, &file, tx)?;
+    report(
+        tx,
+        InstallEvent::Progress {
+            downloaded: asset.size,
+            total: asset.size,
+            phase: "Verifying",
+        },
+    );
+    verify_asset(&file, asset)?;
+    match asset.kind.as_str() {
+        "installer" => install_installer(&file, asset, tx),
+        "portable" => install_portable(&file, asset, tx),
+        other => Err(format!(
+            "the signed manifest's asset kind \"{other}\" is not installer or portable, so it was not installed"
+        )),
+    }
+}
+
+/// Streams the asset to `file`, reporting progress as whole percentages change. Aborts if the
+/// server sends more than the manifest's expected size.
+fn download_asset(
+    asset: &Asset,
+    file: &Path,
+    tx: &std::sync::mpsc::Sender<InstallEvent>,
+) -> Result<(), String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .https_only(true)
+        .build()
+        .into();
+    let response = agent
+        .get(&asset.url)
+        .header(
+            "User-Agent",
+            concat!("FerrousStudio/", env!("CARGO_PKG_VERSION")),
+        )
+        .config()
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_per_read(Some(Duration::from_secs(120)))
+        .build()
+        .call()
+        .map_err(|e| describe_network_error(&e, "update download", &asset.url))?;
+    let mut reader = response.into_body().into_reader();
+    let mut out = std::fs::File::create(file)
+        .map_err(|e| format!("could not create the update download file: {e}"))?;
+    let mut buf = [0u8; 256 * 1024];
+    let mut downloaded: u64 = 0;
+    let mut last_percent: Option<u64> = None;
+    loop {
+        let n = std::io::Read::read(&mut reader, &mut buf)
+            .map_err(|e| format!("the update download from {} stopped: {e}", asset.url))?;
+        if n == 0 {
+            break;
+        }
+        downloaded = downloaded.saturating_add(n as u64);
+        if downloaded > asset.size {
+            return Err(format!(
+                "the update download from {} sent more than the signed manifest's {} bytes, so it was discarded",
+                asset.url, asset.size
+            ));
+        }
+        out.write_all(&buf[..n])
+            .map_err(|e| format!("could not write the update download: {e}"))?;
+        let percent = downloaded.saturating_mul(100) / asset.size.max(1);
+        if last_percent != Some(percent) {
+            last_percent = Some(percent);
+            report(
+                tx,
+                InstallEvent::Progress {
+                    downloaded,
+                    total: asset.size,
+                    phase: "Downloading",
+                },
+            );
+        }
+    }
+    out.flush()
+        .map_err(|e| format!("could not finish the update download: {e}"))?;
+    if downloaded != asset.size {
+        return Err(format!(
+            "the update download stopped at {downloaded} of {} bytes, so it was discarded",
+            asset.size
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies a downloaded asset with the verifier's streaming hash check. Only `ok: true` may
+/// proceed; the error text is the verifier's own.
+fn verify_asset(file: &Path, asset: &Asset) -> Result<(), String> {
+    let to_string = |e: VerifierFailure| match e {
+        VerifierFailure::Fatal(reason) => reason,
+        VerifierFailure::BadSignature(reason) => reason,
+    };
+    let path = c_string(
+        path_str(file, "the downloaded update path").map_err(to_string)?,
+        "the download path",
+    )
+    .map_err(to_string)?;
+    let hash = c_string(&asset.sha256, "the expected asset hash").map_err(to_string)?;
+    let mut out: *mut c_char = std::ptr::null_mut();
+    // SAFETY: both arguments are live NUL-terminated CStrings; `out` is writable storage.
+    let code = unsafe {
+        ferrous_update_ffi::ferrous_update_verify_asset_json(
+            path.as_ptr(),
+            hash.as_ptr(),
+            asset.size,
+            &mut out,
+        )
+    };
+    if code != ferrous_update_ffi::FERROUS_UPDATE_OK {
+        return Err(last_verifier_error().unwrap_or_else(|| {
+            format!("the downloaded update failed verification (error {code})")
+        }));
+    }
+    if !out.is_null() {
+        // SAFETY: `out` came from this library and has not been freed.
+        unsafe { ferrous_update_ffi::ferrous_update_string_free(out) };
+    }
+    Ok(())
+}
+
+fn install_installer(
+    file: &Path,
+    asset: &Asset,
+    tx: &std::sync::mpsc::Sender<InstallEvent>,
+) -> Result<String, String> {
+    report(
+        tx,
+        InstallEvent::Progress {
+            downloaded: asset.size,
+            total: asset.size,
+            phase: "Installing",
+        },
+    );
+    // Re-verify immediately before launching: the file sat on disk between the two checks.
+    verify_asset(file, asset)?;
+    let status = std::process::Command::new(file)
+        .args([
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            "/CLOSEAPPLICATIONS",
+        ])
+        .status()
+        .map_err(|e| format!("could not start the installer: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "the installer exited with {status}; the old version is still in place"
+        ));
+    }
+    // The [Run] launch entry is skipifsilent, so relaunch ourselves. The installer overwrote
+    // this copy in place when installed; a fresh install lands in Program Files.
+    let exe = installed_exe_path().unwrap_or_else(|| std::env::current_exe().unwrap_or_default());
+    if !exe.as_os_str().is_empty() {
+        let _ = std::process::Command::new(&exe).spawn();
+    }
+    Ok(format!(
+        "Ferrous Studio {} installed. Restarting.",
+        asset_version(asset)
+    ))
+}
+
+/// The exe the installer just wrote: this copy's own path when installed, else the default
+/// `Program Files\Ferrous Studio` location, if it now exists.
+fn installed_exe_path() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if exe
+            .parent()
+            .is_some_and(|dir| dir.join("unins000.exe").is_file())
+        {
+            return Some(exe);
+        }
+    }
+    for var in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+        if let Ok(root) = std::env::var(var) {
+            let candidate = PathBuf::from(root)
+                .join("Ferrous Studio")
+                .join("Ferrous Studio.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn asset_version(asset: &Asset) -> String {
+    // The asset URL carries the version (FerrousStudio-<version>-...); fall back to a generic
+    // summary rather than guessing a version from the file name.
+    let name = asset.url.rsplit('/').next().unwrap_or("Ferrous Studio");
+    name.trim_start_matches("FerrousStudio-")
+        .trim_end_matches("-Setup.exe")
+        .trim_end_matches("-portable-win64.zip")
+        .to_string()
+}
+
+fn install_portable(
+    file: &Path,
+    asset: &Asset,
+    tx: &std::sync::mpsc::Sender<InstallEvent>,
+) -> Result<String, String> {
+    report(
+        tx,
+        InstallEvent::Progress {
+            downloaded: asset.size,
+            total: asset.size,
+            phase: "Extracting",
+        },
+    );
+    verify_asset(file, asset)?;
+    let staging = unique_temp_dir("ferrous-update-staging")
+        .map_err(|e| format!("could not create a temporary folder for the portable update: {e}"))?;
+    extract_portable(file, &staging)?;
+    let dest = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .ok_or_else(|| "could not find this copy's folder to update".to_string())?;
+    let exe = dest.join("Ferrous Studio.exe");
+    let pid = std::process::id();
+    // The running exe cannot be overwritten, so a detached helper waits for this process to
+    // exit, swaps the files, relaunches, and removes the staging folder.
+    let script = portable_swap_script(pid, &staging, &dest, &exe);
+    std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script,
+        ])
+        .spawn()
+        .map_err(|e| format!("could not start the portable update helper: {e}"))?;
+    Ok("Ferrous Studio updated. Restarting.".to_string())
+}
+
+fn unique_temp_dir(prefix: &str) -> std::io::Result<PathBuf> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!(
+        "{prefix}-{}-{stamp}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, AtomicOrdering::Relaxed)
+    ));
+    std::fs::create_dir(&path)?;
+    Ok(path)
+}
+
+/// Extracts the portable zip into `staging`, refusing entries that escape the folder.
+fn extract_portable(zip_path: &Path, staging: &Path) -> Result<(), String> {
+    let file = std::fs::File::open(zip_path)
+        .map_err(|e| format!("could not open the downloaded portable zip: {e}"))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| format!("the downloaded portable zip could not be read: {e}"))?;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("the portable zip could not be read: {e}"))?;
+        let Some(name) = entry.enclosed_name() else {
+            return Err("the portable zip contains a path outside the update folder, so it was not extracted".to_string());
+        };
+        let target = staging.join(name);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&target)
+                .map_err(|e| format!("could not create an update folder: {e}"))?;
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("could not create an update folder: {e}"))?;
+        }
+        let mut out = std::fs::File::create(&target)
+            .map_err(|e| format!("could not write an extracted update file: {e}"))?;
+        std::io::copy(&mut entry, &mut out)
+            .map_err(|e| format!("could not extract the portable update: {e}"))?;
+    }
+    Ok(())
+}
+
+/// PowerShell that waits for `pid` to exit, copies `staging` over `dest`, relaunches `exe`,
+/// and removes the staging folder. Paths are single-quoted with embedded quotes doubled.
+fn portable_swap_script(pid: u32, staging: &Path, dest: &Path, exe: &Path) -> String {
+    let quote = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "''"));
+    format!(
+        "while (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 200 }}; \
+         Copy-Item -Path {staging}\\* -Destination {dest} -Recurse -Force; \
+         Start-Process -FilePath {exe}; \
+         Remove-Item -Path {staging} -Recurse -Force -ErrorAction SilentlyContinue",
+        pid = pid,
+        staging = quote(staging),
+        dest = quote(dest),
+        exe = quote(exe),
+    )
 }
 
 /// A temporary folder that removes itself, so a failed check leaves nothing behind. The name is
@@ -783,11 +1252,15 @@ fn log_check(outcome: &Outcome) {
         } => match &outcome.result {
             Ok(Some(release)) => log::info!(
                 "update: signed manifest verified with key {key_id} (manifest sha256 \
-                 {manifest_sha256}); {} on the {} channel is available{}. Notify-only: nothing was \
-                 downloaded.",
+                 {manifest_sha256}); {} on the {} channel is available{}.{}",
                 release.version,
                 release.channel,
-                if release.mandatory { " (required)" } else { "" }
+                if release.mandatory { " (required)" } else { "" },
+                if release.asset.is_some() {
+                    " The user can install it from the toast."
+                } else {
+                    " No asset for this build; only the notes page is offered."
+                }
             ),
             Ok(None) => log::info!(
                 "update: signed manifest verified with key {key_id} (manifest sha256 \

@@ -1032,6 +1032,7 @@ impl FerrousApp {
                                     ToastAction::Open { label, .. } => label.clone(),
                                     ToastAction::TallLayout => "Use it".to_string(),
                                     ToastAction::Reopen(_) => "↶ Undo".to_string(),
+                                    ToastAction::UpdateNow(_) => "Update now".to_string(),
                                 };
                                 ui.horizontal(|ui| {
                                     if ui.button(label).clicked() {
@@ -1062,8 +1063,55 @@ impl FerrousApp {
             }
             Some(ToastAction::Fix(f)) => self.apply_fix(f),
             Some(ToastAction::Open { url, .. }) => ctx.open_url(egui::OpenUrl::new_tab(url)),
+            Some(ToastAction::UpdateNow(release)) => self.start_update_install(release, ctx),
             None => {}
         }
+    }
+
+    /// Progress for an in-app update download/install, in the same window style as the other
+    /// confirm dialogs. The toast that started it is gone; this is the only feedback until the
+    /// app restarts or a failure toast appears.
+    pub(super) fn update_install_window(&mut self, ctx: &egui::Context) {
+        let Some(install) = &self.update_install else {
+            return;
+        };
+        let (version, downloaded, total, phase) = (
+            install.version.clone(),
+            install.downloaded,
+            install.total,
+            install.phase,
+        );
+        let fraction = if total > 0 {
+            (downloaded as f32 / total as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        egui::Window::new("Updating Ferrous Studio")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(format!("Installing Ferrous Studio {version}…"));
+                ui.label(
+                    RichText::new(format!(
+                        "{phase} — {} of {} MB",
+                        downloaded / 1_048_576,
+                        total / 1_048_576
+                    ))
+                    .small()
+                    .color(theme::muted()),
+                );
+                ui.add(
+                    egui::ProgressBar::new(fraction)
+                        .fill(theme::ok())
+                        .show_percentage(),
+                );
+                ui.label(
+                    RichText::new("The app restarts when the install finishes.")
+                        .small()
+                        .color(theme::muted()),
+                );
+            });
     }
 
     /// Draws Eric's card and applies its reply.
