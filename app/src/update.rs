@@ -31,10 +31,16 @@ use serde::Deserialize;
 /// **separate** from the Authenticode certificate: a stolen code-signing key must not sign manifests, and vice versa
 /// (`docs/SIGNING.md`). During a rotation the next key is appended here and both are accepted; the
 /// list is tried in order, and a burned key is removed the same way.
-const TRUSTED_UPDATE_KEYS: [(&str, &str); 1] = [(
-    "b710919c611278924220045e0f2948e5f0c89194412f2d085cf9c5351795f746",
-    "364410d52fe9f547",
-)];
+const TRUSTED_UPDATE_KEYS: [(&str, &str); 2] = [
+    (
+        "b710919c611278924220045e0f2948e5f0c89194412f2d085cf9c5351795f746",
+        "364410d52fe9f547",
+    ),
+    (
+        "d3dedecf44fcd2deb2c0634774f176422d4e66f1a58a11e0802203c36e8df21c",
+        "77be37c59bb991db",
+    ),
+];
 
 /// The manifest endpoints, one per channel. The `(manifest, manifest.sig)` pair is published
 /// together as assets of a fixed release tag, so the URL stays stable across uploads.
@@ -1102,18 +1108,24 @@ mod tests {
     }
 
     #[test]
-    fn the_trusted_key_id_matches_the_key() {
+    fn the_trusted_key_ids_match_the_keys() {
         use sha2::{Digest, Sha256};
-        let (key_hex, key_id) = TRUSTED_UPDATE_KEYS[0];
-        let raw: Vec<u8> = (0..key_hex.len() / 2)
-            .map(|i| u8::from_str_radix(&key_hex[i * 2..i * 2 + 2], 16).expect("hex"))
-            .collect();
-        assert_eq!(raw.len(), 32);
-        let computed: String = Sha256::digest(&raw)[..8]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        assert_eq!(computed, key_id);
-        assert_eq!(key_id, "364410d52fe9f547");
+        let mut ids = Vec::new();
+        for (key_hex, key_id) in TRUSTED_UPDATE_KEYS {
+            let raw: Vec<u8> = (0..key_hex.len() / 2)
+                .map(|i| u8::from_str_radix(&key_hex[i * 2..i * 2 + 2], 16).expect("hex"))
+                .collect();
+            assert_eq!(raw.len(), 32);
+            let computed: String = Sha256::digest(&raw)[..8]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            assert_eq!(computed, key_id);
+            ids.push(key_id);
+        }
+        // The original key (private half lost, kept only so old manifests still verify) and the
+        // rotation key generated 2026-12-31.
+        assert!(ids.contains(&"364410d52fe9f547"));
+        assert!(ids.contains(&"77be37c59bb991db"));
     }
 }

@@ -47,7 +47,9 @@ Don't edit the file after signing it. Even an added empty line breaks the signat
 
 ## The key
 
-- It is an Ed25519 key. The app trusts key id `364410d52fe9f547`; the full public key is in `app/src/update.rs`.
+- It is an Ed25519 key. The app trusts key ids `364410d52fe9f547` (original, private half lost)
+  and `77be37c59bb991db` (rotation key, generated 2026-12-31); the full public keys are in
+  `app/src/update.rs`. New manifests are signed with the rotation key.
 - The private key is kept outside the repository, on the owner's PC. Keep two backups somewhere offline. It must never go
   into the repository, a build, or a message.
 - It is separate from the certificate used to [sign the program](SIGNING.md), so losing one doesn't lose both.

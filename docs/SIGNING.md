@@ -315,7 +315,9 @@ signature from the channel, verifies the signature over the **exact bytes** with
 a public key compiled into the shell, and reports (no asset download, no
 install, no auto-open). The feed key is separate from the Authenticode
 certificate: `D:\FerrousStudio-Pins\signing\update-ed25519.key`, key id
-`364410d52fe9f547`, signed with `tools/update-manifest.ps1`. The manifest binds
+`77be37c59bb991db` (rotation key, generated 2026-12-31; the original key
+`364410d52fe9f547` was lost and is kept trusted only so old manifests still
+verify), signed with `tools/update-manifest.ps1`. The manifest binds
 product, version, channel, notes_url and each asset's URL, size and SHA-256.
 See [`UPDATE-CHANNEL.md`](UPDATE-CHANNEL.md) for the key, endpoints, signer
 commands and rotation.
