@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 359
-**Total lines:** 269,875
+**Total lines:** 269,995
 
 ## app
 
@@ -14,7 +14,7 @@ files is the most expensive thing a task can do.
 | `app\src\docks.rs` | 4762 | preview_menu, view_menu, History, push, last, sparkline, Smooth, get, retain, fmt_bytes, +34 more |
 | `app\src\settings_diff.rs` | 3426 | Section, label, tab_key, Cost, interrupts, detail, FieldValue, Change, Baseline, capture, +27 more |
 | `app\src\mixer.rs` | 3322 | lin_to_db, db_to_lin, gain_to_pos, pos_to_gain, db_to_meter, Strip, step, tick, clipping, needs_frame, +46 more |
-| `app\src\app\mod.rs` | 2959 | FerrousApp, new, poll_hotkeys, start_update_install, shape_layout, perform |
+| `app\src\app\mod.rs` | 2960 | FerrousApp, new, poll_hotkeys, start_update_install, shape_layout, perform |
 | `app\src\app\preview.rs` | 2177 | Drag, Marquee, needs_preview_repaint, layout_for_mode_change, set_canvas_layout, share_window_device, gpu_preview_override, register_window_preview, picture_rect, preview_is_live, +11 more |
 | `app\src\app\sources.rs` | 1976 | SourceAction, MenuState, menu_text, menu_danger, transform_menu, source_menu, source_look, sources_dock, make_source, new_source, +6 more |
 | `app\src\update.rs` | 1942 | Asset, Release, Verification, Outcome, Checker, start, check_now, poll, InstallEvent, start_install |
@@ -55,6 +55,7 @@ files is the most expensive thing a task can do.
 | `app\src\remote.rs` | 453 | Remote, start, handle_remote |
 | `app\src\app\shell_widgets.rs` | 432 | transition_options, wipe_thumb, open_folder, Lead, secondary_action, secondary_action_with, disclosure_row, mode_switch, fit_rotated, toggle_source_visibility |
 | `app\src\settings_ui\pages\stream.rs` | 430 | output_mode_control, stream_tab, recording_follows, track_pick, show_button |
+| `app\src\app\frame.rs` | 430 | track_window_presents, note_window_present, FramePace, PointerNeed, pointer_need, new, set_max_fps, frame_interval, drag_interval, repaint_floor, +15 more |
 | `app\src\main.rs` | 427 | work_area_points, clamp_size, fit_to_area |
 | `app\src\settings_ui\pending.rs` | 426 | pending_bar, pending_list_height, pending_rows, pending_sentence, pending_row, value_pill, split_unit, cost_chip |
 | `app\src\app\status.rs` | 425 | status_bar |
@@ -64,7 +65,6 @@ files is the most expensive thing a task can do.
 | `app\src\palette.rs` | 381 | Cmd, Item, new, Palette, toggle, show, score, search |
 | `app\src\vst3_ui.rs` | 370 | search_paths, start_scan, add_menu, filter_body |
 | `app\src\report.rs` | 368 | State, open, saved_path, set_saved, set_error, ReportAction, report_problem, report_problem_window, bundle_dir, bundle_name, +4 more |
-| `app\src\app\frame.rs` | 356 | track_window_presents, note_window_present, FramePace, PointerNeed, pointer_need, new, set_max_fps, frame_interval, drag_interval, present, +14 more |
 | `app\src\webdock.rs` | 341 | WebFrame, covered, is_sign_in_popup, open_external, normalize_url, WebDocks, error, reload, sync |
 | `app\src\obs_ui.rs` | 340 | types, properties |
 | `app\src\quips.rs` | 339 | line |
@@ -496,8 +496,8 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-tiktok\src\live\panel\view.rs` | 2987 | View, like, gift, Act, GiftAction, draw, repost_ui, Rows, row |
-| `crates\ferrous-tiktok\src\live\panel.rs` | 2319 | ChatSettings, Tab, Portrait, new, of, LiveChat, is_connected, is_watching, is_live, connect, +3 more |
+| `crates\ferrous-tiktok\src\live\panel\view.rs` | 2988 | View, like, gift, Act, GiftAction, draw, repost_ui, Rows, row |
+| `crates\ferrous-tiktok\src\live\panel.rs` | 2363 | ChatSettings, Tab, Portrait, new, of, LiveChat, is_connected, is_watching, is_live, connect, +3 more |
 | `crates\ferrous-tiktok\src\service\session.rs` | 1438 | DockSettings, used_title, DockConfig, AccountState, is_ready, username, needs_sign_in, LiveStatus, ChatStatus, ChatStats, +26 more |
 | `crates\ferrous-tiktok\src\dock.rs` | 1155 | TikTokDock, new, tiktok_enabled, is_ready, username, is_live, is_starting, needs_sign_in, request_start, cancel_start, +7 more |
 | `crates\ferrous-tiktok\src\live\conn.rs` | 696 | LiveRoom, connect, drain |

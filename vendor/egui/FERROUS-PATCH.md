@@ -39,6 +39,10 @@ the words of a lit row don't touch its edge.
 as possible, so they are smooth without drawing 240 times a second on a fast display. Menus also slide the
 last 6 points into place while they fade in.
 
+`src/context.rs`, `Context::set_repaint_floor`: a repaint request never starts a pass sooner than this after
+the last one started. Animations ask for the next frame at once and rely on presenting to wait for the
+display; where it did not, the window drew 500 to 670 times a second. Input still draws at once.
+
 The change is marked with a `Ferrous patch` comment. Re-vendoring a newer egui means re-applying
 that edit and re-checking the pointer-cost measurement in `docs/RUN-HANDOFF.md`.
 

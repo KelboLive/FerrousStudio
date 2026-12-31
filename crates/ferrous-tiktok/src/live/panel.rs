@@ -2251,6 +2251,50 @@ mod tests {
         }
     }
 
+    /// Hearts swell as they rise. Drawing each at its exact size made new letters for the font
+    /// atlas on every frame: it grew to 8192x8192, was thrown away, and was sent to the card again.
+    #[test]
+    fn hearts_do_not_fill_the_font_atlas() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut c = chat(&rt);
+        c.state = State::Live;
+        c.live_since = Some(Instant::now());
+        c.animate = true;
+        let ctx = egui::Context::default();
+        let (mut uploads, mut pixels) = (0, 0);
+        for n in 0..240 {
+            if n % 10 == 0 {
+                c.apply(Event::Like {
+                    viewer: viewer(n),
+                    count: 5,
+                    room_total: 0,
+                });
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(375.0, 740.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| c.ui(ui, None));
+            // The first second and a half warms the atlas up.
+            for (id, deltas) in std::mem::take(&mut out.textures_delta.set) {
+                if n >= 90 && id == egui::TextureId::default() {
+                    for delta in &deltas {
+                        uploads += 1;
+                        pixels += delta.image.width() * delta.image.height();
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        // 138 uploads and 309,000 pixels at exact sizes; 3 and 263 at whole ones.
+        assert!(uploads < 40, "{uploads} uploads, {pixels} pixels");
+    }
+
     /// Draws the dock at many sizes in every state: nothing may panic, and it settles.
     #[test]
     fn it_draws_at_any_size_in_every_state() {

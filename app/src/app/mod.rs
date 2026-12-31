@@ -1910,6 +1910,7 @@ impl eframe::App for FerrousApp {
         // skip a pass), but its requests land on the same deadline instead of drifting into a
         // second, off-phase frame.
         self.pace.set_max_fps(self.settings.ui.max_fps);
+        ui.ctx().set_repaint_floor(self.pace.repaint_floor());
         self.pace.present();
         // The system monitor samples 1 Hz, and the compositor resolves GPU pass timestamps, only
         // while a dock shows their data: a closed dock means a composition does no timestamp work.

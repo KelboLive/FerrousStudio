@@ -8,6 +8,9 @@ Newest first. What changed for people using the app. Older entries link to work 
 - **TikTok LIVE chat no longer bounces in a busy room.** Once a chat held 2,000 messages, every new one snapped the whole
   list up by a row and let it slide back down. New messages also squashed and pushed each other when several came
   together. Now they arrive at full size, at the same pace, and the list only ever glides up.
+- **A busy TikTok LIVE chat uses much less of the graphics card.** **Settings → Appearance → Window frame rate** now
+  covers everything that moves in the window. Animations used to skip it, and could redraw the whole window more than
+  600 times a second. Floating hearts no longer send new letters to the card on every frame either.
 - The TikTok LIVE counters fade softly from one number to the next. The digits used to be cut off while they changed.
 
 - **A recovered 9:16 recording is joined reliably.** When a recording was interrupted and recovered, its vertical

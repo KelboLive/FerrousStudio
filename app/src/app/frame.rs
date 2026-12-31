@@ -74,6 +74,66 @@ fn picture_delay(interval: Duration, since_present: Duration) -> Duration {
 }
 
 #[test]
+fn an_animation_keeps_to_the_window_frame_rate() {
+    let pace = FramePace::new();
+    let fps = |p: &FramePace| (1.0 / p.repaint_floor().as_secs_f64()).round() as u32;
+    assert_eq!(fps(&pace), 120, "Automatic");
+    for cap in [30, 60, 120, 144, 240] {
+        pace.set_max_fps(cap);
+        assert_eq!(fps(&pace), cap);
+    }
+    // A drag still follows the display, as before.
+    pace.set_pointer_state(true, false);
+    assert_eq!(pace.repaint_floor(), MIN_WAKE);
+}
+
+/// A window whose presents never wait for the display, with something in it that is always moving:
+/// how many passes a second it draws, and how much time the animation believes went by.
+#[cfg(test)]
+fn passes_in_a_second(floor: Duration) -> (u32, f32) {
+    let ctx = egui::Context::default();
+    ctx.set_repaint_floor(floor);
+    let due = Arc::new(parking_lot::Mutex::new(Some(Instant::now())));
+    let wake = due.clone();
+    ctx.set_request_repaint_callback(move |info| {
+        let at = Instant::now() + info.delay;
+        let mut due = wake.lock();
+        *due = Some(due.map_or(at, |d| d.min(at)));
+    });
+    let start = Instant::now();
+    let (mut passes, mut believed) = (0, 0.0);
+    while start.elapsed() < Duration::from_secs(1) {
+        if !due.lock().is_some_and(|d| d <= Instant::now()) {
+            std::thread::sleep(Duration::from_micros(100));
+            continue;
+        }
+        *due.lock() = None;
+        let input = egui::RawInput {
+            time: Some(start.elapsed().as_secs_f64()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            believed += ui.input(|i| i.stable_dt);
+            ui.ctx().request_repaint();
+        });
+        out.textures_delta.clear();
+        passes += 1;
+    }
+    (passes, believed)
+}
+
+#[test]
+fn an_animation_cannot_outrun_the_cap() {
+    let (free, _) = passes_in_a_second(Duration::ZERO);
+    let (capped, believed) = passes_in_a_second(Duration::from_secs(1) / 120);
+    assert!(free > 400, "nothing held it back before: {free}");
+    assert!((40..=125).contains(&capped), "{capped} passes at 120");
+    // Animations step by the time that really passed, not by egui's guess of a 60th.
+    assert!((0.8..1.2).contains(&believed), "{believed} s in one second");
+    eprintln!("PASSES {free} -> {capped}, {believed} s");
+}
+
+#[test]
 fn preview_repaints_are_paced_from_the_previous_window_present() {
     let interval = Duration::from_micros(16_667);
     assert_eq!(picture_delay(interval, Duration::MAX), Duration::ZERO);
@@ -207,6 +267,20 @@ impl FramePace {
         match self.max_fps.load(Ordering::Relaxed) {
             1..60 => self.frame_interval(),
             _ => MIN_WAKE,
+        }
+    }
+
+    /// The shortest time between two frames an animation may ask for. The cap only governed the
+    /// preview: everything that moves asked egui for "the next frame" and left the pace to the
+    /// display, and on a PC where presenting did not wait a busy TikTok chat drew 500 to 670 a
+    /// second. A window on Automatic may still animate at up to 120.
+    pub(super) fn repaint_floor(&self) -> Duration {
+        if self.pointer_down.load(Ordering::Relaxed) {
+            return self.drag_interval();
+        }
+        match self.max_fps.load(Ordering::Relaxed) {
+            0 => Duration::from_secs(1) / 120,
+            _ => self.frame_interval(),
         }
     }
 

@@ -99,7 +99,9 @@ impl Default for WrappedTextureManager {
 impl ContextImpl {
     /// This is where we update the repaint logic.
     fn begin_pass_repaint_logic(&mut self, viewport_id: ViewportId) {
+        let floor = self.repaint_floor;
         let viewport = self.viewports.entry(viewport_id).or_default();
+        viewport.repaint.started = Some(std::time::Instant::now());
 
         core::mem::swap(
             &mut viewport.repaint.prev_causes,
@@ -113,15 +115,15 @@ impl ContextImpl {
             // We are repainting now, so we can wait a while for the next repaint.
             viewport.repaint.repaint_delay = Duration::MAX;
         } else {
-            viewport.repaint.repaint_delay = Duration::ZERO;
+            viewport.repaint.repaint_delay = floor;
             viewport.repaint.outstanding -= 1;
             if viewport_id == ViewportId::ROOT {
-                self.picture.ui_wants(Duration::ZERO);
+                self.picture.ui_wants(floor);
             }
             if let Some(callback) = &self.request_repaint_callback {
                 (callback)(RequestRepaintInfo {
                     viewport_id,
-                    delay: Duration::ZERO,
+                    delay: floor,
                     current_cumulative_pass_nr: viewport.repaint.cumulative_pass_nr,
                 });
             }
@@ -138,12 +140,21 @@ impl ContextImpl {
         viewport_id: ViewportId,
         cause: RepaintCause,
     ) {
+        // Ferrous patch: see [`Context::set_repaint_floor`].
+        let asked = delay;
+        let floor = self.repaint_floor;
+        let since = self
+            .viewports
+            .get(&viewport_id)
+            .and_then(|v| v.repaint.started)
+            .map_or(Duration::MAX, |t| t.elapsed());
+        let delay = delay.max(floor.saturating_sub(since));
         if viewport_id == ViewportId::ROOT {
             self.picture.ui_wants(delay);
         }
         let viewport = self.viewports.entry(viewport_id).or_default();
 
-        if delay == Duration::ZERO {
+        if asked == Duration::ZERO {
             // Each request results in two repaints, just to give some things time to settle.
             // This solves some corner-cases of missing repaints on frame-delayed responses.
             viewport.repaint.outstanding = 1;
@@ -182,7 +193,10 @@ impl ContextImpl {
     fn requested_immediate_repaint_prev_pass(&self, viewport_id: &ViewportId) -> bool {
         self.viewports
             .get(viewport_id)
-            .is_some_and(|v| v.repaint.requested_immediate_repaint_prev_pass())
+            .is_some_and(|v| {
+                v.repaint
+                    .requested_immediate_repaint_prev_pass(self.repaint_floor)
+            })
     }
 
     #[must_use]
@@ -381,6 +395,9 @@ struct ViewportRepaintInfo {
     /// If this was zero, we are repainting as quickly as possible
     /// (as far as we know).
     prev_pass_paint_delay: Duration,
+
+    /// Ferrous patch: when the latest pass started.
+    started: Option<std::time::Instant>,
 }
 
 impl Default for ViewportRepaintInfo {
@@ -399,13 +416,14 @@ impl Default for ViewportRepaintInfo {
             prev_causes: Default::default(),
 
             prev_pass_paint_delay: Duration::MAX,
+            started: None,
         }
     }
 }
 
 impl ViewportRepaintInfo {
-    pub fn requested_immediate_repaint_prev_pass(&self) -> bool {
-        self.prev_pass_paint_delay == Duration::ZERO
+    pub fn requested_immediate_repaint_prev_pass(&self, floor: Duration) -> bool {
+        self.prev_pass_paint_delay <= floor
     }
 }
 
@@ -458,6 +476,8 @@ struct ContextImpl {
 
     /// Ferrous patch: see [`crate::picture_repaint`].
     picture: crate::picture_repaint::PictureRepaint,
+    /// Ferrous patch: see [`Context::set_repaint_floor`].
+    repaint_floor: Duration,
 
     viewport_parents: ViewportIdMap<ViewportId>,
     viewports: ViewportIdMap<ViewportState>,
@@ -524,7 +544,9 @@ impl ContextImpl {
 
         viewport.input = core::mem::take(&mut viewport.input).begin_pass(
             new_raw_input,
-            viewport.repaint.requested_immediate_repaint_prev_pass(),
+            viewport
+                .repaint
+                .requested_immediate_repaint_prev_pass(self.repaint_floor),
             pixels_per_point,
             self.memory.options.input_options,
         );
@@ -2264,6 +2286,14 @@ impl Context {
     #[track_caller]
     pub fn request_repaint_after(&self, duration: Duration) {
         self.request_repaint_after_for(duration, self.viewport_id());
+    }
+
+    /// Ferrous patch: the shortest time between the starts of two passes that a repaint *request*
+    /// may lead to. An animation asks for its next frame at once and leaves the pace to the
+    /// display; where presenting does not wait, that drew the window more than 600 times a second.
+    /// New input still draws at once. Zero (the default) is upstream's behaviour.
+    pub fn set_repaint_floor(&self, floor: Duration) {
+        self.write(|ctx| ctx.repaint_floor = floor);
     }
 
     /// Repaint after this many seconds.

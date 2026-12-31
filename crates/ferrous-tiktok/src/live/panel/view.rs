@@ -2944,7 +2944,8 @@ fn hearts(ui: &egui::Ui, look: &Look, feed: Rect, view: &mut View) {
         let mut q = p.clone();
         q.multiply_opacity(smoother(t * 7.0) * (1.0 - smoother((t - 0.45) / 0.55)));
         let ink = [PINK, Color32::from_rgb(255, 143, 176), CYAN][(h.seed * 2.99) as usize];
-        let side = (17.0 + 13.0 * h.seed) * (0.6 + 0.4 * smoother(t * 5.0));
+        // Whole points: every other size is one more letter in the font atlas, on every frame.
+        let side = ((17.0 + 13.0 * h.seed) * (0.6 + 0.4 * smoother(t * 5.0))).round();
         look.icon(&q, at, side, Icon::Heart, ink);
     }
     // Slow enough that half the screen's rate is as smooth.
