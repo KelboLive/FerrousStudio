@@ -26,6 +26,8 @@ use view::{GiftAction, Rows, View};
 /// a cent per diamond. Shown only as a rough "≈" figure, and can be turned off.
 pub const USD_PER_DIAMOND: f64 = 0.005;
 const FEED_MAX: usize = 2_000;
+/// Space above each chat row but the first, at a text scale of 1.
+const ROW_GAP: f32 = 13.0;
 /// Viewer samples kept for the graph (one every 10 s = 1 hour).
 const GRAPH_MAX: usize = 360;
 /// Gift pictures kept as textures, and failed URLs remembered, before the oldest is evicted.
@@ -170,6 +172,8 @@ struct Item {
     at: String,
     /// When its entrance begins; a short burst is staggered so rows can be read.
     born: Instant,
+    /// Makes room for itself as it appears, because it does so between other messages.
+    opens: bool,
     /// A large gift enters the feed when its takeover leaves the top.
     receipt_pending: bool,
     /// Height measured when this row was last laid out. Rows in the window refresh it every frame;
@@ -763,9 +767,31 @@ impl LiveChat {
         }
     }
 
+    /// The oldest message is gone from above the view, so the scroll position moves up with the
+    /// rest. Without this a full chat snapped up by a whole row on every message and slid back.
+    fn forget_height(&mut self, old: &Item) {
+        let shown =
+            shows(&self.settings, &old.kind)
+                && self.workflow.filter.as_ref().is_none_or(
+                    |f| matches!(&old.kind, Kind::Chat { viewer, .. } if viewer.id == f.0),
+                );
+        if !shown || old.receipt_pending {
+            return;
+        }
+        let k = self.settings.text_scale;
+        let row = old
+            .height
+            .unwrap_or_else(|| estimate_row_height(&old.kind, k, self.feed_width))
+            + ROW_GAP * k;
+        self.shown_offset = (self.shown_offset - row).max(0.0);
+        self.eased_target = (self.eased_target - row).max(0.0);
+    }
+
     fn push(&mut self, kind: Kind) {
         if self.feed.len() == FEED_MAX {
-            self.feed.pop_front();
+            if let Some(old) = self.feed.pop_front() {
+                self.forget_height(&old);
+            }
         }
         if !self.follow && shows(&self.settings, &kind) {
             self.unseen += 1;
@@ -792,6 +818,7 @@ impl LiveChat {
             kind,
             at: chrono::Local::now().format("%-I:%M %p").to_string(),
             born,
+            opens: receipt_pending,
             receipt_pending,
             height: None,
         });
@@ -899,9 +926,10 @@ impl LiveChat {
                                 .any(|big| big.key == key && big.gift.id == gift.id)
                         {
                             item.receipt_pending = true;
+                            item.opens = true;
                         }
-                        // The line's text (count, combo suffix) changed, so its cached height is stale.
-                        item.height = None;
+                        // The line's text (count, combo suffix) changed. Its last height stays until
+                        // it is drawn again: a rough estimate in between made the chat twitch.
                     }
                     None => self.push(Kind::Gift {
                         viewer,
@@ -1166,10 +1194,12 @@ impl LiveChat {
             }
         }
 
-        // Each row owns its leading gap. A new row grows both its content and its gap from zero,
-        // so the existing chat and the scroll target move continuously, even before the feed fills
-        // the dock. Rows outside the viewport still use their measured height or an estimate.
-        let spacing = 13.0 * k;
+        // Each row owns its leading gap. A new message has its full height at once and only fades
+        // in: it lands below the edge and the glide brings it up, so nothing but the list moves.
+        // (Rows that grew squashed each other, and pushed one another down when several came
+        // together.) A gift's receipt opens between messages that are already there, so that one
+        // does grow. Rows outside the viewport still use their measured height or an estimate.
+        let spacing = ROW_GAP * k;
         let mut revealing = false;
         self.row_heights.clear();
         self.row_heights.reserve(self.visible.indices.len());
@@ -1185,7 +1215,8 @@ impl LiveChat {
             };
             revealing |= !item.receipt_pending && progress < 1.0;
             let gap = if position == 0 { 0.0 } else { spacing };
-            self.row_heights.push((full + gap) * progress);
+            let open = if item.opens { progress } else { 1.0 };
+            self.row_heights.push((full + gap) * open);
         }
         if revealing {
             ui.ctx().request_repaint();
@@ -1259,17 +1290,14 @@ impl LiveChat {
                 let full = feed[i]
                     .height
                     .unwrap_or_else(|| estimate_row_height(&feed[i].kind, k, width));
-                let gap = if position == 0 {
-                    0.0
-                } else {
-                    spacing * progress
-                };
+                let open = if feed[i].opens { progress } else { 1.0 };
+                let gap = if position == 0 { 0.0 } else { spacing * open };
                 let (slot, _) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), heights[position]),
                     egui::Sense::hover(),
                 );
                 let body = egui::Rect::from_min_size(
-                    slot.min + egui::vec2(0.0, gap + (1.0 - progress) * 9.0 * k),
+                    slot.min + egui::vec2(0.0, gap + (1.0 - open) * 9.0 * k),
                     egui::vec2(slot.width(), full),
                 );
                 let clip = slot.intersect(ui.clip_rect());
@@ -1396,7 +1424,7 @@ fn name_color(id: i64) -> Color32 {
     NAMES[(id.unsigned_abs() % NAMES.len() as u64) as usize]
 }
 
-/// A new row expands its layout and fades in over the same short interval.
+/// How far a new row has faded in (and, for a gift's receipt, opened).
 fn entrance(born: Instant, now: Instant, animate: bool) -> f32 {
     if animate {
         ease(now.saturating_duration_since(born).as_secs_f32() / 0.42)
@@ -1850,6 +1878,7 @@ mod tests {
             kind: Kind::Note("note".into()),
             at: "12:34".into(),
             born: Instant::now(),
+            opens: false,
             receipt_pending: false,
             height: None,
         });
@@ -1865,6 +1894,7 @@ mod tests {
             },
             at: "12:34".into(),
             born: Instant::now(),
+            opens: false,
             receipt_pending: false,
             height: None,
         });
@@ -1879,6 +1909,7 @@ mod tests {
             },
             at: "12:34".into(),
             born: Instant::now(),
+            opens: false,
             receipt_pending: false,
             height: None,
         });
@@ -1898,6 +1929,7 @@ mod tests {
             },
             at: "12:34".into(),
             born: Instant::now(),
+            opens: false,
             receipt_pending: false,
             height: None,
         });
@@ -2036,9 +2068,9 @@ mod tests {
         assert_eq!(old.tab, Tab::Questions);
     }
 
-    /// The rendered feed itself expands a new row, then leaves it at a stable height.
+    /// A message takes its place at once; a gift's receipt opens between the others.
     #[test]
-    fn a_new_chat_row_grows_into_the_feed_and_settles() {
+    fn a_new_chat_row_has_its_height_at_once_and_a_receipt_opens() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -2050,8 +2082,9 @@ mod tests {
             text: "hello from chat".into(),
         });
         let ctx = egui::Context::default();
-        let mut height = |born: Instant, animate: bool| {
+        let mut height = |born: Instant, animate: bool, opens: bool| {
             c.feed[0].born = born;
+            c.feed[0].opens = opens;
             c.animate = animate;
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -2065,11 +2098,157 @@ mod tests {
             assert!(c.feed[0].height.unwrap_or_default() > 0.0);
             c.row_heights[0]
         };
-        let waiting = height(Instant::now() + Duration::from_millis(100), true);
-        let entering = height(Instant::now() - Duration::from_millis(210), true);
-        let settled = height(Instant::now() - Duration::from_secs(1), true);
+        let soon = Instant::now() + Duration::from_millis(100);
+        let half = Instant::now() - Duration::from_millis(210);
+        // The first frame goes by an estimate; drawing the row measures it.
+        height(soon, true, false);
+        let settled = height(Instant::now() - Duration::from_secs(1), true, false);
+        assert_eq!(height(soon, true, false), settled);
+        let (waiting, entering) = (height(soon, true, true), height(half, true, true));
         assert!(waiting < entering && entering < settled);
-        assert_eq!(height(Instant::now(), false), settled);
+        assert_eq!(height(Instant::now(), false, true), settled);
+    }
+
+    /// Where a painted text sits, looked up in what egui was really told to draw.
+    fn painted_at(shapes: &[egui::epaint::ClippedShape], words: &str) -> Option<f32> {
+        fn find(shape: &egui::Shape, words: &str) -> Option<f32> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == words => Some(t.pos.y),
+                egui::Shape::Vec(all) => all.iter().find_map(|s| find(s, words)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|s| find(&s.shape, words))
+    }
+
+    /// Runs the dock for three seconds at 60 a second with `arrive` feeding it, and returns how the
+    /// messages on screen moved: (largest step in one frame, total distance moved back down,
+    /// largest empty space under the newest message).
+    fn motion(before: usize, mut arrive: impl FnMut(&mut LiveChat, usize)) -> (f32, f32, f32) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut c = chat(&rt);
+        c.state = State::Live;
+        c.live_since = Some(Instant::now());
+        for i in 0..before {
+            c.apply(Event::Chat {
+                viewer: viewer(i as i64 % 40),
+                text: format!("message {i}"),
+            });
+        }
+        let old = Instant::now() - Duration::from_secs(5);
+        c.arrival_tail = old;
+        c.animate = true;
+        for item in &mut c.feed {
+            item.born = old;
+        }
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |c: &mut LiveChat| {
+            time += 1.0 / 60.0;
+            let input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(375.0, 740.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| c.ui(ui, None));
+            out.textures_delta.clear();
+            std::thread::sleep(Duration::from_millis(16));
+            let mut at = std::collections::HashMap::new();
+            for item in c.feed.iter().rev().take(14) {
+                if let Kind::Chat { text, .. } = &item.kind {
+                    if let Some(y) = painted_at(&out.shapes, text) {
+                        at.insert(text.clone(), y);
+                    }
+                }
+            }
+            at
+        };
+        for _ in 0..120 {
+            frame(&mut c);
+        }
+        let mut was = frame(&mut c);
+        let rest = was.values().copied().fold(0.0, f32::max);
+        let (mut step, mut down, mut empty) = (0.0_f32, 0.0_f32, 0.0_f32);
+        for n in 0..180 {
+            arrive(&mut c, n);
+            let now = frame(&mut c);
+            let moved: Vec<f32> = was
+                .iter()
+                .filter_map(|(k, y)| now.get(k).map(|z| z - y))
+                .collect();
+            let up = moved.iter().copied().fold(0.0, f32::min);
+            let dn = moved.iter().copied().fold(0.0, f32::max);
+            step = step.max(-up).max(dn);
+            if dn > 0.3 {
+                down += dn;
+            }
+            empty = empty.max(rest - now.values().copied().fold(0.0, f32::max));
+            was = now;
+        }
+        (step, down, empty)
+    }
+
+    fn three_a_second(c: &mut LiveChat, n: usize) {
+        if n % 20 == 0 {
+            c.apply(Event::Chat {
+                viewer: viewer(7),
+                text: format!("new {n}"),
+            });
+        }
+    }
+
+    fn in_threes(c: &mut LiveChat, n: usize) {
+        if n % 60 == 0 {
+            for i in 0..3 {
+                c.apply(Event::Chat {
+                    viewer: viewer(7),
+                    text: format!("new {n} {i}"),
+                });
+            }
+        }
+    }
+
+    fn with_a_combo(c: &mut LiveChat, n: usize) {
+        three_a_second(c, n);
+        if n % 12 == 5 {
+            c.apply(Event::Gift {
+                viewer: viewer(9),
+                gift: GiftInfo {
+                    id: 5655,
+                    name: "Rose".into(),
+                    image_url: String::new(),
+                    diamonds: 1,
+                },
+                count: 1 + n as u32 / 12,
+                streak_done: false,
+                group_id: 77,
+            });
+        }
+    }
+
+    /// A full chat drops its oldest message for every new one. That used to snap the whole list up by
+    /// a row (165 px for three at once) and let it slide back; a short one only pushed new rows down.
+    #[test]
+    fn a_busy_chat_only_glides_up() {
+        for before in [60, FEED_MAX] {
+            for (name, arrive) in [
+                ("steady", three_a_second as fn(&mut LiveChat, usize)),
+                ("in threes", in_threes),
+                ("with a gift combo", with_a_combo),
+            ] {
+                let (step, down, empty) = motion(before, arrive);
+                let seen = format!("{before} {name}: step {step}, down {down}, empty {empty}");
+                assert!(down < 1.0, "it slid back down: {seen}");
+                // Generous: a slow machine draws fewer, larger steps. A row is 55 px.
+                assert!(step < 40.0, "it jumped: {seen}");
+                assert!(empty < 40.0, "it left a hole at the bottom: {seen}");
+            }
+        }
     }
 
     /// Draws the dock at many sizes in every state: nothing may panic, and it settles.

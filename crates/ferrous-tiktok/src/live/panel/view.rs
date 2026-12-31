@@ -618,9 +618,9 @@ impl LiveChat {
                 let diamonds = group(self.stats.diamonds);
                 let cents = (self.dollars(self.stats.diamonds) * 100.0).round() as u64;
                 let money = format!("${:.2}", cents as f64 / 100.0);
-                view.viewers.set(self.stats.viewers, &viewers, m.animate);
-                view.diamonds.set(self.stats.diamonds, &diamonds, m.animate);
-                view.cents.set(cents, &money, m.animate);
+                view.viewers.set(&viewers, m.animate);
+                view.diamonds.set(&diamonds, m.animate);
+                view.cents.set(&money, m.animate);
                 for roll in [&mut view.viewers, &mut view.diamonds, &mut view.cents] {
                     m.moving |= roll.tick(m.dt);
                 }
@@ -708,9 +708,9 @@ impl LiveChat {
         let cents = (self.dollars(self.stats.diamonds) * 100.0).round() as u64;
         let money = format!("${}.{:02}", group(cents / 100), cents % 100);
         let (viewers, diamonds) = (compact(self.stats.viewers), compact(self.stats.diamonds));
-        view.viewers.set(self.stats.viewers, &viewers, m.animate);
-        view.diamonds.set(self.stats.diamonds, &diamonds, m.animate);
-        view.cents.set(cents, &money, m.animate);
+        view.viewers.set(&viewers, m.animate);
+        view.diamonds.set(&diamonds, m.animate);
+        view.cents.set(&money, m.animate);
         for roll in [&mut view.viewers, &mut view.diamonds, &mut view.cents] {
             m.moving |= roll.tick(m.dt);
         }
