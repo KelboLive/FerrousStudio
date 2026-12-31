@@ -5,7 +5,7 @@ One row per `FERROUS_*` variable read in code, with the file and line that reads
 The value each variable takes is decided at the read site — read the line before changing
 a default.
 
-**Total variables:** 108
+**Total variables:** 109
 
 | variable | read at |
 |---|---|
@@ -103,6 +103,7 @@ a default.
 | `FERROUS_REBUILD_STORM` | `crates\ferrous-engine\examples\device_loss_probe.rs:162`, `crates\ferrous-render\src\health.rs:358` |
 | `FERROUS_REBUILD_TRACE` | `crates\ferrous-engine\examples\device_loss_probe.rs:166`, `crates\ferrous-engine\src\lib.rs:10125` |
 | `FERROUS_REPLAY_RING` | `crates\ferrous-output\tests\replay_save_cost.rs:28` |
+| `FERROUS_REVIEW_MOTION` | `crates\ferrous-tiktok\src\live\panel\review.rs:184` |
 | `FERROUS_SEG_DEBUG` | `crates\ferrous-render\src\gpu\timing.rs:224` |
 | `FERROUS_SHARED_CANVAS` | `crates\ferrous-engine\src\lib.rs:7178` |
 | `FERROUS_SKIP_VP_BLIT` | `crates\ferrous-nvenc\src\fabric.rs:1055` |
