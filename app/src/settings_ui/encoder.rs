@@ -112,7 +112,11 @@ pub fn encoder_editor(
                         for info in &available {
                             if last_vendor != Some(info.vendor) {
                                 let vendor = RichText::new(info.vendor.label());
-                                ui.label(vendor.font(theme::font_ui(13.0)).color(theme::muted()));
+                                ui.label(
+                                    vendor
+                                        .font(theme::font_ui(theme::TYPE_SECONDARY))
+                                        .color(theme::muted()),
+                                );
                                 last_vendor = Some(info.vendor);
                             }
                             let on = e.encoder == info.name;

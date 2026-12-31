@@ -92,7 +92,7 @@ impl SettingsWindow {
         ui.horizontal(|ui| {
             crate::presets_ui::quick_row(ui, &mut self.presets, &mut self.draft, probe);
         });
-        ui.add_space(6.0);
+        ui.add_space(theme::row_gap());
         let r = &mut self.draft.record;
         card(ui, |ui| {
             let what = "Records with the encoder and bitrate from the Stream page";

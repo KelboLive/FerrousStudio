@@ -177,7 +177,7 @@ impl PresetsUi {
                         let at = |dy: f32| egui::pos2(r.left(), r.center().y + dy);
                         let name = theme::font_display(theme::TYPE_BODY);
                         let what = presets::summary(&e.preset.encoder);
-                        let small = theme::font_ui(13.0);
+                        let small = theme::font_ui(theme::TYPE_SECONDARY);
                         kit::one_line(p, at(-9.5), &e.preset.name, name, theme::text(), r.width());
                         kit::one_line(p, at(10.0), &what, small, theme::muted(), r.width());
                     });
@@ -234,7 +234,7 @@ impl PresetsUi {
         settings: &mut Settings,
         probe: &ProbeState,
     ) {
-        ui.add_space(6.0);
+        ui.add_space(theme::row_gap());
         sheet::group(ui, "Which one is best on this PC?");
         kit::note(ui, "Records the same video with each one, then shows how fast it was and how close it looks to the original.");
         let running = self.run.as_ref().is_some_and(|r| !r.lock().done);
@@ -398,7 +398,7 @@ impl PresetsUi {
                     {
                         use_it = Some(i);
                     }
-                    if ui.button("Save as preset").clicked() {
+                    if kit::button(ui, None, "Save as preset").clicked() {
                         save_it = Some(i);
                     }
                     ui.end_row();

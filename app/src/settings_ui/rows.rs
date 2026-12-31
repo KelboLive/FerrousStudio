@@ -15,7 +15,7 @@ pub(super) fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
         add(ui);
         ui.add_space(-6.0);
     });
-    ui.add_space(6.0);
+    ui.add_space(theme::row_gap());
 }
 
 /// The name of a group of settings, over its card.
@@ -29,7 +29,7 @@ pub(super) fn title(ui: &mut Ui, text: &str) {
                 .color(theme::text()),
         );
     });
-    ui.add_space(4.0);
+    ui.add_space(theme::SPACE_XS);
 }
 
 /// One setting. The control is laid out from the right edge (its last part first); with no room
@@ -75,8 +75,14 @@ pub(super) fn row_with(
             theme::text(),
             room,
         );
-        let w =
-            (!what.is_empty()).then(|| p.layout(what.to_owned(), theme::font_ui(13.0), ink, room));
+        let w = (!what.is_empty()).then(|| {
+            p.layout(
+                what.to_owned(),
+                theme::font_ui(theme::TYPE_SECONDARY),
+                ink,
+                room,
+            )
+        });
         (n, w)
     };
     let place = |ui: &mut Ui, rect: Rect, layout| {
@@ -279,7 +285,7 @@ pub(super) fn segments(
         chosen,
         &vec![true; labels.len()],
         &vec![None; labels.len()],
-        theme::font_ui(13.0),
+        theme::font_ui(theme::TYPE_SECONDARY),
         34.0,
     )
 }
@@ -393,7 +399,7 @@ pub(super) fn place(
         &p,
         pos2(x, tile.center().y + 10.0),
         if off { "Off" } else { what },
-        theme::font_ui(13.0),
+        theme::font_ui(theme::TYPE_SECONDARY),
         theme::muted(),
         end - x,
     );
@@ -403,14 +409,14 @@ pub(super) fn place(
         pos2(r.right() - 14.0, y),
         egui::Align2::RIGHT_CENTER,
         word,
-        theme::font_display(13.0),
+        theme::font_display(theme::TYPE_SECONDARY),
         theme::accent(),
     );
     kit::one_line(
         &p,
         pos2(r.left() + 14.0, y),
         foot,
-        theme::font_ui(13.0),
+        theme::font_ui(theme::TYPE_SECONDARY),
         theme::text(),
         e.left() - r.left() - 22.0,
     );

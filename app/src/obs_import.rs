@@ -167,7 +167,7 @@ impl Wizard {
                     "Picture size, frame rate, bitrates and the recordings folder.",
                 );
             }
-            ui.add_space(4.0);
+            ui.add_space(theme::SPACE_XS);
             tip(
                 ui,
                 Icon::Lock,
@@ -178,7 +178,7 @@ impl Wizard {
                 Icon::Copy,
                 "Everything arrives as something new, so nothing you have here is replaced.",
             );
-            ui.add_space(4.0);
+            ui.add_space(theme::SPACE_XS);
             ui.horizontal(|ui| {
                 if kit::button(ui, Some(Icon::Folder), "Use another folder").clicked() {
                     if let Some(dir) = rfd::FileDialog::new().pick_folder() {
@@ -395,7 +395,7 @@ fn count(ui: &mut egui::Ui, w: f32, n: usize, name: &str) {
     p.rect_filled(r, theme::radius_card(), theme::card_fill());
     theme::raise(p, r, theme::radius_card());
     let x = r.left() + 14.0;
-    let big = theme::font_display(25.0);
+    let big = theme::font_display(theme::TYPE_FIGURE);
     kit::one_line(
         p,
         egui::pos2(x, r.top() + 27.0),
@@ -404,7 +404,7 @@ fn count(ui: &mut egui::Ui, w: f32, n: usize, name: &str) {
         theme::text(),
         w,
     );
-    let small = theme::font_ui(13.0);
+    let small = theme::font_ui(theme::TYPE_SECONDARY);
     kit::one_line(
         p,
         egui::pos2(x, r.top() + 53.0),

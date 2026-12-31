@@ -515,17 +515,18 @@ impl FerrousApp {
         // only cue.
         let spoken = text.clone();
         ui.add_space(2.0);
-        let resp =
-            ui.add(
-                egui::Label::new(RichText::new(text).font(theme::font_ui(10.5)).color(
-                    if is_error {
+        let resp = ui.add(
+            egui::Label::new(
+                RichText::new(text)
+                    .font(theme::font_ui(theme::TYPE_MICRO))
+                    .color(if is_error {
                         theme::warn()
                     } else {
                         theme::muted()
-                    },
-                ))
-                .truncate(),
-            );
+                    }),
+            )
+            .truncate(),
+        );
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Status, true, spoken.clone()));
         resp.on_hover_text(tip);
     }

@@ -196,7 +196,7 @@ pub(super) fn canvas_edit_switch_ui(
     };
     ui.label(
         RichText::new("You're editing")
-            .font(theme::font_ui(13.0))
+            .font(theme::font_ui(theme::TYPE_SECONDARY))
             .color(theme::muted()),
     );
     let mut picked = None;
@@ -280,7 +280,14 @@ fn canvas_tile(
     let title = theme::font_display(theme::TYPE_BODY);
     crate::kit::one_line(p, at(-8.5), name, title, ink, room);
     let size = format!("{cw} \u{d7} {ch}");
-    crate::kit::one_line(p, at(9.5), &size, theme::font_ui(12.5), soft, room);
+    crate::kit::one_line(
+        p,
+        at(9.5),
+        &size,
+        theme::font_ui(theme::TYPE_MICRO),
+        soft,
+        room,
+    );
     resp.widget_info(|| {
         let label = format!("Edit the {name} canvas");
         egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, chosen, label)

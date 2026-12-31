@@ -158,7 +158,7 @@ impl Wizard {
                 for n in &rec.notes {
                     kit::note(ui, n);
                 }
-                ui.add_space(4.0);
+                ui.add_space(theme::SPACE_XS);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     if sheet::act(ui, "Use these", true, true) {
                         let new = autoconfig::apply(&self.base, &rec, self.goal);

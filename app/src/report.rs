@@ -108,7 +108,7 @@ fn show(ctx: &egui::Context, st: &mut State) -> ReportAction {
                 "Ferrous Studio does not send anything anywhere. A diagnostics bundle is a zip \
                  written to this PC, and you decide whether to attach it to an issue.",
             );
-            ui.add_space(6.0);
+            ui.add_space(theme::row_gap());
             ui.label(
                 RichText::new(
                     "The zip holds the current and previous log, your settings with stream keys \
@@ -164,7 +164,7 @@ fn show(ctx: &egui::Context, st: &mut State) -> ReportAction {
                 }
             });
 
-            ui.add_space(6.0);
+            ui.add_space(theme::row_gap());
             if let Some(e) = &error {
                 ui.colored_label(theme::warn(), e);
             } else if let Some(path) = &saved {
@@ -192,7 +192,7 @@ fn show(ctx: &egui::Context, st: &mut State) -> ReportAction {
             {
                 close = true;
             }
-            ui.add_space(4.0);
+            ui.add_space(theme::SPACE_XS);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Close").clicked() {
                     close = true;

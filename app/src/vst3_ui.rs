@@ -206,7 +206,7 @@ pub fn add_menu(ui: &mut egui::Ui) -> Option<AudioFilter> {
         }
         drop(l);
         ui.separator();
-        if ui.button("Rescan").clicked() {
+        if crate::kit::button(ui, None, "Rescan").clicked() {
             start_scan(true);
         }
     });
@@ -265,12 +265,12 @@ pub fn filter_body(
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let can = p.has_editor();
-            let r = ui.add_enabled(can, egui::Button::new("Open plugin editor"));
-            let r = if can {
-                r
-            } else {
-                r.on_disabled_hover_text("Plugin editors open on Windows")
-            };
+            let mut r = ui
+                .add_enabled_ui(can, |ui| crate::kit::button(ui, None, "Open plugin editor"))
+                .inner;
+            if !can {
+                r = r.on_disabled_hover_text("Plugin editors open on Windows");
+            }
             if r.clicked() {
                 if let Err(e) = p.open_editor(&format!("{name} · Ferrous Studio")) {
                     log::warn!("VST3 editor: {e:#}");

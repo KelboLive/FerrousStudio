@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 357
-**Total lines:** 267,243
+**Total lines:** 267,353
 
 ## app
 
@@ -15,7 +15,7 @@ files is the most expensive thing a task can do.
 | `app\src\settings_diff.rs` | 3418 | Section, label, tab_key, Cost, interrupts, detail, FieldValue, Change, Baseline, capture, +27 more |
 | `app\src\mixer.rs` | 3302 | lin_to_db, db_to_lin, gain_to_pos, pos_to_gain, db_to_meter, Strip, step, tick, clipping, needs_frame, +46 more |
 | `app\src\app\mod.rs` | 2945 | FerrousApp, new, poll_hotkeys, start_update_install, shape_layout, perform |
-| `app\src\app\preview.rs` | 2159 | Drag, Marquee, needs_preview_repaint, layout_for_mode_change, set_canvas_layout, share_window_device, gpu_preview_override, register_window_preview, picture_rect, preview_is_live, +11 more |
+| `app\src\app\preview.rs` | 2163 | Drag, Marquee, needs_preview_repaint, layout_for_mode_change, set_canvas_layout, share_window_device, gpu_preview_override, register_window_preview, picture_rect, preview_is_live, +11 more |
 | `app\src\app\sources.rs` | 1960 | SourceAction, MenuState, menu_text, menu_danger, transform_menu, source_menu, source_look, sources_dock, make_source, new_source, +6 more |
 | `app\src\update.rs` | 1942 | Asset, Release, Verification, Outcome, Checker, start, check_now, poll, InstallEvent, start_install |
 | `app\src\helper.rs` | 1912 | Severity, label, color, SettingsTab, key, Fix, hint, is_none, Advice, EngineStatus, +10 more |
@@ -24,16 +24,16 @@ files is the most expensive thing a task can do.
 | `app\src\canvas_handles.rs` | 1629 | HandleKind, index, fraction, is_corner, is_rotate, HandleMode, HandleHit, edges_collapsed, box_rect, handles_for, +24 more |
 | `app\src\layout.rs` | 1535 | Dock, id, title, is_canvas, Preset, is_tall, label, build, Layout, load, +26 more |
 | `app\src\eric.rs` | 1330 | Prefs, from_settings, motion, Mood, tilt, Eyes, Mouth, Light, React, Face, +12 more |
-| `app\src\app\dialogs.rs` | 1289 | report_window, add_source_window, projector_window, resize_confirm_window, source_projector_window, session_prompt_window, obs_wizard_window, import_report_window, mixer_rename_window, stop_question, +6 more |
-| `app\src\kit.rs` | 1159 | card, heading, one_line, note, trouble, label, pair, field, form_menu, menu_group, +24 more |
+| `app\src\app\dialogs.rs` | 1311 | report_window, add_source_window, projector_window, resize_confirm_window, source_projector_window, session_prompt_window, obs_wizard_window, import_report_window, mixer_rename_window, stop_question, +6 more |
+| `app\src\kit.rs` | 1165 | card, heading, one_line, note, trouble, label, pair, field, form_menu, menu_group, +24 more |
 | `app\src\tray.rs` | 1159 | ShellApp, new |
 | `app\src\setup.rs` | 1061 | Platform, Outcome, Setup, Around, new, show |
-| `app\src\app\controls.rs` | 994 | StartKind, ReplayFollow, replay_with_stream, start_in_background, is_starting, poll_starts, live_output_running, set_output_mode, has_output_switch, output_switch, +6 more |
-| `app\src\theme.rs` | 969 | Palette, high_contrast, patterns, calm, fade_time, system_calm, sync_access, set, bg, panel, +69 more |
+| `app\src\app\controls.rs` | 995 | StartKind, ReplayFollow, replay_with_stream, start_in_background, is_starting, poll_starts, live_output_running, set_output_mode, has_output_switch, output_switch, +6 more |
+| `app\src\theme.rs` | 981 | Palette, high_contrast, patterns, calm, fade_time, system_calm, sync_access, set, bg, panel, +70 more |
 | `app\src\app\canvas_edit.rs` | 935 | CropView, View, screen, readout, guides, ghost, hover_outline, marquee, member_outline, selection, +12 more |
 | `app\src\canvas_drag.rs` | 892 | canvas_threshold, Axis, GuideKind, SnapTarget, new, item_targets, SnapSet, add_item, targets, Guide, +16 more |
-| `app\src\filters_ui.rs` | 865 | editor, audio_filters |
-| `app\src\docks\view.rs` | 795 | choose_stats, stats_header, stat_cards, OutputRow, outputs, figures, Line, last_minute, Cost, costs, +2 more |
+| `app\src\filters_ui.rs` | 866 | editor, audio_filters |
+| `app\src\docks\view.rs` | 802 | choose_stats, stats_header, stat_cards, OutputRow, outputs, figures, Line, last_minute, Cost, costs, +2 more |
 | `app\src\settings_ui\capability.rs` | 753 | recommended_value, recommended_diff_rows, recommended_summary, reset_changes, reset_to_recommended, reset_enabled, reset_hover, effective_encoders, worse, canvas_verdicts, +9 more |
 | `app\src\settings_ui\pages\hotkeys.rs` | 736 | process_hotkey_capture, hotkeys_tab, CaptureResult, is_modifier_token, normalize_chord, canonical_key, validate_chord, capture_into, key_token, hotkey_issues, +1 more |
 | `app\src\history.rs` | 729 | Faders, History, new, reset, note_faders, faders, undo_label, redo_label, due, observe, +7 more |
@@ -51,18 +51,18 @@ files is the most expensive thing a task can do.
 | `app\src\app\scenes.rs` | 482 | Place, Template, Rename, start_rename, scenes_dock, add_scene_from_template, place_pending |
 | `app\src\settings_ui\home.rs` | 478 | HomeRow, HomeCard, encoder_summary, capability_summary, device_label, track_summary, home_cards, home_card, preset_card, home_page, +2 more |
 | `app\src\obs_import.rs` | 468 | Outcome, Done, Wizard, open, finish, ui |
-| `app\src\settings_ui\rows.rs` | 455 | card, title, row, row_with, flag, pick, text, number, size, segments, +4 more |
+| `app\src\settings_ui\rows.rs` | 461 | card, title, row, row_with, flag, pick, text, number, size, segments, +4 more |
 | `app\src\remote.rs` | 449 | Remote, start, handle_remote |
 | `app\src\app\shell_widgets.rs` | 432 | transition_options, wipe_thumb, open_folder, Lead, secondary_action, secondary_action_with, disclosure_row, mode_switch, fit_rotated, toggle_source_visibility |
 | `app\src\settings_ui\pages\stream.rs` | 430 | output_mode_control, stream_tab, recording_follows, track_pick, show_button |
 | `app\src\main.rs` | 427 | work_area_points, clamp_size, fit_to_area |
 | `app\src\settings_ui\pending.rs` | 426 | pending_bar, pending_list_height, pending_rows, pending_sentence, pending_row, value_pill, split_unit, cost_chip |
 | `app\src\app\status.rs` | 425 | status_bar |
+| `app\src\sheet.rs` | 407 | frame, modal, window, title_row, confirm, act, Head, guide, Tile, tile, +4 more |
 | `app\src\app\transitions.rs` | 405 | transitions_dock, scene_transition_window, transition_look |
 | `app\src\app\live_bar.rs` | 402 | sync_title_bar, live_glow, bar_right |
 | `app\src\palette.rs` | 376 | Cmd, Item, new, Palette, toggle, show, score, search |
 | `app\src\vst3_ui.rs` | 370 | search_paths, start_scan, add_menu, filter_body |
-| `app\src\sheet.rs` | 367 | frame, modal, window, title_row, act, Head, guide, Tile, tile, big_tile, +3 more |
 | `app\src\report.rs` | 366 | State, open, saved_path, set_saved, set_error, ReportAction, report_problem, report_problem_window, bundle_dir, bundle_name, +4 more |
 | `app\src\app\frame.rs` | 356 | track_window_presents, note_window_present, FramePace, PointerNeed, pointer_need, new, set_max_fps, frame_interval, drag_interval, present, +14 more |
 | `app\src\obs_ui.rs` | 340 | types, properties |
@@ -72,14 +72,14 @@ files is the most expensive thing a task can do.
 | `app\src\settings_ui\pages\video.rs` | 330 | video_tab |
 | `app\src\app\source_rows.rs` | 324 | Row, rows, RowDrag, Drop, drop_at, drag_rows |
 | `app\src\settings_ui\widgets.rs` | 323 | rule, footer_text, Btn, button, button_named, button_content_x, button_icon_named, icon_button_at, paint_icon_button, focus_mark |
-| `app\src\settings_ui\encoder.rs` | 318 | preset_after_switch, preset_row_hover, encoder_editor |
+| `app\src\settings_ui\encoder.rs` | 322 | preset_after_switch, preset_row_hover, encoder_editor |
 | `app\src\app\transform_win.rs` | 317 | edit_transform_window |
 | `app\src\diagnostics.rs` | 313 | Inputs, save |
 | `app\src\app\menus.rs` | 308 | top_bar |
 | `app\src\tiktok.rs` | 306 | TikTok, saved_enabled, new, enabled, request_start, cancel_start, poll_start, watch_stream, live_since, persist, +4 more |
+| `app\src\app\canvas_switch.rs` | 299 | canvas_switch_owner, SwitchWidths, of, fit, fit_header, header_room, canvas_output_switch_ui, apply_output_pick, canvas_edit_switch_ui |
 | `app\src\settings_ui\output.rs` | 296 | output_consequence, output_consequence_for, output_mode_name, output_session_count, output_sessions_text, output_apply_toast, output_sentence, output_needs_vertical |
 | `app\src\app\mixer.rs` | 295 | mixer_strip_row, channel_look, channel_monitors, set_channel_monitor, group_peak, group_header_horizontal, group_header_vertical, mute_button, monitor_button, channel_menu_button |
-| `app\src\app\canvas_switch.rs` | 292 | canvas_switch_owner, SwitchWidths, of, fit, fit_header, header_room, canvas_output_switch_ui, apply_output_pick, canvas_edit_switch_ui |
 | `app\src\settings_ui\pages\appearance.rs` | 291 | appearance |
 | `app\src\settings_ui\pages\record.rs` | 287 | record_tab |
 | `app\src\settings_ui\tabs.rs` | 284 | Tab, tab_look, key, from_key, label, look, subtitle, index, tab_name |

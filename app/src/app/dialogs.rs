@@ -261,26 +261,33 @@ impl FerrousApp {
             return;
         };
         let mut done = false;
-        egui::Window::new("Resize output").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
-            ui.label(format!("Set the canvas (base resolution) to {w} × {h}?"));
-            ui.label(RichText::new("Sources keep their positions and sizes. Stop streaming and recording first if you can: outputs restart.").small().color(theme::muted()));
-            ui.horizontal(|ui| {
-                if ui.button("Resize").clicked() {
-                    let mut new = self.settings.clone();
-                    new.video.base_width = w;
-                    new.video.base_height = h;
-                    match self.engine.apply_settings(new.clone()) {
-                        Ok(()) => self.settings = new,
-                        Err(e) => self.toast(format!("Can't resize now: {e}"), true),
+        let dismissed = crate::sheet::confirm(
+            ctx,
+            "resize_confirm",
+            "Resize output",
+            440.0,
+            true,
+            |ui| {
+                ui.label(format!("Set the canvas (base resolution) to {w} × {h}?"));
+                ui.label(RichText::new("Sources keep their positions and sizes. Stop streaming and recording first if you can: outputs restart.").small().color(theme::muted()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if crate::sheet::act(ui, "Resize", true, true) {
+                        let mut new = self.settings.clone();
+                        new.video.base_width = w;
+                        new.video.base_height = h;
+                        match self.engine.apply_settings(new.clone()) {
+                            Ok(()) => self.settings = new,
+                            Err(e) => self.toast(format!("Can't resize now: {e}"), true),
+                        }
+                        done = true;
                     }
-                    done = true;
-                }
-                if ui.button("Cancel").clicked() {
-                    done = true;
-                }
-            });
-        });
-        if done {
+                    if crate::sheet::act(ui, "Cancel", false, true) {
+                        done = true;
+                    }
+                });
+            },
+        );
+        if done || dismissed {
             self.confirm_resize = None;
         }
     }
@@ -364,7 +371,7 @@ impl FerrousApp {
         };
         let mut go = false;
         let mut cancel = false;
-        egui::Window::new("Go live").collapsible(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).default_width(460.0).show(ctx, |ui| {
+        let dismissed = crate::sheet::confirm(ctx, "go_live", "Go live", 460.0, true, |ui| {
             ui.label("These destinations issue a new server URL and stream key for every LIVE session. Paste this session's details (they aren't saved).");
             match tiktok_pending {
                 true => {
@@ -374,25 +381,42 @@ impl FerrousApp {
                     });
                 }
                 false if tiktok_on => {
-                    ui.label(RichText::new("TikTok's server URL and stream key come from the TikTok LIVE dock.").small().color(theme::muted()));
+                    ui.label(
+                        RichText::new(
+                            "TikTok's server URL and stream key come from the TikTok LIVE dock.",
+                        )
+                        .small()
+                        .color(theme::muted()),
+                    );
                 }
                 false => {
                     ui.label(RichText::new("TikTok: open LIVE Studio or LIVE Center on tiktok.com, set up your LIVE, then copy the Server URL and Stream Key. Or sign in once in the TikTok LIVE dock and they fill in by themselves.").small().color(theme::muted()));
                 }
             }
             for (name, server, key) in entries.iter_mut() {
-                ui.add_space(6.0);
+                ui.add_space(theme::row_gap());
                 ui.label(RichText::new(name.as_str()).strong());
-                ui.add(egui::TextEdit::singleline(server).hint_text("Server URL (rtmp://…)").desired_width(f32::INFINITY));
-                ui.add(egui::TextEdit::singleline(key).hint_text("Stream key").password(true).desired_width(f32::INFINITY));
+                ui.add(
+                    egui::TextEdit::singleline(server)
+                        .hint_text("Server URL (rtmp://…)")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(key)
+                        .hint_text("Stream key")
+                        .password(true)
+                        .desired_width(f32::INFINITY),
+                );
             }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let ready = entries.iter().all(|(_, s, k)| !s.trim().is_empty() && !k.trim().is_empty());
-                if ui.add_enabled(ready, egui::Button::new(RichText::new("Go Live").strong()).fill(theme::live())).clicked() {
+            ui.add_space(theme::row_gap());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let ready = entries
+                    .iter()
+                    .all(|(_, s, k)| !s.trim().is_empty() && !k.trim().is_empty());
+                if crate::sheet::act(ui, "Go Live", true, ready) {
                     go = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if crate::sheet::act(ui, "Cancel", false, true) {
                     cancel = true;
                 }
             });
@@ -413,7 +437,7 @@ impl FerrousApp {
                     Err(e) => (format!("Couldn't start stream: {e}"), true),
                 }
             });
-        } else if cancel {
+        } else if cancel || dismissed {
             self.session_prompt = None;
             // A TikTok LIVE room made for this stream isn't used: end it.
             if let Some(t) = &mut self.tiktok {
@@ -548,28 +572,32 @@ impl FerrousApp {
             return;
         };
         let mut done: Option<bool> = None;
-        egui::Window::new("Rename audio source")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
+        let dismissed = crate::sheet::confirm(
+            ctx,
+            "rename_audio_source",
+            "Rename audio source",
+            340.0,
+            true,
+            |ui| {
                 let r = ui.add(egui::TextEdit::singleline(buf).desired_width(260.0));
                 if !r.has_focus() && !r.lost_focus() {
                     r.request_focus();
                 }
-                ui.horizontal(|ui| {
-                    if ui.button("Rename").clicked()
-                        || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                    {
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if crate::sheet::act(ui, "Rename", true, true) || enter {
                         done = Some(true);
                     }
-                    if ui.button("Cancel").clicked()
-                        || ui.input(|i| i.key_pressed(egui::Key::Escape))
-                    {
+                    if crate::sheet::act(ui, "Cancel", false, true) || escape {
                         done = Some(false);
                     }
                 });
-            });
+            },
+        );
+        if dismissed {
+            done = Some(false);
+        }
         let Some(apply) = done else { return };
         let (id, name) = (id.clone(), buf.trim().to_string());
         self.mixer_rename = None;
@@ -621,7 +649,7 @@ impl FerrousApp {
                 RichText::new("Stop streaming?").font(theme::font_display(theme::TYPE_DIALOG)),
             );
             crate::kit::note(ui, "Your viewers will see the stream end.");
-            ui.add_space(4.0);
+            ui.add_space(theme::SPACE_XS);
             crate::kit::pair(
                 ui,
                 |ui| keep = crate::kit::secondary(ui, None, "Keep streaming").clicked(),
@@ -714,7 +742,7 @@ impl FerrousApp {
                 {
                     kit::trouble(ui, "Put your own channel's name where it says CHANNEL, or your video's id where it says VIDEO_ID.");
                 }
-                ui.add_space(4.0);
+                ui.add_space(theme::SPACE_XS);
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                     apply = crate::sheet::act(ui, "Save", true, true);
                     cancel = crate::sheet::act(ui, "Cancel", false, true);
@@ -1086,11 +1114,13 @@ impl FerrousApp {
         } else {
             0.0
         };
-        egui::Window::new("Updating Ferrous Studio")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
+        crate::sheet::confirm(
+            ctx,
+            "updating",
+            "Updating Ferrous Studio",
+            420.0,
+            false,
+            |ui| {
                 ui.label(format!("Installing Ferrous Studio {version}…"));
                 ui.label(
                     RichText::new(format!(
@@ -1111,7 +1141,8 @@ impl FerrousApp {
                         .small()
                         .color(theme::muted()),
                 );
-            });
+            },
+        );
     }
 
     /// Draws Eric's card and applies its reply.
@@ -1202,47 +1233,38 @@ impl FerrousApp {
         } else {
             "Before you record"
         };
-        egui::Window::new(title)
-            .id(egui::Id::new("preflight"))
-            .title_bar(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-            .frame(crate::sheet::frame(ctx, theme::SPACE_L))
-            .show(ctx, |ui| {
-                ui.set_width(480.0);
-                cancel = crate::sheet::title_row(ui, title);
-                ui.spacing_mut().item_spacing.y = theme::SPACE_S;
-                crate::kit::note(
-                    ui,
-                    if blocked {
-                        "Something needs fixing first."
-                    } else {
-                        "Worth a look before you start."
-                    },
-                );
-                for c in &checks {
-                    let mark = crate::helper::severity_mark(match c.severity {
-                        Severity::Error => crate::helper::Severity::Blocker,
-                        Severity::Warn => crate::helper::Severity::Warning,
-                    });
-                    let action = c.fix.as_ref().map(|f| (f.label(), f.label()));
-                    if crate::helper::finding(ui, mark, &c.title, &c.detail, action).1 {
-                        fix = c.fix.clone();
-                    }
-                }
-                ui.add_space(4.0);
-                let row = Vec2::new(ui.available_width(), 40.0);
-                ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
-                    let label = if kind == Kind::Stream {
-                        "Go live anyway"
-                    } else {
-                        "Record anyway"
-                    };
-                    go = crate::sheet::act(ui, label, true, !blocked);
-                    cancel |= crate::sheet::act(ui, "Cancel", false, true);
+        let dismissed = crate::sheet::confirm(ctx, "preflight", title, 480.0, true, |ui| {
+            crate::kit::note(
+                ui,
+                if blocked {
+                    "Something needs fixing first."
+                } else {
+                    "Worth a look before you start."
+                },
+            );
+            for c in &checks {
+                let mark = crate::helper::severity_mark(match c.severity {
+                    Severity::Error => crate::helper::Severity::Blocker,
+                    Severity::Warn => crate::helper::Severity::Warning,
                 });
+                let action = c.fix.as_ref().map(|f| (f.label(), f.label()));
+                if crate::helper::finding(ui, mark, &c.title, &c.detail, action).1 {
+                    fix = c.fix.clone();
+                }
+            }
+            ui.add_space(theme::SPACE_XS);
+            let row = Vec2::new(ui.available_width(), 40.0);
+            ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+                let label = if kind == Kind::Stream {
+                    "Go live anyway"
+                } else {
+                    "Record anyway"
+                };
+                go = crate::sheet::act(ui, label, true, !blocked);
+                cancel |= crate::sheet::act(ui, "Cancel", false, true);
             });
-        if cancel {
+        });
+        if cancel || dismissed {
             self.preflight = None;
         } else if go {
             self.preflight = None;

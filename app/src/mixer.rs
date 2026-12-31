@@ -1771,7 +1771,7 @@ pub mod loudness {
 
         let advice = ui.painter().layout(
             verdict.advice(),
-            theme::font_ui(13.0),
+            theme::font_ui(theme::TYPE_SECONDARY),
             theme::muted(),
             width,
         );

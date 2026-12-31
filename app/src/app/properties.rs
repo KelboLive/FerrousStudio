@@ -65,7 +65,7 @@ impl FerrousApp {
                     let (x, w) = (tile.right() + 12.0, r.right() - tile.right() - 12.0);
                     kit::one_line(ui.painter(), egui::pos2(x, r.center().y - 9.0), &item.name, theme::font_display(theme::TYPE_TITLE), theme::text(), w);
                     let what = format!("{}, in the scene {scene}", item.source.kind_label());
-                    kit::one_line(ui.painter(), egui::pos2(x, r.center().y + 10.0), &what, theme::font_ui(13.0), theme::muted(), w);
+                    kit::one_line(ui.painter(), egui::pos2(x, r.center().y + 10.0), &what, theme::font_ui(theme::TYPE_SECONDARY), theme::muted(), w);
                 });
             }
             if let Some((_, Some(err))) = &info {
@@ -355,7 +355,7 @@ impl FerrousApp {
                 ui.add_space(2.0);
                 kit::slider(ui, "Opacity", &mut item.transform.opacity, 0.0..=1.0, kit::Unit::PERCENT, Some(1.0));
                 if !matches!(item.source, SourceConfig::ApplicationAudio { .. }) {
-                    ui.add_space(4.0);
+                    ui.add_space(theme::SPACE_XS);
                     let n = item.video_filters.len() + item.audio_filters.len();
                     kit::pair(
                         ui,

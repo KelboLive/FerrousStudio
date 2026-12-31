@@ -613,7 +613,7 @@ impl FerrousApp {
                         egui::pos2(right, y),
                         Align2::RIGHT_CENTER,
                         word,
-                        theme::font_display(13.0),
+                        theme::font_display(theme::TYPE_SECONDARY),
                         ink,
                     );
                     p.circle_filled(egui::pos2(end.left() - 10.0, y), 4.0, ink);
@@ -637,7 +637,7 @@ impl FerrousApp {
                             p,
                             egui::pos2(left, y),
                             &size,
-                            theme::font_ui(13.0),
+                            theme::font_ui(theme::TYPE_SECONDARY),
                             theme::text(),
                             room,
                         );
@@ -671,14 +671,14 @@ impl FerrousApp {
                     full.center() - Vec2::new(0.0, 12.0),
                     Align2::CENTER_CENTER,
                     "This scene is empty",
-                    egui::FontId::proportional(22.0),
+                    theme::font_display(theme::TYPE_FIGURE),
                     theme::text(),
                 );
                 p.text(
                     full.center() + Vec2::new(0.0, 18.0),
                     Align2::CENTER_CENTER,
                     "Add your screen, a game or a camera from the Sources panel",
-                    egui::FontId::proportional(14.0),
+                    theme::font_ui(theme::TYPE_BODY),
                     theme::muted(),
                 );
             }
@@ -742,7 +742,11 @@ impl FerrousApp {
                 (_, true) => "Live",
                 _ => "Now",
             };
-            let g = p.layout_no_wrap(word.into(), theme::font_display(13.0), theme::on(ink));
+            let g = p.layout_no_wrap(
+                word.into(),
+                theme::font_display(theme::TYPE_SECONDARY),
+                theme::on(ink),
+            );
             let tag = Rect::from_min_size(
                 egui::pos2(pic.left(), pic.top() - 28.0),
                 g.size() + Vec2::new(16.0, 6.0),
@@ -901,7 +905,7 @@ impl FerrousApp {
                     egui::pos2(r.right() - 10.0, r.center().y),
                     Align2::RIGHT_CENTER,
                     format!("{ms} ms"),
-                    theme::font_ui(13.0),
+                    theme::font_ui(theme::TYPE_SECONDARY),
                     theme::muted(),
                 );
             }
@@ -1058,7 +1062,7 @@ impl FerrousApp {
             rect.center() - Vec2::new(0.0, 14.0),
             Align2::CENTER_CENTER,
             "Preview disabled",
-            egui::FontId::proportional(16.0),
+            theme::font_display(theme::TYPE_TITLE),
             theme::muted(),
         );
         let b =
@@ -1366,7 +1370,7 @@ impl FerrousApp {
                 rect.center(),
                 Align2::CENTER_CENTER,
                 "Starting…",
-                egui::FontId::proportional(16.0),
+                theme::font_display(theme::TYPE_TITLE),
                 theme::muted(),
             );
         }

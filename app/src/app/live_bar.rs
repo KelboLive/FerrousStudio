@@ -5,8 +5,8 @@ use crate::titlebar;
 
 const SEARCH_W: f32 = 360.0;
 const SEARCH_MIN: f32 = 150.0;
-const SEARCH_H: f32 = 32.0;
-const CAPSULE_H: f32 = 32.0;
+const SEARCH_H: f32 = theme::CONTROL_HEIGHT;
+const CAPSULE_H: f32 = theme::CONTROL_HEIGHT;
 const GAP: f32 = 16.0;
 /// Room kept for the capsule in its short form, so the search never moves when a stream starts.
 const CAPSULE_ROOM: f32 = 224.0;
@@ -50,8 +50,8 @@ fn pieces(
     mic: Option<bool>,
 ) -> Vec<Piece> {
     let mut all = Vec::new();
-    // White on red as on Stop Streaming; amber is too bright for that.
-    let dark = Color32::from_rgb(0x1c, 0x08, 0x06);
+    // Dark ink on the warn fill; amber is too bright for that.
+    let dark = theme::on_warn();
     if reconnecting {
         all.push(Piece {
             icon: Icon::Broadcast,

@@ -197,7 +197,7 @@ impl SettingsWindow {
                     }
                 }
             });
-            ui.add_space(6.0);
+            ui.add_space(theme::row_gap());
         }
         if let Some(i) = clicked {
             self.edit_place = if self.edit_place == Some(i) {
@@ -282,7 +282,7 @@ impl SettingsWindow {
     /// The main service's own settings, under its card.
     fn main_service(&mut self, ui: &mut egui::Ui, focus: Option<&str>) {
         let s = &mut self.draft.stream;
-        ui.add_space(4.0);
+        ui.add_space(theme::SPACE_XS);
         card(ui, |ui| {
             row(ui, "stream.service", "Service", "", focus, |ui| {
                 pick(
@@ -332,7 +332,7 @@ impl SettingsWindow {
         let at = |f: &str| format!("destinations.{i}.{f}");
         let named = |what: &str| format!("Destination {} {what}", i + 1);
         let mut remove = false;
-        ui.add_space(4.0);
+        ui.add_space(theme::SPACE_XS);
         ui.push_id(("dest", i), |ui| {
             card(ui, |ui| {
                 row(ui, &at("name"), "Name", "", focus, |ui| {

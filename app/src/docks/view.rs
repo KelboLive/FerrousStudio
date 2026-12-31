@@ -80,7 +80,7 @@ pub(super) fn choose_stats(ui: &mut egui::Ui, cfg: &mut UiSettings) {
                     ui.add_space(theme::SPACE_XS);
                     ui.label(
                         RichText::new(*group)
-                            .font(theme::font_display(13.0))
+                            .font(theme::font_display(theme::TYPE_SECONDARY))
                             .color(theme::muted()),
                     );
                     for (id, label) in *items {
@@ -129,7 +129,7 @@ pub(super) fn stat_cards(ui: &mut egui::Ui, groups: Vec<(&str, Vec<Stat>)>) {
             let (icon, hue) = group_look(name);
             ui.spacing_mut().item_spacing.y = 0.0;
             kit::heading(ui, icon, hue, name, |_| {});
-            ui.add_space(4.0);
+            ui.add_space(theme::SPACE_XS);
             for s in &stats {
                 s.show(ui);
             }
@@ -154,11 +154,11 @@ pub(super) fn outputs(ui: &mut egui::Ui, rows: &[OutputRow]) {
     kit::card(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         kit::heading(ui, Icon::Broadcast, theme::live(), "Outputs", |_| {});
-        ui.add_space(4.0);
+        ui.add_space(theme::SPACE_XS);
         let w = ui.available_width();
         let wide = w >= 480.0;
         let col = |f: f32| w * f;
-        let small = theme::font_ui(13.0);
+        let small = theme::font_ui(theme::TYPE_SECONDARY);
         if wide {
             let (r, _) = ui.allocate_exact_size(vec2(w, 26.0), Sense::hover());
             for (x, t) in [
@@ -250,7 +250,7 @@ pub(super) fn outputs(ui: &mut egui::Ui, rows: &[OutputRow]) {
                             p,
                             pos2(last, y + 9.0),
                             n,
-                            theme::font_ui(12.0),
+                            theme::font_ui(theme::TYPE_MICRO),
                             *ink,
                             r.right() - last,
                         );
@@ -373,7 +373,7 @@ pub(super) fn figures(
                     &p,
                     pos2(x + 24.0, r.top() + 21.0),
                     name,
-                    theme::font_ui(13.0),
+                    theme::font_ui(theme::TYPE_SECONDARY),
                     theme::text(),
                     w - 48.0,
                 );
@@ -389,7 +389,7 @@ pub(super) fn figures(
                     &p,
                     pos2(x, r.top() + 74.0),
                     what,
-                    theme::font_ui(13.0),
+                    theme::font_ui(theme::TYPE_SECONDARY),
                     theme::muted(),
                     w - 24.0,
                 );
@@ -430,7 +430,11 @@ pub(super) fn last_minute(ui: &mut egui::Ui, lines: &[Line], height: f32) -> egu
         // Names from the right, as many as fit; the values are on hover too.
         let mut x = r.right();
         for l in lines.iter().rev() {
-            let g = p.layout_no_wrap(l.name.to_owned(), theme::font_ui(13.0), theme::text());
+            let g = p.layout_no_wrap(
+                l.name.to_owned(),
+                theme::font_ui(theme::TYPE_SECONDARY),
+                theme::text(),
+            );
             if x - g.size().x - 18.0 < t.right() + 12.0 {
                 break;
             }
@@ -491,7 +495,7 @@ pub(super) fn last_minute(ui: &mut egui::Ui, lines: &[Line], height: f32) -> egu
             p.add(m);
             p.add(Shape::line(points, Stroke::new(2.0, l.ink)));
         }
-        let small = theme::font_ui(12.0);
+        let small = theme::font_ui(theme::TYPE_MICRO);
         p.text(
             pos2(plot.left() + 2.0, plot.top() + 2.0),
             Align2::LEFT_TOP,
@@ -550,7 +554,7 @@ pub(super) fn costs(
             } else {
                 "Only this scene"
             })
-            .font(theme::font_ui(13.0))
+            .font(theme::font_ui(theme::TYPE_SECONDARY))
             .color(theme::muted()),
         );
         let left = end.min_rect().left() - 8.0;
@@ -563,7 +567,7 @@ pub(super) fn costs(
             left - r.left(),
         );
         if costs.is_empty() {
-            ui.add_space(4.0);
+            ui.add_space(theme::SPACE_XS);
             kit::note(ui, "Nothing is being captured right now.");
             return;
         }
@@ -590,7 +594,7 @@ pub(super) fn costs(
                 pos2(r.left() + w * at[i], r.center().y),
                 Align2::LEFT_CENTER,
                 t,
-                theme::font_ui(13.0),
+                theme::font_ui(theme::TYPE_SECONDARY),
                 theme::muted(),
             );
         }
@@ -644,7 +648,7 @@ pub(super) fn costs(
                     p,
                     pos2(x, y + 9.0),
                     &c.row.scene,
-                    theme::font_ui(12.0),
+                    theme::font_ui(theme::TYPE_MICRO),
                     theme::muted(),
                     room,
                 );
@@ -743,7 +747,7 @@ pub(super) fn costs(
                     if let Some(h) = h {
                         kit::note(ui, what);
                         sparkline(ui, h, 10.0, ink, vec2(w, 34.0));
-                        ui.add_space(6.0);
+                        ui.add_space(theme::row_gap());
                     }
                 }
             }
@@ -759,7 +763,7 @@ pub(super) fn helpers(ui: &mut egui::Ui, st: &PerfState, rows: &[(String, f32, u
     kit::card(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         kit::heading(ui, Icon::Media, hue::amber(), "Encoding helpers", |_| {});
-        ui.add_space(4.0);
+        ui.add_space(theme::SPACE_XS);
         for (name, cpu, mem) in rows {
             stat_row(
                 ui,
@@ -786,7 +790,10 @@ pub(super) fn tip(ui: &mut egui::Ui, text: &str, more: Option<&str>) {
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
             icons::paint(ui.painter(), r, Icon::Bulb, hue::amber());
-            let r = ui.add(egui::Label::new(RichText::new(text).font(theme::font_ui(13.0))).wrap());
+            let r = ui.add(
+                egui::Label::new(RichText::new(text).font(theme::font_ui(theme::TYPE_SECONDARY)))
+                    .wrap(),
+            );
             if let Some(more) = more {
                 r.on_hover_text(more);
             }

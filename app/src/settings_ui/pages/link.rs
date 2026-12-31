@@ -57,7 +57,7 @@ impl SettingsWindow {
                     }
                 }
             });
-            ui.add_space(6.0);
+            ui.add_space(theme::row_gap());
         }
         if let Some(i) = clicked {
             self.edit_link = if self.edit_link == Some(i) {
@@ -109,7 +109,7 @@ impl SettingsWindow {
         let named = |what: &str| format!("Ferrous Link {} {what}", i + 1);
         let mut remove = false;
         ui.push_id(("link", i), |ui| {
-            ui.add_space(4.0);
+            ui.add_space(theme::SPACE_XS);
             card(ui, |ui| {
                 row(ui, &at("name"), "Name", "What the other PC sees", focus, |ui| {
                     remove = kit::icon_button(ui, Icon::Trash, &format!("Remove Ferrous Link output {}", i + 1)).clicked();

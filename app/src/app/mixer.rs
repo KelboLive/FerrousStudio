@@ -227,7 +227,7 @@ pub(super) fn group_header_vertical(
             rect.center_bottom() - Vec2::new(0.0, 14.0),
             Align2::CENTER_CENTER,
             name,
-            egui::FontId::proportional(10.0),
+            theme::font_ui(theme::TYPE_MICRO),
             theme::text(),
         );
         if all_muted {
@@ -235,7 +235,7 @@ pub(super) fn group_header_vertical(
                 rect.center_top() + Vec2::new(0.0, 8.0),
                 Align2::CENTER_CENTER,
                 "🔇",
-                egui::FontId::proportional(12.0),
+                theme::font_ui(theme::TYPE_MICRO),
                 theme::live(),
             );
         }
@@ -247,7 +247,7 @@ pub(super) fn group_header_vertical(
             rect.center_top() + Vec2::new(0.0, 10.0),
             Align2::CENTER_CENTER,
             format!("▾ {name}"),
-            egui::FontId::proportional(10.5),
+            theme::font_ui(theme::TYPE_MICRO),
             theme::text(),
         );
         if resp.clicked() {

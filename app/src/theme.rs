@@ -283,6 +283,9 @@ pub const CONTROL_HEIGHT: f32 = 32.0;
 /// The same row when a dock is short (Controls' `controls_compact`).
 pub const CONTROL_HEIGHT_COMPACT: f32 = 28.0;
 
+/// The full-width call-to-action button (primary/secondary/danger, dialog footers).
+pub const CTA_HEIGHT: f32 = 40.0;
+
 /// The gap between stacked rows inside one group: the one rhythm step below the
 /// scale (two 28 pt rows plus 6 read as one block where 8 would not).
 pub const ROW_GAP: f32 = 6.0;
@@ -315,8 +318,8 @@ pub fn icon_column() -> f32 {
 /// control column starts exactly one [`SPACE_L`] after it.
 pub const LABEL_W: f32 = 168.0;
 
-/// One reserved micro line (a hint, a reason or a warning) under a control: the 18 pt box an
-/// 11 pt [`TYPE_MICRO`] line occupies.
+/// One reserved micro line (a hint, a reason or a warning) under a control: the 18 pt box a
+/// [`TYPE_MICRO`] line occupies.
 ///
 /// Hoisted from `settings_ui.rs` (its `LINE_H`) at the settings lane's request; see
 /// `docs/archive/UI-POLISH-SETTINGS.md` §1. A `const fn` so a caller's own `const` can alias it.
@@ -368,6 +371,9 @@ pub fn radius_panel() -> f32 {
 // nothing on some backends, so the shared language does not use one.
 /// Units, ids, timestamps, captions, section labels.
 pub const TYPE_MICRO: f32 = 12.0;
+/// Second lines under a name or title: the description, the hint, the caption.
+/// Between micro and body, so a row reads as name over explanation.
+pub const TYPE_SECONDARY: f32 = 13.0;
 /// Body text, buttons, menu items.
 pub const TYPE_BODY: f32 = 14.0;
 /// Section titles, the app title, card titles.
@@ -615,6 +621,12 @@ pub fn warn() -> Color32 {
     rgb(0xf7c95a)
 }
 
+/// Ink that reads on a warn fill: a dark red-brown, not black, so the
+/// reconnecting capsule keeps its hue instead of going grey.
+pub fn on_warn() -> Color32 {
+    rgb(0x1c0806)
+}
+
 // The mixer meter's traffic-light ramp. These are *fills*, never text: the Qt shell's
 // `mockGood`/`mockWarn`/`mockLive` (`ui-qt/Theme.qml:510-512`), the mockup-exact vibrance colours.
 // They deliberately sit outside the status set above (`ok`/`warn`/`live` stay put, they are ink on
@@ -755,7 +767,7 @@ pub fn apply(ctx: &egui::Context) {
         s.spacing.scroll.floating_allocated_width = 10.0;
         s.animation_time = fade_time();
 
-        // One type ramp for the whole app: 12 / 14 / 15 / 18, integers only.
+        // One type ramp for the whole app: 12 / 13 / 14 / 15 / 18 / 22, integers only.
         s.text_styles.clear();
         for (style, font) in [
             (egui::TextStyle::Small, font_ui(TYPE_MICRO)),

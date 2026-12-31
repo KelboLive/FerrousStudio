@@ -79,7 +79,7 @@ pub fn note(ui: &mut Ui, text: &str) {
     ui.add(
         egui::Label::new(
             RichText::new(text)
-                .font(theme::font_ui(13.0))
+                .font(theme::font_ui(theme::TYPE_SECONDARY))
                 .color(theme::muted()),
         )
         .wrap(),
@@ -106,7 +106,7 @@ pub fn trouble(ui: &mut Ui, text: &str) {
 pub fn label(ui: &mut Ui, text: &str, more: &str) -> egui::Response {
     ui.add_space(3.0);
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
-    let font = theme::font_ui(13.0);
+    let font = theme::font_ui(theme::TYPE_SECONDARY);
     let mut right = r.right() - 2.0;
     if !more.is_empty() {
         let at = pos2(right, r.center().y);
@@ -563,7 +563,10 @@ fn wide(
     fill: Color32,
     ink: Color32,
 ) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(
+        vec2(ui.available_width(), theme::CTA_HEIGHT),
+        Sense::click(),
+    );
     let quiet = fill == theme::control_fill();
     let fill = if resp.is_pointer_button_down_on() {
         fill.lerp_to_gamma(Color32::BLACK, 0.12)
@@ -810,7 +813,7 @@ pub fn slider_to<N: egui::emath::Numeric>(
         ui.painter(),
         pos2(head.left() + 2.0, head.center().y),
         name,
-        theme::font_ui(13.0),
+        theme::font_ui(theme::TYPE_SECONDARY),
         theme::muted(),
         drawn.left() - head.left() - 8.0,
     );
@@ -982,11 +985,14 @@ pub fn empty(
         ui.set_max_width(ui.available_width().min(320.0));
         ui.add_space((h * 0.5 - 100.0).clamp(8.0, 260.0));
         icons::tile_ui(ui, 52.0, icon, hue);
-        ui.add_space(6.0);
-        ui.add(egui::Label::new(RichText::new(title).font(theme::font_display(17.0))).wrap());
+        ui.add_space(theme::row_gap());
+        ui.add(
+            egui::Label::new(RichText::new(title).font(theme::font_display(theme::TYPE_DIALOG)))
+                .wrap(),
+        );
         note(ui, text);
         if let Some(act) = act {
-            ui.add_space(6.0);
+            ui.add_space(theme::row_gap());
             hit = primary(ui, None, act).clicked();
         }
     });

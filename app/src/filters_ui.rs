@@ -71,7 +71,7 @@ fn chain_rows<T>(
                 p,
                 egui::pos2(x, y + 9.0),
                 &set_to,
-                theme::font_ui(13.0),
+                theme::font_ui(theme::TYPE_SECONDARY),
                 theme::muted(),
                 room,
             );
@@ -219,7 +219,7 @@ fn both_lists(
                 }
             },
         );
-        ui.add_space(4.0);
+        ui.add_space(theme::SPACE_XS);
         add_menu(
             ui,
             "Add a picture filter",
@@ -264,7 +264,7 @@ fn both_lists(
                 }
             },
         );
-        ui.add_space(4.0);
+        ui.add_space(theme::SPACE_XS);
         let mut plugin = None;
         add_menu(
             ui,
@@ -369,7 +369,8 @@ fn add_menu<T>(
     mut add: impl FnMut(T),
 ) {
     let words = icons::entry(Icon::Plus, text);
-    let button = egui::Button::new(words).min_size(egui::vec2(ui.available_width(), 38.0));
+    let button =
+        egui::Button::new(words).min_size(egui::vec2(ui.available_width(), theme::CONTROL_HEIGHT));
     egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
         for f in kinds {
             if ui.button(label(&f)).clicked() {

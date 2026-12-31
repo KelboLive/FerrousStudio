@@ -53,7 +53,7 @@ pub fn window(
             if title_row(ui, title) {
                 *open = false;
             }
-            ui.add_space(6.0);
+            ui.add_space(theme::row_gap());
             egui::ScrollArea::vertical()
                 .auto_shrink([false, true])
                 .max_height(screen.height() - 130.0)
@@ -83,6 +83,42 @@ pub fn title_row(ui: &mut Ui, title: &str) -> bool {
     kit::icon_button(&mut slot, Icon::Close, "Close").clicked()
 }
 
+/// A centred confirm dialog: the sheet frame, a title row (with a cross when
+/// `closable`), and the caller's body. Returns true when the cross was clicked,
+/// which the caller treats as a cancel. The footer is the caller's, laid out
+/// right-to-left with [`act`] — the same shape as the pre-flight dialog.
+pub fn confirm(
+    ctx: &egui::Context,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    title: &str,
+    width: f32,
+    closable: bool,
+    add: impl FnOnce(&mut Ui),
+) -> bool {
+    let mut dismissed = false;
+    egui::Window::new(title)
+        .id(egui::Id::new(id))
+        .title_bar(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .frame(frame(ctx, theme::SPACE_L))
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            if closable {
+                dismissed = title_row(ui, title);
+            } else {
+                ui.label(
+                    RichText::new(title)
+                        .font(theme::font_display(theme::TYPE_DIALOG))
+                        .color(theme::text()),
+                );
+            }
+            ui.spacing_mut().item_spacing.y = theme::SPACE_S;
+            add(ui);
+        });
+    dismissed
+}
+
 /// A button of a set width: the filled one goes on, the quiet ones do not.
 pub fn act(ui: &mut Ui, text: &str, main: bool, enabled: bool) -> bool {
     let font = theme::font_display(theme::TYPE_BODY);
@@ -91,7 +127,7 @@ pub fn act(ui: &mut Ui, text: &str, main: bool, enabled: bool) -> bool {
         .layout_no_wrap(text.to_owned(), font, theme::text());
     let w = (g.size().x + 36.0).max(if main { 120.0 } else { 84.0 });
     let top = egui::Layout::top_down(egui::Align::Min);
-    ui.allocate_ui_with_layout(vec2(w, 40.0), top, |ui| {
+    ui.allocate_ui_with_layout(vec2(w, theme::CTA_HEIGHT), top, |ui| {
         ui.add_enabled_ui(enabled, |ui| {
             if main {
                 kit::primary(ui, None, text).clicked()
@@ -150,7 +186,7 @@ pub fn guide<R>(
             ui.painter(),
             pos2(x, top.center().y - 14.0),
             head.title,
-            theme::font_display(23.0),
+            theme::font_display(theme::TYPE_FIGURE),
             theme::text(),
             room,
         );
@@ -172,7 +208,7 @@ pub fn guide<R>(
                 ui.spacing_mut().item_spacing = Vec2::splat(theme::SPACE_S);
                 body(ui);
             });
-        ui.add_space(6.0);
+        ui.add_space(theme::row_gap());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Max), foot)
             .inner
     })
@@ -245,7 +281,11 @@ pub fn tile(ui: &mut Ui, size: Vec2, t: &Tile<'_>, on: bool) -> egui::Response {
             .layout_no_wrap(t.title.to_owned(), font, theme::text())
             .size()
             .x;
-        let g = p.layout_no_wrap(word.to_owned(), theme::font_display(12.0), theme::ok());
+        let g = p.layout_no_wrap(
+            word.to_owned(),
+            theme::font_display(theme::TYPE_MICRO),
+            theme::ok(),
+        );
         if w + g.size().x + 26.0 < room {
             let at = Rect::from_min_size(
                 pos2(x + w + 9.0, r.center().y - 19.0),
@@ -259,7 +299,7 @@ pub fn tile(ui: &mut Ui, size: Vec2, t: &Tile<'_>, on: bool) -> egui::Response {
         p,
         pos2(x, r.center().y + 10.0),
         t.text,
-        theme::font_ui(13.0),
+        theme::font_ui(theme::TYPE_SECONDARY),
         theme::muted(),
         room,
     );
@@ -291,7 +331,7 @@ pub fn big_tile(ui: &mut Ui, size: Vec2, t: &Tile<'_>, on: bool) -> egui::Respon
         p,
         pos2(face.left(), r.bottom() - 17.0),
         t.text,
-        theme::font_ui(13.0),
+        theme::font_ui(theme::TYPE_SECONDARY),
         theme::muted(),
         room,
     );
@@ -337,7 +377,7 @@ pub fn fact(
         p,
         pos2(x, r.center().y + 10.0),
         text,
-        theme::font_ui(13.0),
+        theme::font_ui(theme::TYPE_SECONDARY),
         theme::muted(),
         room,
     );
@@ -358,7 +398,7 @@ pub fn line(ui: &mut Ui, name: &str, value: &str) {
 
 /// A small heading over a group of tiles or a card.
 pub fn group(ui: &mut Ui, text: &str) {
-    ui.add_space(4.0);
+    ui.add_space(theme::SPACE_XS);
     ui.label(
         RichText::new(text)
             .font(theme::font_display(theme::TYPE_BODY))

@@ -1073,7 +1073,7 @@ mod tests {
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let title = ui.painter().layout_no_wrap(
                 "Performance Monitor".into(),
-                egui::FontId::proportional(12.0),
+                theme::font_ui(theme::TYPE_MICRO),
                 egui::Color32::WHITE,
             );
             let (galley, elided) = fit_tab_title(ui.painter(), &title, 60.0);

@@ -1881,7 +1881,7 @@ impl FerrousApp {
         if let Some(k) = pick {
             self.add_source_kind(k);
         }
-        ui.add_space(4.0);
+        ui.add_space(theme::SPACE_XS);
     }
 }
 

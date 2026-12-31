@@ -80,7 +80,7 @@ pub fn tour(ctx: &egui::Context, step: &mut usize, progress: Progress, prefs: Pr
                     );
                 });
             });
-            ui.add_space(4.0);
+            ui.add_space(theme::SPACE_XS);
             let row = egui::vec2(ui.available_width(), 40.0);
             ui.allocate_ui_with_layout(
                 row,
@@ -139,7 +139,7 @@ pub fn troubleshooting(ctx: &egui::Context, open: &mut bool, filter: &mut String
                     .hint_text("🔍 Describe the problem…")
                     .desired_width(f32::INFINITY),
             );
-            ui.add_space(4.0);
+            ui.add_space(theme::SPACE_XS);
             let words: Vec<String> = filter.split_whitespace().map(str::to_lowercase).collect();
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let mut any = false;
@@ -153,7 +153,7 @@ pub fn troubleshooting(ctx: &egui::Context, open: &mut bool, filter: &mut String
                         .default_open(!words.is_empty())
                         .show(ui, |ui| {
                             ui.label(*a);
-                            ui.add_space(4.0);
+                            ui.add_space(theme::SPACE_XS);
                         });
                 }
                 if !any {

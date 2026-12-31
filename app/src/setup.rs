@@ -450,7 +450,7 @@ impl Setup {
             if !me.streaming() {
                 return;
             }
-            ui.add_space(4.0);
+            ui.add_space(theme::SPACE_XS);
             kit::card(ui, |ui| {
                 kit::switch(ui, &mut me.test_upload, "Check my upload speed");
                 kit::note(
@@ -540,7 +540,7 @@ impl Setup {
                         egui::Sense::hover(),
                     );
                     kit::meter(ui.painter(), r, part, theme::accent());
-                    ui.add_space(4.0);
+                    ui.add_space(theme::SPACE_XS);
                     kit::note(ui, &last);
                 });
             },
@@ -735,7 +735,7 @@ impl Setup {
                 );
             });
             if let Some(level) = around.mic_level {
-                ui.add_space(4.0);
+                ui.add_space(theme::SPACE_XS);
                 ui.horizontal(|ui| {
                     ui.set_min_height(24.0);
                     let heard = level > 0.12;
@@ -749,7 +749,7 @@ impl Setup {
                     kit::meter(ui.painter(), r, level, theme::ok());
                     ui.label(
                         RichText::new(word)
-                            .font(theme::font_display(13.0))
+                            .font(theme::font_display(theme::TYPE_SECONDARY))
                             .color(ink),
                     );
                 });
@@ -843,7 +843,7 @@ impl Setup {
                 });
             }
             if !first {
-                ui.add_space(4.0);
+                ui.add_space(theme::SPACE_XS);
                 kit::card(ui, |ui| {
                     if streaming {
                         kit::switch(ui, &mut me.apply_stream, "Use the stream settings");

@@ -45,9 +45,9 @@ impl SettingsWindow {
                     }
                 }
             });
-            ui.add_space(6.0);
+            ui.add_space(theme::row_gap());
         }
-        ui.add_space(4.0);
+        ui.add_space(theme::SPACE_XS);
         card(ui, |ui| {
             let what = "Ctrl with + or \u{2212} changes it anywhere, Ctrl+0 puts it back";
             row(ui, "ui.ui_scale", "Size of everything", what, focus, |ui| {
@@ -197,7 +197,7 @@ fn look_card(
         c,
         egui::Align2::CENTER_CENTER,
         name,
-        theme::font_display(13.0),
+        theme::font_display(theme::TYPE_SECONDARY),
         theme::text(),
     );
     if on || resp.has_focus() || resp.hovered() {

@@ -231,7 +231,7 @@ fn dock_card(ui: &mut egui::Ui, l: &mut Layout, d: Dock, title: &str, size: Vec2
         p,
         from,
         title,
-        theme::font_ui(13.5),
+        theme::font_ui(theme::TYPE_SECONDARY),
         if open { theme::text() } else { theme::muted() },
         right - from.x - 4.0,
     );
@@ -630,7 +630,7 @@ fn stat_row(ui: &mut egui::Ui, label: &str, value: RichText, note: Option<&str>)
             ui.add(
                 egui::Label::new(
                     RichText::new(n)
-                        .font(theme::font_ui(13.0))
+                        .font(theme::font_ui(theme::TYPE_SECONDARY))
                         .color(theme::muted()),
                 )
                 .truncate(),
@@ -717,7 +717,7 @@ fn stat_bar_row(
         ui.add(
             egui::Label::new(
                 RichText::new(&caption)
-                    .font(theme::font_ui(13.0))
+                    .font(theme::font_ui(theme::TYPE_SECONDARY))
                     .color(theme::muted()),
             )
             .truncate(),

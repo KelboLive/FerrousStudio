@@ -164,7 +164,7 @@ impl FerrousApp {
                                     playing_bars(ui, &p, end - Vec2::new(9.0, 0.0), hue);
                                 } else if !key.is_empty() {
                                     let room = end.x - tile.right() - 6.0;
-                                    let g = p.layout_no_wrap(key.into(), theme::font_ui(12.0), theme::muted());
+                                    let g = p.layout_no_wrap(key.into(), theme::font_ui(theme::TYPE_MICRO), theme::muted());
                                     if g.size().x <= room {
                                         p.galley(end - Vec2::new(g.size().x, g.size().y / 2.0), g, theme::muted());
                                     }
@@ -173,7 +173,7 @@ impl FerrousApp {
                                 kit::one_line(&p, name, &pad.name, theme::font_display(theme::TYPE_BODY), theme::text(), w - 22.0);
                                 if missing {
                                     let at = egui::pos2(rect.left() + 12.0, rect.bottom() - 13.0);
-                                    kit::one_line(&p, at, "No sound chosen", theme::font_ui(12.0), theme::warn(), w - 22.0);
+                                    kit::one_line(&p, at, "No sound chosen", theme::font_ui(theme::TYPE_MICRO), theme::warn(), w - 22.0);
                                 }
                                 resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, is_playing, &pad.name));
                                 if pad.mode == ferrous_core::PlayMode::Hold {
@@ -206,7 +206,7 @@ impl FerrousApp {
                     if n == 0 {
                         kit::note(ui, "Add a sound, then click it to play it on your stream. Right-click a sound to give it a shortcut or a color.");
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(theme::row_gap());
                     self.pad_editor_inline(ui);
                 });
             // How loud the whole board is, and the button to reach for when it is too much.

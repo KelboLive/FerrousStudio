@@ -132,7 +132,7 @@ impl SettingsWindow {
             self.draft.hotkeys.remove(i);
             self.hotkey_capture = None;
         }
-        ui.add_space(6.0);
+        ui.add_space(theme::row_gap());
         ui.scope(|ui| {
             ui.set_max_width(200.0);
             if kit::primary(ui, Some(Icon::Plus), "Add a hotkey").clicked() {
@@ -272,7 +272,7 @@ fn key_caps(ui: &mut egui::Ui, keys: &str, bad: bool) {
     if caps.is_empty() {
         ui.label(
             RichText::new("Not set")
-                .font(theme::font_ui(13.0))
+                .font(theme::font_ui(theme::TYPE_SECONDARY))
                 .color(theme::muted()),
         );
         return;
@@ -282,7 +282,7 @@ fn key_caps(ui: &mut egui::Ui, keys: &str, bad: bool) {
         for cap in caps.iter().rev() {
             let g = ui.painter().layout_no_wrap(
                 (*cap).to_owned(),
-                theme::font_display(13.0),
+                theme::font_display(theme::TYPE_SECONDARY),
                 theme::text(),
             );
             let size = egui::vec2((g.size().x + 20.0).max(32.0), 28.0);
