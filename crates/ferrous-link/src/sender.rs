@@ -3710,20 +3710,20 @@ mod tests {
 
     /// L11's default decision, pinned so it cannot drift silently.
     ///
-    /// The product default stays **q92**. It is the *ceiling* of the new adaptive band (q92 → 85 → 78
-    /// → 71 → 67 under a blocked socket), so the audit's actionable objection — "no path back down" —
-    /// is closed here; the remaining one is "never measured". q85 is the number the recorded runs used,
-    /// but the default and the codec-switch reset are two literals outside this crate
-    /// (`crates/ferrous-core/src/settings.rs` `LinkOutputSettings::default`, and
-    /// `app/src/settings_ui.rs`'s reset to 92); flipping one without the other would ship an
+    /// The product default is **q88**, measured on this machine (loopback, 1080p60, `--adapt 0`,
+    /// photo content, 20 s/row, reproduced across runs): q92 = 294.8 KB/pic, 45.01 dB, SSIM 0.9817,
+    /// hand-off p95 33.8 ms, CPU 53 % of one core; q88 = 228.2 KB/pic, 43.00 dB, SSIM 0.9801,
+    /// hand-off p95 17.2 ms, CPU 46 %; q85 = 188.6 KB/pic, 41.90 dB, SSIM 0.9791, hand-off p95
+    /// 17.2 ms, CPU 45 %. q88 keeps q85's latency and CPU while recovering 1.1 dB over q85; q92's
+    /// extra 2.0 dB costs +29 % bytes over q88 and double the hand-off latency, which is too much
+    /// for a latency-first default. The adaptive band (q88 → 81 → 74 → 67 → 63) still gives a path
+    /// back down under a blocked socket. The default and the codec-switch reset are two literals
+    /// outside this crate (`crates/ferrous-core/src/settings.rs` `LinkOutputSettings::default`, and
+    /// `app/src/settings_ui/pages/link.rs`'s reset); flipping one without the other would ship an
     /// inconsistent product, so the change belongs to the settings lane as a pair.
     ///
-    /// The measurement that settles it, and is still owed: `link_bench jpeg92` vs `jpeg85`
-    /// (`cargo run --release -p ferrous-link --example link_bench -- <codec> 30 1920x1080 60`) on the
-    /// 7950X3D/4070-Ti-Super sender. q92 is right if it keeps 60 fps (frames_skipped == 0) with the
-    /// hand-off p95 no worse than q85 on 1 GbE; q85 becomes the default (in both literals) if q92 costs
-    /// frames or bytes the link cannot carry. Until that run exists, this test is the record, and it
-    /// fails the moment either default moves so the decision and the run cannot be forgotten.
+    /// This test fails the moment the default moves, so the decision and its measurement cannot be
+    /// forgotten. A real 1 GbE pair run is still unmeasured; q92 remains selectable per link.
     #[test]
     fn the_product_default_link_quality_is_the_recorded_decision() {
         match ferrous_core::LinkOutputSettings::default().codec {
@@ -3732,16 +3732,17 @@ mod tests {
                 full_chroma,
             } => {
                 assert_eq!(
-                    quality, 92,
+                    quality, 88,
                     "AUDIT-LINK-FULL L11: the default Link quality moved; update the decision record \
-                     (link_bench jpeg92 vs jpeg85) and this test together"
+                     (link_bench --quality 92,88,85 --adapt 0) and this test together"
                 );
                 assert!(!full_chroma);
             }
             other => panic!("the default Link codec is JPEG, not {other:?}"),
         }
-        // The band that makes q92 safe: 92 -> 85 -> 78 -> 71 -> 67, never below 55, never above the
+        // The band that makes q88 safe: 88 -> 81 -> 74 -> 67 -> 63, never below 55, never above the
         // setting.
+        assert_eq!(adaptive_quality_floor(88), 63);
         assert_eq!(adaptive_quality_floor(92), 67);
         assert_eq!(adaptive_quality_floor(85), 60);
         assert_eq!(adaptive_quality_floor(60), 55);

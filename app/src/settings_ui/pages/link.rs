@@ -139,7 +139,7 @@ impl SettingsWindow {
                 row(ui, &at("codec"), "Picture", what, focus, |ui| {
                     let labels = ["Lowest delay", "Least network", "Lossless"];
                     match segments(ui, "codec", &named("picture"), &labels, kind).filter(|k| *k != kind) {
-                        Some(0) => l.codec = LinkCodec::Jpeg { quality: 92, full_chroma: false },
+                        Some(0) => l.codec = LinkCodec::Jpeg { quality: 88, full_chroma: false },
                         Some(1) => {
                             let encoder = hw.first().cloned().unwrap_or("libx264".into());
                             l.codec = LinkCodec::Hardware { encoder, bitrate_kbps: 20_000, preset: 6 };

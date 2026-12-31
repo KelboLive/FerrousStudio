@@ -158,7 +158,7 @@ shell's default arrangement.
 | `enabled` | `false` | `false` | Links are configured per peer. |
 | `name` / `port` / `pin` | "Ferrous Link" / 0 / "" | same | Port 0 = auto; an empty PIN is an open link on the LAN. |
 | `target` | Program | Program | What a sender sends unless told otherwise. |
-| `codec` | JPEG quality 92 | same | "JPEG is the low-latency default, with a quality preset and optional full colour detail" (`GUIDE.md`). q92's cost is now measured, on loopback: **+28.7 % bytes and +31 % CPU over q85** (worse contended hand-off p95; no adaptive step on a fast link) — `docs/archive/wip/perf/LINK-QUALITY-MEASURED.md`. Whether q92 fits a real 1 GbE link is the pair's question (`docs/archive/wip/perf/LINK-PAIR-MATRIX.md`); the default was not changed. |
+| `codec` | JPEG quality 88 | same | "JPEG is the low-latency default, with a quality preset and optional full colour detail" (`GUIDE.md`). Measured on loopback (1080p60, `--adapt 0`, photo content): q92 = 294.8 KB/pic, 45.01 dB, hand-off p95 33.8 ms, CPU 53 %; **q88 = 228.2 KB/pic, 43.00 dB, hand-off p95 17.2 ms, CPU 46 %**; q85 = 188.6 KB/pic, 41.90 dB, hand-off p95 17.2 ms, CPU 45 %. q88 keeps q85's latency and CPU while recovering 1.1 dB over q85; q92's extra 2.0 dB costs +29 % bytes and double the hand-off latency. The default was changed from 92 to 88 (both literals: this default and the codec-switch reset in `app/src/settings_ui/pages/link.rs`); a real 1 GbE pair run is still unmeasured. |
 | `width` / `height` / `fps` | 0 / 0 / 0 | same | 0 = the canvas size and rate. |
 | `audio` / `audio_track` | `true` / 0 | same | Send audio with the picture, track 1. |
 

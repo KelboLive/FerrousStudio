@@ -1483,7 +1483,7 @@ impl Default for LinkOutputSettings {
             name: "Ferrous Link".into(),
             target: LinkSourceTarget::Program,
             codec: LinkCodec::Jpeg {
-                quality: 92,
+                quality: 88,
                 full_chroma: false,
             },
             width: 0,

@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 357
-**Total lines:** 266,691
+**Total lines:** 266,692
 
 ## app
 
@@ -282,7 +282,7 @@ files is the most expensive thing a task can do.
 | file | lines | what it holds |
 |---|---:|---|
 | `crates\ferrous-link\src\receiver.rs` | 7527 | AudioSink, LinkSession, ReceiverStats, set_timing_enabled, timing_enabled, quality_snapshot, reset_quality, begin_quality, session_state, is_live, +62 more |
-| `crates\ferrous-link\src\sender.rs` | 4272 | SenderConfig, ApplyField, ApplyReport, needs_rebuild, is_noop, summary, log, diff_config, adaptive_quality_floor, SocketSample, +32 more |
+| `crates\ferrous-link\src\sender.rs` | 4273 | SenderConfig, ApplyField, ApplyReport, needs_rebuild, is_noop, summary, log, diff_config, adaptive_quality_floor, SocketSample, +32 more |
 | `crates\ferrous-link\src\codec.rs` | 1520 | header, frame_bytes, nv12_bytes, parse_header, scale, JpegEncoder, new, with_chroma, scratch_bytes, fresh_scratch, +14 more |
 | `crates\ferrous-link\src\mfdec.rs` | 1223 | MfDecoder, Published, new |
 | `crates\ferrous-link\src\protocol.rs` | 840 | CodecKind, Hello, record_keys, Cipher, new, seal, open, tune_socket, socket_buffers, MessageWriter, +13 more |
