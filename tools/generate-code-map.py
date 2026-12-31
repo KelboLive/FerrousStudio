@@ -135,8 +135,8 @@ def scan_app() -> list[tuple[str, int, str]]:
     results.sort(key=lambda x: x[1], reverse=True)
     return results
 
-def main():
-    """Generate the code map."""
+def build_content() -> tuple[str, int, int]:
+    """Scan the tree and return the CODE-MAP.md text plus file counts."""
     print("Scanning source tree...")
     
     # Scan app
@@ -187,15 +187,33 @@ def main():
             lines.append(f"| `{rel_path}` | {line_count} | {items} |")
         lines.append("")
     
-    # Write output
+    return "\n".join(lines), len(app_files), sum(len(v) for v in crate_data.values())
+
+
+def main():
+    """Generate the code map, or with --check only verify it is up to date."""
+    check = "--check" in sys.argv[1:]
+    content, n_app, n_crates = build_content()
+    if check:
+        try:
+            current = OUTPUT_FILE.read_text(encoding="utf-8")
+        except OSError:
+            current = None
+        if current != content:
+            print(
+                f"{OUTPUT_FILE.relative_to(REPO_ROOT)} is stale: "
+                "run `python tools/generate-code-map.py` and commit the result.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        print(f"{OUTPUT_FILE.relative_to(REPO_ROOT)} is up to date.")
+        return
     OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines))
-    
+    OUTPUT_FILE.write_text(content, encoding="utf-8")
     print(f"Generated {OUTPUT_FILE.relative_to(REPO_ROOT)}")
-    print(f"  {len(lines)} lines")
-    print(f"  {len(app_files)} app files")
-    print(f"  {sum(len(v) for v in crate_data.values())} crate files")
+    print(f"  {n_app} app files")
+    print(f"  {n_crates} crate files")
+
 
 if __name__ == "__main__":
     main()

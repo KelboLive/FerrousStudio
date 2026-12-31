@@ -66,6 +66,14 @@ jobs:
       - name: File size gate
         run: pwsh -File tools/check-file-size.ps1
 
+      - name: Generated indexes up to date
+        run: |
+          python tools/generate-code-map.py --check
+          python tools/generate-env-index.py --check
+
+      - name: Doc claims
+        run: pwsh -File tools/check-doc-claims.ps1
+
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_VERSION }}

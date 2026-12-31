@@ -47,6 +47,8 @@ python tools/check_links.py
 python -m unittest discover -s tools -p "test_*.py"
 pwsh -File tools/check-file-size.ps1
 python tools/generate-code-map.py  # Update CODE-MAP.md to prevent drift
+python tools/generate-env-index.py  # Update docs/ENV-VARS.md to prevent drift
+pwsh -File tools/check-doc-claims.ps1
 ```
 
 The documentation build is checked too:
