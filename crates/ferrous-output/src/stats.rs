@@ -6,6 +6,7 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// No first picture yet.
@@ -97,6 +98,8 @@ pub struct OutputStats {
     /// writer uses it to start its own timeline at the picture's first frame (FFmpeg opens the
     /// audio input only after it has probed the video, so the sound would otherwise start late).
     first_video_offset_us: AtomicI64,
+    /// When the sound was told to end.
+    sound_ended: OnceLock<Instant>,
     /// True while the video writer is inside a blocking `write` to FFmpeg. The stall watchdog reads
     /// it together with `last_write_us` to tell "idle" from "stuck": a live stream whose write has
     /// not completed for [`crate::STALL_BOUND`] is a dead connection, not a slow one.
@@ -154,6 +157,7 @@ impl Default for OutputStats {
             audio_frames: AtomicU64::new(0),
             video_span_us: AtomicU64::new(0),
             first_video_offset_us: AtomicI64::new(NO_OFFSET),
+            sound_ended: OnceLock::new(),
             write_in_flight: AtomicBool::new(false),
             last_write_us: AtomicU64::new(0),
             audio_chunks_dropped: AtomicU64::new(0),
@@ -239,6 +243,15 @@ impl OutputStats {
             Ordering::Relaxed,
             Ordering::Relaxed,
         );
+    }
+
+    /// The sound ends now. Only the first call counts.
+    pub(crate) fn end_sound(&self) {
+        let _ = self.sound_ended.set(Instant::now());
+    }
+
+    pub(crate) fn sound_ended(&self) -> Option<Instant> {
+        self.sound_ended.get().copied()
     }
 
     /// Microseconds from the output's start to the moment its first picture stands for; negative

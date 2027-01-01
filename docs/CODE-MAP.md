@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 360
-**Total lines:** 271,347
+**Total lines:** 271,395
 
 ## app
 
@@ -389,9 +389,9 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-output\src\lib.rs` | 5429 | AudioChunk, AudioFeed, new, Target, OutputConfig, tracks, tracks_from_mask, stream_muxer, stream_url, recording_path, +47 more |
+| `crates\ferrous-output\src\lib.rs` | 5464 | AudioChunk, AudioFeed, new, Target, OutputConfig, tracks, tracks_from_mask, stream_muxer, stream_url, recording_path, +47 more |
 | `crates\ferrous-output\src\join.rs` | 1137 | JoinError, JoinOutcome, vertical_segments, joined_vertical_path, join_vertical_segments, recording_segments, joined_recording_path, join_recording_segments |
-| `crates\ferrous-output\src\stats.rs` | 1030 | FailureClass, as_str, OutputFailure, OutputStats, set_secrets, scrub, bitrate_kbps, muxer_bytes, record_video_pts, record_video_span, +26 more |
+| `crates\ferrous-output\src\stats.rs` | 1043 | FailureClass, as_str, OutputFailure, OutputStats, set_secrets, scrub, bitrate_kbps, muxer_bytes, record_video_pts, record_video_span, +28 more |
 | `crates\ferrous-output\src\es_mux.rs` | 990 | EsKind, from_format, ffmpeg_format, EsMux, new, frame, next |
 | `crates\ferrous-output\src\convert.rs` | 856 | YuvLayout, ffmpeg_pix_fmt, frame_bytes, Converter, new, output_size, input_size, ready_made, output_bytes, convert |
 | `crates\ferrous-output\src\lifecycle.rs` | 737 | OutputPhase, as_str, is_terminal, StopStatus, phase, StopOutcome, StopReport, is_ok, outcome, has_gaps, +22 more |

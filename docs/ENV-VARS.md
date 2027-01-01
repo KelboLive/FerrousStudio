@@ -96,7 +96,7 @@ a default.
 | `FERROUS_NVENC_TUNING` | `crates\ferrous-nvenc\src\lib.rs:622` |
 | `FERROUS_OBS_DIR` | `crates\ferrous-obs\src\lib.rs:61` |
 | `FERROUS_OBS_HOST` | `crates\ferrous-obs\src\lib.rs:41`, `crates\ferrous-obs\tests\host_requests.rs:549` |
-| `FERROUS_PERF_LOG` | `app\src\app\mod.rs:1470`, `crates\ferrous-engine\src\lib.rs:7135`, `crates\ferrous-link\src\receiver.rs:3925`, `crates\ferrous-link\src\sender.rs:2659`, `crates\ferrous-output\src\lib.rs:1365`, `crates\ferrous-sysmon\src\lib.rs:146` |
+| `FERROUS_PERF_LOG` | `app\src\app\mod.rs:1470`, `crates\ferrous-engine\src\lib.rs:7135`, `crates\ferrous-link\src\receiver.rs:3925`, `crates\ferrous-link\src\sender.rs:2659`, `crates\ferrous-output\src\lib.rs:1377`, `crates\ferrous-sysmon\src\lib.rs:146` |
 | `FERROUS_PNG_BENCH_URL` | `crates\ferrous-capture\src\browser.rs:2826` |
 | `FERROUS_PROBE_ROW` | `crates\ferrous-capture\src\mfmedia.rs:1407` |
 | `FERROUS_REBUILD_EXPERIMENT` | `crates\ferrous-render\src\gpu.rs:3107` |

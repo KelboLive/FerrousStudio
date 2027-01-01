@@ -939,6 +939,18 @@ fn sound_offset(sound_at_secs: f64, video_at_us: i64) -> i64 {
     ((late * 48_000.0).round() as i64).clamp(-MAX, MAX)
 }
 
+/// Shortens `chunks` (48 kHz stereo) to their first `samples` samples.
+fn keep_first(chunks: &mut Vec<AudioChunk>, samples: usize) {
+    let mut left = samples * 2;
+    chunks.retain_mut(|chunk| {
+        if chunk.len() > left {
+            *chunk = Arc::new(chunk[..left].to_vec());
+        }
+        left -= chunk.len();
+        !chunk.is_empty()
+    });
+}
+
 /// Writes `chunks` × 10 ms of stereo silence to an output's audio input, in bounded batches. The
 /// sample count is the audio timeline: silence written here advances it exactly as real chunks do,
 /// which is what keeps a gap from shortening the track. False on a socket error.
@@ -1564,6 +1576,7 @@ impl Output {
     /// Ends the sound now, with what was heard up to this moment, while pictures may still come.
     /// For a stop that waits for a GPU encoder's last pictures before [`Self::stop_report`].
     pub fn end_sound(&self) {
+        self.stats.end_sound();
         self.audio_stop.store(true, Ordering::Relaxed);
     }
 
@@ -1677,6 +1690,7 @@ impl Output {
         // finalise grace. (The failure class decides how the log names it; see `ending` below.)
         let is_stream = matches!(self.target, Target::Stream { .. });
         self.video_closed.store(true, Ordering::Relaxed);
+        self.stats.end_sound();
         self.audio_stop.store(true, Ordering::Relaxed);
         self.watch_stop.store(true, Ordering::Relaxed);
         self.disk_stop.store(true, Ordering::Relaxed);
@@ -2130,6 +2144,12 @@ fn spawn_audio_writer(
                 thread::sleep(Duration::from_millis(1));
             }
             let short = listen(&mut early, &mut sound_at);
+            if let Some(stopped) = stats.sound_ended().filter(|_| short) {
+                // A try to connect takes up to a quarter of a second, so what was collected last
+                // can go on past the moment of the stop.
+                let heard = stopped.saturating_duration_since(started_at).as_secs_f64() - sound_at;
+                keep_first(&mut early, (heard.max(0.0) * 48_000.0).round() as usize);
+            }
             let offset = stats
                 .first_video_offset_us()
                 .map_or(0, |at| sound_offset(sound_at, at));
@@ -3926,6 +3946,21 @@ mod tests {
         assert_eq!(sound_offset(0.0, i64::MAX), -480_000, "bounded");
     }
 
+    #[test]
+    fn sound_after_the_stop_is_left_out() {
+        let chunk = |v: f32| -> AudioChunk { Arc::new(vec![v; 960]) };
+        let mut chunks = vec![chunk(1.0), chunk(2.0), chunk(3.0)];
+        keep_first(&mut chunks, 5_000);
+        assert_eq!(chunks.len(), 3, "less than that is all kept");
+        keep_first(&mut chunks, 700);
+        assert_eq!(
+            chunks.iter().map(|c| c.len()).collect::<Vec<_>>(),
+            [960, 440]
+        );
+        keep_first(&mut chunks, 0);
+        assert!(chunks.is_empty());
+    }
+
     /// A clapperboard: a white picture and a beep at the same instant, two seconds in. The pictures
     /// come out of the encoder 270 ms after they were taken, and once 300 ms later still, as on a
     /// busy graphics card. Returns (beep - flash, end of sound - end of picture, reported drift), ms.
@@ -3986,8 +4021,8 @@ mod tests {
         let (mut frame, mut chunk, mut ended) = (0u64, 0u64, false);
         while frame < FRAMES {
             let now = begun.elapsed().as_secs_f64();
-            // A chunk is ready when its 10 ms are over.
-            while !ended && (chunk + 1) as f64 * 0.01 <= now {
+            // A chunk is ready when its 10 ms are over. The mixer does not stop at Stop.
+            while (chunk + 1) as f64 * 0.01 <= now {
                 let mut samples = vec![0f32; 960];
                 for (i, pair) in samples.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                     let t = chunk as f64 * 0.01 + i as f64 / 48_000.0;
@@ -3995,7 +4030,7 @@ mod tests {
                         pair.fill(if i % 48 < 24 { 0.8 } else { -0.8 });
                     }
                 }
-                tx.send(Arc::new(samples)).unwrap();
+                let _ = tx.try_send(Arc::new(samples));
                 chunk += 1;
             }
             // Stop: as the last picture ends, while the encoder still holds the newest ones.
