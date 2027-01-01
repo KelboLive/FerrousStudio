@@ -1,10 +1,10 @@
 //! Windows Graphics Capture (Windows 10 1903+), the same API OBS uses for
 //! its "Windows 10 (1903 and up)" capture method.
 //!
-//! The session runs on its own thread with a dispatcher queue; the frame pool keeps [`MAX_HELD`]
-//! surfaces. In the steady state an accepted frame is published as the API's own texture (no
+//! The session runs on its own thread with a dispatcher queue; the frame pool keeps
+//! [`POOL_SURFACES`] surfaces. In the steady state an accepted frame is published as the API's own texture (no
 //! `CopyResource`): the `Direct3D11CaptureFrame` stays alive in the shared frame's guard and is
-//! closed only when the compositor's last clone is dropped. If every surface is held, the newest
+//! closed once the compositor has dropped it and newer frames have come. If every lane is held, the newest
 //! frame is closed and dropped instead of stalling the capture.
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -44,7 +44,7 @@ use windows_capture::monitor::Monitor;
 use windows_capture::settings::{GraphicsCaptureItemType, MinimumUpdateIntervalSettings};
 use windows_capture::window::Window;
 
-use crate::gpu_ring::{HeldError, HeldRing, Ring, SurfaceHold, MAX_HELD};
+use crate::gpu_ring::{HeldError, HeldRing, Ring, SurfaceHold, POOL_SURFACES};
 use crate::pool::{mb, CpuPool};
 use crate::resolve::{pick_window, Pick, WindowKey};
 use crate::{MonitorInfo, Source, WindowInfo};
@@ -165,7 +165,7 @@ struct Stats {
     cpu_path: AtomicU64,
     /// `CopyResource` calls made to publish accepted frames (target 0).
     copies: AtomicU64,
-    /// Newest frames dropped because all [`MAX_HELD`] lanes were still held.
+    /// Newest frames dropped because every lane was still held.
     dropped_newest: AtomicU64,
     /// One per source: the held path was attempted and fell back to the copy ring.
     fallbacks: AtomicU64,
@@ -955,7 +955,7 @@ impl HandlerState {
             // A live window resize: the old surfaces are the wrong size. Recreate the pool with the
             // same number of buffers; outstanding held frames stay valid and are released normally.
             let _ = frame.Close();
-            pool.Recreate(d3d, format, MAX_HELD as i32, content)?;
+            pool.Recreate(d3d, format, POOL_SURFACES as i32, content)?;
             self.pool_size = (content.Width, content.Height);
             self.held_ring = None;
             self.copy_ring = None;
@@ -1118,7 +1118,7 @@ impl CaptureSource {
 
 /// A running raw WGC session. The pool and its callbacks live on a dedicated thread with a
 /// dispatcher queue (the free-threaded pool silently stops raising events on some drivers). The
-/// frame pool keeps [`MAX_HELD`] surfaces, so the handler can hold accepted frames without stalling
+/// frame pool keeps [`POOL_SURFACES`] surfaces, so the handler can hold accepted frames without stalling
 /// the capture.
 struct Session {
     stop: Arc<AtomicBool>,
@@ -1409,7 +1409,7 @@ fn setup_session(
         // SAFETY: plain thread-local query.
         unsafe { GetCurrentThreadId() }
     };
-    let pool = Direct3D11CaptureFramePool::Create(d3d.get(), format, MAX_HELD as i32, size)
+    let pool = Direct3D11CaptureFramePool::Create(d3d.get(), format, POOL_SURFACES as i32, size)
         .map_err(|e| anyhow::anyhow!("frame pool: {e}"))?;
     let session: GraphicsCaptureSession = pool
         .CreateCaptureSession(&item)
@@ -1760,7 +1760,7 @@ fn accept_frame(
 }
 
 impl WgcSource {
-    /// Starts a raw WGC session: the frame pool holds [`MAX_HELD`] surfaces, so the callback can
+    /// Starts a raw WGC session: the frame pool holds [`POOL_SURFACES`] surfaces, so the callback can
     /// publish the API surface itself and keep it out of the pool until the consumer is done.
     fn start(
         source: CaptureSource,
@@ -2658,6 +2658,7 @@ pub fn list_capture_windows(limit: usize) -> (Vec<WindowInfo>, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu_ring::MAX_HELD;
 
     fn test_shared() -> Shared {
         Shared {
@@ -3128,6 +3129,10 @@ mod tests {
         assert_eq!(fallbacks, 0, "the held path must not fall back");
         assert!(held_max <= MAX_HELD as u64, "held_max {held_max}");
         assert_eq!(dropped, 0, "{dropped} accepted frames were dropped");
+        assert!(
+            delivered > 2 * POOL_SURFACES as u64 || delivered == 0,
+            "only {delivered} frames came although the screen kept moving: the surfaces ran out"
+        );
         if delivered >= 300 {
             assert!(
                 held >= delivered * 95 / 100,

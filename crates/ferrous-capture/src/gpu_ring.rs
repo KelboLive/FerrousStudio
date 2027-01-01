@@ -9,7 +9,7 @@
 //!   surface (`Direct3D11CaptureFrame`) is kept in the frame's guard, so it is closed only once the
 //!   compositor has let go of it. There is deliberately no copy in this path.
 //!
-//! The pool is bounded at [`MAX_HELD`]. When every lane is still held by a consumer, a new frame is
+//! The lanes are bounded at [`MAX_HELD`], the API's own pool at [`POOL_SURFACES`]. When every lane is still held by a consumer, a new frame is
 //! dropped (its API object is closed immediately) instead of blocking capture. That keeps the
 //! capture callback independent of the compositor, at the cost of the newest frame, never the one
 //! already on screen.
@@ -32,6 +32,12 @@ pub(crate) use ferrous_link::gpu_ring::Ring;
 
 /// The most API surfaces a compositor may hold at once (the B2 ceiling).
 pub(crate) const MAX_HELD: usize = 3;
+
+/// How many surfaces a capture API's pool needs. Each lane keeps its last surface until a *newer*
+/// frame replaces it, so with only [`MAX_HELD`] of them every surface ends up in a lane, the API has
+/// nothing left to draw the next frame into, and no frame ever comes to free one: the picture stands
+/// still for good after three frames. One more means there is always somewhere for the next to land.
+pub(crate) const POOL_SURFACES: usize = MAX_HELD + 1;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -320,8 +326,9 @@ impl HeldRing {
             seq,
             handle: handle.0 as usize,
             luid: self.luid,
-            // The lane above and this frame share the same guard, so the surface lives until the
-            // consumer drops the frame; the lane's `Arc` alone does not keep it held.
+            // The lane above and this frame share the same guard: the surface stays open until the
+            // consumer has dropped the frame *and* a newer one takes the lane (see `POOL_SURFACES`).
+            // That second part also keeps it from being drawn over while the GPU still reads it.
             guard,
             fence: shared_fence,
         };
@@ -369,6 +376,33 @@ mod tests {
     #[test]
     fn the_pool_ceiling_is_three_frames() {
         assert_eq!(MAX_HELD, 3);
+    }
+
+    /// The freeze of 2027-01-01: an API that can only deliver into a surface nobody has must keep
+    /// delivering, although the ring lets go of a surface only when the next frame arrives.
+    #[test]
+    fn a_capture_never_runs_out_of_surfaces() {
+        let delivered = |surfaces: usize| {
+            let mut next = 0;
+            let mut lanes: Vec<Option<Arc<()>>> = (0..MAX_HELD).map(|_| None).collect();
+            let mut on_screen = None;
+            (0..600)
+                .take_while(|_| {
+                    // The picture on screen is in a lane too, so the lanes are all that is open.
+                    let open = lanes.iter().flatten().count();
+                    if open >= surfaces {
+                        return false;
+                    }
+                    let lane = free_lane_of(&lanes, &mut next).expect("one picture on screen");
+                    let frame = Arc::new(());
+                    lanes[lane] = Some(frame.clone());
+                    on_screen.replace(frame);
+                    true
+                })
+                .count()
+        };
+        assert_eq!(delivered(MAX_HELD), MAX_HELD, "what froze");
+        assert_eq!(delivered(POOL_SURFACES), 600);
     }
 
     /// Three consumers holding three lanes mean the fourth frame is dropped without GPU work.

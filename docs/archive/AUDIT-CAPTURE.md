@@ -535,7 +535,8 @@ rule they were not run.
    `delivered 4, accepted 3, held 3, copies 0, dropped 0, fallbacks 0, held_max 2, polled 3698,
    texture ids {2, 3, 4}`. The test's own note: a static/headless desktop sends frames only on
    change, so the 60 fps clause was not exercised. **The 0-copy held path is verified**, with that
-   caveat.
+   caveat. *Correction, 2027-01-01: the test keeps the screen moving, so 3 held and then nothing was
+   the capture running out of surfaces. See `POOL_SURFACES` in `gpu_ring.rs`.*
 2. **DXGI duplication hardware test**, already-built binary:
    `dxgi: no output to duplicate here (DuplicateOutput1: The specified device interface or feature
    level is not supported on this system. 0x887A0004); nothing to measure`, test ok (early return).

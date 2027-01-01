@@ -39,6 +39,9 @@ Newest first. What changed for people using the app. Older entries link to work 
 
 ### Fixed
 
+- **Display, window and game capture no longer stand still after the first moment.** On a screen without HDR, Ferrous
+  Studio kept every picture Windows had room for, so on some PCs no new one could arrive and the capture stayed a still
+  picture. Switching the source to DXGI worked around it.
 - **Recordings and streams keep their last moments, and stop about a second sooner.** With NVIDIA encoding, Stop was not
   noticed while pictures were still coming in. Ferrous Studio gave up waiting after a second, and the newest pictures
   (about a fifth of a second) never reached the file, so the picture ended before the sound.
