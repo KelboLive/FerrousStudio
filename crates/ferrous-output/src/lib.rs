@@ -834,12 +834,6 @@ const STOP_JOIN_GRACE: Duration = Duration::from_secs(2);
 #[cfg(test)]
 const STOP_JOIN_GRACE: Duration = Duration::from_millis(500);
 
-/// How long the audio writer keeps trying to connect once a stop arrived before FFmpeg opened its
-/// audio input. FFmpeg opens `tcp://…?listen=1` by blocking in accept; connecting and closing at
-/// once releases it, so the muxer can see EOF and finalise instead of waiting for a client that
-/// will never come. Bounded so a muxer that never listens cannot delay the stop.
-const CONNECT_ON_STOP: Duration = Duration::from_millis(1000);
-
 /// How long a **live** output's video write may stay in flight before the output is treated as
 /// disconnected. FFmpeg reads raw frames from a pipe and blocks writing its socket; when the
 /// socket dies silently (no RST) both sides wait forever and `write_all` never returns, so the
@@ -877,6 +871,8 @@ pub struct EncodedFrame {
     pub pts: u64,
     pub dts: i64,
     pub keyframe: bool,
+    /// When the picture was taken. The output starts its sound at the first one's moment.
+    pub taken: Instant,
 }
 
 /// A packet waiting in the output queue plus its B11 "packet ready" timestamp.
@@ -930,6 +926,17 @@ impl PacketSink {
             Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => false,
         }
     }
+}
+
+/// Where a track's sound begins against the picture, in 48 kHz samples: silence to put in front of it
+/// when it starts later (positive), or sound to leave out when it starts earlier (negative). At most
+/// ten seconds either way.
+///
+/// Both count from the output's start.
+fn sound_offset(sound_at_secs: f64, video_at_us: i64) -> i64 {
+    const MAX: i64 = 10 * 48_000;
+    let late = sound_at_secs - video_at_us as f64 / 1_000_000.0;
+    ((late * 48_000.0).round() as i64).clamp(-MAX, MAX)
 }
 
 /// Writes `chunks` × 10 ms of stereo silence to an output's audio input, in bounded batches. The
@@ -1554,6 +1561,12 @@ impl Output {
         self.stats.bitrate_kbps()
     }
 
+    /// Ends the sound now, with what was heard up to this moment, while pictures may still come.
+    /// For a stop that waits for a GPU encoder's last pictures before [`Self::stop_report`].
+    pub fn end_sound(&self) {
+        self.audio_stop.store(true, Ordering::Relaxed);
+    }
+
     /// Current A/V drift in milliseconds (video timeline minus audio), or `None` until both have
     /// reached FFmpeg. See [`OutputStats::av_drift_ms`]; the final figure is in
     /// [`StopReport::drift_ms`].
@@ -1908,16 +1921,7 @@ fn spawn_video_writer(
                     stats.record_video_pts(pts);
                     stats.frames_written.fetch_add(1, Ordering::Relaxed);
                     stats.bytes_piped.fetch_add(p.data.len() as u64, Ordering::Relaxed);
-                    match first_write {
-                        Some(t) => stats.record_video_span(t.elapsed()),
-                        None => {
-                            let now = Instant::now();
-                            first_write = Some(now);
-                            stats.record_first_video_offset(
-                                now.saturating_duration_since(started_at),
-                            );
-                        }
-                    }
+                    stats.record_first_video(p.taken, started_at);
                     life.started();
                     if perf_log && last_perf.elapsed() >= Duration::from_secs(5) {
                         last_perf = Instant::now();
@@ -2012,7 +2016,7 @@ fn spawn_video_writer(
                 None => {
                     let now = Instant::now();
                     first_write = Some(now);
-                    stats.record_first_video_offset(now.saturating_duration_since(started_at));
+                    stats.record_first_video(now, started_at);
                 }
             }
             life.started();
@@ -2060,21 +2064,33 @@ fn spawn_audio_writer(
             // sound starts with the first picture rather than seconds ahead of it.
             let mut early: Vec<AudioChunk> = Vec::new();
             let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-            let mut give_up_at: Option<Instant> = None;
-            let mut sock = loop {
-                while let Ok(chunk) = rx.try_recv() {
-                    early.push(chunk);
+            // When this sound began, in seconds from the output's start. Each look gives the time
+            // now less the sound that is waiting, which is late by what is not in a chunk yet; the
+            // earliest answer is the right one. Nothing after Stop belongs in the file.
+            let mut sound_at = f64::INFINITY;
+            let mut queued = 0u64;
+            let mut ended = false;
+            let mut listen = |early: &mut Vec<AudioChunk>, sound_at: &mut f64| -> bool {
+                if !ended {
+                    ended = stop.load(Ordering::Relaxed);
+                    for chunk in rx.try_iter() {
+                        // Counted in samples: chunks differ in length. 48 kHz stereo (the contract).
+                        queued += (chunk.len() / 2) as u64;
+                        early.push(chunk);
+                    }
+                    let waiting = queued as f64 / 48_000.0;
+                    *sound_at = sound_at.min(started_at.elapsed().as_secs_f64() - waiting);
                 }
-                let stopping = stop.load(Ordering::Relaxed);
+                ended
+            };
+            let mut sock = loop {
+                let stopping = listen(&mut early, &mut sound_at);
                 let retry = if stopping {
-                    // The stop arrived before FFmpeg opened this input. Keep trying for a
-                    // short window: FFmpeg may be blocked accepting it right now, and the
-                    // connection below is what releases that accept. Once the child has
-                    // exited there is nothing left to release.
-                    let give_up =
-                        *give_up_at.get_or_insert_with(|| Instant::now() + CONNECT_ON_STOP);
-                    let alive = child.lock().try_wait().is_ok_and(|status| status.is_none());
-                    alive && Instant::now() < give_up
+                    // Stop came before FFmpeg opened this input, which takes it up to five seconds
+                    // of video: a short recording. Its sound is all in `early`, so keep trying
+                    // while FFmpeg runs. The end of the video makes it open this input at once, and
+                    // the stop ends a stuck one.
+                    child.lock().try_wait().is_ok_and(|status| status.is_none())
                 } else {
                     Instant::now() < deadline
                 };
@@ -2094,41 +2110,56 @@ fn spawn_audio_writer(
                     }
                 }
             };
-            if stop.load(Ordering::Relaxed) {
-                // Connect-and-close: FFmpeg was waiting for this client. The shut socket
-                // gives it an immediate EOF, so the finalise proceeds instead of waiting.
-                let _ = sock.shutdown(Shutdown::Both);
-                return;
-            }
             let _ = sock.set_nodelay(true);
             let mut bytes = Vec::with_capacity(480 * 2 * 4);
             let silence = vec![0u8; 480 * 2 * 4];
-            // The audio's timeline starts where the picture's does. FFmpeg opens this input
-            // only after it has probed the video, and under load the subscription can start
-            // after the first frame; the sound would then begin that much later, and the
-            // recording would be right for its length but shifted against the picture. The
-            // writer knows the picture's first frame (`first_video_offset_us`) and how much
-            // backlog it is about to write, so it prepends the difference as silence.
-            // The backlog is the real queued audio counted in samples - chunks are variable-length,
-            // so an assumed 10 ms each would mis-size the lead silence. 48 kHz stereo (the contract).
-            let queued: u64 = early.iter().map(|c| (c.len() / 2) as u64).sum();
-            let backlog = Duration::from_secs_f64(queued as f64 / 48_000.0);
-            let video_at = stats.first_video_offset_us();
-            let mut lead_chunks = 0u64;
-            if video_at > 0 {
-                let audio_at = started_at.elapsed().saturating_sub(backlog);
-                let lead = audio_at.saturating_sub(Duration::from_micros(video_at));
-                lead_chunks = (lead.as_secs_f64() * 100.0).round() as u64;
-                lead_chunks = lead_chunks.min(1_000); // at most 10 s of leading silence
+            // The sound's timeline starts where the picture's does: at the moment the first picture
+            // was taken. Sound from before it is left out, and sound that starts after it gets
+            // silence in front. FFmpeg opens this input once it has read the first picture, so
+            // that moment is known by now, or within a blink.
+            let known_by = Instant::now() + Duration::from_millis(500);
+            while stats.first_video_offset_us().is_none()
+                && !stop.load(Ordering::Relaxed)
+                && Instant::now() < known_by
+            {
+                thread::sleep(Duration::from_millis(1));
             }
-            if lead_chunks > 0 {
-                if !write_silence(&mut sock, lead_chunks, &silence) {
+            let short = listen(&mut early, &mut sound_at);
+            let offset = stats
+                .first_video_offset_us()
+                .map_or(0, |at| sound_offset(sound_at, at));
+            let mut cut = offset.min(0).unsigned_abs() as usize;
+            let lead = offset.max(0) as usize;
+            if lead > 0 {
+                if !write_silence(&mut sock, (lead / 480) as u64, &silence)
+                    || sock.write_all(&silence[..lead % 480 * 8]).is_err()
+                {
                     return;
                 }
                 if drift_track {
-                    stats.record_audio_frames(lead_chunks * 480);
+                    stats.record_audio_frames(lead as u64);
                 }
             }
+            // One chunk, less what belongs before the first picture. False when FFmpeg is gone.
+            let mut write_chunk = |sock: &mut TcpStream, chunk: &[f32]| -> bool {
+                let skip = cut.min(chunk.len() / 2);
+                cut -= skip;
+                let chunk = &chunk[skip * 2..];
+                bytes.clear();
+                for s in chunk {
+                    bytes.extend_from_slice(&s.to_le_bytes());
+                }
+                if sock.write_all(&bytes).is_err() {
+                    log::error!("audio output: FFmpeg stopped accepting audio");
+                    stats.fail_classified(FailureClass::Unknown, "FFmpeg stopped accepting audio");
+                    return false;
+                }
+                if drift_track {
+                    stats.record_audio_frames((chunk.len() / 2) as u64);
+                }
+                sync_drops();
+                true
+            };
             // Chunks of silence written for spans the mixer had to drop, and the mixer's
             // count of them (read through `dropped`). A stall of the muxer fills this
             // output's subscriber queue; the mixer discards what does not fit and counts
@@ -2158,21 +2189,16 @@ fn spawn_audio_writer(
                 true
             };
             for chunk in early.drain(..) {
-                bytes.clear();
-                for s in chunk.iter() {
-                    bytes.extend_from_slice(&s.to_le_bytes());
-                }
-                if sock.write_all(&bytes).is_err() {
-                    log::error!("audio output: FFmpeg stopped accepting audio");
-                    stats.fail_classified(FailureClass::Unknown, "FFmpeg stopped accepting audio");
+                if !write_chunk(&mut sock, &chunk) {
                     return;
                 }
-                if drift_track {
-                    stats.record_audio_frames((chunk.len() / 2) as u64);
-                }
-                sync_drops();
             }
             if !fill_gap(&mut sock, &mut filled) {
+                return;
+            }
+            if short {
+                // Stop came before the input opened: that was all of it.
+                let _ = sock.shutdown(Shutdown::Both);
                 return;
             }
             while !stop.load(Ordering::Relaxed) {
@@ -2184,19 +2210,9 @@ fn spawn_audio_writer(
                     }
                     continue;
                 };
-                bytes.clear();
-                for s in chunk.iter() {
-                    bytes.extend_from_slice(&s.to_le_bytes());
-                }
-                if sock.write_all(&bytes).is_err() {
-                    log::error!("audio output: FFmpeg stopped accepting audio");
-                    stats.fail_classified(FailureClass::Unknown, "FFmpeg stopped accepting audio");
+                if !write_chunk(&mut sock, &chunk) {
                     break;
                 }
-                if drift_track {
-                    stats.record_audio_frames((chunk.len() / 2) as u64);
-                }
-                sync_drops();
                 // Caught up with the live edge: a loss recorded by the mixer belongs right
                 // here, before the next chunk, so the track keeps its length.
                 if rx.is_empty() && !fill_gap(&mut sock, &mut filled) {
@@ -2207,19 +2223,9 @@ fn spawn_audio_writer(
             // then the silence for chunks the mixer dropped. Without this a stop that
             // arrives while the output is behind leaves the track short by the queue.
             while let Ok(chunk) = rx.try_recv() {
-                bytes.clear();
-                for s in chunk.iter() {
-                    bytes.extend_from_slice(&s.to_le_bytes());
-                }
-                if sock.write_all(&bytes).is_err() {
-                    log::error!("audio output: FFmpeg stopped accepting audio");
-                    stats.fail_classified(FailureClass::Unknown, "FFmpeg stopped accepting audio");
+                if !write_chunk(&mut sock, &chunk) {
                     break;
                 }
-                if drift_track {
-                    stats.record_audio_frames((chunk.len() / 2) as u64);
-                }
-                sync_drops();
             }
             let _ = fill_gap(&mut sock, &mut filled);
             sync_drops();
@@ -3872,6 +3878,7 @@ mod tests {
                 pts,
                 dts: pts as i64,
                 keyframe: i == 0,
+                taken: Instant::now(),
             }));
         }
         let report = out.stop_report();
@@ -3899,6 +3906,187 @@ mod tests {
             .collect();
         assert_eq!(written, numbers);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sound_is_placed_against_the_moment_of_the_first_picture() {
+        assert_eq!(sound_offset(0.3, 300_000), 0);
+        assert_eq!(sound_offset(0.3, 250_000), 2_400, "silence first");
+        assert_eq!(sound_offset(0.3, 400_000), -4_800, "cut");
+        assert_eq!(
+            sound_offset(0.3, -200_000),
+            24_000,
+            "taken before the start"
+        );
+        assert_eq!(sound_offset(0.0, i64::MAX), -480_000, "bounded");
+    }
+
+    /// A clapperboard: a white picture and a beep at the same instant, two seconds in. The pictures
+    /// come out of the encoder 270 ms after they were taken, and once 300 ms later still, as on a
+    /// busy graphics card. Returns (beep - flash, end of sound - end of picture, reported drift), ms.
+    fn clapperboard(first_picture: i64) -> Option<(f64, f64, f64)> {
+        const FPS: u64 = 30;
+        const FRAMES: u64 = 90;
+        const FLASH: u64 = 60;
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .arg(format!(
+                "color=black:s=320x180:r={FPS}:d=3,drawbox=c=white:t=fill:enable='eq(n,{FLASH})'"
+            ))
+            .args([
+                "-c:v",
+                "libx264",
+                "-bf",
+                "0",
+                "-x264-params",
+                "aud=1",
+                "-f",
+                "h264",
+                "-",
+            ])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())?;
+        let es = made.stdout;
+        let mut units: Vec<usize> = (1..es.len() - 4)
+            .filter(|&i| es[i..i + 3] == [0, 0, 1] && es[i + 3] & 0x1F == 9)
+            .map(|i| i - 1)
+            .collect();
+        units.push(es.len());
+        assert_eq!(units.len() as u64, FRAMES + 1);
+        probe_queue_once();
+        let dir = test_dir(&format!("clap{first_picture}"));
+        let path = dir.join("clap.mkv");
+        let mut c = cfg("h264_nvenc", ConversionMode::Ferrous);
+        c.video.fps = FPS as u32;
+        (c.video.output_width, c.video.output_height) = (320, 180);
+        c.target = Target::File {
+            path: path.clone(),
+            format: RecordingFormat::Mkv,
+        };
+        let (tx, rx) = crossbeam_channel::bounded(200);
+        let feed = AudioFeed::new(rx, Arc::default());
+        let begun = Instant::now();
+        let (out, sink) = Output::start_encoded_with_keyframe(c, vec![feed], "h264", None).unwrap();
+        let ms = |v: i64| v as f64 / 1_000.0;
+        // Seconds since `begun`, for everything below.
+        let taken = |frame: u64| ms(first_picture) + frame as f64 / FPS as f64;
+        let at = |t: f64| {
+            if t < 0.0 {
+                begun - Duration::from_secs_f64(-t)
+            } else {
+                begun + Duration::from_secs_f64(t)
+            }
+        };
+        let (mut frame, mut chunk, mut ended) = (0u64, 0u64, false);
+        while frame < FRAMES {
+            let now = begun.elapsed().as_secs_f64();
+            // A chunk is ready when its 10 ms are over.
+            while !ended && (chunk + 1) as f64 * 0.01 <= now {
+                let mut samples = vec![0f32; 960];
+                for (i, pair) in samples.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    let t = chunk as f64 * 0.01 + i as f64 / 48_000.0;
+                    if (taken(FLASH)..taken(FLASH + 1)).contains(&t) {
+                        pair.fill(if i % 48 < 24 { 0.8 } else { -0.8 });
+                    }
+                }
+                tx.send(Arc::new(samples)).unwrap();
+                chunk += 1;
+            }
+            // Stop: as the last picture ends, while the encoder still holds the newest ones.
+            if !ended && now >= taken(FRAMES) {
+                out.end_sound();
+                ended = true;
+            }
+            let held_up = if (20..30).contains(&frame) { 0.3 } else { 0.0 };
+            while frame < FRAMES && taken(frame) + 0.27 + held_up <= now {
+                let (a, b) = (units[frame as usize], units[frame as usize + 1]);
+                assert!(sink.send(EncodedFrame {
+                    data: es[a..b].into(),
+                    pts: frame,
+                    dts: frame as i64,
+                    keyframe: frame == 0,
+                    taken: at(taken(frame)),
+                }));
+                frame += 1;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let report = out.stop_report();
+        assert!(report.is_ok(), "{:?}", report.error);
+        let decode = |args: &[&str]| {
+            let out = std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-copyts", "-i"])
+                .arg(&path)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            out.stdout
+        };
+        let luma = decode(&[
+            "-map",
+            "0:v",
+            "-vf",
+            "scale=1:1,format=gray",
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "rawvideo",
+            "-",
+        ]);
+        let flash = luma.iter().position(|l| *l > 128).expect("the flash");
+        // Placed by its timestamps: an AAC track starts with 21 ms that players skip, and without
+        // `-copyts` FFmpeg moves the whole file by them.
+        let placed = "aresample=async=1:first_pts=0";
+        let sound = decode(&["-map", "0:a", "-af", placed, "-ac", "1", "-f", "f32le", "-"]);
+        let beep = sound
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .position(|b| f32::from_le_bytes(*b).abs() > 0.3)
+            .expect("the beep");
+        let times = probe_text(
+            &[
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "packet=pts_time",
+                "-of",
+                "csv=p=0",
+            ],
+            &path,
+        );
+        let times: Vec<f64> = times
+            .lines()
+            .filter_map(|l| l.trim().trim_end_matches(',').parse().ok())
+            .collect();
+        let picture_end = times[times.len() - 1] + 1.0 / FPS as f64;
+        let sound_end = (sound.len() / 4) as f64 / 48_000.0;
+        let _ = std::fs::remove_dir_all(&dir);
+        Some((
+            (beep as f64 / 48_000.0 - times[flash]) * 1_000.0,
+            (sound_end - picture_end) * 1_000.0,
+            f64::from(report.drift_ms.expect("drift")),
+        ))
+    }
+
+    /// The whole promise, measured in a finished file: what happened together is together, and both
+    /// end together, whether the first picture was taken before or after the sound began.
+    #[test]
+    fn picture_and_sound_of_one_moment_stay_together_to_the_end() {
+        for first_picture in [-200, 150] {
+            let Some((sync, end, drift)) = clapperboard(first_picture) else {
+                eprintln!("no ffmpeg/libx264; skipping");
+                return;
+            };
+            println!("first picture at {first_picture} ms: beep {sync:+.1} ms from the flash, sound ends {end:+.1} ms from the picture, reported drift {drift:+.1} ms");
+            assert!(sync.abs() <= 12.0, "{sync:.1} ms apart");
+            assert!(end.abs() <= 40.0, "ends {end:.1} ms apart");
+            assert!(drift.abs() <= 25.0, "drift {drift:.1} ms");
+        }
     }
 
     /// The 20 s -> 9.7 s class of failure (E1/E4 in the audit), end to end through real FFmpeg:

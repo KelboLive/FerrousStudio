@@ -2241,8 +2241,7 @@ fn mix_loop(
         // at most that much and log the remainder (a resume is a real discontinuity anyway).
         let after = Instant::now();
         if after > next + period * 10 {
-            let lost = after + period - next;
-            let ticks = (lost.as_secs_f64() / period.as_secs_f64()).round() as u64;
+            let ticks = skip_stalled(&mut next, after, period);
             let padded = ticks.min(200);
             if padded > 0 {
                 let mut guard = subs.lock();
@@ -2257,7 +2256,13 @@ fn mix_loop(
             }
             resync_ticks += padded;
             resync_over_cap += ticks - padded;
-            next = after + period;
+            if ticks > padded {
+                // Too long to queue, but not to account for: an output writes silence for every
+                // chunk counted as dropped, so its sound keeps the length of its picture.
+                for sub in subs.lock().iter() {
+                    sub.dropped.fetch_add(ticks - padded, Ordering::Relaxed);
+                }
+            }
         }
 
         // One tick: refresh the reusable channel snapshot, mix, and fan out the chunks.
@@ -2285,6 +2290,16 @@ fn mix_loop(
             last_report = Instant::now();
         }
     }
+}
+
+/// The ticks a stall swallowed, with `next` (already moved past the current tick) moved on by exactly
+/// those. What is left of a tick stays owed: rounding it away at every stall moved the sound by up
+/// to 5 ms against the picture each time.
+fn skip_stalled(next: &mut Instant, after: Instant, period: Duration) -> u64 {
+    let late = (after + period).saturating_duration_since(*next);
+    let ticks = (late.as_nanos() / period.as_nanos()) as u64;
+    *next += Duration::from_nanos(period.as_nanos() as u64 * ticks);
+    ticks
 }
 
 /// Returns a buffer for one track that no subscriber holds, so writing the next chunk never
@@ -4802,6 +4817,25 @@ mod alloc_audit {
         let counting = Counting::start();
         f();
         counting.stop()
+    }
+
+    /// Every stall is made up for in full, so a thousand of them leave the sound where the clock is.
+    #[test]
+    fn stalls_do_not_add_up_to_a_lag() {
+        let period = Duration::from_millis(10);
+        let start = Instant::now();
+        let (mut next, mut after, mut ticks) = (start, start, 0u64);
+        for stall in 0..1_000u64 {
+            // 120.0 to 126.9 ms late each time.
+            after = after.max(next) + Duration::from_micros(120_000 + stall % 70 * 100);
+            next += period;
+            ticks += skip_stalled(&mut next, after, period) + 1;
+        }
+        let clock = after.duration_since(start).as_millis() as i64;
+        assert!(
+            (clock - ticks as i64 * 10).abs() <= 10,
+            "{ticks} ticks in {clock} ms"
+        );
     }
 
     /// The 10 ms mix tick must not allocate in steady state: the channel snapshot is reused, the

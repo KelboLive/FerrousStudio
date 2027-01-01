@@ -1094,6 +1094,8 @@ struct Worker {
     force_key: Arc<AtomicBool>,
     /// Input timestamp of the first picture: packet timestamps count from it.
     first_pts: Option<u64>,
+    /// When each picture was taken, for the packets.
+    clock: crate::capture_clock::CaptureClock,
     /// Real reorder depth (`frameIntervalP - 1`), i.e. how far decode order runs ahead of display
     /// order. `dts` is derived by holding decode order back by this much. Look-ahead delays when a
     /// packet appears but does not change this depth.
@@ -1215,6 +1217,7 @@ impl Worker {
             resolved_event,
             first: true,
             first_pts: None,
+            clock: crate::capture_clock::CaptureClock::new(config.fps),
             output_delay: i64::from(applied.bframes),
             ended: false,
             stats,
@@ -1513,6 +1516,7 @@ impl Worker {
         // the engine's `encode_ms`). Two `Instant::now()` calls per picture; what the number covers
         // is documented on [`Stats::record_encode`].
         let started = Instant::now();
+        self.clock.submitted(pts, started);
         let result = self.submit(input, bitstream, pts);
         self.stats.record_encode(started.elapsed());
         if let Some(settle) = &mut self.settle {
@@ -1587,7 +1591,7 @@ impl Worker {
         // elsewhere) and may block or panic; it must never run with a driver buffer pinned, and a
         // panic in it must not leave the bitstream locked. The copy is one `Vec` of
         // `bitstreamSizeInBytes` per picture - the bytes the sink used to borrow from the lock.
-        let (owned, pts, dts, keyframe, unlock_status) = unsafe {
+        let (owned, pts, dts, keyframe, taken, unlock_status) = unsafe {
             let mut l: NV_ENC_LOCK_BITSTREAM = std::mem::zeroed();
             l.version = struct_ver(2) | (1 << 31);
             l.outputBitstream = self.bitstreams[step.bitstream];
@@ -1608,6 +1612,10 @@ impl Worker {
                 .fetch_add(data.len() as u64, Ordering::Relaxed);
             let base = *self.first_pts.get_or_insert(l.outputTimeStamp);
             let pts = l.outputTimeStamp.saturating_sub(base);
+            let taken = self
+                .clock
+                .taken(l.outputTimeStamp)
+                .unwrap_or_else(Instant::now);
             if !data.is_empty() {
                 // Once per session: the first real packet, with the measured cold-path time.
                 self.report.first_packet();
@@ -1623,7 +1631,7 @@ impl Worker {
                 "unlock bitstream",
                 unlock(self.enc.enc, self.bitstreams[step.bitstream]),
             );
-            (owned, pts, dts, keyframe, unlock_status)
+            (owned, pts, dts, keyframe, taken, unlock_status)
         };
         // The bitstream is unlocked here. Everything below is either our own bookkeeping or the sink.
         let keep_going = owned.is_empty()
@@ -1632,6 +1640,7 @@ impl Worker {
                 pts,
                 dts,
                 keyframe,
+                taken,
             });
         // The packet is handed over before the unlock's status is checked, exactly as before: a
         // delivered packet is not withdrawn because the driver reported an error afterwards.

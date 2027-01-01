@@ -5,8 +5,11 @@
 //! monitoring or performance reporting should read this first.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// No first picture yet.
+const NO_OFFSET: i64 = i64::MIN;
 
 use parking_lot::Mutex;
 
@@ -93,7 +96,7 @@ pub struct OutputStats {
     /// When the first video frame was written, in microseconds since the output started. The audio
     /// writer uses it to start its own timeline at the picture's first frame (FFmpeg opens the
     /// audio input only after it has probed the video, so the sound would otherwise start late).
-    first_video_offset_us: AtomicU64,
+    first_video_offset_us: AtomicI64,
     /// True while the video writer is inside a blocking `write` to FFmpeg. The stall watchdog reads
     /// it together with `last_write_us` to tell "idle" from "stuck": a live stream whose write has
     /// not completed for [`crate::STALL_BOUND`] is a dead connection, not a slow one.
@@ -150,7 +153,7 @@ impl Default for OutputStats {
             last_video_pts: AtomicU64::new(0),
             audio_frames: AtomicU64::new(0),
             video_span_us: AtomicU64::new(0),
-            first_video_offset_us: AtomicU64::new(0),
+            first_video_offset_us: AtomicI64::new(NO_OFFSET),
             write_in_flight: AtomicBool::new(false),
             last_write_us: AtomicU64::new(0),
             audio_chunks_dropped: AtomicU64::new(0),
@@ -220,21 +223,28 @@ impl OutputStats {
         self.video_span_us.fetch_max(us, Ordering::Relaxed);
     }
 
-    /// Records when the first frame was written, measured from the output's start. Zero means the
-    /// first frame is still to come (the audio writer then starts its own timeline unmoved).
-    pub(crate) fn record_first_video_offset(&self, offset: Duration) {
-        let us = offset.as_micros().min(u128::from(u64::MAX)) as u64;
+    /// Records the moment the first picture stands for: when it was taken (compressed packets), or
+    /// when FFmpeg stamped it (raw frames). That is where the file's video begins, so it is where
+    /// its sound has to begin. Only the first call counts.
+    pub(crate) fn record_first_video(&self, at: Instant, started: Instant) {
+        // Negative when the picture was taken before the muxer was up, which is the usual case for
+        // the GPU encoder: its session opens first.
+        let us = match at.checked_duration_since(started) {
+            Some(after) => i64::try_from(after.as_micros()).unwrap_or(i64::MAX),
+            None => -i64::try_from(started.duration_since(at).as_micros()).unwrap_or(i64::MAX),
+        };
         let _ = self.first_video_offset_us.compare_exchange(
-            0,
-            us.max(1),
+            NO_OFFSET,
+            us,
             Ordering::Relaxed,
             Ordering::Relaxed,
         );
     }
 
-    /// Microseconds from the output's start to its first written video frame, or 0.
-    pub fn first_video_offset_us(&self) -> u64 {
-        self.first_video_offset_us.load(Ordering::Relaxed)
+    /// Microseconds from the output's start to the moment its first picture stands for; negative
+    /// when that was earlier. `None` until there is one.
+    pub fn first_video_offset_us(&self) -> Option<i64> {
+        Some(self.first_video_offset_us.load(Ordering::Relaxed)).filter(|us| *us != NO_OFFSET)
     }
 
     /// Records `frames` stereo sample frames handed to FFmpeg's audio input. Called by the first
@@ -245,10 +255,10 @@ impl OutputStats {
 
     /// A/V drift at this instant, in milliseconds: video timeline minus audio timeline.
     ///
-    /// * Video is the wall-clock span of the frames/packets written (first to last), which is the
-    ///   timeline FFmpeg builds under `-use_wallclock_as_timestamps` and the one the zero-copy
-    ///   path's gap compensation produces. A stalled stretch is part of the span, so a stalled
-    ///   output does not report itself as short.
+    /// * Video is what the file will say. Compressed packets carry their own times, so it is the
+    ///   span of those; a wall-clock span hid a shifted timeline, and counted the encoder's delay
+    ///   as picture. Raw frames are stamped by FFmpeg as they arrive
+    ///   (`-use_wallclock_as_timestamps`), so for them it is the wall-clock span of the writes.
     /// * Audio is `audio_frames / 48_000`: the 48 kHz f32 input FFmpeg reads, including the
     ///   silence written for spans the mixer had to drop.
     ///
@@ -259,17 +269,15 @@ impl OutputStats {
         let fps = f64::from(fps.max(1));
         let audio = self.audio_frames.load(Ordering::Relaxed) as f64 / 48_000.0;
         let span = self.video_span_us.load(Ordering::Relaxed);
-        let video = if span > 0 {
+        let first = self.first_video_pts.load(Ordering::Relaxed);
+        let video = if first != u64::MAX {
+            let last = self.last_video_pts.load(Ordering::Relaxed);
+            (last.saturating_sub(first) + 1) as f64 / fps
+        } else if span > 0 {
             span as f64 / 1_000_000.0
         } else {
             // Before the writer has seen two frames (a very short output): fall back to the count.
-            let first = self.first_video_pts.load(Ordering::Relaxed);
-            if first == u64::MAX {
-                self.frames_written.load(Ordering::Relaxed) as f64 / fps
-            } else {
-                let last = self.last_video_pts.load(Ordering::Relaxed);
-                last.saturating_sub(first) as f64 / fps
-            }
+            self.frames_written.load(Ordering::Relaxed) as f64 / fps
         };
         if audio <= 0.0 || video <= 0.0 {
             return None;
@@ -768,14 +776,14 @@ mod tests {
         for pts in [0u64, 3, 1, 2] {
             packets.record_video_pts(pts);
         }
-        packets.record_audio_frames(4_800); // 100 ms, matching the 3-frame span at 30 fps
+        packets.record_audio_frames(6_400); // 133 ms: four pictures at 30 fps
         let drift = packets.av_drift_ms(30).unwrap();
         assert!(drift.abs() < 1.0, "{drift}");
 
         // A two-hour soak: video at 7200 s, audio 500 ms behind it.
         let soak = OutputStats::default();
         soak.record_video_pts(0);
-        soak.record_video_pts(30 * 7_200);
+        soak.record_video_pts(30 * 7_200 - 1);
         soak.record_audio_frames(7_200 * 48_000 - 24_000);
         let drift = soak.av_drift_ms(30).unwrap();
         assert!((drift - 500.0).abs() < 1.0, "{drift}");

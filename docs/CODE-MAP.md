@@ -4,8 +4,8 @@ Generated from the current tree; one row per source file, with its size and the 
 define it. Use this to find the right file before grepping the whole repository - reading large
 files is the most expensive thing a task can do.
 
-**Total .rs files:** 359
-**Total lines:** 270,788
+**Total .rs files:** 360
+**Total lines:** 271,178
 
 ## app
 
@@ -123,7 +123,7 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-audio\src\lib.rs` | 5003 | Chunk, AtomicF32, new, get, set, MonitorMode, master_limiter_ceiling, MasterLimiter, gain, reset, +86 more |
+| `crates\ferrous-audio\src\lib.rs` | 5037 | Chunk, AtomicF32, new, get, set, MonitorMode, master_limiter_ceiling, MasterLimiter, gain, reset, +86 more |
 | `crates\ferrous-audio\src\loudness.rs` | 1002 | LoudnessSnapshot, Loudness, slot, LoudnessTap, enabled, set_enabled, feed, report, snapshot, reset, +5 more |
 | `crates\ferrous-audio\src\soundboard.rs` | 717 | SoundboardEngine, start, play, release, stop_all, set_ducking, playing |
 | `crates\ferrous-audio\src\filters.rs` | 448 | FilterChain, config, set, vst3_mut, process |
@@ -232,14 +232,14 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-engine\src\lib.rs` | 13556 | SourcePerf, LinkReceiverQuality, LinkReceiverState, LinkQualityError, LinkQualitySource, LinkReceivers, LinkSenderStats, PreviewConfig, SharedPreviewConfig, SharedPreviewSupport, +121 more |
+| `crates\ferrous-engine\src\lib.rs` | 13597 | SourcePerf, LinkReceiverQuality, LinkReceiverState, LinkQualityError, LinkQualitySource, LinkReceivers, LinkSenderStats, PreviewConfig, SharedPreviewConfig, SharedPreviewSupport, +121 more |
 | `crates\ferrous-engine\src\tests\scene.rs` | 2150 | Scene engine tests. |
 | `crates\ferrous-engine\src\tests\output.rs` | 824 | Output engine tests. |
 | `crates\ferrous-engine\src\logging.rs` | 763 | log_dir, log_path, init, scrub |
 | `crates\ferrous-engine\src\tests\preview.rs` | 692 | Preview engine tests. |
 | `crates\ferrous-engine\src\tests\link.rs` | 657 | Link engine tests. |
 | `crates\ferrous-engine\src\links.rs` | 623 | ActiveLink, link_fps, link_sender_config, apply_link_settings, sync_links, spawn_link_restart, LinkEncoderFailures, note, given_up, note_dead_link_encoders, +3 more |
-| `crates\ferrous-engine\src\tests\encoder.rs` | 564 | Encoder engine tests. |
+| `crates\ferrous-engine\src\tests\encoder.rs` | 587 | Encoder engine tests. |
 | `crates\ferrous-engine\src\studio.rs` | 529 | forced_available, StudioError, StudioChange, TakePlan, StudioState, program_index, enabled, preview, index_in, enable, +6 more |
 | `crates\ferrous-engine\src\perf.rs` | 437 | PerfLog, new, ui, nv12_consumers, bgra_consumers, scene_links, pipeline, main_canvas, gpu_passes, gpu_segments, +1 more |
 | `crates\ferrous-engine\src\tests\capture.rs` | 417 | Capture engine tests. |
@@ -361,12 +361,13 @@ files is the most expensive thing a task can do.
 | file | lines | what it holds |
 |---|---:|---|
 | `crates\ferrous-nvenc\src\sys.rs` | 9854 | __BindgenBitfieldUnit, get_bit, set_bit, get, set, set_const, _GUID, GUID, NV_ENC_INPUT_PTR, NV_ENC_OUTPUT_PTR, +473 more |
-| `crates\ferrous-nvenc\src\encoder.rs` | 2284 | GpuEncoder, new_on_ring, ring, slot_resources, ready_fence, is_alive, wait_open, begin, submitted, feed, +5 more |
-| `crates\ferrous-nvenc\src\share.rs` | 1950 | ConfigHash, of, SessionControl, GroupMeta, OverflowPolicy, AttachOptions, AttachError, OwnedPacket, data, data_arc, +35 more |
-| `crates\ferrous-nvenc\src\lib.rs` | 1819 | Codec, guid, Rate, Config, recording_defaults, live_defaults, replay_defaults, replay_defaults_for_segment, effective_bframes, lookahead_depth, +32 more |
+| `crates\ferrous-nvenc\src\encoder.rs` | 2293 | GpuEncoder, new_on_ring, ring, slot_resources, ready_fence, is_alive, wait_open, begin, submitted, feed, +5 more |
+| `crates\ferrous-nvenc\src\share.rs` | 1955 | ConfigHash, of, SessionControl, GroupMeta, OverflowPolicy, AttachOptions, AttachError, OwnedPacket, data, data_arc, +35 more |
+| `crates\ferrous-nvenc\src\lib.rs` | 1822 | Codec, guid, Rate, Config, recording_defaults, live_defaults, replay_defaults, replay_defaults_for_segment, effective_bframes, lookahead_depth, +32 more |
 | `crates\ferrous-nvenc\src\fabric.rs` | 1604 | ConversionFormat, ColourSpace, ConversionKey, Pending, Cursor, reach, finish, Conversions, key, group_id, +23 more |
 | `crates\ferrous-nvenc\src\session.rs` | 1413 | GroupOptions, SessionGroup, new_on_ring, ring, config, config_hash, attach_consumer, attach, wait_ready, consumer_count, +10 more |
 | `crates\ferrous-nvenc\src\settle.rs` | 529 | Level, Source, context, done, after |
+| `crates\ferrous-nvenc\src\capture_clock.rs` | 79 | CaptureClock, new, submitted, taken |
 | `crates\ferrous-nvenc\src\priority.rs` | 34 | go_first, apply |
 
 ## ferrous-obs
@@ -388,9 +389,9 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-output\src\lib.rs` | 5236 | AudioChunk, AudioFeed, new, Target, OutputConfig, tracks, tracks_from_mask, stream_muxer, stream_url, recording_path, +46 more |
+| `crates\ferrous-output\src\lib.rs` | 5424 | AudioChunk, AudioFeed, new, Target, OutputConfig, tracks, tracks_from_mask, stream_muxer, stream_url, recording_path, +47 more |
 | `crates\ferrous-output\src\join.rs` | 1137 | JoinError, JoinOutcome, vertical_segments, joined_vertical_path, join_vertical_segments, recording_segments, joined_recording_path, join_recording_segments |
-| `crates\ferrous-output\src\stats.rs` | 1022 | FailureClass, as_str, OutputFailure, OutputStats, set_secrets, scrub, bitrate_kbps, muxer_bytes, record_video_pts, record_video_span, +26 more |
+| `crates\ferrous-output\src\stats.rs` | 1030 | FailureClass, as_str, OutputFailure, OutputStats, set_secrets, scrub, bitrate_kbps, muxer_bytes, record_video_pts, record_video_span, +26 more |
 | `crates\ferrous-output\src\es_mux.rs` | 990 | EsKind, from_format, ffmpeg_format, EsMux, new, frame, next |
 | `crates\ferrous-output\src\convert.rs` | 856 | YuvLayout, ffmpeg_pix_fmt, frame_bytes, Converter, new, output_size, input_size, ready_made, output_bytes, convert |
 | `crates\ferrous-output\src\lifecycle.rs` | 737 | OutputPhase, as_str, is_terminal, StopStatus, phase, StopOutcome, StopReport, is_ok, outcome, has_gaps, +22 more |

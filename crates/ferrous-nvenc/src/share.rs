@@ -317,6 +317,8 @@ pub struct OwnedPacket {
     pub pts: u64,
     pub dts: i64,
     pub keyframe: bool,
+    /// When the picture was taken (not when its packet was ready).
+    pub taken: Instant,
 }
 
 impl OwnedPacket {
@@ -326,6 +328,7 @@ impl OwnedPacket {
             pts: p.pts,
             dts: p.dts,
             keyframe: p.keyframe,
+            taken: p.taken,
         }
     }
 
@@ -1083,6 +1086,7 @@ mod tests {
             pts,
             dts: pts as i64,
             keyframe,
+            taken: Instant::now(),
         }
     }
 
@@ -1669,6 +1673,7 @@ mod tests {
                         pts,
                         dts: pts as i64,
                         keyframe: i == 0,
+                        taken: Instant::now(),
                     });
                     if ok {
                         me.published.fetch_add(1, Ordering::Relaxed);

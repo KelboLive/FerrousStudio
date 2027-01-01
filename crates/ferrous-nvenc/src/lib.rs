@@ -36,6 +36,8 @@
 //! profile, settings, first-packet latency, session hash and conversion-group id
 //! (`Config::session_settings`, [`Config::profile_label`]). Nothing is logged per frame.
 
+/// Sharing one session between outputs: config hash and bounded packet fan-out (platform-neutral).
+mod capture_clock;
 #[cfg(windows)]
 pub mod encoder;
 #[cfg(windows)]
@@ -46,7 +48,6 @@ pub mod priority;
 pub mod session;
 #[cfg(windows)]
 pub mod settle;
-/// Sharing one session between outputs: config hash and bounded packet fan-out (platform-neutral).
 pub mod share;
 pub mod sys;
 
@@ -880,6 +881,8 @@ pub struct Packet<'a> {
     /// Decode position, in frames (may start negative with B-frames); never after `pts`.
     pub dts: i64,
     pub keyframe: bool,
+    /// When the picture was taken (not when its packet was ready).
+    pub taken: std::time::Instant,
 }
 
 /// The phrase every session-limit failure carries, wherever it came from (this crate or FFmpeg).

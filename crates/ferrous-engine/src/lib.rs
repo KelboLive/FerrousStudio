@@ -2701,6 +2701,29 @@ fn saved_event(saved: String, report: &StopReport) -> EngineEvent {
     EngineEvent::Error(line)
 }
 
+/// Ends the sound of outputs that are stopping, as soon as Stop is pressed: the encoder is about to
+/// hand over its last pictures, which takes it a moment, and the sound must not run on past them.
+fn end_sound<'a>(outputs: impl IntoIterator<Item = Option<&'a Output>>) {
+    for out in outputs.into_iter().flatten() {
+        out.end_sound();
+    }
+}
+
+/// Moves `next` past the ticks that are already over at `now`, and returns how many that were.
+///
+/// Whole ticks only, so `next` stays on the grid the frame numbers stand for. Restarting the grid
+/// at `now` dropped the part of a tick left over, and every hitch put the picture up to a frame
+/// behind the sound for the rest of the session.
+fn skip_missed(next: &mut Instant, now: Instant, period: Duration) -> u64 {
+    let late = now.saturating_duration_since(*next).as_nanos();
+    let missed = (late / period.as_nanos().max(1)).min(u128::from(u64::MAX)) as u64;
+    // As nanoseconds: a PC that slept for weeks is more ticks than `Duration * u32` takes.
+    *next += Duration::from_nanos(
+        (u128::from(missed) * period.as_nanos()).min(u128::from(u64::MAX)) as u64,
+    );
+    missed
+}
+
 /// Where the GPU encoder's packets go before and after the FFmpeg muxer is up.
 enum SinkState {
     /// Muxer not started yet: keep packets (the first is the keyframe everything depends on).
@@ -3168,6 +3191,7 @@ fn start_zero_copy(
                 pts: p.pts,
                 dts: p.dts,
                 keyframe: p.keyframe,
+                taken: p.taken,
             };
             let mut st = state.lock();
             match &mut *st {
@@ -4795,6 +4819,7 @@ impl Control {
                 markers,
             )
         };
+        end_sound([out.as_ref(), v_out.as_ref()]);
         // The vertical companion finalises on its own thread and never gates the main file's
         // completion below (same "its failure must not kill the main recording" rule as a mid-
         // recording failure, req #3). The *join* does wait for it, because it reads that file.
@@ -5324,6 +5349,7 @@ impl Control {
                 o.replay_queued_save.take(),
             )
         };
+        end_sound([&vertical, &main].map(|slot| slot.as_ref().map(|(out, _)| out)));
         if let Some(queued) = queued {
             (queued.cancel)("the replay buffer was stopped".into());
         }
@@ -5446,6 +5472,12 @@ impl Control {
             o.stream_primary_vertical = false;
             (std::mem::take(&mut o.extras), o.stream.take())
         };
+        end_sound(
+            extras
+                .iter()
+                .map(|e| e.output.as_ref())
+                .chain([main.as_ref()]),
+        );
         let pending = extras.len() + usize::from(main.is_some());
         if pending == 0 {
             return finished(Ok(()));
@@ -5721,6 +5753,16 @@ impl Drop for Engine {
         self.shared.stop.store(true, Ordering::Relaxed);
         // The encoders' last chance to hand over the pictures they still hold (E3), bounded.
         let flush = self.shared.release_all_encoder_leases();
+        {
+            let o = self.shared.outputs.lock();
+            end_sound(
+                [&o.record, &o.record_vertical, &o.stream]
+                    .map(Option::as_ref)
+                    .into_iter()
+                    .chain([&o.replay, &o.replay_vertical].map(|r| r.as_ref().map(|(out, _)| out)))
+                    .chain(o.extras.iter().map(|e| e.output.as_ref())),
+            );
+        }
         wait_for_encoder_flush(&flush, "engine shutdown");
         // Every output finalises concurrently, against one bound (E8): a stream, a recording, the
         // vertical companion and both replay rings cost one bound together, not one each.
@@ -7378,14 +7420,13 @@ fn render_loop(
             // Missed deadlines: skip ahead rather than burst, and count it. Advance the video clock
             // too: the NVENC frame number is what timestamps the output, so leaving it at one frame
             // per loop iteration makes video fall behind the real-time audio after any stall.
-            let missed = ((now - next).as_secs_f64() / period.as_secs_f64()) as u64;
+            let missed = skip_missed(&mut next, now, period);
             lagged += missed;
             frame_no += missed;
             // A transition keeps to its length when frames are being dropped, as in OBS: one that
             // took longer would hold two scenes' work for longer, just when there is no time for
             // it. One long hitch still only skips a tenth of a second of it.
             render_frame += missed.min(u64::from(fps / 10));
-            next = now;
         }
         next += period;
         let t0 = Instant::now();

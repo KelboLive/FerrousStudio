@@ -42,8 +42,12 @@ Newest first. What changed for people using the app. Older entries link to work 
 - **Recordings and streams keep their last moments, and stop about a second sooner.** With NVIDIA encoding, Stop was not
   noticed while pictures were still coming in. Ferrous Studio gave up waiting after a second, and the newest pictures
   (about a fifth of a second) never reached the file, so the picture ended before the sound.
-- **Picture and sound stay in step in long recordings and streams.** With NVIDIA encoding, each time the graphics card
-  handed a picture over late, all the video after it was moved a little later than the sound, and that added up.
+- **Picture and sound line up, from the first moment to the last.** Recordings and streams now place both by the moment
+  they happened. With NVIDIA encoding they could start up to a few tenths of a second apart, and every time the graphics
+  card was late or the app hitched they could slip a little further. In a test with a busy card, a flash and a beep that
+  happened together were 150 to 500 ms apart in the file before, and less than 1 ms now. The sound also ends with the
+  picture.
+- **Short recordings keep their sound.** One that was stopped in its first five seconds or so could be silent.
 - **A recording that was interrupted is joined again reliably,** including its vertical one, and one that was interrupted
   in its first seconds.
 - **TikTok LIVE chat no longer bounces in a busy room.** Once a chat held 2,000 messages, every new one snapped the whole

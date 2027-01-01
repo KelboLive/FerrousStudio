@@ -781,7 +781,9 @@ sink already records, so a gap stays a gap there too and B-frame order is untouc
 output (packets every `1/fps`) adds nothing.
 
 > Removed on 2027-01-01: the frame counter already skips the frames a stall missed (`frame_no += missed` in the render
-> loop), so this counted a stall twice, and every late packet left the video behind the sound for good.
+> loop), so this counted a stall twice, and every late packet left the video behind the sound for good. Packets now carry the
+> moment their picture was taken (`taken`), the sound starts at the first one's (`sound_offset`), and `av_drift_ms` reads
+> the times in the file. `picture_and_sound_of_one_moment_stay_together_to_the_end` measures it in a finished file.
 
 `av_drift_ms` had to change with it: it used `frames_written / fps` for raw video, which cannot see
 a gap and would report the *fixed* file as drifting. It now uses the wall-clock span between the

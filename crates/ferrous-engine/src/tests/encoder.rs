@@ -7,6 +7,27 @@ use super::*;
 mod timing_tests {
     use super::*;
 
+    /// However often the render loop is held up, frame numbers and the clock agree: the picture may
+    /// not slip behind the sound.
+    #[test]
+    fn hitches_do_not_add_up_to_a_lag() {
+        let period = Duration::from_secs_f64(1.0 / 60.0);
+        let start = Instant::now();
+        let (mut next, mut now, mut frame_no) = (start, start, 0u64);
+        for hitch in 0..1_000u32 {
+            // 2.0 to 4.9 frames late each time.
+            now = now.max(next) + period * 2 + period * (hitch % 30) / 10;
+            frame_no += skip_missed(&mut next, now, period);
+            next += period;
+            frame_no += 1;
+        }
+        let frames = now.duration_since(start).as_secs_f64() / period.as_secs_f64();
+        assert!(
+            (frames - frame_no as f64).abs() <= 1.0,
+            "{frame_no} of {frames:.1}"
+        );
+    }
+
     #[test]
     fn timings_run_for_the_docks_or_when_the_environment_asked() {
         assert!(
@@ -444,6 +465,7 @@ mod encoder_lease_tests {
             pts: 0,
             dts: 0,
             keyframe: true,
+            taken: Instant::now(),
         };
         assert!(hub.publish(packet));
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -530,6 +552,7 @@ mod encoder_lease_tests {
             pts,
             dts: pts as i64,
             keyframe: pts == 0,
+            taken: Instant::now(),
         };
         assert!(hub.publish(packet(0)));
         entered_rx
