@@ -2219,6 +2219,29 @@ pub fn rehearsal_path() -> PathBuf {
     std::env::temp_dir().join(format!("ferrous-rehearsal-{}.mkv", std::process::id()))
 }
 
+/// Takes away this one's last file, and any a crash left behind. Another Ferrous may be rehearsing
+/// right now, so of the others only what is over an hour old.
+fn clear_old_rehearsals() {
+    let mine = rehearsal_path();
+    let _ = std::fs::remove_file(&mine);
+    let Some(dir) = mine.parent().and_then(|d| std::fs::read_dir(d).ok()) else {
+        return;
+    };
+    for file in dir.flatten() {
+        let name = file.file_name();
+        let ours = name
+            .to_str()
+            .is_some_and(|n| n.starts_with("ferrous-rehearsal-") && n.ends_with(".mkv"));
+        let old = || {
+            let changed = file.metadata().ok()?.modified().ok()?;
+            Some(changed.elapsed().ok()? > Duration::from_secs(3600))
+        };
+        if ours && old() == Some(true) {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
+}
+
 /// The output a rehearsal makes: the main stream's, or that of the first destination that is on when
 /// there is no main one. `ffmpeg` is left for the caller.
 fn rehearsal_config(s: &Settings) -> anyhow::Result<(RehearsalPlan, OutputConfig)> {
@@ -5270,7 +5293,7 @@ impl Control {
         }
         let (plan, mut cfg) = rehearsal_config(&self.settings)?;
         cfg.ffmpeg = self.ffmpeg();
-        let _ = std::fs::remove_file(rehearsal_path());
+        clear_old_rehearsals();
         let out = start_output_on(&self.shared, &self.audio, cfg, plan.vertical, cancel)?;
         let mut o = self.shared.outputs.lock();
         o.rehearsal = Some(out);

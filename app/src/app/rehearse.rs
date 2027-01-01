@@ -102,8 +102,9 @@ struct Card {
     good: bool,
     title: String,
     text: String,
-    /// Where to see it.
+    /// Where to see it, or hear it.
     at: Option<f32>,
+    sound: bool,
     /// A page of the settings, when no click here helps.
     page: Option<(&'static str, &'static str)>,
 }
@@ -154,9 +155,9 @@ fn card_of(finding: &Finding, at: Option<f32>, fixed: bool) -> Card {
             },
             None,
         ),
-        (Finding::Dark { cam, .. }, false) => (
+        (Finding::Dark { .. }, false) => (
             "Your webcam is dark",
-            format!("Viewers can hardly see you in {}.", cam.name),
+            "Viewers can hardly see your face.".into(),
             None,
         ),
         (Finding::Dark { .. }, true) => (
@@ -180,6 +181,7 @@ fn card_of(finding: &Finding, at: Option<f32>, fixed: bool) -> Card {
         title: title.into(),
         text,
         at,
+        sound: matches!(finding, Finding::Drowned { .. }),
         page,
     }
 }
@@ -218,6 +220,7 @@ fn good_card(findings: &[(Finding, Option<f32>)], switched: bool) -> Option<Card
         .into(),
         text,
         at: None,
+        sound: false,
         page: None,
     })
 }
@@ -236,6 +239,7 @@ fn headline(findings: usize, left: usize, fixed: bool) -> (String, &'static str)
         ),
         (1, ..) => ("One quick thing before you go live".into(), before),
         (2, ..) => ("Two quick things before you go live".into(), before),
+        (3, ..) => ("Three quick things before you go live".into(), before),
         (n, ..) => (format!("{n} quick things before you go live"), before),
     }
 }
@@ -303,9 +307,15 @@ impl Review {
         self.playback.set_playing(false);
         self.playback.seek(t);
         self.reel = None; // the old one ends before the next starts
-        self.reel = Reel::open(&self.ffmpeg, &self.report.path, t, self.size, self.fps)
-            .map_err(|e| log::warn!("rehearsal: no playback: {e}"))
-            .ok();
+        self.reel = Reel::open(
+            &self.ffmpeg,
+            &self.report.path,
+            (self.report.lead, t),
+            self.size,
+            self.fps,
+        )
+        .map_err(|e| log::warn!("rehearsal: no playback: {e}"))
+        .ok();
     }
 
     fn playing(&self) -> bool {
@@ -418,6 +428,31 @@ fn sides(ui: &mut egui::Ui, at: Pos2, after: bool) -> Option<bool> {
     pick
 }
 
+/// Play, or the two bars of a pause: the icon font has none.
+fn play_button(ui: &mut egui::Ui, playing: bool) -> egui::Response {
+    if !playing {
+        return kit::icon_button(ui, Icon::Play, "Play");
+    }
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(kit::FIELD_H), Sense::click());
+    let fill = theme::control_fill().lerp_to_gamma(theme::hover_fill(), kit::lit(ui, &resp));
+    let p = ui.painter();
+    p.rect_filled(r, theme::radius_control(), fill);
+    for x in [-4.0, 4.0] {
+        let bar = Rect::from_center_size(r.center() + Vec2::new(x, 0.0), Vec2::new(4.0, 14.0));
+        p.rect_filled(bar, 1.5, theme::text());
+    }
+    if resp.has_focus() {
+        p.rect_stroke(
+            r,
+            theme::radius_control(),
+            theme::focus_ring(),
+            StrokeKind::Inside,
+        );
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Pause"));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// The line to jump along, with a dot where something was wrong. Returns where to go.
 fn timeline(ui: &mut egui::Ui, now: f32, length: f32, marks: &[f32]) -> Option<f32> {
     let size = Vec2::new(ui.available_width(), 36.0);
@@ -494,7 +529,14 @@ fn card_ui(ui: &mut egui::Ui, card: &Card) -> (Option<f32>, Option<&'static str>
                         .clicked()
                     };
                     if let Some(t) = card.at {
-                        if link(ui, format!("See it at {}", clock(t))) {
+                        if link(
+                            ui,
+                            format!(
+                                "{} it at {}",
+                                if card.sound { "Hear" } else { "See" },
+                                clock(t)
+                            ),
+                        ) {
                             jump = Some(t);
                         }
                     }
@@ -623,12 +665,7 @@ fn review_ui(
             .layout(Layout::left_to_right(Align::Center))
             .id_salt("rehearsal-foot"),
     );
-    let (icon, name) = if r.playing() {
-        (Icon::Square, "Pause")
-    } else {
-        (Icon::Play, "Play")
-    };
-    if kit::icon_button(&mut ui_f, icon, name).clicked() {
+    if play_button(&mut ui_f, r.playing()).clicked() {
         r.toggle();
     }
     let now = (r.playback.seconds() as f32).min(r.report.seconds);
@@ -642,7 +679,7 @@ fn review_ui(
     } else {
         r.report.findings.iter().filter_map(|f| f.1).collect()
     };
-    let rest = ui_f.available_width() - 130.0;
+    let rest = ui_f.available_width() - 142.0;
     ui_f.allocate_ui(Vec2::new(rest, 36.0), |ui| {
         jump = timeline(ui, now, r.report.seconds, &marks);
     });
@@ -1115,6 +1152,7 @@ impl FerrousApp {
             .filter(|c| peaks.get(&c.id).is_some_and(|p| *p > 0.001))
             .collect();
         let mut notes = std::mem::take(&mut take.notes);
+        notes.ran = take.began.elapsed().as_secs_f32();
         notes.others = heard
             .iter()
             .filter(|c| !speak.contains(&c.id))
@@ -1458,6 +1496,7 @@ mod tests {
         let report = Report {
             path: PathBuf::from("/nowhere/rehearsal.mkv"),
             seconds: 30.0,
+            lead: 0.0,
             findings,
             before: Vec::new(),
             after: Vec::new(),
@@ -1518,7 +1557,7 @@ mod tests {
         for text in [
             "Two quick things",
             "Fix both for me",
-            "See it at 0:09",
+            "Hear it at 0:09",
             "See it at 0:21",
             "Everything else is good",
             "Go Live anyway",

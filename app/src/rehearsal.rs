@@ -39,6 +39,8 @@ pub struct Cam {
 /// What was written down while the rehearsal ran.
 #[derive(Clone, Debug, Default)]
 pub struct Notes {
+    /// How long it ran. The file is a little longer: the encoder gets going during the countdown.
+    pub ran: f32,
     pub stems: Stems,
     /// The channels besides the voice that were heard, by id and name.
     pub others: Vec<(String, String)>,
@@ -97,6 +99,8 @@ impl Finding {
 pub struct Report {
     pub path: PathBuf,
     pub seconds: f32,
+    /// Where in the file it begins; every other time counts from there.
+    pub lead: f32,
     /// Each with the second it is best heard or seen at.
     pub findings: Vec<(Finding, Option<f32>)>,
     /// The sound as viewers would have heard it, and with the fixes.
@@ -301,8 +305,9 @@ fn watch(pictures: &[Vec<u8>], cams: &[(f32, Option<Cam>)]) -> Vec<(Finding, Opt
         let (mean, bright) = (middle(|s| s.1), middle(|s| s.2));
         // Nothing at all is a covered lens or a camera that is off, and light does not help that.
         if mean < 0.25 && bright < 0.42 && bright > 0.03 {
-            // The filter raises to 1 / (1 + gamma): enough to bring the face to a healthy 0.6.
-            let gamma = (bright.ln() / 0.6f32.ln() - 1.0).clamp(0.2, 1.5);
+            // The filter raises to 1 / (1 + gamma): towards a healthy 0.55 for the face, and no
+            // further than still looks like a picture.
+            let gamma = (bright.ln() / 0.55f32.ln() - 1.0).clamp(0.2, 1.0);
             let darkest = shown.iter().min_by(|a, b| a.2.total_cmp(&b.2));
             if let Some((cam, _, _, t)) = darkest {
                 let gamma = (gamma * 20.0).round() / 20.0;
@@ -348,21 +353,32 @@ fn ffmpeg(ffmpeg: &Path, args: &[&str], path: &Path, out: &[&str]) -> std::proce
 
 /// Goes over a finished rehearsal. It reads the whole file, so never on the window's thread.
 pub fn examine(ffmpeg_path: &Path, path: &Path, notes: Notes) -> Result<Report, String> {
-    let run = |out: &[&str]| -> Result<Vec<u8>, String> {
-        let done = ffmpeg(ffmpeg_path, &[], path, out)
+    let run = |from: &[&str], out: &[&str]| -> Result<Vec<u8>, String> {
+        let done = ffmpeg(ffmpeg_path, from, path, out)
             .output()
             .map_err(|e| format!("FFmpeg didn't start: {e}"))?;
         Ok(done.stdout)
     };
-    let raw = run(&["-vn", "-f", "f32le", "-ar", "48000", "-ac", "2"])?;
-    let before: Vec<f32> = raw
+    let raw = run(&[], &["-vn", "-f", "f32le", "-ar", "48000", "-ac", "2"])?;
+    let mut before: Vec<f32> = raw
         .as_chunks::<4>()
         .0
         .iter()
         .map(|b| f32::from_le_bytes(*b))
         .collect();
+    let whole = before.len() as f32 / 2.0 / RATE;
+    let lead = if notes.ran > 0.0 {
+        (whole - notes.ran).clamp(0.0, 5.0)
+    } else {
+        0.0
+    };
+    before.drain(..((lead * RATE) as usize * 2).min(before.len()));
+    let from = format!("{lead:.3}");
     let scale = format!("fps={LOOKS},scale={LOOK_W}:{LOOK_H}");
-    let raw = run(&["-an", "-vf", &scale, "-f", "rawvideo", "-pix_fmt", "rgba"])?;
+    let raw = run(
+        &["-ss", &from],
+        &["-an", "-vf", &scale, "-f", "rawvideo", "-pix_fmt", "rgba"],
+    )?;
     let pictures: Vec<Vec<u8>> = raw
         .chunks_exact(LOOK_W * LOOK_H * 4)
         .map(<[u8]>::to_vec)
@@ -418,6 +434,7 @@ pub fn examine(ffmpeg_path: &Path, path: &Path, notes: Notes) -> Result<Report, 
     Ok(Report {
         path: path.to_path_buf(),
         seconds,
+        lead,
         findings,
         before,
         after,
@@ -425,11 +442,14 @@ pub fn examine(ffmpeg_path: &Path, path: &Path, notes: Notes) -> Result<Report, 
     })
 }
 
+/// Lifting alone leaves a grey haze; this much contrast takes it away again.
+const LIFT_CONTRAST: f32 = 0.15;
+
 /// The filter that lifts a dark webcam.
 pub fn brighten(gamma: f32) -> VideoFilter {
     VideoFilter::ColorCorrection {
         gamma,
-        contrast: 0.0,
+        contrast: LIFT_CONTRAST,
         brightness: 0.0,
         saturation: 0.0,
         hue_shift: 0.0,
@@ -452,7 +472,11 @@ impl Look {
             .map(|(t, c)| (*t, c.clone().filter(|c| c.item == item)))
             .collect();
         let curve = (0..256)
-            .map(|i| ((i as f32 / 255.0).powf(1.0 / (1.0 + gamma)) * 255.0).round() as u8)
+            .map(|i| {
+                let v = (i as f32 / 255.0).powf(1.0 / (1.0 + gamma));
+                let v = (v - 0.5) * (1.0 + LIFT_CONTRAST) + 0.5;
+                (v.clamp(0.0, 1.0) * 255.0).round() as u8
+            })
             .collect();
         Self { cams, curve }
     }
@@ -486,7 +510,7 @@ pub struct Picture {
     pub rgba: Vec<u8>,
 }
 
-/// Decodes the file from some second on, a few pictures ahead. FFmpeg waits while they are full, and
+/// Decodes the file from some second on (after `lead`), a few pictures ahead. FFmpeg waits while they are full, and
 /// ends with this.
 pub struct Reel {
     child: Child,
@@ -499,11 +523,11 @@ impl Reel {
     pub fn open(
         ffmpeg_path: &Path,
         path: &Path,
-        from: f64,
+        (lead, from): (f32, f64),
         size: (usize, usize),
         fps: u32,
     ) -> std::io::Result<Self> {
-        let start = format!("{from:.3}");
+        let start = format!("{:.3}", f64::from(lead) + from);
         let scale = format!("fps={fps},scale={}:{}:flags=bilinear", size.0, size.1);
         let mut child = ffmpeg(
             ffmpeg_path,
@@ -671,7 +695,7 @@ mod tests {
         assert_eq!(p, pictures(40)[0], "not on screen yet");
         look.apply(&mut p, (LOOK_W, LOOK_H), 2.0);
         assert_eq!(p[0], 200, "the game stays as it is");
-        assert!(p[(LOOK_W * LOOK_H - 1) * 4] > 110, "the face is lit");
+        assert!(p[(LOOK_W * LOOK_H - 1) * 4] > 85, "the face is lit");
 
         assert!(watch(&pictures(160), &cams()).is_empty(), "well lit");
         assert!(watch(&pictures(0), &cams()).is_empty(), "switched off");
@@ -685,8 +709,15 @@ mod tests {
         let look = Look::new(&cams(), 7, gamma);
         for v in [0u8, 12, 90, 200, 255] {
             let frame = ferrous_core::VideoFrame::solid(1, 1, [v, v, v, 255]);
-            let real =
-                ferrous_render::filters::color_correction(&frame, gamma, 0.0, 0.0, 0.0, 0.0, 1.0);
+            let real = ferrous_render::filters::color_correction(
+                &frame,
+                gamma,
+                LIFT_CONTRAST,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+            );
             assert!(real.data[0].abs_diff(look.curve[usize::from(v)]) <= 1);
         }
     }
@@ -730,7 +761,16 @@ mod tests {
         assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
         assert_eq!(report.findings[0].0, Finding::Silent { muted: false });
 
-        let mut reel = Reel::open(ffmpeg_path, &path, 1.0, (160, 90), 30).expect("opens");
+        // The countdown is cut off the front.
+        let notes = Notes {
+            ran: 2.0,
+            ..Notes::default()
+        };
+        let cut = examine(ffmpeg_path, &path, notes).expect("gone over");
+        assert!((cut.lead - 1.0).abs() < 0.1, "{}", cut.lead);
+        assert!((cut.seconds - 2.0).abs() < 0.6, "{}", cut.seconds);
+
+        let mut reel = Reel::open(ffmpeg_path, &path, (0.0, 1.0), (160, 90), 30).expect("opens");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let (mut last, mut seen) = (0.0, 0);
         while !reel.ended() && std::time::Instant::now() < deadline {
