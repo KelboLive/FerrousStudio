@@ -26,7 +26,7 @@ filter = 'binary(link_e2e)'
 test-group = 'link-e2e'
 
 [[profile.ci.overrides]]
-filter = 'binary(device_loss_output_e2e) or binary(output_recovery_e2e) or binary(record_e2e) or binary(vertical_record_e2e)'
+filter = 'binary(device_loss_output_e2e) or binary(output_recovery_e2e) or binary(record_e2e) or binary(vertical_record_e2e) or binary(rehearsal_e2e)'
 test-group = 'output-e2e'
 
 # Fifty captures coming and going, and every encoder test at the same time, made the whole runner

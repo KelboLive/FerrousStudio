@@ -55,6 +55,7 @@ mod device_watch;
 pub mod filters;
 pub mod goxlr;
 pub mod loudness;
+pub mod rehearse;
 mod resample;
 pub mod soundboard;
 
@@ -1145,6 +1146,10 @@ pub struct Mixer {
     watch: Mutex<DeviceWatch>,
     /// EBU R 128 metering of every track and the master (see [`loudness`]).
     loudness: LoudnessTap,
+    /// Listens in while a rehearsal is made (see [`rehearse`]).
+    stem_tap: Mutex<Option<Arc<rehearse::StemTap>>>,
+    /// A rehearsal that is being watched, heard on the monitor device only.
+    playback: Mutex<Option<Arc<rehearse::Playback>>>,
 }
 
 impl Default for Mixer {
@@ -1161,11 +1166,21 @@ impl Default for Mixer {
             device_tx: Mutex::default(),
             watch: Mutex::default(),
             loudness: LoudnessTap::default(),
+            stem_tap: Mutex::default(),
+            playback: Mutex::default(),
         }
     }
 }
 
 impl Mixer {
+    /// Has `tap` collect what the channels put on its track, or ends that.
+    pub fn set_stem_tap(&self, tap: Option<Arc<rehearse::StemTap>>) {
+        *self.stem_tap.lock() = tap;
+    }
+    /// Plays `playback` on the monitor device and nowhere else, or ends that.
+    pub fn set_playback(&self, playback: Option<Arc<rehearse::Playback>>) {
+        *self.playback.lock() = playback;
+    }
     /// Snapshot of channels in display order.
     pub fn channels(&self) -> Vec<Arc<AudioChannel>> {
         self.channels.lock().clone()
@@ -2474,6 +2489,11 @@ impl MixPass {
                 mix.clear();
             }
         }
+        let tap = mixer.stem_tap.lock().clone().filter(|t| t.begin());
+        let tap_gain = match &tap {
+            Some(_) if !mixer.master_muted() => mixer.master_volume(),
+            _ => 0.0,
+        };
         let mut any_monitor = false;
         for ch in channels {
             ch.buffer.drain(&mut self.scratch, self.max_queue);
@@ -2549,6 +2569,9 @@ impl MixPass {
             }
             if mode == MonitorMode::MonitorOnly {
                 continue;
+            }
+            if let Some(tap) = &tap {
+                tap.add(&ch.id, ch.tracks(), &self.scratch, tap_gain);
             }
             let mask = ch.tracks() & wanted;
             for (t, chunk) in self.chunks.iter_mut().enumerate() {
@@ -2644,6 +2667,16 @@ impl MixPass {
             }
             // A master tap is always "something to hear", even in silence, so the monitor output
             // keeps a primed queue instead of restarting with every transient.
+            any_monitor = true;
+        }
+        let playback = mixer.playback.lock().clone().filter(|p| p.playing());
+        if let Some(p) = playback {
+            let out = acquire_chunk(&mut self.monitor, &mut self.monitor_spare, n);
+            if !any_monitor {
+                out.resize(n, 0.0);
+                out.fill(0.0);
+            }
+            p.add_to(out);
             any_monitor = true;
         }
         mixer.master_levels.feed(&self.chunks[0][..]);

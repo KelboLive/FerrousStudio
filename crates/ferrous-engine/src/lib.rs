@@ -1141,6 +1141,8 @@ pub struct EngineStatus {
     /// (see `Outputs::record_vertical`'s doc comment); `active` alone tells whether it is still
     /// writing.
     pub recording_vertical: OutputStatus,
+    /// The test file of a rehearsal while it is made.
+    pub rehearsal: OutputStatus,
     pub streaming: OutputStatus,
     /// The replay buffer (main canvas). The vertical buffer, when on, adds its own encoder; its
     /// numbers are not reported separately yet.
@@ -1896,6 +1898,12 @@ struct Outputs {
     /// down with it (see `docs/archive/wip/vertical-record/REPORT.md`).
     record_vertical: Option<Output>,
     record_vertical_path: Option<PathBuf>,
+    /// The test file of a rehearsal (see [`Control::start_rehearsal`]). Like the vertical companion it
+    /// is never restarted: a rehearsal that broke is simply made again.
+    rehearsal: Option<Output>,
+    /// The rehearsal reads the vertical renderer, because the stream would.
+    rehearsal_vertical: bool,
+    rehearsal_last_stop: Option<StopReport>,
     stream: Option<Output>,
     /// The primary stream reads the vertical renderer (`OutputMode::Vertical`), same rule as
     /// [`Self::record_primary_vertical`].
@@ -2109,6 +2117,7 @@ fn program_outputs(o: &Outputs) -> Vec<&Output> {
         .iter()
         .filter(|_| !o.record_primary_vertical)
         .chain(o.stream.iter().filter(|_| !o.stream_primary_vertical))
+        .chain(o.rehearsal.iter().filter(|_| !o.rehearsal_vertical))
         .chain(o.replay.iter().map(|(x, _)| x))
         .chain(
             o.extras
@@ -2130,6 +2139,7 @@ fn vertical_outputs(o: &Outputs) -> Vec<&Output> {
         .map(|(r, _)| r)
         .chain(o.record_vertical.iter())
         .chain(o.record.iter().filter(|_| o.record_primary_vertical))
+        .chain(o.rehearsal.iter().filter(|_| o.rehearsal_vertical))
         .chain(o.stream.iter().filter(|_| o.stream_primary_vertical))
         .chain(
             o.extras
@@ -2192,6 +2202,86 @@ fn primary_plan(s: &Settings, record_size: Option<(u32, u32)>) -> anyhow::Result
     })
 }
 
+/// What a rehearsal is made of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RehearsalPlan {
+    /// It shows the vertical canvas.
+    pub vertical: bool,
+    /// The canvas it shows, and the size of its picture.
+    pub canvas: (u32, u32),
+    pub size: (u32, u32),
+    /// The mixer track it carries (0-based).
+    pub track: usize,
+}
+
+/// Where the rehearsal's file is. There is one at a time, and it is gone when the app closes.
+pub fn rehearsal_path() -> PathBuf {
+    std::env::temp_dir().join(format!("ferrous-rehearsal-{}.mkv", std::process::id()))
+}
+
+/// The output a rehearsal makes: the main stream's, or that of the first destination that is on when
+/// there is no main one. `ffmpeg` is left for the caller.
+fn rehearsal_config(s: &Settings) -> anyhow::Result<(RehearsalPlan, OutputConfig)> {
+    let only = s
+        .destinations
+        .iter()
+        .find(|d| d.enabled)
+        .filter(|_| s.stream.server.trim().is_empty());
+    let (plan, encoder, audio_bitrate_kbps) = match only {
+        Some(d) => {
+            let vertical = s.output.destination_canvas(d.canvas) == ferrous_core::Canvas::Vertical;
+            let canvas = if vertical {
+                s.video
+                    .vertical
+                    .ok_or_else(|| anyhow::anyhow!(VERTICAL_OFF))?
+            } else {
+                (s.video.base_width, s.video.base_height)
+            };
+            let size = if d.output_width == 0 || d.output_height == 0 {
+                canvas
+            } else {
+                (d.output_width & !1, d.output_height & !1)
+            };
+            let plan = RehearsalPlan {
+                vertical,
+                canvas,
+                size,
+                track: d.audio_track,
+            };
+            (plan, d.encoder.clone(), d.audio_bitrate_kbps)
+        }
+        None => {
+            let p = primary_plan(s, None)?;
+            let plan = RehearsalPlan {
+                vertical: p.vertical,
+                canvas: p.base,
+                size: p.output,
+                track: s.stream.audio_track,
+            };
+            (plan, s.stream.encoder.clone(), s.stream.audio_bitrate_kbps)
+        }
+    };
+    let cfg = OutputConfig {
+        ffmpeg: PathBuf::new(),
+        target: Target::File {
+            path: rehearsal_path(),
+            format: ferrous_core::RecordingFormat::Mkv,
+        },
+        video: ferrous_core::VideoSettings {
+            base_width: plan.canvas.0,
+            base_height: plan.canvas.1,
+            output_width: plan.size.0,
+            output_height: plan.size.1,
+            ..s.video.clone()
+        },
+        encoder,
+        audio_codec: ferrous_core::AudioCodec::Aac,
+        audio_bitrate_kbps,
+        audio_tracks: vec![plan.track],
+    };
+    Ok((plan, cfg))
+}
+
 /// The outputs that a restart of the render thread would pull out from under.
 ///
 /// Every one of them is bound to the running pipeline: recording, streaming and replay hold an
@@ -2203,6 +2293,7 @@ struct LiveOutputs {
     stream: bool,
     replay: bool,
     vcam: bool,
+    rehearsal: bool,
 }
 
 impl LiveOutputs {
@@ -2220,6 +2311,9 @@ impl LiveOutputs {
         }
         if self.vcam {
             names.push("the virtual camera");
+        }
+        if self.rehearsal {
+            names.push("the rehearsal");
         }
         let last = names.pop()?;
         let listed = if names.is_empty() {
@@ -2245,6 +2339,7 @@ impl Outputs {
                 || self.replay_retry.is_some()
                 || self.replay_vertical_retry.is_some(),
             vcam: self.vcam.is_some(),
+            rehearsal: self.rehearsal.is_some(),
         }
     }
 }
@@ -2570,6 +2665,7 @@ struct EncoderRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EncoderKind {
     Record,
+    Rehearsal,
     Stream,
     Replay,
     /// A Ferrous Link sender; owned by its [`ActiveLink`], not by an output.
@@ -3109,7 +3205,8 @@ fn start_zero_copy(
         // No output can change its bitrate while running yet (no such setting); when one can, it
         // must pass `true` here so it never shares a rate-controlled session.
         .with_dynamic_bitrate(false);
-    let kind = match cfg.target {
+    let kind = match &cfg.target {
+        Target::File { path, .. } if *path == rehearsal_path() => EncoderKind::Rehearsal,
         Target::File { .. } => EncoderKind::Record,
         Target::Stream { .. } => EncoderKind::Stream,
         Target::Replay { .. } => EncoderKind::Replay,
@@ -4287,6 +4384,9 @@ impl Engine {
         if let Some(r) = &o.record_vertical {
             v.push(("Vertical recording encoder".to_string(), r.pid()));
         }
+        if let Some(r) = &o.rehearsal {
+            v.push(("Rehearsal encoder".to_string(), r.pid()));
+        }
         if let Some((r, _)) = &o.replay {
             v.push(("Replay buffer encoder".to_string(), r.pid()));
         }
@@ -4340,6 +4440,12 @@ impl Engine {
             outs.record_vertical_last_stop.as_ref(),
         );
         st.recording_vertical_path = outs.record_vertical_path.clone();
+        st.rehearsal = output_status(
+            outs.rehearsal.as_ref(),
+            false,
+            false,
+            outs.rehearsal_last_stop.as_ref(),
+        );
         st.streaming = output_status(
             outs.stream.as_ref(),
             outs.stream_retry.is_some(),
@@ -4365,6 +4471,7 @@ impl Engine {
         for out in [
             outs.record.as_ref(),
             outs.record_vertical.as_ref(),
+            outs.rehearsal.as_ref(),
             outs.stream.as_ref(),
             outs.replay.as_ref().map(|(out, _)| out),
             outs.replay_vertical.as_ref().map(|(out, _)| out),
@@ -5148,6 +5255,48 @@ impl Control {
         Ok(report)
     }
 
+    /// Starts a rehearsal: a file made exactly as the stream would be (its picture, size, encoder,
+    /// bitrate and sound), written to [`rehearsal_path`]. Nothing leaves the PC and no server is
+    /// contacted. Returns what it is made of.
+    pub fn start_rehearsal(&self, cancel: &StartCancel) -> anyhow::Result<RehearsalPlan> {
+        {
+            let o = self.shared.outputs.lock();
+            if o.rehearsal.is_some() {
+                anyhow::bail!("a rehearsal is already running");
+            }
+            if o.live().stream {
+                anyhow::bail!("you are live already");
+            }
+        }
+        let (plan, mut cfg) = rehearsal_config(&self.settings)?;
+        cfg.ffmpeg = self.ffmpeg();
+        let _ = std::fs::remove_file(rehearsal_path());
+        let out = start_output_on(&self.shared, &self.audio, cfg, plan.vertical, cancel)?;
+        let mut o = self.shared.outputs.lock();
+        o.rehearsal = Some(out);
+        o.rehearsal_vertical = plan.vertical;
+        o.rehearsal_last_stop = None;
+        Ok(plan)
+    }
+
+    /// Ends the rehearsal. The receiver carries `Ok` once its file is complete.
+    pub fn stop_rehearsal(&self) -> StopCompletion {
+        let flush = self.shared.release_encoder_leases(EncoderKind::Rehearsal);
+        let Some(out) = self.shared.outputs.lock().rehearsal.take() else {
+            return finished(Err(anyhow::anyhow!("the rehearsal had stopped by itself")));
+        };
+        out.end_sound();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let shared = self.shared.clone();
+        thread::spawn(move || {
+            wait_for_encoder_flush(&flush, "rehearsal");
+            let report = out.stop_report();
+            shared.outputs.lock().rehearsal_last_stop = Some(report.clone());
+            let _ = tx.send(report.result());
+        });
+        rx
+    }
+
     /// Starts the virtual camera ("Ferrous Studio Virtual Camera", 1080p30).
     /// On Windows this registers the camera with the system (Windows 11,
     /// camera source installed); frames flow once an app opens it.
@@ -5739,6 +5888,7 @@ fn take_quit_work(o: &mut Outputs) -> QuitWork {
     };
     push(o.record.take(), "recording", None);
     push(o.record_vertical.take(), "vertical recording", None);
+    push(o.rehearsal.take(), "rehearsal", None);
     push(o.stream.take(), "stream", None);
     for extra in o.extras.drain(..) {
         push(extra.output, "destination", None);
@@ -5788,7 +5938,7 @@ impl Drop for Engine {
         {
             let o = self.shared.outputs.lock();
             end_sound(
-                [&o.record, &o.record_vertical, &o.stream]
+                [&o.record, &o.record_vertical, &o.rehearsal, &o.stream]
                     .map(Option::as_ref)
                     .into_iter()
                     .chain([&o.replay, &o.replay_vertical].map(|r| r.as_ref().map(|(out, _)| out)))
@@ -7967,6 +8117,7 @@ fn render_loop(
         let outputs_active = {
             let o = shared.outputs.lock();
             o.record.is_some()
+                || o.rehearsal.is_some()
                 || o.stream.is_some()
                 || o.replay.is_some()
                 || o.replay_vertical.is_some()
@@ -8024,7 +8175,8 @@ fn render_loop(
                 preview,
                 ring: shared_wanted,
                 recording_on_main: o.record.is_some() && !o.record_primary_vertical,
-                streaming_on_main: o.stream.is_some() && !o.stream_primary_vertical,
+                streaming_on_main: (o.stream.is_some() && !o.stream_primary_vertical)
+                    || (o.rehearsal.is_some() && !o.rehearsal_vertical),
                 replay: o.replay.is_some(),
                 vcam: o.vcam.is_some(),
                 // Drawn beside the program, Studio Mode's pane does not need the program picture.
@@ -9040,6 +9192,13 @@ fn render_loop(
             if let (Some(r), Some(v)) = (&o.record_vertical, &vcanvas) {
                 r.push_frame(v);
             }
+            if let Some(r) = &o.rehearsal {
+                match (&vcanvas, o.rehearsal_vertical) {
+                    (Some(v), true) => r.push_frame(v),
+                    (_, false) => r.push_frame(&canvas),
+                    _ => {}
+                }
+            }
             if let Some(r) = &o.record {
                 match (&vcanvas, o.record_primary_vertical) {
                     (Some(v), true) => r.push_frame(v),
@@ -9782,6 +9941,7 @@ fn render_loop(
                             .iter()
                             .chain(o.record.iter())
                             .chain(o.record_vertical.iter())
+                            .chain(o.rehearsal.iter())
                             .map(|x| x.pid()),
                     );
                     pids.extend(
@@ -12963,6 +13123,12 @@ fn supervise(shared: &Arc<Shared>, audio: &Arc<AudioEngine>) {
             )));
             retired.push(Retired { out: v, dir: None });
         }
+        if o.rehearsal.as_ref().is_some_and(|r| !r.is_running()) {
+            let r = o.rehearsal.take().unwrap();
+            let failure = output_failure(&r, "FFmpeg exited");
+            log::warn!("rehearsal stopped ({}): {}", failure.class, failure.message);
+            retired.push(Retired { out: r, dir: None });
+        }
         // Recording: the same bounded restart, but each attempt is a **new** segment next to the
         // failed file (which stays exactly as it was).
         if o.record.as_ref().is_some_and(|r| !r.is_running()) {
@@ -13256,6 +13422,7 @@ fn fail_encoded_outputs(shared: &Shared) -> u32 {
             .chain(o.stream.iter())
             .chain(o.replay.iter().map(|(r, _)| r))
             .chain(o.replay_vertical.iter().map(|(r, _)| r))
+            .chain(o.rehearsal.iter())
             .chain(o.extras.iter().filter_map(|e| e.output.as_ref()));
         for out in all {
             if out.encoded() && out.is_running() {

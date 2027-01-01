@@ -339,6 +339,7 @@ mod apply_guard_tests {
             stream: true,
             replay: true,
             vcam: true,
+            rehearsal: false,
         };
         assert_eq!(
             all.restart_refusal().unwrap(),
