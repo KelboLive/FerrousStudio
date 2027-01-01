@@ -39,6 +39,7 @@ mod preflight;
 mod presets;
 mod presets_ui;
 mod quips;
+mod rehearsal;
 mod remote;
 mod report;
 mod settings_diff;

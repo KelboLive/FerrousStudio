@@ -36,6 +36,12 @@ impl FerrousApp {
                 "stream broadcast twitch youtube",
             ),
             Item::new(
+                Cmd::Rehearse,
+                "Rehearse: see it the way viewers would",
+                "Action",
+                "test practice dry run check sound picture before live private preview",
+            ),
+            Item::new(
                 Cmd::OpenSettings,
                 "Open settings",
                 "Action",
@@ -234,6 +240,7 @@ impl FerrousApp {
                 .settings_win
                 .open_at(&self.settings, &self.scenes, "recording"),
             Cmd::EricCheck => self.start_eric_probes(),
+            Cmd::Rehearse => self.start_rehearsal(),
         }
     }
 }

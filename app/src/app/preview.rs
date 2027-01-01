@@ -545,6 +545,8 @@ pub(super) fn picture_rect(avail: Rect, cw: f32, ch: f32, ppp: f32) -> Rect {
 
 /// Height of the selected source's bar under the picture.
 const SOURCE_BAR_H: f32 = 48.0;
+/// Room for the Rehearse button in it.
+const REHEARSE_W: f32 = 124.0;
 
 impl FerrousApp {
     /// Whether the preview surface is showing something that can change on its own. A still scene
@@ -595,11 +597,18 @@ impl FerrousApp {
                     return;
                 };
                 // Its size and whether it is on air, on a line under the picture.
-                let foot = if full.height() > 220.0 { 28.0 } else { 0.0 };
+                // Without a Preview it also has what stands in the strip there.
+                let alone = !self.canvases_open.0;
+                let foot = match full.height() > 220.0 {
+                    true if alone => 44.0,
+                    true => 28.0,
+                    false => 0.0,
+                };
                 let area = full.with_max_y(full.bottom() - foot);
                 let scale = (area.width() / vw).min(area.height() / vh).max(0.01);
                 let rect = Rect::from_center_size(area.center(), Vec2::new(vw * scale, vh * scale));
-                if foot > 0.0 {
+                let strip = full.with_min_y(full.bottom() - foot);
+                if foot > 0.0 && !(alone && self.rehearse_strip(ui, strip)) {
                     let y = full.bottom() - foot / 2.0 + 2.0;
                     let (left, right) = (full.left() + 2.0, full.right() - 2.0);
                     let live = self.engine.is_streaming();
@@ -617,7 +626,22 @@ impl FerrousApp {
                         ink,
                     );
                     p.circle_filled(egui::pos2(end.left() - 10.0, y), 4.0, ink);
-                    let room = end.left() - 24.0 - left;
+                    let mut room = end.left() - 24.0 - left;
+                    if alone && self.can_rehearse() && room > 320.0 {
+                        let at = Rect::from_center_size(
+                            egui::pos2(end.left() - 24.0 - REHEARSE_W / 2.0, y),
+                            Vec2::new(REHEARSE_W, theme::CONTROL_HEIGHT),
+                        );
+                        let mut slot = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(at)
+                                .layout(Layout::right_to_left(Align::Center))
+                                .id_salt("rehearse"),
+                        );
+                        self.rehearse_button(&mut slot, theme::CONTROL_HEIGHT);
+                        room -= REHEARSE_W + theme::SPACE_S;
+                    }
+                    let p = ui.painter();
                     let list = super::canvas_switch::SwitchWidths::of(ui).list;
                     // Under its picture the switch takes the size's place: its choices say the sizes.
                     if self.has_output_switch()
@@ -921,6 +945,9 @@ impl FerrousApp {
     /// The bar under the picture (as in OBS): the selected source and what is usually done to it.
     fn source_bar(&mut self, ui: &mut egui::Ui, bar: Rect) {
         ui.painter().rect_filled(bar, 0.0, theme::panel_fill());
+        if self.rehearse_strip(ui, bar) {
+            return;
+        }
         let mut action = None;
         let mut slot = ui.new_child(
             egui::UiBuilder::new()
@@ -941,6 +968,22 @@ impl FerrousApp {
                     .with_max_x(bar.right() - theme::SPACE_M);
                 self.output_switch(ui, at, crate::layout::Dock::Preview);
             }
+        }
+        // Next to it, trying out what goes out.
+        if self.can_rehearse() && room > 520.0 {
+            let right = bar.right() - theme::SPACE_M - (bar.width() - room);
+            let at = Rect::from_min_max(
+                egui::pos2(right - REHEARSE_W, bar.top()),
+                egui::pos2(right, bar.bottom()),
+            );
+            let mut end = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(at)
+                    .layout(Layout::right_to_left(Align::Center))
+                    .id_salt("rehearse"),
+            );
+            self.rehearse_button(&mut end, theme::CONTROL_HEIGHT);
+            ui.set_max_width((at.left() - ui.min_rect().left() - theme::SPACE_S).max(0.0));
         }
         let vert = self.editing_vertical();
         let Some((id, item)) = self
@@ -1034,6 +1077,7 @@ impl FerrousApp {
         if self.engine.is_streaming() {
             live_badge(&painter, rect);
         }
+        self.rehearse_overlay(ui, rect, false);
     }
 
     /// Remembers how many pixels wide a preview was drawn this frame, so the
@@ -1390,6 +1434,9 @@ impl FerrousApp {
         );
         if self.engine.is_streaming() && !self.studio_mode {
             live_badge(&painter, rect);
+        }
+        if vert || !self.studio_mode {
+            self.rehearse_overlay(ui, rect, vert);
         }
 
         let to_canvas =

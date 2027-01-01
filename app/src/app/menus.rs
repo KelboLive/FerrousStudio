@@ -171,6 +171,14 @@ impl FerrousApp {
                     }
                     ui.separator();
                 }
+                if ui
+                    .add_enabled(self.can_rehearse(), egui::Button::new(menu_text(Icon::Play, "Rehearse")))
+                    .on_hover_text("Pretend to be live for 30 seconds, then watch it the way your viewers would. Nothing goes online.")
+                    .clicked()
+                {
+                    self.start_rehearsal();
+                    ui.close();
+                }
                 if !simple && ui.button(menu_text(Icon::Gauge, "Set up again…")).clicked() {
                     self.setup = Some(crate::setup::Setup::new(&self.settings));
                     ui.close();

@@ -55,6 +55,7 @@ impl FerrousApp {
             }
         }
         self.canvas_question_window(ctx);
+        self.rehearse_windows(ctx);
         self.preflight_window(ctx);
         crate::help::troubleshooting(
             ctx,

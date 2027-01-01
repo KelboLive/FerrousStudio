@@ -36,6 +36,7 @@ pub enum Cmd {
     StudioMode,
     Presets,
     EricCheck,
+    Rehearse,
 }
 
 /// One searchable palette entry.
@@ -184,6 +185,7 @@ fn look(cmd: &Cmd) -> (Icon, Color32) {
         Cmd::StudioMode => (Icon::Studio, hue::blue()),
         Cmd::Presets => (Icon::Lightning, hue::amber()),
         Cmd::EricCheck => (Icon::Headset, hue::pink()),
+        Cmd::Rehearse => (Icon::Play, hue::cyan()),
     }
 }
 

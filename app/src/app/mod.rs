@@ -50,6 +50,7 @@ mod controls;
 mod dialogs;
 mod multiview;
 mod preview;
+mod rehearse;
 mod scene_save;
 mod scenes;
 mod selection;
@@ -370,6 +371,11 @@ pub struct FerrousApp {
     markers: Vec<(Duration, String)>,
     /// "Which picture do you want to record?", while it is open.
     canvas_question: Option<canvas_question::CanvasQuestion>,
+    /// Pretending to be live, or watching that back.
+    rehearse: Option<rehearse::Rehearsal>,
+    /// What the last rehearsal was made of, and whether a scene was switched in it.
+    rehearsed: ferrous_engine::RehearsalPlan,
+    rehearsal_switched: bool,
     /// Landscape was the answer to it: not asked again in this run.
     landscape_meant: bool,
     /// Eric's current card; None = hidden.
@@ -677,6 +683,9 @@ impl FerrousApp {
             preflight: None,
             markers: Vec::new(),
             canvas_question: None,
+            rehearse: None,
+            rehearsed: ferrous_engine::RehearsalPlan::default(),
+            rehearsal_switched: false,
             landscape_meant: false,
             eric_advice: None,
             eric_on_demand: false,
@@ -1751,6 +1760,7 @@ impl FerrousApp {
                     self.eric_gate = false;
                     self.eric_advice = None;
                     self.name_unseen_canvas(crate::preflight::Kind::Stream);
+                    self.end_rehearsal();
                     self.start_in_background(StartKind::Stream, |c| match c.start_streaming() {
                         Ok(()) => ("Stream starting…".into(), false),
                         Err(e) => (format!("Couldn't start stream: {e}"), true),
@@ -1991,7 +2001,8 @@ impl eframe::App for FerrousApp {
     /// it and cost ~5 ms warm / ~120 ms cold, so start them here once; an output start runs them
     /// inline if Go Live beats this. No repaint is requested: the next natural pass of an idle
     /// shell is soon enough, and requesting one here would keep a hidden tray app awake.
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.rehearse_tick(ctx);
         if !self.ffmpeg_warmed && self.frames_seen > 0 {
             self.ffmpeg_warmed = true;
             self.engine.warm_ffmpeg();
@@ -1999,6 +2010,7 @@ impl eframe::App for FerrousApp {
     }
 
     fn on_exit(&mut self) {
+        self.end_rehearsal();
         self.save_settings();
         if let Some(t) = &mut self.tiktok {
             t.shutdown();

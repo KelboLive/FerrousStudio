@@ -431,6 +431,7 @@ impl FerrousApp {
                 t.fill = None;
             }
             let (keys, main) = crate::tiktok::split_keys(keys);
+            self.end_rehearsal();
             self.start_in_background(StartKind::Stream, move |c| {
                 match c.start_streaming_as(&keys, main) {
                     Ok(()) => ("Going live…".into(), false),

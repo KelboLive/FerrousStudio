@@ -4,7 +4,7 @@
 //! With the parts apart the same half minute can be mixed again with the game turned down, so the
 //! difference is heard without rehearsing a second time.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use parking_lot::Mutex;
@@ -26,6 +26,8 @@ pub struct StemTap {
     track: usize,
     limit: usize,
     stems: Mutex<Stems>,
+    /// The loudest sample of each channel.
+    peaks: Mutex<HashMap<String, f32>>,
 }
 
 impl StemTap {
@@ -41,6 +43,7 @@ impl StemTap {
                 voice: Vec::with_capacity(limit),
                 rest: Vec::with_capacity(limit),
             }),
+            peaks: Mutex::default(),
         }
     }
 
@@ -62,6 +65,15 @@ impl StemTap {
         if tracks & (1 << self.track) == 0 {
             return;
         }
+        let peak = samples.iter().fold(0f32, |m, s| m.max(s.abs())) * gain;
+        let mut peaks = self.peaks.lock();
+        match peaks.get_mut(id) {
+            Some(p) => *p = p.max(peak),
+            None => {
+                peaks.insert(id.to_string(), peak);
+            }
+        }
+        drop(peaks);
         let mut s = self.stems.lock();
         let part = if self.voices.contains(id) {
             &mut s.voice
@@ -79,19 +91,24 @@ impl StemTap {
         self.stems.lock().voice.len() as f32 / (SAMPLE_RATE as usize * CHANNELS) as f32
     }
 
+    /// How loud each channel got, by its id.
+    pub fn peaks(&self) -> HashMap<String, f32> {
+        self.peaks.lock().clone()
+    }
+
     /// Everything heard so far; the tap is empty afterwards.
     pub fn take(&self) -> Stems {
         std::mem::take(&mut *self.stems.lock())
     }
 }
 
-/// Both parts as one, with the rest at `rest_gain`, through the limiter the stream goes through.
-pub fn mix_down(stems: &Stems, rest_gain: f32) -> Vec<f32> {
+/// Both parts as one, the rest at `rest_gain` and then both at `gain`, through the limiter the stream goes through.
+pub fn mix_down(stems: &Stems, rest_gain: f32, gain: f32) -> Vec<f32> {
     let mut out: Vec<f32> = stems
         .voice
         .iter()
         .zip(&stems.rest)
-        .map(|(v, r)| v + r * rest_gain)
+        .map(|(v, r)| (v + r * rest_gain) * gain)
         .collect();
     let (mut limiter, ceiling) = (MasterLimiter::new(), master_limiter_ceiling());
     for chunk in out.chunks_mut(CHUNK_FRAMES * CHANNELS) {
@@ -180,6 +197,9 @@ mod tests {
         assert_eq!(s.voice, vec![0.25; N]);
         assert!(s.rest.iter().all(|v| (v - 0.35).abs() < 1e-6));
         assert_eq!(tap.seconds(), 0.0, "taken");
+        let peaks = tap.peaks();
+        assert_eq!((peaks["mic"], peaks["desktop"]), (0.25, 0.25));
+        assert!(!peaks.contains_key("other track"));
     }
 
     #[test]
@@ -197,7 +217,7 @@ mod tests {
             voice: vec![0.2; N],
             rest: vec![0.4; N],
         };
-        assert!(mix_down(&stems, 0.25)
+        assert!(mix_down(&stems, 0.25, 1.0)
             .iter()
             .all(|s| (s - 0.3).abs() < 1e-6));
         let loud = Stems {
@@ -205,7 +225,7 @@ mod tests {
             rest: vec![0.9; N * 4],
         };
         let ceiling = master_limiter_ceiling() + 1e-4;
-        assert!(mix_down(&loud, 1.0).iter().all(|s| s.abs() <= ceiling));
+        assert!(mix_down(&loud, 1.0, 1.0).iter().all(|s| s.abs() <= ceiling));
     }
 
     #[test]

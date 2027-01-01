@@ -2203,7 +2203,7 @@ fn primary_plan(s: &Settings, record_size: Option<(u32, u32)>) -> anyhow::Result
 }
 
 /// What a rehearsal is made of.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RehearsalPlan {
     /// It shows the vertical canvas.
     pub vertical: bool,
