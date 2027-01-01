@@ -59,6 +59,8 @@ type Ws = WebSocket<TcpStream>;
 struct Cdp {
     ws: Ws,
     next_id: u64,
+    /// What the browser said by itself while [`Self::call`] waited for an answer, oldest first.
+    early: std::collections::VecDeque<Value>,
 }
 
 /// How long a command may take. A PC that needs longer is in no state to be asked for more.
@@ -71,7 +73,8 @@ impl Cdp {
         let addr = address(ws_url).ok_or_else(|| anyhow::anyhow!("bad address {ws_url}"))?;
         let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
         stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        // A browser that has only just started on a busy PC can take longer than it does later.
+        stream.set_read_timeout(Some(ANSWER))?;
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
         // A picture is one message, and a detailed 4K one is larger than the 16 MB allowed by default.
         let config = WebSocketConfig::default()
@@ -81,7 +84,11 @@ impl Cdp {
             .map_err(|e| anyhow::anyhow!("the browser didn't answer: {e}"))?;
         ws.get_ref()
             .set_read_timeout(Some(Duration::from_millis(200)))?;
-        Ok(Self { ws, next_id: 0 })
+        Ok(Self {
+            ws,
+            next_id: 0,
+            early: std::collections::VecDeque::new(),
+        })
     }
 
     fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> anyhow::Result<u64> {
@@ -94,7 +101,9 @@ impl Cdp {
         Ok(self.next_id)
     }
 
-    /// Sends a command and waits for its result (events received meanwhile are dropped).
+    /// Sends a command and waits for its result. Events received meanwhile are kept for the next
+    /// [`Self::read`]: a page's first picture or the news that it crashed may be among them, and
+    /// neither is sent twice.
     fn call(
         &mut self,
         session: Option<&str>,
@@ -122,8 +131,81 @@ impl Cdp {
                 }
                 return Ok(v["result"].clone());
             }
+            if v.get("method").is_some() {
+                self.early.push_back(v);
+            }
         }
         anyhow::bail!("{method}: no reply")
+    }
+
+    /// The next thing the browser says, or `None` when it has nothing to say for a moment.
+    fn read(&mut self) -> anyhow::Result<Option<Value>> {
+        if let Some(v) = self.early.pop_front() {
+            return Ok(Some(v));
+        }
+        match self.ws.read() {
+            Ok(Message::Text(t)) => Ok(Some(serde_json::from_str(&t)?)),
+            Ok(_) => Ok(None),
+            Err(tungstenite::Error::Io(e))
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// A still asked of the page, until it comes. Chromium forgets the request when the page navigates
+/// under it, and never says so; then it is asked again.
+#[derive(Default)]
+struct Still {
+    /// Every request still open. A slow page may answer an early one after it was asked again.
+    ids: Vec<u64>,
+    since: Option<Instant>,
+    asked: Option<Instant>,
+}
+
+impl Still {
+    const AGAIN: Duration = Duration::from_secs(4);
+
+    fn asked(&mut self, id: u64) {
+        let now = Instant::now();
+        self.ids.push(id);
+        self.since.get_or_insert(now);
+        self.asked = Some(now);
+    }
+
+    fn open(&self) -> bool {
+        !self.ids.is_empty()
+    }
+
+    /// Whether `v` answers it, which also closes it.
+    fn answered(&mut self, v: &Value) -> bool {
+        let yes = v["id"].as_u64().is_some_and(|id| self.ids.contains(&id));
+        if yes {
+            *self = Self::default();
+        }
+        yes
+    }
+
+    /// How long the page has owed it.
+    fn owed(&self) -> Duration {
+        self.since.map_or(Duration::ZERO, |t| t.elapsed())
+    }
+
+    /// Probably lost by now.
+    fn lost(&self) -> bool {
+        self.open() && self.asked.is_some_and(|t| t.elapsed() >= Self::AGAIN)
+    }
+
+    /// A new page is there: it is alive, and whatever was asked of the old one is gone.
+    fn navigated(&mut self) {
+        if self.open() {
+            self.since = Some(Instant::now());
+            self.asked = self.asked.and_then(|t| t.checked_sub(Self::AGAIN));
+        }
     }
 }
 
@@ -1781,7 +1863,7 @@ fn run(
     let mut idle_since: Option<Instant> = None;
     let mut idle_released = false;
     let mut last_frame = Instant::now();
-    let mut snapshot: Option<(u64, Instant)> = None;
+    let mut still = Still::default();
     // A page that owes a picture this long is stuck (a script that never ends).
     const STUCK: Duration = Duration::from_secs(30);
     let mut screencasting = true;
@@ -1826,17 +1908,18 @@ fn run(
             (w.0 != now && w.1.elapsed() >= SETTLE).then(|| w.0.clone())
         };
         if let Some(next) = next {
-            // Nothing may arrive while the commands wait for their answers: a picture that is dropped
-            // there is never acknowledged, and the next one never sent.
+            // No new pictures while the page changes: they would show it half changed.
             cdp.send(s, "Page.stopScreencast", json!({}))?;
             script = dress(&mut cdp, s, &next, script)?;
+            // Pictures of the page as it was; the screencast they belong to has been stopped.
+            cdp.early.retain(|v| v["method"] != "Page.screencastFrame");
             every_nth = every_nth_frame(next.fps);
             let load = next.url != now.url || next.css != now.css;
             now = next;
             format = if forced_jpeg { JPEG } else { lossless_format };
             opaque_frames = 0;
             repeats.reset();
-            snapshot = None;
+            still = Still::default();
             capture_now = capture.get();
             capture_now = (capture_now.0.min(now.width), capture_now.1.min(now.height));
             screencasting = false;
@@ -1875,50 +1958,37 @@ fn run(
                 screencast_params(format, capture_now.0, capture_now.1, every_nth),
             )?;
             last_frame = Instant::now();
-            if snapshot.is_none() {
-                snapshot = Some((
-                    cdp.send(
-                        s,
-                        "Page.captureScreenshot",
-                        shot(capture_now, (now.width, now.height)),
-                    )?,
-                    Instant::now(),
-                ));
-            }
-        }
-        let msg = match cdp.ws.read() {
-            Ok(m) => Some(m),
-            Err(tungstenite::Error::Io(e))
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                None
-            }
-            Err(e) => return Err(e.into()),
-        };
-        if !idle && snapshot.is_some_and(|(_, at)| at.elapsed() >= STUCK) {
-            anyhow::bail!("the page stopped answering");
-        }
-        if !idle && snapshot.is_none() && last_frame.elapsed() >= QUIET {
-            last_frame = Instant::now();
-            snapshot = Some((
-                cdp.send(
+            if !still.open() {
+                still.asked(cdp.send(
                     s,
                     "Page.captureScreenshot",
                     shot(capture_now, (now.width, now.height)),
-                )?,
-                Instant::now(),
-            ));
+                )?);
+            }
         }
-        let Some(Message::Text(t)) = msg else {
+        let msg = cdp.read()?;
+        if !idle && still.owed() >= STUCK {
+            anyhow::bail!("the page stopped answering");
+        }
+        if !idle && (still.lost() || (!still.open() && last_frame.elapsed() >= QUIET)) {
+            last_frame = Instant::now();
+            still.asked(cdp.send(
+                s,
+                "Page.captureScreenshot",
+                shot(capture_now, (now.width, now.height)),
+            )?);
+        }
+        let Some(mut v) = msg else {
             continue;
         };
-        let mut v: Value = serde_json::from_str(&t)?;
         if matches!(
             v["method"].as_str(),
             Some("Inspector.targetCrashed" | "Target.detachedFromTarget")
         ) {
             anyhow::bail!("the page crashed");
+        }
+        if v["method"] == "Page.frameNavigated" && v["params"]["frame"]["parentId"].is_null() {
+            still.navigated();
         }
         // A page can become transparent on navigation. Switching back to lossless before the new
         // page paints keeps its alpha correct; without this, an opaque -> transparent navigation
@@ -1939,8 +2009,7 @@ fn run(
                 screencast_params(format, capture_now.0, capture_now.1, every_nth),
             )?;
         }
-        if snapshot.is_some_and(|(id, _)| v["id"].as_u64() == Some(id)) {
-            snapshot = None;
+        if still.answered(&v) {
             if stats.on {
                 stats.snapshots += 1;
             }
@@ -2602,7 +2671,8 @@ mod tests {
             if(n%2530==0){c.innerHTML=Array.from({length:12},(_,i)=>`<div>viewer${n/30+i}: hello there</div>`).join('')}\
             requestAnimationFrame(f)}f()</script>";
         for fps in [30, 60] {
-            let mut src = BrowserSource::start(page, 1920, 1080, fps, "").expect("start browser");
+            let mut src =
+                BrowserSource::start(page, 1920, 1080, fps, "", false).expect("start browser");
             std::thread::sleep(Duration::from_secs(2));
             let _ = src.latest_frame();
             std::thread::sleep(Duration::from_millis(500));
@@ -2949,7 +3019,7 @@ mod tests {
         let page = "data:text/html,<html><body style='margin:0'><div style='width:100px;height:50px;background:%23ff0000'></div></body></html>";
         let mut src = BrowserSource::start(page, 320, 180, 30, "", false).expect("start browser");
         let mut frame = None;
-        for _ in 0..100 {
+        for _ in 0..450 {
             std::thread::sleep(Duration::from_millis(100));
             if let Some(f) = src.latest_frame() {
                 // Wait for the first painted frame that contains the box.
@@ -3057,7 +3127,7 @@ mod tests {
         let mut src = BrowserSource::start(page, 320, 180, 30, "", true).expect("start");
         let mut frame = None;
         let mut polls = 0u32;
-        for _ in 0..100 {
+        for _ in 0..450 {
             std::thread::sleep(Duration::from_millis(100));
             polls += 1;
             if let Some(f) = src.latest_gpu_frame() {
@@ -3193,7 +3263,7 @@ mod tests {
         let page = "data:text/html,<html><body style='margin:0'><div style='width:64px;height:64px;background:rgb(32,0,0);animation:a 20s linear infinite'></div><style>@keyframes a{from{background:rgb(32,0,0)}to{background:rgb(232,0,0)}}</style></body></html>";
         let mut src = BrowserSource::start(page, 120, 80, 60, "", false).expect("start browser");
         let mut first = None;
-        for _ in 0..100 {
+        for _ in 0..450 {
             std::thread::sleep(Duration::from_millis(100));
             // The animated div is the only red pixel; early frames are the blank page before it loads.
             // Widened to u16: the red channel can be 235+, and `u8 + 20` overflows in a debug build.
@@ -3294,7 +3364,7 @@ mod tests {
         );
         let pid = a.browser.as_ref().unwrap().pid;
         let mut got = (None, None);
-        for _ in 0..100 {
+        for _ in 0..450 {
             std::thread::sleep(Duration::from_millis(100));
             got = (a.latest_frame(), b.latest_frame());
             // Wait for painted frames (the first one can be the blank page before it loads).
@@ -3354,13 +3424,86 @@ mod tests {
         assert_eq!(most_memory(0), 2 * GB, "an unknown PC is a small one");
     }
 
-    /// Waits for a picture whose first pixel is `bgr`.
+    /// Waits for a picture whose first pixel is `bgr`. How long is not what these tests are about:
+    /// a build machine has taken 6 s to start the browser and more than 10 for its first page.
     fn shows(src: &mut BrowserSource, size: (u32, u32), bgr: [u8; 3]) -> bool {
-        (0..100).any(|_| {
+        let started = Instant::now();
+        let mut last = None;
+        while started.elapsed() < Duration::from_secs(45) {
             std::thread::sleep(Duration::from_millis(100));
-            src.latest_frame()
-                .is_some_and(|f| (f.width, f.height) == size && f.data[..3] == bgr)
-        })
+            if let Some(f) = src.latest_frame() {
+                let seen = ((f.width, f.height), [f.data[0], f.data[1], f.data[2]]);
+                if seen == (size, bgr) {
+                    return true;
+                }
+                last = Some(seen);
+            }
+        }
+        eprintln!(
+            "wanted {size:?} {bgr:?}; the last picture was {last:?}, alive: {}",
+            src.is_alive()
+        );
+        false
+    }
+
+    #[test]
+    fn a_still_the_page_forgot_is_asked_for_again() {
+        let ago = |s| Instant::now().checked_sub(Duration::from_secs(s));
+        let mut still = Still::default();
+        assert!(!still.open() && !still.lost());
+        still.asked(1);
+        assert!(still.open() && !still.lost());
+        // The page navigated under it: at once.
+        still.navigated();
+        assert!(still.lost());
+        still.asked(2);
+        assert!(!still.lost());
+        // Nothing for a while: again, but the page is still counted as silent all along.
+        (still.since, still.asked) = (ago(29), ago(5));
+        assert!(still.lost());
+        still.asked(3);
+        assert!(!still.lost() && still.owed() >= Duration::from_secs(29));
+        // A slow page may answer any of them.
+        assert!(!still.answered(&json!({ "id": 9 })));
+        assert!(still.answered(&json!({ "id": 2, "result": {} })));
+        assert!(!still.open() && still.owed() == Duration::ZERO);
+    }
+
+    /// The browser talks whenever it likes, also between a question and its answer.
+    #[test]
+    fn what_is_said_before_an_answer_is_kept() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        let browser = std::thread::spawn(move || {
+            let mut ws = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+            let asked: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+            for said in [
+                json!({ "method": "Page.screencastFrame", "params": { "sessionId": 1 } }),
+                json!({ "method": "Inspector.targetCrashed" }),
+                json!({ "id": asked["id"], "result": { "ok": true } }),
+                json!({ "method": "Page.loadEventFired" }),
+            ] {
+                ws.send(Message::text(said.to_string())).unwrap();
+            }
+            let _ = ws.read();
+        });
+        let mut cdp = Cdp::connect(&url).unwrap();
+        let answer = cdp.call(None, "Page.startScreencast", json!({})).unwrap();
+        assert_eq!(answer["ok"], true);
+        let mut heard = Vec::new();
+        while heard.len() < 3 {
+            if let Some(v) = cdp.read().unwrap() {
+                heard.push(v["method"].as_str().unwrap().to_string());
+            }
+        }
+        let wanted = [
+            "Page.screencastFrame",
+            "Inspector.targetCrashed",
+            "Page.loadEventFired",
+        ];
+        assert_eq!(heard, wanted);
+        drop(cdp);
+        browser.join().unwrap();
     }
 
     fn how_many_pages(browser: &SharedBrowser) -> usize {
@@ -3424,7 +3567,7 @@ mod tests {
         assert!(shows(&mut stays, (200, 100), [0, 0, 255]));
         let crash = "chrome://crash";
         let mut src = BrowserSource::start(crash, 200, 100, 30, "", false).expect("start");
-        for _ in 0..100 {
+        for _ in 0..450 {
             let _ = src.latest_frame();
             if !src.is_alive() {
                 break;
@@ -3723,7 +3866,7 @@ mod tests {
         let mut first = None;
         let mut polls = 0u32;
         let mut sizes: std::collections::BTreeMap<(u32, u32), u32> = Default::default();
-        for _ in 0..100 {
+        for _ in 0..450 {
             std::thread::sleep(Duration::from_millis(100));
             polls += 1;
             if let Some(f) = src.latest_frame() {

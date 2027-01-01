@@ -41,14 +41,14 @@ a default.
 | `FERROUS_BENCH_TRANSITION_HOLD` | `crates\ferrous-engine\examples\render_bench.rs:1677` |
 | `FERROUS_BENCH_VERTICAL_PREVIEW` | `crates\ferrous-engine\examples\render_bench.rs:1672` |
 | `FERROUS_BROWSER` | `crates\ferrous-capture\src\browser.rs:36` |
-| `FERROUS_BROWSER_GPU` | `crates\ferrous-capture\src\browser.rs:1300` |
-| `FERROUS_BROWSER_JPEG` | `crates\ferrous-capture\src\browser.rs:1737` |
-| `FERROUS_BROWSER_JPEG_QUALITY` | `crates\ferrous-capture\src\browser.rs:732` |
-| `FERROUS_BROWSER_LOSSLESS` | `crates\ferrous-capture\src\browser.rs:1731` |
-| `FERROUS_BROWSER_PNG` | `crates\ferrous-capture\src\browser.rs:1730` |
-| `FERROUS_BROWSER_WEBP` | `crates\ferrous-capture\src\browser.rs:1729` |
+| `FERROUS_BROWSER_GPU` | `crates\ferrous-capture\src\browser.rs:1382` |
+| `FERROUS_BROWSER_JPEG` | `crates\ferrous-capture\src\browser.rs:1819` |
+| `FERROUS_BROWSER_JPEG_QUALITY` | `crates\ferrous-capture\src\browser.rs:814` |
+| `FERROUS_BROWSER_LOSSLESS` | `crates\ferrous-capture\src\browser.rs:1813` |
+| `FERROUS_BROWSER_PNG` | `crates\ferrous-capture\src\browser.rs:1812` |
+| `FERROUS_BROWSER_WEBP` | `crates\ferrous-capture\src\browser.rs:1811` |
 | `FERROUS_CAPTURE_SDR` | `crates\ferrous-capture\src\wgc.rs:1769` |
-| `FERROUS_CAPTURE_STATS` | `crates\ferrous-capture\src\browser.rs:1757`, `crates\ferrous-capture\src\dxgi.rs:1381`, `crates\ferrous-capture\src\mfmedia.rs:271`, `crates\ferrous-capture\src\webview_host.rs:523`, `crates\ferrous-capture\src\wgc.rs:1786` |
+| `FERROUS_CAPTURE_STATS` | `crates\ferrous-capture\src\browser.rs:1839`, `crates\ferrous-capture\src\dxgi.rs:1381`, `crates\ferrous-capture\src\mfmedia.rs:271`, `crates\ferrous-capture\src\webview_host.rs:523`, `crates\ferrous-capture\src\wgc.rs:1786` |
 | `FERROUS_COMPOSE_BASE` | `crates\ferrous-engine\src\lib.rs:7127` |
 | `FERROUS_CONFIG_DIR` | `crates\ferrous-core\src\paths.rs:13`, `crates\ferrous-engine\tests\startup_s6_marks.rs:54` |
 | `FERROUS_DAMAGE_DEBUG` | `crates\ferrous-render\src\gpu.rs:3433` |
@@ -97,7 +97,7 @@ a default.
 | `FERROUS_OBS_DIR` | `crates\ferrous-obs\src\lib.rs:61` |
 | `FERROUS_OBS_HOST` | `crates\ferrous-obs\src\lib.rs:41`, `crates\ferrous-obs\tests\host_requests.rs:549` |
 | `FERROUS_PERF_LOG` | `app\src\app\mod.rs:1445`, `crates\ferrous-engine\src\lib.rs:7093`, `crates\ferrous-link\src\receiver.rs:3925`, `crates\ferrous-link\src\sender.rs:2659`, `crates\ferrous-output\src\lib.rs:1375`, `crates\ferrous-sysmon\src\lib.rs:146` |
-| `FERROUS_PNG_BENCH_URL` | `crates\ferrous-capture\src\browser.rs:2756` |
+| `FERROUS_PNG_BENCH_URL` | `crates\ferrous-capture\src\browser.rs:2826` |
 | `FERROUS_PROBE_ROW` | `crates\ferrous-capture\src\mfmedia.rs:1407` |
 | `FERROUS_REBUILD_EXPERIMENT` | `crates\ferrous-render\src\gpu.rs:3107` |
 | `FERROUS_REBUILD_STORM` | `crates\ferrous-engine\examples\device_loss_probe.rs:162`, `crates\ferrous-render\src\health.rs:358` |
