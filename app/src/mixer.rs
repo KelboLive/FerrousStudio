@@ -1350,8 +1350,9 @@ pub mod loudness {
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct LoudnessVerdict {
         pub state: LoudnessState,
-        pub integrated: Option<f32>,
-        /// `integrated - target`, signed LU; 0 while unknown.
+        /// How loud the last half minute of sound was, LUFS.
+        pub level: Option<f32>,
+        /// `level - target`, signed LU; 0 while unknown.
         pub delta: f32,
     }
 
@@ -1369,13 +1370,20 @@ pub mod loudness {
             format!("Stream volume: {word}")
         }
 
-        /// What to do about it. One LU is one dB, which is what the faders show.
-        pub fn advice(self) -> String {
+        /// What to do about it. One LU is one dB, which is what the faders show. `maxed` names a
+        /// source whose fader is at its top already: "turn it up" would be impossible there.
+        pub fn advice(self, maxed: Option<&str>) -> String {
             let by = self.magnitude();
             match self.state {
                 LoudnessState::Unknown => "It is measured once something is playing.".into(),
                 LoudnessState::OnTarget => "Viewers hear you at a comfortable level.".into(),
                 LoudnessState::Quiet => {
+                    if let Some(name) = maxed {
+                        return format!(
+                            "Viewers need about {by} dB more. {name} is already all the way up \
+                             here, so turn it up in the app or device it comes from."
+                        );
+                    }
                     format!("Turn your sources up by about {by} dB so viewers can hear you well.")
                 }
                 LoudnessState::Loud => {
@@ -1403,17 +1411,19 @@ pub mod loudness {
         target: i32,
         clock_ms: u64,
     ) -> LoudnessVerdict {
-        let integrated = snapshot
+        // The last half minute, not the average since the start: after an hour that one does not
+        // move when a fader does, so the advice never changed once it had been followed.
+        let level = snapshot
             .filter(|s| loudness_fresh(s, clock_ms))
-            .and_then(|s| s.integrated_lufs);
-        let Some(integrated) = integrated else {
+            .and_then(|s| s.recent_lufs);
+        let Some(level) = level else {
             return LoudnessVerdict {
                 state: LoudnessState::Unknown,
-                integrated: None,
+                level: None,
                 delta: 0.0,
             };
         };
-        let delta = integrated - target as f32;
+        let delta = level - target as f32;
         let state = if delta.abs() <= LOUDNESS_ON_TARGET_LU {
             LoudnessState::OnTarget
         } else if delta < 0.0 {
@@ -1423,7 +1433,7 @@ pub mod loudness {
         };
         LoudnessVerdict {
             state,
-            integrated: Some(integrated),
+            level: Some(level),
             delta,
         }
     }
@@ -1436,13 +1446,14 @@ pub mod loudness {
             .is_some_and(|tp| tp > LOUDNESS_CLIP_DBTP)
     }
 
-    /// The three lines behind Details, in the user's words. Each line says
+    /// The lines behind Details, in the user's words. Each line says
     /// `no reading yet` on its own when the reading is absent or stale.
-    pub fn loudness_details(snapshot: Option<&LoudnessSnapshot>, clock_ms: u64) -> [String; 3] {
+    pub fn loudness_details(snapshot: Option<&LoudnessSnapshot>, clock_ms: u64) -> [String; 4] {
         let fresh = snapshot.filter(|s| loudness_fresh(s, clock_ms));
         [
+            detail_line("Last 30 seconds", fresh.and_then(|s| s.recent_lufs), "LUFS"),
             detail_line(
-                "Average loudness",
+                "Average so far",
                 fresh.and_then(|s| s.integrated_lufs),
                 "LUFS",
             ),
@@ -1494,8 +1505,8 @@ pub mod loudness {
             CornerRadius::from(r),
             theme::bg().lerp_to_gamma(theme::surface(), 0.30),
         );
-        if let Some(integrated) = verdict.integrated {
-            let t = lufs_to_t(integrated);
+        if let Some(level) = verdict.level {
+            let t = lufs_to_t(level);
             // The same traffic-light ramp as the channel meters, on this bar's own scale. The
             // verdict keeps its own tone in the text and the chip beside it; the fill is the meter.
             draw_ramp(&p, rect, false, 0.0, t, 0.60, 0.0, r, true);
@@ -1523,8 +1534,8 @@ pub mod loudness {
             ],
             Stroke::new(2.0, theme::accent()),
         );
-        if let Some(integrated) = verdict.integrated {
-            let x = rect.left() + lufs_to_t(integrated) * rect.width();
+        if let Some(level) = verdict.level {
+            let x = rect.left() + lufs_to_t(level) * rect.width();
             p.line_segment(
                 [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
                 Stroke::new(1.5, theme::text()),
@@ -1537,14 +1548,14 @@ pub mod loudness {
             StrokeKind::Inside,
         );
 
-        let label = match verdict.integrated {
+        let label = match verdict.level {
             Some(v) => format!("Master loudness {v:.1} LUFS, target {target} LUFS"),
             None => "Master loudness, no reading".to_owned(),
         };
         resp.widget_info(|| {
             let mut info = egui::WidgetInfo::new(egui::Role::Meter);
             info.label = Some(label.clone());
-            info.value = verdict.integrated.map(f64::from);
+            info.value = verdict.level.map(f64::from);
             info
         });
         resp
@@ -1604,6 +1615,7 @@ pub mod loudness {
         snapshot: Option<&LoudnessSnapshot>,
         clock_ms: u64,
         room: f32,
+        maxed: Option<&str>,
     ) -> Option<egui::Response> {
         let target = LoudnessTarget::load(ui.ctx()).target();
         let verdict = loudness_verdict(snapshot, target, clock_ms);
@@ -1676,7 +1688,7 @@ pub mod loudness {
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label.clone()));
         Some(resp.on_hover_text(format!(
             "{} This is everything together, as viewers hear it. Click for more.",
-            verdict.advice()
+            verdict.advice(maxed)
         )))
     }
 
@@ -1699,10 +1711,11 @@ pub mod loudness {
         ui: &mut egui::Ui,
         snapshot: Option<&LoudnessSnapshot>,
         clock_ms: u64,
+        maxed: Option<&str>,
     ) -> LoudnessTarget {
         let mut target = LoudnessTarget::load(ui.ctx());
         let before = target;
-        master_loudness_with(ui, snapshot, clock_ms, &mut target);
+        master_loudness_with(ui, snapshot, clock_ms, &mut target, maxed);
         if target != before {
             target.store(ui.ctx());
         }
@@ -1716,6 +1729,7 @@ pub mod loudness {
         snapshot: Option<&LoudnessSnapshot>,
         clock_ms: u64,
         target: &mut LoudnessTarget,
+        maxed: Option<&str>,
     ) {
         let verdict = loudness_verdict(snapshot, target.target(), clock_ms);
         let clipping = loudness_peaks_clipping(snapshot, clock_ms);
@@ -1788,7 +1802,7 @@ pub mod loudness {
         });
 
         let advice = ui.painter().layout(
-            verdict.advice(),
+            verdict.advice(maxed),
             theme::font_ui(theme::TYPE_SECONDARY),
             theme::muted(),
             width,
@@ -3040,6 +3054,7 @@ mod tests {
     fn reading(integrated: Option<f32>, peak: Option<f32>, lra: Option<f32>) -> LoudnessSnapshot {
         LoudnessSnapshot {
             integrated_lufs: integrated,
+            recent_lufs: integrated,
             short_term_lufs: integrated,
             true_peak_dbtp: peak,
             lra_lu: lra,
@@ -3100,13 +3115,32 @@ mod tests {
         );
     }
 
+    /// The advice has to change once it was followed, however long the session already ran.
+    #[test]
+    fn the_verdict_follows_the_recent_level_not_the_average_since_the_start() {
+        let turned_up = LoudnessSnapshot {
+            recent_lufs: Some(-14.2),
+            ..reading(Some(-16.4), None, None)
+        };
+        assert_eq!(
+            loudness_verdict(Some(&turned_up), -14, 2_000).state,
+            LoudnessState::OnTarget
+        );
+    }
+
     #[test]
     fn the_verdict_says_what_to_do_in_everyday_words() {
         let at = |lufs| loudness_verdict(Some(&reading(Some(lufs), None, None)), -14, 2_000);
         assert_eq!(at(-17.0).text(), "Stream volume: a little quiet");
         assert_eq!(at(-11.5).text(), "Stream volume: a little loud");
-        assert!(at(-26.3).advice().contains("up by about 12 dB"));
-        assert!(at(-9.0).advice().contains("down by about 5 dB"));
+        assert!(at(-26.3).advice(None).contains("up by about 12 dB"));
+        assert!(at(-9.0).advice(None).contains("down by about 5 dB"));
+        // A fader at its top cannot go up; turning down is always possible.
+        let maxed = at(-16.0).advice(Some("Desktop Audio"));
+        assert!(maxed.contains("about 2 dB more"), "{maxed}");
+        assert!(maxed.contains("Desktop Audio is already all the way up"));
+        assert!(!maxed.contains("Turn your sources up"), "{maxed}");
+        assert!(at(-9.0).advice(Some("Music")).contains("sources down"));
         // The terms of the trade stay behind Details.
         for v in [
             at(-30.0),
@@ -3114,7 +3148,7 @@ mod tests {
             at(-5.0),
             loudness_verdict(None, -14, 2_000),
         ] {
-            let words = format!("{} {}", v.text(), v.advice());
+            let words = format!("{} {}", v.text(), v.advice(Some("Desktop Audio")));
             for term in ["LU", "target", "true peak"] {
                 assert!(!words.contains(term), "{words}");
             }
@@ -3172,9 +3206,10 @@ mod tests {
     fn loudness_details_use_human_labels_and_admit_missing_readings() {
         let s = reading(Some(-26.0), Some(-1.5), Some(6.0));
         let d = loudness_details(Some(&s), 2_000);
-        assert_eq!(d[0], "Average loudness: -26.0 LUFS");
-        assert_eq!(d[1], "Highest peaks: -1.5 dBTP");
-        assert_eq!(d[2], "Volume variation: 6.0 LU");
+        assert_eq!(d[0], "Last 30 seconds: -26.0 LUFS");
+        assert_eq!(d[1], "Average so far: -26.0 LUFS");
+        assert_eq!(d[2], "Highest peaks: -1.5 dBTP");
+        assert_eq!(d[3], "Volume variation: 6.0 LU");
 
         // Every line says so on its own rather than borrowing a neighbour.
         for line in loudness_details(Some(&s), 1_000 + LOUDNESS_FRESH_MS + 1) {

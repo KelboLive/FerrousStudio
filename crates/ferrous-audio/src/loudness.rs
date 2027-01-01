@@ -10,6 +10,9 @@
 //! # Windows
 //! * `integrated_lufs`: gated integrated loudness (BS.1770-4 clause 5.1 with the EBU R 128 gates)
 //!   since the last [`Mixer::reset_loudness`](crate::Mixer::reset_loudness).
+//! * `recent_lufs`: the same gated loudness over the last [`RECENT_SECS`] seconds of sound, pauses
+//!   left out. This is the one to give advice from: the integrated value barely moves for minutes
+//!   after a fader does.
 //! * `short_term_lufs`: the standard 3 s sliding window. A 3 s window cannot exist before 3 s of
 //!   audio, so this reads `None` for the first 3 s after a reset.
 //! * `true_peak_dbtp`: the highest 4x true peak since the last reset.
@@ -79,6 +82,11 @@ pub const PUBLISH_INTERVAL: Duration = Duration::from_millis(250);
 const PUBLISH_SCALE_AFTER_SECS: f32 = 3600.0;
 /// The slowest the meter ever publishes, so `updated_ms` still moves on a very long stream.
 const MAX_PUBLISH_INTERVAL: Duration = Duration::from_secs(4);
+/// How much sound `recent_lufs` looks back over: long enough to ride out a quiet sentence, short
+/// enough that a moved fader shows within half a minute.
+pub const RECENT_SECS: usize = 30;
+/// Below this it is a pause (room noise, a hiss), not sound that says how loud the mix is.
+const RECENT_FLOOR_LUFS: f64 = -50.0;
 /// Time constant of the short-term needle, in the loudness domain.
 const SHORT_TERM_TAU: f32 = 0.2;
 /// The BS.1770-4 absolute gate: the floor of every published value.
@@ -92,6 +100,8 @@ const NO_VALUE: u32 = f32::NAN.to_bits();
 pub struct LoudnessSnapshot {
     /// Gated integrated loudness since the last reset, LUFS.
     pub integrated_lufs: Option<f32>,
+    /// Gated loudness of the last [`RECENT_SECS`] seconds of sound, LUFS.
+    pub recent_lufs: Option<f32>,
     /// 3 s sliding-window loudness, LUFS.
     pub short_term_lufs: Option<f32>,
     /// Highest 4x true peak since the last reset, dBTP (may be positive: over full scale).
@@ -147,6 +157,7 @@ impl Loudness {
 struct Slot {
     seq: AtomicU32,
     integrated: AtomicU32,
+    recent: AtomicU32,
     short_term: AtomicU32,
     true_peak: AtomicU32,
     lra: AtomicU32,
@@ -169,6 +180,7 @@ impl Slot {
         Self {
             seq: AtomicU32::new(0),
             integrated: AtomicU32::new(NO_VALUE),
+            recent: AtomicU32::new(NO_VALUE),
             short_term: AtomicU32::new(NO_VALUE),
             true_peak: AtomicU32::new(NO_VALUE),
             lra: AtomicU32::new(NO_VALUE),
@@ -182,6 +194,7 @@ impl Slot {
         fence(Ordering::SeqCst);
         self.integrated
             .store(pack(s.integrated_lufs), Ordering::Relaxed);
+        self.recent.store(pack(s.recent_lufs), Ordering::Relaxed);
         self.short_term
             .store(pack(s.short_term_lufs), Ordering::Relaxed);
         self.true_peak
@@ -201,6 +214,7 @@ impl Slot {
             }
             let s = LoudnessSnapshot {
                 integrated_lufs: unpack(self.integrated.load(Ordering::Relaxed)),
+                recent_lufs: unpack(self.recent.load(Ordering::Relaxed)),
                 short_term_lufs: unpack(self.short_term.load(Ordering::Relaxed)),
                 true_peak_dbtp: unpack(self.true_peak.load(Ordering::Relaxed)),
                 lra_lu: unpack(self.lra.load(Ordering::Relaxed)),
@@ -565,6 +579,8 @@ impl Meter {
         let short = self.ballistic(above_gate(m.short_term_lufs), dt);
         slot.store(&LoudnessSnapshot {
             integrated_lufs: above_gate(m.integrated_lufs),
+            // One block per 100 ms.
+            recent_lufs: above_gate(self.analyzer.recent(RECENT_SECS * 10, RECENT_FLOOR_LUFS)),
             short_term_lufs: short,
             true_peak_dbtp: above_gate(m.true_peak_dbtp),
             lra_lu: above_gate(m.lra_lu),
@@ -659,6 +675,26 @@ mod tests {
         assert!(lra < 0.1, "{lra} LU");
         assert!(s.updated_ms > 0, "the publish stamped the reading");
         println!("1 kHz -23 dBFS: {s:?}");
+    }
+
+    /// What the mixer's advice follows: after ten minutes at one level, a fader moved by 6 dB shows
+    /// in full half a minute later, and a pause or room noise does not change the reading.
+    #[test]
+    fn the_recent_level_follows_a_moved_fader_and_ignores_pauses() {
+        let shared = Shared::new();
+        let mut bank = Bank::new();
+        feed_tone(&mut bank, 0, 600.0, -20.0);
+        feed_tone(&mut bank, 0, 31.0, -14.0);
+        let s = measure(&mut bank, &shared, 0);
+        let recent = s.recent_lufs.expect("a recent level");
+        assert!((recent + 14.0).abs() <= 0.2, "{recent} LUFS");
+        let all = s.integrated_lufs.expect("integrated loudness");
+        assert!(all < -19.0, "the average since the start lags: {all} LUFS");
+
+        feed_silence(&mut bank, 0, 60.0);
+        feed_tone(&mut bank, 0, 60.0, -60.0);
+        let paused = measure(&mut bank, &shared, 0).recent_lufs.expect("held");
+        assert!((paused + 14.0).abs() <= 0.3, "{paused} LUFS after a pause");
     }
 
     #[test]

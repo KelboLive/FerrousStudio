@@ -23,6 +23,9 @@ Newest first. What changed for people using the app. Older entries link to work 
 - **Recordings and streams keep their last moments, and stop about a second sooner.** With NVIDIA encoding, Stop was not
   noticed while pictures were still coming in. Ferrous Studio gave up waiting after a second, and the newest pictures
   (about a fifth of a second) never reached the file, so the picture ended before the sound.
+- **The advice on stream volume follows what you do.** It goes by the last 30 seconds of sound instead of the average
+  since the stream or the app started, which hardly moved after you turned something up. It also no longer asks you to
+  turn up a source whose slider is already at the top.
 - The TikTok LIVE counters fade softly from one number to the next. The digits used to be cut off while they changed.
 
 - **A recovered 9:16 recording is joined reliably.** When a recording was interrupted and recovered, its vertical

@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 359
-**Total lines:** 270,355
+**Total lines:** 270,447
 
 ## app
 
@@ -13,7 +13,7 @@ files is the most expensive thing a task can do.
 |---|---:|---|
 | `app\src\docks.rs` | 4762 | preview_menu, view_menu, History, push, last, sparkline, Smooth, get, retain, fmt_bytes, +34 more |
 | `app\src\settings_diff.rs` | 3426 | Section, label, tab_key, Cost, interrupts, detail, FieldValue, Change, Baseline, capture, +27 more |
-| `app\src\mixer.rs` | 3322 | lin_to_db, db_to_lin, gain_to_pos, pos_to_gain, db_to_meter, Strip, step, tick, clipping, needs_frame, +46 more |
+| `app\src\mixer.rs` | 3357 | lin_to_db, db_to_lin, gain_to_pos, pos_to_gain, db_to_meter, Strip, step, tick, clipping, needs_frame, +46 more |
 | `app\src\app\mod.rs` | 2960 | FerrousApp, new, poll_hotkeys, start_update_install, shape_layout, perform |
 | `app\src\app\preview.rs` | 2177 | Drag, Marquee, needs_preview_repaint, layout_for_mode_change, set_canvas_layout, share_window_device, gpu_preview_override, register_window_preview, picture_rect, preview_is_live, +11 more |
 | `app\src\app\sources.rs` | 1976 | SourceAction, MenuState, menu_text, menu_danger, transform_menu, source_menu, source_look, sources_dock, make_source, new_source, +6 more |
@@ -40,7 +40,7 @@ files is the most expensive thing a task can do.
 | `app\src\settings_ui\a11y.rs` | 656 | Settings UI accessibility: screen reader support and keyboard navigation. |
 | `app\src\app\properties.rs` | 634 | properties_dock, properties_contents, PropsPart |
 | `app\src\app\selection.rs` | 632 | Placed, Target, click_modifiers, around, map_between, locked_deep_in, is_group, selection, is_selected, select_only, +17 more |
-| `app\src\app\mixer_dock.rs` | 614 | mixer_dock |
+| `app\src\app\mixer_dock.rs` | 620 | mixer_dock |
 | `app\src\app\dock.rs` | 562 | apply_dock_scrub, dock, dock_contents, dock_area, header_bar, DockViewer |
 | `app\src\presets_ui.rs` | 543 | PresetsUi, quick_row, show |
 | `app\src\add_source.rs` | 541 | Kind, title, look, has_picture, key, of, Existing, Outcome, State, looking_at, +3 more |
@@ -124,7 +124,7 @@ files is the most expensive thing a task can do.
 | file | lines | what it holds |
 |---|---:|---|
 | `crates\ferrous-audio\src\lib.rs` | 5003 | Chunk, AtomicF32, new, get, set, MonitorMode, master_limiter_ceiling, MasterLimiter, gain, reset, +86 more |
-| `crates\ferrous-audio\src\loudness.rs` | 966 | LoudnessSnapshot, Loudness, slot, LoudnessTap, enabled, set_enabled, feed, report, snapshot, reset, +5 more |
+| `crates\ferrous-audio\src\loudness.rs` | 1002 | LoudnessSnapshot, Loudness, slot, LoudnessTap, enabled, set_enabled, feed, report, snapshot, reset, +5 more |
 | `crates\ferrous-audio\src\soundboard.rs` | 717 | SoundboardEngine, start, play, release, stop_all, set_ducking, playing |
 | `crates\ferrous-audio\src\filters.rs` | 448 | FilterChain, config, set, vst3_mut, process |
 | `crates\ferrous-audio\src\resample.rs` | 211 | SincResampler, new, process |
@@ -321,7 +321,7 @@ files is the most expensive thing a task can do.
 | file | lines | what it holds |
 |---|---:|---|
 | `crates\ferrous-loudness-ffi\src\tests.rs` | 823 | Loudness FFI tests: loudness measurement and normalization. |
-| `crates\ferrous-loudness-ffi\src\analyzer.rs` | 375 | channel_weights, lufs, energy_of, Analyzer, Measurement, to_json, PushError, new, sample_rate, channels, +9 more |
+| `crates\ferrous-loudness-ffi\src\analyzer.rs` | 390 | channel_weights, lufs, energy_of, Analyzer, Measurement, to_json, PushError, new, sample_rate, channels, +10 more |
 | `crates\ferrous-loudness-ffi\src\lib.rs` | 292 | FerrousLoudness |
 | `crates\ferrous-loudness-ffi\src\dsp.rs` | 232 | Biquad, new, process, gain_at, shelf, highpass, KWeight, interpolator, TruePeak, push, +1 more |
 | `crates\ferrous-loudness-ffi\src\error.rs` | 112 | FerrousLoudnessCode, set_last_error, last_error_message, fail, guard, guard_value |

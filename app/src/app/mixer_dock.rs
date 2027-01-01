@@ -209,14 +209,20 @@ impl FerrousApp {
                 let loudness = mixer_handle.master_loudness();
                 let clock = mixer_handle.loudness_clock_ms();
                 let room = ui.available_width();
+                // A fader that cannot go further up, so the advice does not ask for it.
+                let maxed = channels
+                    .iter()
+                    .find(|c| !c.muted() && c.volume() >= mixer::MAX_GAIN * 0.99)
+                    .map(|c| c.name.lock().clone());
+                let maxed = maxed.as_deref();
                 if let Some(button) =
-                    mixer::loudness::status_button(ui, Some(&loudness), clock, room)
+                    mixer::loudness::status_button(ui, Some(&loudness), clock, room, maxed)
                 {
                     egui::Popup::menu(&button)
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .show(|ui| {
                             ui.set_width(300.0);
-                            mixer::loudness::master_loudness(ui, Some(&loudness), clock);
+                            mixer::loudness::master_loudness(ui, Some(&loudness), clock, maxed);
                         });
                 }
             }

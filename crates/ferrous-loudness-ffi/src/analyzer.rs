@@ -248,6 +248,21 @@ impl Analyzer {
         (lufs(mean(&kept)), kept.len() as u64)
     }
 
+    /// Loudness of the newest `blocks` 400 ms blocks (one per 100 ms) louder than `floor_lufs`, with
+    /// the same relative gate as [`Self::integrated`]. Pauses do not count, so it is the level of
+    /// what was last heard, however long ago that was.
+    pub fn recent(&self, blocks: usize, floor_lufs: f64) -> Option<f64> {
+        let floor = energy_of(floor_lufs.max(ABSOLUTE_GATE_LUFS));
+        let heard = || self.blocks.iter().rev().copied().filter(|e| *e > floor);
+        let newest: Vec<f64> = heard().take(blocks).collect();
+        if newest.is_empty() {
+            return None;
+        }
+        let rel = energy_of(lufs(mean(&newest))? + RELATIVE_GATE_LU);
+        let kept: Vec<f64> = newest.into_iter().filter(|e| *e > rel).collect();
+        lufs(mean(&kept))
+    }
+
     /// Loudness range (EBU Tech 3342): the 95th minus the 10th percentile of the 3 s short-term
     /// loudness values above the absolute gate and 20 LU below their mean.
     pub fn loudness_range(&self) -> Option<f64> {
