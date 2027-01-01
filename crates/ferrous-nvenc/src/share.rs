@@ -568,44 +568,43 @@ impl Consumer {
         // keep it alive" case, which ends on an empty queue instead.
         let mut deadline = Instant::now() + bound;
         loop {
-            match self.recv_timeout(DRAIN_POLL) {
+            let quiet = match self.recv_timeout(DRAIN_POLL) {
                 Ok(packet) => {
                     if !sink(&packet) {
                         return DrainOutcome::SinkRefused;
                     }
-                    // The producer may have ended right after its last packet: do not sit out the
-                    // whole poll interval waiting for a disconnect that will not come.
-                    if finishing && drained() {
-                        return DrainOutcome::Finished;
-                    }
+                    false
                 }
-                Err(RecvError::Timeout) => {
-                    if !finishing && stop.load(Ordering::Relaxed) {
-                        finishing = true;
-                        deadline = Instant::now() + bound;
-                        if !self.finish() && !self.is_finishing() {
-                            // Another output is still feeding this session: it keeps producing, so
-                            // nothing more is owed to us. Take what is queued and leave.
-                            while let Some(packet) = self.try_recv() {
-                                if !sink(&packet) {
-                                    return DrainOutcome::SinkRefused;
-                                }
-                            }
-                            return DrainOutcome::Detached;
-                        }
-                        // Otherwise either this call finished the session, or another consumer did:
-                        // either way its flush is on the way and we wait for the producer to end.
-                    }
-                    if finishing {
-                        if drained() {
-                            return DrainOutcome::Finished;
-                        }
-                        if Instant::now() >= deadline {
-                            return DrainOutcome::TimedOut;
-                        }
-                    }
-                }
+                Err(RecvError::Timeout) => true,
                 Err(RecvError::Disconnected) => return DrainOutcome::Closed,
+            };
+            // Looked at after every picture, not only when none came: at 60 fps they arrive faster
+            // than the poll, so a wait for a quiet moment never ends while the output records.
+            if !finishing && stop.load(Ordering::Relaxed) {
+                finishing = true;
+                deadline = Instant::now() + bound;
+                if !self.finish() && !self.is_finishing() {
+                    // Another output is still feeding this session: it keeps producing, so
+                    // nothing more is owed to us. Take what is queued and leave.
+                    while let Some(packet) = self.try_recv() {
+                        if !sink(&packet) {
+                            return DrainOutcome::SinkRefused;
+                        }
+                    }
+                    return DrainOutcome::Detached;
+                }
+                // Otherwise either this call finished the session, or another consumer did:
+                // either way its flush is on the way and we wait for the producer to end.
+            }
+            if finishing {
+                // The producer may have ended right after its last packet: do not sit out the
+                // whole poll interval waiting for a disconnect that will not come.
+                if drained() {
+                    return DrainOutcome::Finished;
+                }
+                if quiet && Instant::now() >= deadline {
+                    return DrainOutcome::TimedOut;
+                }
             }
         }
     }
@@ -1746,6 +1745,53 @@ mod tests {
         consumer.detach();
         assert_eq!(hub.consumer_count(), 0);
         assert!(hub.is_closed(), "the last detach closed the session");
+    }
+
+    /// Pictures keep arriving faster than [`DRAIN_POLL`] while an output records, so the poll never
+    /// runs out: the stop has to be seen between two pictures. Seen only on an empty poll, it was
+    /// missed for as long as the encoder was fed, and the pictures it still held were lost.
+    #[test]
+    fn a_stop_is_seen_while_pictures_keep_arriving() {
+        const HELD: u64 = 12;
+        const HELD_FROM: u64 = 1_000_000;
+        let encoder = FlushingEncoder::new(HELD, HELD_FROM, false, Duration::from_millis(20));
+        let (hub, consumer) = drain_hub(&encoder, base());
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // The encoder's live pictures, until it is asked to finish (bounded, so a miss fails below).
+        let live = {
+            let (hub, encoder) = (Arc::clone(&hub), Arc::clone(&encoder));
+            std::thread::spawn(move || {
+                let until = Instant::now() + 2 * FLUSH_BOUND;
+                let mut pts = 0;
+                while encoder.stops.load(Ordering::Relaxed) == 0 && Instant::now() < until {
+                    hub.publish(packet(pts, pts == 0));
+                    pts += 1;
+                    std::thread::sleep(DRAIN_POLL / 10);
+                }
+            })
+        };
+        let asked = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                stop.store(true, Ordering::Relaxed);
+                Instant::now()
+            })
+        };
+        let mut held = 0;
+        let outcome = consumer.drain_until_end(&stop, FLUSH_BOUND, &mut |p| {
+            held += u64::from(p.pts >= HELD_FROM);
+            true
+        });
+        let ended = Instant::now();
+        let took = ended.duration_since(asked.join().expect("the stop"));
+        live.join().expect("the live pictures");
+
+        assert_eq!(outcome, DrainOutcome::Finished);
+        assert_eq!(held, HELD, "every picture the encoder held is delivered");
+        assert!(took < FLUSH_BOUND, "the stop waited {took:?} to be seen");
+        consumer.detach();
     }
 
     /// A stopped consumer that is not the session's last one must not flush the session for the

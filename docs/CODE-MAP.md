@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 359
-**Total lines:** 270,294
+**Total lines:** 270,340
 
 ## app
 
@@ -362,7 +362,7 @@ files is the most expensive thing a task can do.
 |---|---:|---|
 | `crates\ferrous-nvenc\src\sys.rs` | 9854 | __BindgenBitfieldUnit, get_bit, set_bit, get, set, set_const, _GUID, GUID, NV_ENC_INPUT_PTR, NV_ENC_OUTPUT_PTR, +473 more |
 | `crates\ferrous-nvenc\src\encoder.rs` | 2284 | GpuEncoder, new_on_ring, ring, slot_resources, ready_fence, is_alive, wait_open, begin, submitted, feed, +5 more |
-| `crates\ferrous-nvenc\src\share.rs` | 1904 | ConfigHash, of, SessionControl, GroupMeta, OverflowPolicy, AttachOptions, AttachError, OwnedPacket, data, data_arc, +35 more |
+| `crates\ferrous-nvenc\src\share.rs` | 1950 | ConfigHash, of, SessionControl, GroupMeta, OverflowPolicy, AttachOptions, AttachError, OwnedPacket, data, data_arc, +35 more |
 | `crates\ferrous-nvenc\src\lib.rs` | 1819 | Codec, guid, Rate, Config, recording_defaults, live_defaults, replay_defaults, replay_defaults_for_segment, effective_bframes, lookahead_depth, +32 more |
 | `crates\ferrous-nvenc\src\fabric.rs` | 1604 | ConversionFormat, ColourSpace, ConversionKey, Pending, Cursor, reach, finish, Conversions, key, group_id, +23 more |
 | `crates\ferrous-nvenc\src\session.rs` | 1413 | GroupOptions, SessionGroup, new_on_ring, ring, config, config_hash, attach_consumer, attach, wait_ready, consumer_count, +10 more |
