@@ -780,6 +780,9 @@ shift of this and every later packet (`gap_frames`), computed from the packet-re
 sink already records, so a gap stays a gap there too and B-frame order is untouched. A healthy
 output (packets every `1/fps`) adds nothing.
 
+> Removed on 2027-01-01: the frame counter already skips the frames a stall missed (`frame_no += missed` in the render
+> loop), so this counted a stall twice, and every late packet left the video behind the sound for good.
+
 `av_drift_ms` had to change with it: it used `frames_written / fps` for raw video, which cannot see
 a gap and would report the *fixed* file as drifting. It now uses the wall-clock span between the
 first and last frame written (a new `video_span_us` counter) minus `audio_frames / 48000`, which is

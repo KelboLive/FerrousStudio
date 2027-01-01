@@ -932,23 +932,6 @@ impl PacketSink {
     }
 }
 
-/// Frames to add to a compressed packet's timestamp after the previous one arrived `gap` ago.
-///
-/// The zero-copy encoder numbers packets by frame, so a stall in the encoder/muxer would compress
-/// the timeline instead of leaving a hole. A packet covers one frame interval by itself; anything
-/// longer than that was a stall, and the frames it would have carried are added to the timeline of
-/// this and every later packet (the same rule the raw path gets from
-/// `-use_wallclock_as_timestamps`). A burst (gap ≈ 0) adds nothing, and the first packet never
-/// shifts, so a healthy output is unchanged.
-fn gap_frames(gap: Option<Duration>, fps: u32) -> u64 {
-    let Some(gap) = gap else {
-        return 0;
-    };
-    let fps = f64::from(fps.max(1));
-    let frames = (gap.as_secs_f64() * fps).round() as i64;
-    frames.saturating_sub(1).max(0) as u64
-}
-
 /// Writes `chunks` × 10 ms of stereo silence to an output's audio input, in bounded batches. The
 /// sample count is the audio timeline: silence written here advances it exactly as real chunks do,
 /// which is what keeps a gap from shortening the track. False on a socket error.
@@ -1389,7 +1372,6 @@ impl Output {
         let es_buf = Vec::new();
         let video_closed = Arc::new(AtomicBool::new(false));
         let closed = video_closed.clone();
-        let fps = cfg.video.fps.max(1);
 
         let video_thread = spawn_video_writer(
             stats.clone(),
@@ -1397,7 +1379,6 @@ impl Output {
             started,
             video_rx,
             closed,
-            fps,
             es,
             es_buf,
             stdin,
@@ -1863,7 +1844,6 @@ fn spawn_video_writer(
     started_at: Instant,
     video_rx: Receiver<VideoIn>,
     closed: Arc<AtomicBool>,
-    fps: u32,
     mut es: Option<es_mux::EsMux>,
     mut es_buf: Vec<u8>,
     mut stdin: ChildStdin,
@@ -1884,12 +1864,6 @@ fn spawn_video_writer(
         // When the first frame went into FFmpeg: the video timeline's origin for the A/V
         // drift, so a stalled stretch counts as time instead of shortening the picture.
         let mut first_write: Option<Instant> = None;
-        // Compressed packets (the zero-copy path) carry the encoder's own frame counter as
-        // PTS, so a stall would compress the timeline exactly as a raw pipe does. Shift the
-        // timeline after a gap by the frames the gap would have carried: same rule as the
-        // raw path's `-use_wallclock_as_timestamps`, without touching B-frame order.
-        let mut frame_shift: u64 = 0;
-        let mut last_ready: Option<Instant> = None;
         loop {
             // Ends when every sender is gone, or when the output is stopping and nothing is
             // queued (a GPU encoder's sink may still hold a sender at that point).
@@ -1906,15 +1880,11 @@ fn spawn_video_writer(
             let frame = match input {
                 VideoIn::Packet(q) => {
                     let QueuedPacket { packet: p, ready } = q;
-                    frame_shift = frame_shift.saturating_add(gap_frames(
-                        last_ready.map(|t| ready.saturating_duration_since(t)),
-                        fps,
-                    ));
-                    last_ready = Some(ready);
-                    let pts = p.pts.saturating_add(frame_shift);
-                    let dts = p
-                        .dts
-                        .saturating_add(i64::try_from(frame_shift).unwrap_or(i64::MAX));
+                    // The packet's own times, whenever it arrives: the encoder's frame numbers
+                    // follow the render clock, which skips the frames a stall missed, so a real
+                    // hole is in them already. Adding the wait as well counted it twice, and every
+                    // late picture left the video behind the sound for good.
+                    let (pts, dts) = (p.pts, p.dts);
                     es_buf.clear();
                     match es.as_mut() {
                         Some(m) => m.frame(&p.data, pts, dts, p.keyframe, &mut es_buf),
@@ -3849,21 +3819,86 @@ mod tests {
         }
     }
 
-    /// The compressed (zero-copy) path builds its own timestamps, so a stall there is compensated
-    /// in the sink: a packet covers one frame interval, anything longer adds the missing frames to
-    /// this and every later packet. A burst adds nothing, so a healthy output is unchanged.
+    /// A picture that arrives late keeps its time, and a picture that was never made leaves its
+    /// hole. The writer used to add every wait to all later pictures: the encoder's last ones, held
+    /// back by its look-ahead when a recording stops, came out 50 ms late and out of step.
     #[test]
-    fn a_gap_in_compressed_packets_moves_the_timeline() {
-        let fps = 60;
-        let frame = Duration::from_secs_f64(1.0 / 60.0);
-        assert_eq!(gap_frames(None, fps), 0, "the first packet never shifts");
-        assert_eq!(gap_frames(Some(frame), fps), 0, "on time");
-        assert_eq!(gap_frames(Some(Duration::ZERO), fps), 0, "a burst");
-        assert_eq!(gap_frames(Some(frame * 2), fps), 1, "one frame missing");
-        assert_eq!(gap_frames(Some(Duration::from_millis(500)), fps), 29);
-        assert_eq!(gap_frames(Some(Duration::from_secs(2)), fps), 119);
-        // A different rate scales with it.
-        assert_eq!(gap_frames(Some(Duration::from_secs(1)), 30), 29);
+    fn late_compressed_pictures_keep_their_times_and_missing_ones_leave_a_hole() {
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .args(["testsrc2=s=320x180:r=30:d=3", "-c:v", "libx264", "-bf", "0"])
+            .args(["-x264-params", "aud=1", "-f", "h264", "-"])
+            .output();
+        let Some(es) = made.ok().filter(|o| o.status.success()).map(|o| o.stdout) else {
+            eprintln!("no ffmpeg/libx264; skipping");
+            return;
+        };
+        let mut starts: Vec<usize> = (1..es.len() - 4)
+            .filter(|&i| es[i..i + 3] == [0, 0, 1] && es[i + 3] & 0x1F == 9)
+            .map(|i| i - 1)
+            .collect();
+        starts.push(es.len());
+        probe_queue_once();
+        let dir = std::env::temp_dir().join(format!("ferrous-late-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("late.mkv");
+        let mut c = cfg("h264_nvenc", ConversionMode::Ferrous);
+        c.video.fps = 30;
+        (c.video.output_width, c.video.output_height) = (320, 180);
+        c.target = Target::File {
+            path: path.clone(),
+            format: RecordingFormat::Mkv,
+        };
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let (out, sink) = Output::start_encoded_with_keyframe(
+            c,
+            vec![AudioFeed::new(rx, Arc::default())],
+            "h264",
+            None,
+        )
+        .unwrap();
+        // Numbers 50 to 64 were never rendered.
+        let numbers: Vec<u64> = (0..50).chain(65..90).collect();
+        for (i, (&pts, at)) in numbers.iter().zip(starts.windows(2)).enumerate() {
+            // 30 to 39 come 300 ms late, all at once.
+            std::thread::sleep(Duration::from_millis(match i {
+                30 => 300,
+                31..40 => 0,
+                _ => 10,
+            }));
+            let _ = tx.send(Arc::new(vec![0.0f32; 480 * 2]));
+            assert!(sink.send(EncodedFrame {
+                data: es[at[0]..at[1]].into(),
+                pts,
+                dts: pts as i64,
+                keyframe: i == 0,
+            }));
+        }
+        let report = out.stop_report();
+        assert!(report.is_ok(), "{:?}", report.error);
+        let times = probe_text(
+            &[
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "packet=pts_time",
+                "-of",
+                "csv=p=0",
+            ],
+            &path,
+        );
+        let times: Vec<f64> = times
+            .lines()
+            .filter_map(|l| l.trim().trim_end_matches(',').parse().ok())
+            .collect();
+        let written: Vec<u64> = times
+            .iter()
+            .map(|t| ((t - times[0]) * 30.0).round() as u64)
+            .collect();
+        assert_eq!(written, numbers);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The 20 s -> 9.7 s class of failure (E1/E4 in the audit), end to end through real FFmpeg:

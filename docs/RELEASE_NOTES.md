@@ -24,6 +24,7 @@ Smoother video, a steadier TikTok LIVE chat, and updates you can install from in
 
 - **Recordings keep their last moments.** On NVIDIA cards the picture ended about a fifth of a second early, and stopping
   took a second too long.
+- **Picture and sound stay in step.** On NVIDIA cards, a busy graphics card could slowly push the video behind the sound.
 - **Interrupted recordings are joined again reliably,** vertical ones too.
 - **TikTok LIVE chat no longer bounces** when a room is busy, and nothing is missed while the app is minimized.
 - **Browser sources no longer get stuck on an old page** after you change something.
