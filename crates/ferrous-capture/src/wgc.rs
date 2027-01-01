@@ -1670,12 +1670,18 @@ const DELIVERY_HEADROOM: f64 = 1.10;
 /// How many display refreshes each delivered frame may span. `MinUpdateInterval` is measured in
 /// whole refreshes, so `refresh / k` is the rate the OS will actually deliver: on a 144 Hz display a
 /// 16.7 ms request delivers every 3rd refresh (48/s), not 60.
+///
+/// Twice the cap where the display can, because what is left over decides how even the result is.
+/// 80 a second from a 240 Hz display was enough for 60, but every fourth one was dropped: motion
+/// went one step, one step, two steps (measured in a recording of a moving pointer, 2026-12-31).
+/// From 120 every second one is taken, and the steps are equal.
 fn refreshes_per_frame(refresh_hz: u32, target_fps: f64) -> u32 {
     if refresh_hz == 0 || target_fps <= 0.0 {
         return 1;
     }
     let hz = f64::from(refresh_hz);
-    let mut k = (hz / target_fps).floor().max(1.0) as u32;
+    // A display that says 239 or 59 Hz means 239.76 or 59.94.
+    let mut k = ((hz + 1.0) / (2.0 * target_fps)).floor().max(1.0) as u32;
     while k > 1 && hz / f64::from(k) < target_fps * DELIVERY_HEADROOM {
         k -= 1;
     }
@@ -2803,6 +2809,43 @@ mod tests {
                 (59..=61).contains(&n),
                 "{hz} Hz: accepted {n} frames in a second from {delivered:.1} arrivals"
             );
+        }
+    }
+
+    /// The gaps between accepted frames on `hz`, in display refreshes: (shortest, longest).
+    fn steps(hz: u32, fps: u32) -> (u32, u32) {
+        let gap = frame_gap(fps, 0);
+        let k = refreshes_per_frame(hz, f64::from(fps));
+        let refresh = std::time::Duration::from_secs_f64(1.0 / f64::from(hz));
+        let start = std::time::Instant::now();
+        let (mut next, mut last) = (None, None);
+        let (mut shortest, mut longest) = (u32::MAX, 0);
+        for i in (0..hz * 2).step_by(k as usize) {
+            let Some(n) = accept_frame(start + refresh * i, next, gap) else {
+                continue;
+            };
+            next = Some(n);
+            if let Some(last) = last.replace(i) {
+                shortest = shortest.min(i - last);
+                longest = longest.max(i - last);
+            }
+        }
+        (shortest, longest)
+    }
+
+    #[test]
+    fn motion_moves_in_equal_steps_where_the_display_allows_it() {
+        for hz in [60, 120, 180, 240, 360, 480] {
+            assert_eq!(steps(hz, 60), (hz / 60, hz / 60), "{hz} Hz at 60");
+        }
+        assert_eq!(steps(240, 30), (8, 8));
+        assert_eq!(steps(240, 120), (2, 2));
+        // No whole number fits these: never more than one delivered frame apart.
+        for hz in [144, 165, 200, 280] {
+            let (shortest, longest) = steps(hz, 60);
+            let k = refreshes_per_frame(hz, 60.0);
+            assert!(longest - shortest <= k, "{hz} Hz: {shortest}..{longest}");
+            assert!(f64::from(longest) < 1.6 * f64::from(shortest), "{hz} Hz");
         }
     }
 

@@ -47,8 +47,8 @@ a default.
 | `FERROUS_BROWSER_LOSSLESS` | `crates\ferrous-capture\src\browser.rs:1813` |
 | `FERROUS_BROWSER_PNG` | `crates\ferrous-capture\src\browser.rs:1812` |
 | `FERROUS_BROWSER_WEBP` | `crates\ferrous-capture\src\browser.rs:1811` |
-| `FERROUS_CAPTURE_SDR` | `crates\ferrous-capture\src\wgc.rs:1769` |
-| `FERROUS_CAPTURE_STATS` | `crates\ferrous-capture\src\browser.rs:1839`, `crates\ferrous-capture\src\dxgi.rs:1381`, `crates\ferrous-capture\src\mfmedia.rs:271`, `crates\ferrous-capture\src\webview_host.rs:523`, `crates\ferrous-capture\src\wgc.rs:1786` |
+| `FERROUS_CAPTURE_SDR` | `crates\ferrous-capture\src\wgc.rs:1775` |
+| `FERROUS_CAPTURE_STATS` | `crates\ferrous-capture\src\browser.rs:1839`, `crates\ferrous-capture\src\dxgi.rs:1381`, `crates\ferrous-capture\src\mfmedia.rs:271`, `crates\ferrous-capture\src\webview_host.rs:523`, `crates\ferrous-capture\src\wgc.rs:1792` |
 | `FERROUS_COMPOSE_BASE` | `crates\ferrous-engine\src\lib.rs:7127` |
 | `FERROUS_CONFIG_DIR` | `crates\ferrous-core\src\paths.rs:13`, `crates\ferrous-engine\tests\startup_s6_marks.rs:54` |
 | `FERROUS_DAMAGE_DEBUG` | `crates\ferrous-render\src\gpu.rs:3433` |

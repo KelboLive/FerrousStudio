@@ -17,6 +17,9 @@ Newest first. What changed for people using the app. Older entries link to work 
   leave the old page showing for 30 seconds. The first picture of a page, or the news that it crashed, could also be missed.
 - **A recording that was interrupted in its first seconds is joined too.** Its first piece could have pictures but no sound
   yet, and then the pieces were left apart.
+- **Smoother motion when capturing a fast display.** On screens above 120 Hz, display, window and game capture took their
+  60 pictures a second at uneven moments, so motion stuttered slightly. On 180, 240, 360 and 480 Hz the steps are now equal,
+  and on 144 and 165 Hz they are closer.
 - The TikTok LIVE counters fade softly from one number to the next. The digits used to be cut off while they changed.
 
 - **A recovered 9:16 recording is joined reliably.** When a recording was interrupted and recovered, its vertical

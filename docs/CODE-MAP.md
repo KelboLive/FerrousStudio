@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 359
-**Total lines:** 270,251
+**Total lines:** 270,294
 
 ## app
 
@@ -158,7 +158,7 @@ files is the most expensive thing a task can do.
 | file | lines | what it holds |
 |---|---:|---|
 | `crates\ferrous-capture\src\browser.rs` | 4146 | find_browser, wait_after, wait, failed, BrowserSource, CaptureSize, set, get, start, start_auto, +1 more |
-| `crates\ferrous-capture\src\wgc.rs` | 3404 | process_name_of, CloseReport, close_report, OpenReport, open_report, WgcSource, monitor, window, GameSource, new, +3 more |
+| `crates\ferrous-capture\src\wgc.rs` | 3447 | process_name_of, CloseReport, close_report, OpenReport, open_report, WgcSource, monitor, window, GameSource, new, +3 more |
 | `crates\ferrous-capture\src\dxgi.rs` | 2135 | PointerUpdate, DxgiDisplaySource, last_pointer, latest_cursor, monitor |
 | `crates\ferrous-capture\src\mfmedia.rs` | 1526 | MfMediaSource, start |
 | `crates\ferrous-capture\src\ffsource.rs` | 1404 | Input, needs_ffmpeg_for_alpha, input_args, parse_output_size, FfmpegSource, start, list_video_devices, list_audio_devices, parse_dshow_devices |
