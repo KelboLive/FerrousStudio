@@ -43,7 +43,7 @@ If you use one of these, a note on how it went really helps. [HARDWARE.md](HARDW
 | Ferrous Link | Use the same version on both PCs. Without a PIN, anyone on your network can watch. Only **Your whole picture** is encoded straight on an NVIDIA card; a single source or scene goes through FFmpeg. |
 | Ferrous Link and the mouse pointer | On **Lowest delay**, moving the mouse over a still screen sends a whole new picture each time. The receiving PC works harder while you move it: 15 to 20 % of an RTX 2070 SUPER, against 1 to 2 % when nothing moves. |
 | Fast screens | 60 pictures a second only fit evenly into 120, 180, 240, 360 and 480 Hz. At 144 or 165 Hz the steps still differ a little. |
-| Hotkeys | They may not work while Ferrous Studio is hidden in the tray. |
+| Hotkeys | They may not work while Ferrous Studio is hidden in the tray, and not in a game that runs as administrator unless Ferrous Studio does too. Mouse buttons can't be hotkeys. |
 | Stream Deck and similar | The common requests work: scenes, sources, mute, volume, recording, streaming, replay and Studio Mode. [The full list](REMOTE.md). |
 | TikTok LIVE | Broadcasting needs a Streamlabs account linked to your TikTok and LIVE access. Chat can watch any username. Replies are copied and opened on TikTok; the dock does not send or moderate messages. Pins and question status are local. Earnings are estimates. |
 

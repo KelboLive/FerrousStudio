@@ -27,6 +27,7 @@ impl FerrousApp {
                 "tiktok" | "tiktok-live" => Dock::TikTok,
                 "tiktok-chat" | "tiktok-live-chat" => Dock::TikTokChat,
                 "soundboard" => Dock::Soundboard,
+                "markers" => Dock::Markers,
                 // The WebView2 dock. The probe profile creates one custom dock with id 1.
                 "browser" | "webview2" | "custom" => Dock::Custom(1),
                 _ => return None,
@@ -44,6 +45,7 @@ impl FerrousApp {
             Dock::TikTok,
             Dock::TikTokChat,
             Dock::Soundboard,
+            Dock::Markers,
             Dock::Vertical,
         ];
         let lower = spec.trim().to_ascii_lowercase();
@@ -114,6 +116,7 @@ impl FerrousApp {
             Dock::Mixer => self.mixer_dock(ui),
             Dock::Transitions => self.transitions_dock(ui),
             Dock::Soundboard => self.soundboard_dock(ui),
+            Dock::Markers => self.markers_dock(ui),
             Dock::Preview | Dock::Vertical => self.canvas_dock(ui, d),
             Dock::Custom(id) => self.custom_dock(ui, id),
             Dock::TikTok => {

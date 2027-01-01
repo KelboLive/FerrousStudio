@@ -2628,8 +2628,32 @@ fn wait_for_encoder_flush(done: &[Arc<AtomicBool>], what: &str) -> bool {
 /// clean stop: the file is kept (never truncated or deleted), but the user has to know its video
 /// has a hole. It is an [`EngineEvent::Error`] so the shell surfaces it; the wording still says
 /// "saved", never "failed", because the output itself finalised.
+/// The markers as YouTube reads chapters: one `HH:MM:SS Title` line each. YouTube ignores a list that
+/// does not begin at zero, so one that does not gets a first line.
+pub fn chapter_list(markers: &[(Duration, String)]) -> String {
+    let mut text = String::new();
+    if markers.first().is_some_and(|(at, _)| at.as_secs() > 0) {
+        text.push_str("00:00:00 Start\n");
+    }
+    for (at, label) in markers {
+        let secs = at.as_secs();
+        text.push_str(&format!(
+            "{:02}:{:02}:{:02} {}\n",
+            secs / 3600,
+            (secs / 60) % 60,
+            secs % 60,
+            if label.trim().is_empty() {
+                "Marker"
+            } else {
+                label.trim()
+            }
+        ));
+    }
+    text
+}
+
 /// Writes the recording's markers as a YouTube chapter file (`<stem>.chapters.txt`)
-/// beside the recording: one `HH:MM:SS Title` line per marker. Best-effort: a
+/// beside the recording (see [`chapter_list`]). Best-effort: a
 /// failure to write never affects the recording itself.
 fn write_chapters(path: &Path, markers: &[(Duration, String)]) {
     if markers.is_empty() {
@@ -2641,18 +2665,10 @@ fn write_chapters(path: &Path, markers: &[(Duration, String)]) {
     let Some(parent) = path.parent() else {
         return;
     };
-    let mut text = String::new();
-    for (at, label) in markers {
-        let secs = at.as_secs();
-        text.push_str(&format!(
-            "{:02}:{:02}:{:02} {}\n",
-            secs / 3600,
-            (secs / 60) % 60,
-            secs % 60,
-            if label.is_empty() { "Marker" } else { label }
-        ));
-    }
-    let _ = std::fs::write(parent.join(format!("{stem}.chapters.txt")), text);
+    let _ = std::fs::write(
+        parent.join(format!("{stem}.chapters.txt")),
+        chapter_list(markers),
+    );
 }
 
 #[cfg(test)]
@@ -4489,6 +4505,21 @@ impl Engine {
     /// The markers dropped so far in the current recording.
     pub fn record_markers(&self) -> Vec<(Duration, String)> {
         self.control().record_markers()
+    }
+
+    /// Gives the marker at `index` another name.
+    pub fn rename_record_marker(&self, index: usize, label: &str) {
+        if let Some(m) = self.shared.outputs.lock().record_markers.get_mut(index) {
+            m.1 = label.to_owned();
+        }
+    }
+
+    /// Takes the marker at `index` out again.
+    pub fn remove_record_marker(&self, index: usize) {
+        let mut o = self.shared.outputs.lock();
+        if index < o.record_markers.len() {
+            o.record_markers.remove(index);
+        }
     }
 
     /// Start streaming to the configured destinations.

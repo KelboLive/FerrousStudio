@@ -341,8 +341,9 @@ impl SettingsWindow {
             );
             let mut hover = String::from("Different from what this machine is recommended:\n");
             for (path, current, wanted) in &rows {
+                let name = crate::settings_diff::name_of(path);
                 hover.push_str(&format!(
-                    "\u{2022} {path}: {current} (recommended {wanted})\n"
+                    "\u{2022} {name}: {current} (recommended {wanted})\n"
                 ));
             }
             if !card_on_page {

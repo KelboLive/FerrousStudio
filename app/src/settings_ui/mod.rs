@@ -220,9 +220,16 @@ pub struct SettingsWindow {
     /// The preset chosen in the Stream tab's Presets row (previewed into the draft).
     preset_id: Option<&'static str>,
     /// The hotkey row waiting for a chord, if any.
-    hotkey_capture: Option<usize>,
+    hotkey_capture: Option<Slot>,
     /// Why the last captured chord was refused (shown under the capturing row).
     hotkey_capture_error: Option<String>,
+    /// What is typed into the Hotkeys page's own search.
+    hotkey_find: String,
+    hotkey_only_set: bool,
+    /// The media sources, as scene and name.
+    media: Vec<(String, String)>,
+    /// The mixer's channels by name, set by the app.
+    pub channels: Vec<String>,
     /// Which hotkey actions the app registered with Windows, set by app.rs. Empty = not reported
     /// (the tab says "unknown" rather than implying the chord works). See
     /// docs/archive/SETTINGS-HOTKEYS.md §5 for the one-line hook.
@@ -279,6 +286,10 @@ impl SettingsWindow {
             preset_id: None,
             hotkey_capture: None,
             hotkey_capture_error: None,
+            hotkey_find: String::new(),
+            hotkey_only_set: false,
+            media: Vec::new(),
+            channels: Vec::new(),
             hotkey_status: Vec::new(),
             facts: HardwareFacts::unknown(),
             work_area: None,
@@ -297,6 +308,15 @@ impl SettingsWindow {
                 )
             })
             .collect();
+        self.media = scenes
+            .scenes
+            .iter()
+            .flat_map(|s| s.items.iter().map(move |i| (s, i)))
+            .filter(|(_, i)| matches!(i.source, ferrous_core::SourceConfig::Media { .. }))
+            .map(|(s, i)| (s.name.clone(), i.name.clone()))
+            .collect();
+        self.hotkey_find.clear();
+        self.hotkey_only_set = false;
         self.draft = current.clone();
         // Home is the landing page; a rail click or a caller's tab moves on from here.
         self.tab = Tab::Home;
@@ -593,9 +613,7 @@ impl SettingsWindow {
                         self.search_selected = 0;
                     }
                 }
-                let hotkeys_ok = hotkey_issues(&self.draft.hotkeys)
-                    .iter()
-                    .all(|issues| issues.is_empty());
+                let hotkeys_ok = hotkeys_valid(&self.draft);
                 // The footer: the pending summary sits left on the buttons' baseline; the actions
                 // are right-aligned with 8 pt gaps and one rule. OK is the only filled accent,
                 // Apply is its ghost twin that does not close, Cancel is the outlined secondary.
@@ -647,8 +665,8 @@ impl SettingsWindow {
                             Some(if hotkeys_ok {
                                 "Apply now and keep this window open."
                             } else {
-                                "Resolve the warnings on the Hotkeys page first: a duplicate, \
-                                 reserved or invalid chord cannot be applied."
+                                "Resolve the warnings on the Hotkeys page first: a reserved or \
+                                 invalid chord cannot be applied."
                             }),
                         ) {
                             action = SettingsAction::Apply(Box::new(self.draft.clone()));
@@ -1388,9 +1406,7 @@ mod egui_surface_tests {
             "the banner is missing: {:?}",
             all.iter().map(|(text, _)| text).collect::<Vec<_>>()
         );
-        assert!(all
-            .iter()
-            .any(|(text, _)| text.contains("stream.encoder.encoder")));
+        assert!(all.iter().any(|(text, _)| text.contains("Stream encoder")));
         assert!(all.iter().any(|(text, _)| text == "Review"));
     }
 
@@ -1783,7 +1799,7 @@ mod egui_surface_tests {
         let reached = |out: &egui::FullOutput| {
             visible_texts(out)
                 .iter()
-                .any(|(text, _)| text.contains("Add a hotkey"))
+                .any(|(text, _)| text.contains("the game gets the keys too"))
         };
         let mut out = run_settings_on(&ctx, &mut w, screen, wheel(body, -600.0));
         for _ in 0..60 {
@@ -1792,10 +1808,7 @@ mod egui_surface_tests {
             }
             out = run_settings_on(&ctx, &mut w, screen, wheel(body, -600.0));
         }
-        assert!(
-            reached(&out),
-            "the form scrolls to its last row (Add a hotkey)"
-        );
+        assert!(reached(&out), "the form scrolls to its last line");
         assert!(
             is_visible(&out, "Home"),
             "the rail is still at the top while the page scrolls"

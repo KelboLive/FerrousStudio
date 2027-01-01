@@ -1033,6 +1033,11 @@ const LABELS: &[(&str, &str)] = &[
     ("video.zero_copy_encoding", "Zero-copy encoding"),
 ];
 
+/// What a setting is called in the app, from its place in the profile (`stream.encoder.preset`).
+pub fn name_of(key_path: &str) -> String {
+    label_for(&split_path(key_path))
+}
+
 fn label_for(path: &[String]) -> String {
     let joined = join_path(path);
     if let Some((_, label)) = LABELS.iter().find(|(known, _)| *known == joined) {
@@ -2037,6 +2042,7 @@ fn hotkey_action_label(tag: &str) -> String {
         "toggle_mute" => "Mute/Unmute".to_string(),
         "play_sound" => "Play Soundboard Pad".to_string(),
         "stop_all_sounds" => "Stop All Sounds".to_string(),
+        "add_marker" => "Add Recording Marker".to_string(),
         other => humanise_tag(other),
     }
 }

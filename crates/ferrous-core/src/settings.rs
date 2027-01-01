@@ -818,6 +818,39 @@ pub enum HotkeyAction {
     StopAllSounds,
     /// Drops a named marker in the current recording (written to the chapter file on stop).
     AddMarker,
+    ToggleVirtualCamera,
+    ToggleStudioMode,
+    NextScene,
+    PreviousScene,
+    /// The channel is silent except while the key is down.
+    PushToTalk {
+        channel: String,
+    },
+    /// The channel is silent while the key is down.
+    PushToMute {
+        channel: String,
+    },
+    VolumeUp {
+        channel: String,
+    },
+    VolumeDown {
+        channel: String,
+    },
+    /// Plays or pauses a media source.
+    MediaPlayPause {
+        scene: String,
+        source: String,
+    },
+    MediaRestart {
+        scene: String,
+        source: String,
+    },
+    /// Scene changes cut from now on.
+    UseCut,
+    /// Scene changes fade from now on.
+    UseFade,
+    TogglePreview,
+    OpenRecordings,
 }
 
 impl HotkeyAction {
@@ -835,6 +868,20 @@ impl HotkeyAction {
             Self::PlaySound { .. } => "Play Soundboard Pad",
             Self::StopAllSounds => "Stop All Sounds",
             Self::AddMarker => "Add Recording Marker",
+            Self::ToggleVirtualCamera => "Start/Stop Virtual Camera",
+            Self::ToggleStudioMode => "Studio Mode",
+            Self::NextScene => "Next Scene",
+            Self::PreviousScene => "Previous Scene",
+            Self::PushToTalk { .. } => "Push to Talk",
+            Self::PushToMute { .. } => "Push to Mute",
+            Self::VolumeUp { .. } => "Volume Up",
+            Self::VolumeDown { .. } => "Volume Down",
+            Self::MediaPlayPause { .. } => "Play/Pause Media",
+            Self::MediaRestart { .. } => "Restart Media",
+            Self::UseCut => "Use Cut",
+            Self::UseFade => "Use Fade",
+            Self::TogglePreview => "Preview",
+            Self::OpenRecordings => "Open Recordings Folder",
         }
     }
 
@@ -859,6 +906,34 @@ impl HotkeyAction {
             },
             Self::StopAllSounds,
             Self::AddMarker,
+            Self::ToggleVirtualCamera,
+            Self::ToggleStudioMode,
+            Self::NextScene,
+            Self::PreviousScene,
+            Self::PushToTalk {
+                channel: "Mic/Aux".into(),
+            },
+            Self::PushToMute {
+                channel: "Mic/Aux".into(),
+            },
+            Self::VolumeUp {
+                channel: "Mic/Aux".into(),
+            },
+            Self::VolumeDown {
+                channel: "Mic/Aux".into(),
+            },
+            Self::MediaPlayPause {
+                scene: String::new(),
+                source: String::new(),
+            },
+            Self::MediaRestart {
+                scene: String::new(),
+                source: String::new(),
+            },
+            Self::UseCut,
+            Self::UseFade,
+            Self::TogglePreview,
+            Self::OpenRecordings,
         ]
     }
 }

@@ -495,11 +495,26 @@ mod a11y_tests {
         ),
         stop("audio", "audio.goxlr", "GoXLR channels", Role::Button),
         // Hotkeys.
-        stop("hotkeys", "hotkeys.add", "Add hotkey", Role::Button),
-        stop("hotkeys", "hotkeys.rebind", "Rebind hotkey", Role::Button),
-        stop("hotkeys", "hotkeys.action", "Hotkey action", Role::Combo),
-        stop("hotkeys", "hotkeys.remove", "Remove hotkey", Role::Button),
-        stop("hotkeys", "hotkeys.rows", "Hotkey rows", Role::Button),
+        stop("hotkeys", "hotkeys.find", "Find a hotkey", Role::Text),
+        stop(
+            "hotkeys",
+            "hotkeys.only_set",
+            "Only the ones set",
+            Role::Check,
+        ),
+        stop(
+            "hotkeys",
+            "hotkeys.groups",
+            "Groups of actions",
+            Role::Button,
+        ),
+        stop(
+            "hotkeys",
+            "hotkeys.set",
+            "Set or change the keys",
+            Role::Button,
+        ),
+        stop("hotkeys", "hotkeys.clear", "Clear the keys", Role::Button),
         // Ferrous Link.
         stop("link", "links.rows", "Ferrous Link outputs", Role::Button),
         stop("link", "links.add", "Add Ferrous Link output", Role::Button),

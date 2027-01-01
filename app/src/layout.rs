@@ -38,12 +38,14 @@ pub enum Dock {
     TikTokChat,
     /// Sound pads with configurable hotkeys.
     Soundboard,
+    /// The marked moments of a recording.
+    Markers,
     /// A custom browser dock, by `CustomDock::id`.
     Custom(u32),
 }
 
 /// All built-in docks.
-pub const ALL: [Dock; 13] = [
+pub const ALL: [Dock; 14] = [
     Dock::Preview,
     Dock::Vertical,
     Dock::Scenes,
@@ -57,6 +59,7 @@ pub const ALL: [Dock; 13] = [
     Dock::TikTok,
     Dock::TikTokChat,
     Dock::Soundboard,
+    Dock::Markers,
 ];
 
 impl Dock {
@@ -76,6 +79,7 @@ impl Dock {
             Dock::TikTok => "tiktok",
             Dock::TikTokChat => "tiktok-chat",
             Dock::Soundboard => "soundboard",
+            Dock::Markers => "markers",
             Dock::Custom(_) => "custom",
         }
     }
@@ -95,6 +99,7 @@ impl Dock {
             Dock::TikTok => "TikTok LIVE",
             Dock::TikTokChat => "TikTok LIVE Chat",
             Dock::Soundboard => "Soundboard",
+            Dock::Markers => "Markers",
             // Named from settings by the dock viewer.
             Dock::Custom(_) => "Custom Dock",
         }

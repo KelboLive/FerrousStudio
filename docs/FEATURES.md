@@ -87,7 +87,9 @@ What has and hasn't run on real hardware is in [HARDWARE.md](HARDWARE.md).
 
 ## Control
 
-- Hotkeys that work while you are in a game.
+- Hotkeys for every scene, source, channel and sound, with push to talk. They work in a game, and the game gets the keys
+  too.
+- Recording markers that become YouTube chapters.
 - The obs-websocket 5 protocol, for Stream Deck, Touch Portal, Streamer.bot and TikFinity: [what works](REMOTE.md).
 - Virtual camera (Windows 11).
 - Search for any command, scene, source or setting with Ctrl+K.

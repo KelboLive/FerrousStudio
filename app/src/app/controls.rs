@@ -272,12 +272,12 @@ impl FerrousApp {
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             // Streaming, recording, the replay pair, the virtual camera, then Settings and the
-            // recordings folder: seven rows that share the dock's height within limits, so Stop is
+            // recordings folder: eight rows that share the dock's height within limits, so Stop is
             // never pushed off a short dock.
             let gap = theme::row_gap();
             ui.spacing_mut().item_spacing.y = gap;
             let extra = if self.transitions_open { 0.0 } else { 1.0 };
-            let share = (ui.available_height() - gap * (7.0 + extra)) / (7.6 + extra);
+            let share = (ui.available_height() - gap * (8.0 + extra)) / (8.6 + extra);
             let row_h = share.floor().clamp(theme::control_height_compact(), 42.0);
             self.controls_row_h = row_h;
             let action_h = (row_h * 1.3).round().min(50.0);
@@ -337,6 +337,7 @@ impl FerrousApp {
             {
                 self.request_start(crate::preflight::Kind::Record);
             }
+            self.marker_button(ui, row_h);
             self.replay_and_vcam(ui);
             self.output_lifecycle_line(ui, &st);
             // Studio Mode lives in the Scene Transitions dock; without that dock it is here.

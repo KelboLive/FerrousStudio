@@ -13,8 +13,15 @@ Newest first. What changed for people using the app. Older entries link to work 
   screen and the switch on Landscape, Record and Go Live show both pictures live and ask which one you mean: vertical,
   landscape or both. A hotkey never asks. It starts, and a note says which picture goes out.
 - **Clock source.** The time, a countdown or a stopwatch, with the same font, color and outline choices as Text.
-- **Recording markers.** Press **Add marker** in Controls while you record, or give **Add Recording Marker** a hotkey.
-  When you stop, the times are saved beside the recording in a `.chapters.txt` file, ready for YouTube.
+- **Hotkeys for everything.** Settings → Hotkeys now lists every action, with your own scenes, sources, channels, media and
+  sounds, and you press **Set** next to the one you want. New ones: push to talk, push to mute, volume up and down, next
+  and previous scene, play, pause and restart media, Studio Mode, cut and fade, the virtual camera, the preview and the
+  recordings folder. You can search by word or key, and one key may do two things.
+- **Your game gets the keys too.** A hotkey used to be taken away from every other program, so push to talk on V would
+  have left V dead in the game. A hotkey also works while you hold Shift or Ctrl for something else.
+- **Recording markers.** Press **Add Marker** in Controls while you record, or give it a hotkey. The new **Markers** panel
+  (Docks menu) is where you name them or take them out. When you stop, they are saved beside the recording in a
+  `.chapters.txt` file, and **Copy for YouTube** copies them for your video's description.
 - **Pause, restart and move through media.** A media source's properties show where it is, with Pause, Restart and a
   position slider.
 - **Invert and Sharpen** filters.

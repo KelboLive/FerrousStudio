@@ -404,7 +404,10 @@ impl SettingsWindow {
         };
         let detail = rows
             .iter()
-            .map(|(path, current, wanted)| format!("{path}: {current} (recommended {wanted})"))
+            .map(|(path, current, wanted)| {
+                let name = settings_diff::name_of(path);
+                format!("{name}: {current} (recommended {wanted})")
+            })
             .collect::<Vec<_>>()
             .join("  ·  ");
         let frame = egui::Frame::new()

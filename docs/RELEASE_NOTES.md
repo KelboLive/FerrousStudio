@@ -9,7 +9,9 @@ Smoother video, a steadier TikTok LIVE chat, and updates you can install from in
 - **No more recording the wrong picture.** If only your vertical picture is on screen but the landscape one would go out,
   Ferrous Studio shows you both and asks.
 - **Clock source:** the time, a countdown or a stopwatch.
-- **Recording markers:** press **Add marker** while you record, and get a list of times ready for YouTube chapters.
+- **Hotkeys for everything:** every scene, source, channel and sound is listed, with push to talk. Your game gets the keys
+  too.
+- **Recording markers:** press **Add Marker** while you record, name them, and get chapters for YouTube.
 - **Pause, restart and move through** your media sources.
 - **Invert and Sharpen** filters.
 - **Bigger TikTok gift moments,** with the time left and how many gifts are waiting.

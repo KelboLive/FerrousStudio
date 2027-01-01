@@ -70,6 +70,7 @@ mod frame;
 mod hooks;
 mod library;
 mod live_bar;
+mod markers;
 mod menus;
 mod remote_tick;
 mod shell_widgets;
@@ -121,6 +122,8 @@ enum HotkeyEvent {
 fn hotkey_event(action: &HotkeyAction, pressed: bool) -> Option<HotkeyEvent> {
     match (action, pressed) {
         (HotkeyAction::PlaySound { pad }, false) => Some(HotkeyEvent::Release(pad.clone())),
+        // Done by then, on the thread that heard the key.
+        (HotkeyAction::PushToTalk { .. } | HotkeyAction::PushToMute { .. }, _) => None,
         (_, true) => Some(HotkeyEvent::Perform(action.clone())),
         (_, false) => None,
     }
@@ -363,6 +366,8 @@ pub struct FerrousApp {
     palette: crate::palette::Palette,
     /// The pre-flight window: what was about to start, and what was found.
     preflight: Option<(crate::preflight::Kind, Vec<crate::preflight::Check>)>,
+    /// The markers of the recording that runs, or of the last one.
+    markers: Vec<(Duration, String)>,
     /// "Which picture do you want to record?", while it is open.
     canvas_question: Option<canvas_question::CanvasQuestion>,
     /// Landscape was the answer to it: not asked again in this run.
@@ -497,6 +502,7 @@ impl FerrousApp {
         pace.set_max_fps(settings.ui.max_fps);
         track_window_presents(&pace);
         let engine = Engine::start(settings.clone(), scenes.clone());
+        let mixer = engine.mixer();
         {
             // Preview frames wake the UI through the cap instead of immediately (see `FramePace`),
             // and only when the picture this window samples is new. A still scene publishes no new
@@ -630,7 +636,7 @@ impl FerrousApp {
             props_win: None,
             filters_win: None,
             audio_apps: Vec::new(),
-            hotkeys: crate::hotkeys::Hotkeys::new(cc.egui_ctx.clone()),
+            hotkeys: crate::hotkeys::Hotkeys::new(cc.egui_ctx.clone(), mixer),
             smooth: Default::default(),
             tick_wait: None,
             setup_dismissed: false,
@@ -669,6 +675,7 @@ impl FerrousApp {
             replay_follow: Default::default(),
             palette: Default::default(),
             preflight: None,
+            markers: Vec::new(),
             canvas_question: None,
             landscape_meant: false,
             eric_advice: None,
@@ -933,6 +940,14 @@ impl FerrousApp {
     /// `ShellApp::logic` (the tray wrapper), because eframe skips `ui` for a hidden or minimised
     /// window: a registered chord must still act while the app is in the tray.
     pub fn poll_hotkeys(&mut self, ctx: &egui::Context) {
+        let focused = ctx.input(|i| i.viewport().focused != Some(false));
+        self.hotkeys.set_typing(if self.settings_win.hears_keys() {
+            crate::hotkeys::Typing::Recording
+        } else if focused && ctx.egui_wants_keyboard_input() {
+            crate::hotkeys::Typing::Text
+        } else {
+            crate::hotkeys::Typing::No
+        });
         let mut acted = false;
         for (action, pressed) in self.hotkeys.poll_with_release() {
             let Some(event) = hotkey_event(&action, pressed) else {
@@ -1755,7 +1770,10 @@ impl FerrousApp {
                     });
                 }
             }
-            HotkeyAction::AddMarker => match self.engine.add_record_marker("Marker") {
+            HotkeyAction::AddMarker => match self.engine.add_record_marker(&format!(
+                "Marker {}",
+                self.engine.record_markers().len() + 1
+            )) {
                 Some(at) => self.toast(
                     format!(
                         "Marker at {:02}:{:02}:{:02}",
@@ -1827,6 +1845,74 @@ impl FerrousApp {
                 }
             }
             HotkeyAction::StopAllSounds => self.engine.soundboard().stop_all(),
+            HotkeyAction::ToggleVirtualCamera => {
+                if self.engine.is_virtual_camera_active() {
+                    self.engine.stop_virtual_camera();
+                } else if let Err(e) = self.engine.start_virtual_camera() {
+                    self.toast(format!("{e:#}"), true);
+                }
+            }
+            HotkeyAction::ToggleStudioMode => self.toggle_studio_mode(),
+            HotkeyAction::NextScene => self.step_scene(1),
+            HotkeyAction::PreviousScene => self.step_scene(-1),
+            // Handled where the key is heard (see `hotkeys::talk`).
+            HotkeyAction::PushToTalk { .. } | HotkeyAction::PushToMute { .. } => {}
+            HotkeyAction::VolumeUp { channel } => self.step_volume(&channel, 1.0),
+            HotkeyAction::VolumeDown { channel } => self.step_volume(&channel, -1.0),
+            HotkeyAction::MediaPlayPause { scene, source } => {
+                self.media_key(&scene, &source, ferrous_capture::MediaControl::TogglePause);
+            }
+            HotkeyAction::MediaRestart { scene, source } => {
+                self.media_key(&scene, &source, ferrous_capture::MediaControl::Restart);
+            }
+            HotkeyAction::UseCut => self.scenes.transition.kind = TransitionKind::Cut,
+            HotkeyAction::UseFade => self.scenes.transition.kind = TransitionKind::Fade,
+            HotkeyAction::TogglePreview => {
+                self.settings.ui.preview_enabled = !self.settings.ui.preview_enabled;
+            }
+            HotkeyAction::OpenRecordings => open_folder(&self.settings.record.folder),
+        }
+    }
+
+    /// The scene `by` places on, around the ends. In Studio Mode it is the one being prepared.
+    fn step_scene(&mut self, by: isize) {
+        let n = self.scenes.scenes.len() as isize;
+        if n == 0 {
+            return;
+        }
+        let at = if self.studio_mode {
+            &mut self.studio_scene
+        } else {
+            &mut self.scenes.current
+        };
+        *at = (*at as isize + by).rem_euclid(n) as usize;
+    }
+
+    /// Moves a fader by `by` steps of 2 dB, between silence and as loud as it goes.
+    fn step_volume(&self, channel: &str, by: f32) {
+        for c in self.engine.mixer().channels() {
+            if *c.name.lock() == channel {
+                // From silence a step up has to start somewhere that can be heard.
+                let from = if by > 0.0 {
+                    c.volume().max(0.01)
+                } else {
+                    c.volume()
+                };
+                c.set_volume(from * 10.0_f32.powf(by * 2.0 / 20.0));
+            }
+        }
+    }
+
+    fn media_key(&self, scene: &str, source: &str, control: ferrous_capture::MediaControl) {
+        let item = self
+            .scenes
+            .scenes
+            .iter()
+            .filter(|s| s.name == scene)
+            .flat_map(|s| &s.items)
+            .find(|i| i.name == source);
+        if let Some(item) = item {
+            self.engine.media_control(item.id, control);
         }
     }
 
@@ -2026,6 +2112,8 @@ impl eframe::App for FerrousApp {
             };
             self.settings_win.levels = [level("mic"), level("desktop")];
             self.settings_win.hotkey_status = self.hotkeys.status();
+            let channels = self.engine.mixer().channels();
+            self.settings_win.channels = channels.iter().map(|c| c.name.lock().clone()).collect();
             // The dialog's floor and default size are clamped to the display's usable area, so a
             // 150 % display or a raised UI zoom cannot make it larger than the screen.
             self.settings_win.work_area = self.work_area;

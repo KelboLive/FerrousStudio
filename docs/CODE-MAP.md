@@ -4,44 +4,45 @@ Generated from the current tree; one row per source file, with its size and the 
 define it. Use this to find the right file before grepping the whole repository - reading large
 files is the most expensive thing a task can do.
 
-**Total .rs files:** 361
-**Total lines:** 272,160
+**Total .rs files:** 362
+**Total lines:** 273,602
 
 ## app
 
 | file | lines | what it holds |
 |---|---:|---|
-| `app\src\docks.rs` | 4762 | preview_menu, view_menu, History, push, last, sparkline, Smooth, get, retain, fmt_bytes, +34 more |
-| `app\src\settings_diff.rs` | 3426 | Section, label, tab_key, Cost, interrupts, detail, FieldValue, Change, Baseline, capture, +27 more |
+| `app\src\docks.rs` | 4763 | preview_menu, view_menu, History, push, last, sparkline, Smooth, get, retain, fmt_bytes, +34 more |
+| `app\src\settings_diff.rs` | 3432 | Section, label, tab_key, Cost, interrupts, detail, FieldValue, Change, Baseline, capture, +28 more |
 | `app\src\mixer.rs` | 3357 | lin_to_db, db_to_lin, gain_to_pos, pos_to_gain, db_to_meter, Strip, step, tick, clipping, needs_frame, +46 more |
-| `app\src\app\mod.rs` | 2994 | FerrousApp, new, poll_hotkeys, start_update_install, shape_layout, perform |
+| `app\src\app\mod.rs` | 3082 | FerrousApp, new, poll_hotkeys, start_update_install, shape_layout, perform |
 | `app\src\app\preview.rs` | 2177 | Drag, Marquee, needs_preview_repaint, layout_for_mode_change, set_canvas_layout, share_window_device, gpu_preview_override, register_window_preview, picture_rect, preview_is_live, +11 more |
 | `app\src\update.rs` | 2144 | Asset, Release, Verification, Outcome, Checker, start, check_now, poll, InstallEvent, start_install |
 | `app\src\app\sources.rs` | 1976 | SourceAction, MenuState, menu_text, menu_danger, transform_menu, source_menu, source_look, sources_dock, make_source, new_source, +6 more |
 | `app\src\preflight.rs` | 1927 | Kind, Severity, Fix, label, Check, ItemInfo, Inputs, run, per_hour_gb, folder_writable, +29 more |
 | `app\src\helper.rs` | 1917 | Severity, label, color, SettingsTab, key, Fix, hint, is_none, Advice, EngineStatus, +10 more |
-| `app\src\settings_ui\mod.rs` | 1804 | ProbeState, SharedProbe, start_probe, SettingsWindow, SettingsAction, new, open_with, rebase_baseline, open_at, open_at_setting, +2 more |
+| `app\src\settings_ui\mod.rs` | 1817 | ProbeState, SharedProbe, start_probe, SettingsWindow, SettingsAction, new, open_with, rebase_baseline, open_at, open_at_setting, +2 more |
 | `app\src\canvas_handles.rs` | 1703 | HandleKind, index, fraction, is_corner, is_rotate, HandleMode, HandleHit, edges_collapsed, box_rect, handles_for, +25 more |
-| `app\src\layout.rs` | 1552 | Dock, id, title, is_canvas, Preset, is_tall, label, build, Layout, load, +26 more |
+| `app\src\layout.rs` | 1557 | Dock, id, title, is_canvas, Preset, is_tall, label, build, Layout, load, +26 more |
 | `app\src\eric.rs` | 1335 | Prefs, from_settings, motion, Mood, tilt, Eyes, Mouth, Light, React, Face, +12 more |
 | `app\src\app\dialogs.rs` | 1311 | report_window, add_source_window, projector_window, resize_confirm_window, source_projector_window, session_prompt_window, obs_wizard_window, import_report_window, mixer_rename_window, stop_question, +6 more |
 | `app\src\kit.rs` | 1171 | card, heading, one_line, note, trouble, label, pair, field, form_menu, menu_group, +24 more |
 | `app\src\tray.rs` | 1165 | ShellApp, new |
+| `app\src\settings_ui\pages\hotkeys.rs` | 1164 | Slot, Places, hears_keys, process_hotkey_capture, hotkeys_tab, set_keys, CaptureResult, is_modifier_token, normalize_chord, canonical_key, +5 more |
 | `app\src\setup.rs` | 1066 | Platform, Outcome, Setup, Around, new, show |
 | `app\src\theme.rs` | 1007 | Palette, high_contrast, patterns, calm, fade_time, system_calm, sync_access, set, bg, panel, +70 more |
-| `app\src\app\controls.rs` | 1002 | StartKind, ReplayFollow, replay_with_stream, start_in_background, is_starting, poll_starts, live_output_running, set_output_mode, has_output_switch, output_switch, +6 more |
+| `app\src\app\controls.rs` | 1003 | StartKind, ReplayFollow, replay_with_stream, start_in_background, is_starting, poll_starts, live_output_running, set_output_mode, has_output_switch, output_switch, +6 more |
 | `app\src\app\canvas_edit.rs` | 939 | CropView, View, screen, readout, guides, ghost, hover_outline, marquee, member_outline, selection, +12 more |
 | `app\src\canvas_drag.rs` | 894 | canvas_threshold, Axis, GuideKind, SnapTarget, new, item_targets, SnapSet, add_item, targets, Guide, +16 more |
 | `app\src\filters_ui.rs` | 879 | editor, audio_filters |
 | `app\src\docks\view.rs` | 802 | choose_stats, stats_header, stat_cards, OutputRow, outputs, figures, Line, last_minute, Cost, costs, +2 more |
-| `app\src\settings_ui\capability.rs` | 753 | recommended_value, recommended_diff_rows, recommended_summary, reset_changes, reset_to_recommended, reset_enabled, reset_hover, effective_encoders, worse, canvas_verdicts, +9 more |
-| `app\src\settings_ui\pages\hotkeys.rs` | 738 | process_hotkey_capture, hotkeys_tab, CaptureResult, is_modifier_token, normalize_chord, canonical_key, validate_chord, capture_into, key_token, hotkey_issues, +1 more |
+| `app\src\settings_ui\capability.rs` | 754 | recommended_value, recommended_diff_rows, recommended_summary, reset_changes, reset_to_recommended, reset_enabled, reset_hover, effective_encoders, worse, canvas_verdicts, +9 more |
 | `app\src\history.rs` | 734 | Faders, History, new, reset, note_faders, faders, undo_label, redo_label, due, observe, +7 more |
-| `app\src\settings_ui\a11y.rs` | 656 | Settings UI accessibility: screen reader support and keyboard navigation. |
+| `app\src\hotkeys.rs` | 723 | parse, Typing, Hotkeys, new, set_typing, sync, poll_with_release, status, start, code_of |
+| `app\src\settings_ui\a11y.rs` | 671 | Settings UI accessibility: screen reader support and keyboard navigation. |
 | `app\src\app\properties.rs` | 634 | properties_dock, properties_contents, PropsPart |
 | `app\src\app\selection.rs` | 632 | Placed, Target, click_modifiers, around, map_between, locked_deep_in, is_group, selection, is_selected, select_only, +17 more |
 | `app\src\app\mixer_dock.rs` | 620 | mixer_dock |
-| `app\src\app\dock.rs` | 562 | apply_dock_scrub, dock, dock_contents, dock_area, header_bar, DockViewer |
+| `app\src\app\dock.rs` | 565 | apply_dock_scrub, dock, dock_contents, dock_area, header_bar, DockViewer |
 | `app\src\app\canvas_question.rs` | 551 | CanvasQuestion, Answer, starts_unseen, Picture, View, question_ui, start_needs_answer, ask_canvas, name_unseen_canvas, canvas_question_window |
 | `app\src\presets_ui.rs` | 543 | PresetsUi, quick_row, show |
 | `app\src\add_source.rs` | 541 | Kind, title, look, has_picture, key, of, Existing, Outcome, State, looking_at, +3 more |
@@ -50,7 +51,7 @@ files is the most expensive thing a task can do.
 | `app\src\app\soundboard.rs` | 508 | new_pad_id, hex_to_color, color_to_hex, soundboard_dock, pad_editor_inline |
 | `app\src\presets.rs` | 494 | Preset, applied, warning, all, find |
 | `app\src\app\scenes.rs` | 482 | Place, Template, Rename, start_rename, scenes_dock, add_scene_from_template, place_pending |
-| `app\src\settings_ui\home.rs` | 478 | HomeRow, HomeCard, encoder_summary, capability_summary, device_label, track_summary, home_cards, home_card, preset_card, home_page, +2 more |
+| `app\src\settings_ui\home.rs` | 481 | HomeRow, HomeCard, encoder_summary, capability_summary, device_label, track_summary, home_cards, home_card, preset_card, home_page, +2 more |
 | `app\src\obs_import.rs` | 471 | Outcome, Done, Wizard, open, finish, ui |
 | `app\src\settings_ui\rows.rs` | 461 | card, title, row, row_with, flag, pick, text, number, size, segments, +4 more |
 | `app\src\remote.rs` | 453 | Remote, start, handle_remote |
@@ -99,6 +100,7 @@ files is the most expensive thing a task can do.
 | `app\src\settings_ui\search.rs` | 184 | search_results_ui, search_hits |
 | `app\src\wizard.rs` | 182 | Outcome, Wizard, new, show |
 | `app\src\app\library.rs` | 174 | library_menu, switch_library, switch_library_unsaved |
+| `app\src\app\markers.rs` | 173 | keys_of, marker_button, markers_dock |
 | `app\src\fonts.rs` | 171 | definitions, install, family, font |
 | `app\src\app\eric_shell.rs` | 170 | eric_status, start_eric_probes, keep_eric_current, apply_eric_fix |
 | `app\src\settings_ui\pages\audio.rs` | 147 | audio_tab, goxlr_section |
@@ -106,7 +108,6 @@ files is the most expensive thing a task can do.
 | `app\src\covered.rs` | 134 | covered, watch |
 | `app\src\app\toasts.rs` | 133 | Toast, ToastAction, toast_undo, toast_closed, toast_tall_layout, toast_update, toast_open, toast |
 | `app\src\icon_table.rs` | 125 | Icon |
-| `app\src\hotkeys.rs` | 122 | parse, Hotkeys, new, sync, poll_with_release, status |
 | `app\src\app\edit_history.rs` | 122 | undo_edit, redo_edit, history_tick |
 | `app\src\app\hooks.rs` | 120 | helpers |
 | `app\src\starter_sounds.rs` | 116 | seed_once |
@@ -198,7 +199,7 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-core\src\settings.rs` | 3226 | RateControl, label, EncoderEffort, as_str, EncoderSettings, streaming_default, recording_default, PresetFamily, preset_family, preset_correction, +61 more |
+| `crates\ferrous-core\src\settings.rs` | 3301 | RateControl, label, EncoderEffort, as_str, EncoderSettings, streaming_default, recording_default, PresetFamily, preset_family, preset_correction, +61 more |
 | `crates\ferrous-core\src\scene.rs` | 2829 | SourceConfig, kind_label, browser_capture_size, ClockMode, TextAlign, HandleDrag, Transform, ScaleFilter, label, from_obs, +54 more |
 | `crates\ferrous-core\src\groups.rs` | 1634 | schema_v1, is_v1, check_schema_version, GroupMap, of, compose, apply, unapply, GroupState, has_groups, +19 more |
 | `crates\ferrous-core\src\import_obs.rs` | 1109 | ImportReport, import_file, import_json, ObsInstall, detect, scan, apply_profile |
@@ -233,7 +234,7 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-engine\src\lib.rs` | 13601 | SourcePerf, LinkReceiverQuality, LinkReceiverState, LinkQualityError, LinkQualitySource, LinkReceivers, LinkSenderStats, PreviewConfig, SharedPreviewConfig, SharedPreviewSupport, +121 more |
+| `crates\ferrous-engine\src\lib.rs` | 13632 | SourcePerf, LinkReceiverQuality, LinkReceiverState, LinkQualityError, LinkQualitySource, LinkReceivers, LinkSenderStats, PreviewConfig, SharedPreviewConfig, SharedPreviewSupport, +124 more |
 | `crates\ferrous-engine\src\tests\scene.rs` | 2150 | Scene engine tests. |
 | `crates\ferrous-engine\src\tests\output.rs` | 824 | Output engine tests. |
 | `crates\ferrous-engine\src\logging.rs` | 763 | log_dir, log_path, init, scrub |

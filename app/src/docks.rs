@@ -183,6 +183,7 @@ fn dock_look(d: Dock) -> (crate::icons::Icon, Color32) {
         Dock::TikTok => (Icon::Broadcast, hue::pink()),
         Dock::TikTokChat => (Icon::Chat, hue::pink()),
         Dock::Soundboard => (Icon::Music, hue::amber()),
+        Dock::Markers => (Icon::Star, hue::amber()),
         Dock::Custom(_) => (Icon::Browser, hue::teal()),
     }
 }

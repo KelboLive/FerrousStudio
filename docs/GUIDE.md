@@ -136,9 +136,9 @@ microphone while they play.
 - **Encoder.** One on your graphics card leaves your processor free for the game. The app only offers what passed a test
   on your PC.
 
-**Markers** remember a moment while you record. Press **Add marker** in Controls, or give **Add Recording Marker** a hotkey.
-When you stop, the times are saved beside the recording, in a file that ends in `.chapters.txt`. Paste them into a YouTube
-description to get chapters: YouTube also wants a first line at `00:00:00`, so add that one yourself.
+**Markers** remember a moment while you record. Press **Add Marker** in Controls, or give it a hotkey. The **Markers** panel
+(Docks menu) lists them: name them or take them out while you record. When you stop, they are saved next to the recording
+in a `.chapters.txt` file. **Copy for YouTube** copies them for your video's description, where they become chapters.
 
 **Replay buffer** keeps the last seconds in memory. Start it in Controls, and when something great happens press
 **Save Replay**. Give it a hotkey in **Settings → Hotkeys**. It can save a vertical clip too.
@@ -250,7 +250,9 @@ Stream Deck, Touch Portal, Streamer.bot and TikFinity work the way they do with 
 | Arrow keys | Move the selected source a little, or change a selected fader |
 | **Ctrl and +**, **Ctrl and −**, **Ctrl+0** | Bigger, smaller, normal size |
 
-Hotkeys that work while you play are in **Settings → Hotkeys**.
+**Settings → Hotkeys** lists everything a key can do, with your own scenes, sources, channels and sounds. Press **Set** and
+then the keys. They work while you play, and your game gets the keys too. With **Push to talk**, a channel is silent until
+you hold the key. If a game runs as administrator, Ferrous Studio has to as well.
 
 **Settings → General** has bigger sizes, interface styles (**Ferrous**, **Nebula**, **Midnight**), a
 **High contrast** look and meters that don't rely on red and green. Screen
