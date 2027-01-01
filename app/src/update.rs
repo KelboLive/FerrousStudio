@@ -978,6 +978,8 @@ fn start_helper(script: &str) -> Result<(), String> {
             "-Command",
             script,
         ])
+        // PowerShell 7's, if Ferrous was started from it, hides Windows PowerShell's own modules.
+        .env_remove("PSModulePath")
         // Not this copy's own folder, which the update replaces.
         .current_dir(std::env::temp_dir());
     crate::job::spawn_outlives_us(&mut command)
@@ -1144,13 +1146,17 @@ struct InstallerScript<'a> {
 
 /// PowerShell that waits for `pid` to exit, checks the installer's hash once more, runs it, opens
 /// the installed version (or this copy again when nothing was installed), and removes the download.
+/// The hash comes from .NET: `Get-FileHash` lives in a module that Windows PowerShell cannot always
+/// load (not when it was started from PowerShell 7, whose module path it then inherits).
 /// `Start-Process` goes through the Windows shell, which is what asks for administrator rights.
 fn installer_script(s: &InstallerScript) -> String {
     let args = INSTALLER_SILENT_ARGS.map(|a| format!("'{a}'")).join(",");
     format!(
         "{wait}\
-         try {{ if ((Get-FileHash -LiteralPath {setup} -Algorithm SHA256).Hash -ne '{sha256}') \
-         {{ throw 'the download changed after it was checked' }}; \
+         try {{ $file = [IO.File]::OpenRead({setup}); \
+         try {{ $hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($file)) -replace '-', '' }} \
+         finally {{ $file.Dispose() }}; \
+         if ($hash -ne '{sha256}') {{ throw 'the download changed after it was checked' }}; \
          $p = Start-Process -FilePath {setup} -ArgumentList {args} -Wait -PassThru; \
          if ($p.ExitCode -ne 0) {{ throw ('the installer ended with code ' + $p.ExitCode) }} }} \
          {log}\
@@ -2043,11 +2049,14 @@ mod tests {
         };
         if let Some((ran, log)) = run("good", None, 0) {
             for arg in INSTALLER_SILENT_ARGS {
-                assert!(ran.contains(arg), "{ran}");
+                assert!(ran.contains(arg), "installer: {ran:?}, log: {log:?}");
             }
             assert_eq!(log, "");
             let (ran, log) = run("refused", None, 5).unwrap();
-            assert!(!ran.is_empty() && log.contains("code 5"), "{log}");
+            assert!(
+                !ran.is_empty() && log.contains("code 5"),
+                "installer: {ran:?}, log: {log:?}"
+            );
             let (ran, log) = run("changed", Some(&"0".repeat(64)), 0).unwrap();
             assert!(ran.is_empty(), "a changed download never runs: {ran}");
             assert!(log.contains("changed after it was checked"), "{log}");

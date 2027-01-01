@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 359
-**Total lines:** 270,744
+**Total lines:** 270,753
 
 ## app
 
@@ -16,7 +16,7 @@ files is the most expensive thing a task can do.
 | `app\src\mixer.rs` | 3357 | lin_to_db, db_to_lin, gain_to_pos, pos_to_gain, db_to_meter, Strip, step, tick, clipping, needs_frame, +46 more |
 | `app\src\app\mod.rs` | 2985 | FerrousApp, new, poll_hotkeys, start_update_install, shape_layout, perform |
 | `app\src\app\preview.rs` | 2177 | Drag, Marquee, needs_preview_repaint, layout_for_mode_change, set_canvas_layout, share_window_device, gpu_preview_override, register_window_preview, picture_rect, preview_is_live, +11 more |
-| `app\src\update.rs` | 2135 | Asset, Release, Verification, Outcome, Checker, start, check_now, poll, InstallEvent, start_install |
+| `app\src\update.rs` | 2144 | Asset, Release, Verification, Outcome, Checker, start, check_now, poll, InstallEvent, start_install |
 | `app\src\app\sources.rs` | 1976 | SourceAction, MenuState, menu_text, menu_danger, transform_menu, source_menu, source_look, sources_dock, make_source, new_source, +6 more |
 | `app\src\preflight.rs` | 1927 | Kind, Severity, Fix, label, Check, ItemInfo, Inputs, run, per_hour_gb, folder_writable, +29 more |
 | `app\src\helper.rs` | 1917 | Severity, label, color, SettingsTab, key, Fix, hint, is_none, Advice, EngineStatus, +10 more |
