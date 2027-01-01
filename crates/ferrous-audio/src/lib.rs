@@ -1650,6 +1650,76 @@ struct SampleRing {
     /// Samples discarded: the producer's overflow (ring full) and the consumer's trim to the
     /// mixer's hold. Cumulative.
     dropped: AtomicU64,
+    /// The mix thread's own state (see [`Settle`]); nobody else takes the lock.
+    settle: Mutex<Settle>,
+}
+
+/// Keeps a channel from staying late.
+///
+/// Sound leaves the ring exactly as fast as it arrives, so whatever once piled up (a hitch of the mix
+/// thread, a stream that opened with a burst) stayed there for good, and everything heard from that
+/// channel was up to 60 ms behind the picture until the program closed. What was *never* needed over
+/// a whole window is pure delay: it is taken out, cross-faded so there is no click.
+struct Settle {
+    /// The least that was left over after a tick of this window, in samples.
+    least: usize,
+    ticks: u32,
+    /// What stays as a cushion against uneven delivery, in samples.
+    cushion: usize,
+    /// Ticks since sound was last taken out.
+    since: u32,
+    /// Ticks in a row that found too little.
+    dry: u32,
+}
+
+impl Settle {
+    /// Three seconds of 10 ms ticks.
+    const WINDOW: u32 = 300;
+    /// One tick; also the smallest delay worth taking out.
+    const STEP: usize = CHUNK_FRAMES * CHANNELS;
+    const MAX_CUSHION: usize = 4 * Self::STEP;
+    /// Running dry this soon after sound was taken out means too much was.
+    const TRIAL: u32 = 3_000;
+    /// Dry for longer than this is a device that went quiet, not one that is uneven.
+    const PAUSE: u32 = 10;
+
+    const fn new() -> Self {
+        Self {
+            least: usize::MAX,
+            ticks: 0,
+            cushion: Self::STEP,
+            since: Self::TRIAL,
+            dry: 0,
+        }
+    }
+
+    /// One tick found `used` samples and wants `want`. Returns how many to leave out now.
+    fn tick(&mut self, used: usize, want: usize) -> usize {
+        self.since = self.since.saturating_add(1);
+        if used < want {
+            self.dry += 1;
+            self.least = 0;
+        } else {
+            if (1..=Self::PAUSE).contains(&self.dry) && self.since < Self::TRIAL {
+                self.cushion = (self.cushion + Self::STEP).min(Self::MAX_CUSHION);
+            }
+            self.dry = 0;
+            self.least = self.least.min(used - want);
+        }
+        self.ticks += 1;
+        if self.ticks < Self::WINDOW {
+            return 0;
+        }
+        let excess = self.least.saturating_sub(self.cushion);
+        self.least = usize::MAX;
+        self.ticks = 0;
+        // `used - want >= least`, so this much is there to leave out.
+        if excess < Self::STEP || used < want + excess {
+            return 0;
+        }
+        self.since = 0;
+        excess - excess % CHANNELS
+    }
 }
 
 impl SampleRing {
@@ -1663,6 +1733,7 @@ impl SampleRing {
             head: AtomicUsize::new(0),
             tail: AtomicUsize::new(0),
             dropped: AtomicU64::new(0),
+            settle: Mutex::new(Settle::new()),
         }
     }
 
@@ -1707,7 +1778,21 @@ impl SampleRing {
             );
         }
         out[take..].fill(0.0);
-        self.head.store(start.wrapping_add(take), Ordering::Release);
+        let skip = self.settle.lock().tick(used - drop, out.len());
+        if skip > 0 {
+            // Fade from the sound that is due to the sound `skip` later, over this one tick.
+            let frames = (take / CHANNELS) as f32;
+            for (i, o) in out[..take].iter_mut().enumerate() {
+                let later = f32::from_bits(
+                    self.slots[start.wrapping_add(skip + i) % CAPTURE_RING_SAMPLES]
+                        .load(Ordering::Relaxed),
+                );
+                let t = ((i / CHANNELS) as f32 + 0.5) / frames;
+                *o += (later - *o) * t;
+            }
+        }
+        self.head
+            .store(start.wrapping_add(skip + take), Ordering::Release);
         if drop > 0 {
             self.dropped.fetch_add(drop as u64, Ordering::Relaxed);
         }
@@ -4987,6 +5072,69 @@ mod alloc_audit {
             CAPTURE_RING_SAMPLES as u64 + (CAPTURE_RING_SAMPLES - 5_760) as u64,
             "overflow plus trim"
         );
+    }
+
+    /// Feeds a 440 Hz tone as a device would, `arrivals(tick)` blocks of 10 ms per mix tick. Returns
+    /// what was mixed, and how much was waiting after each tick, in ms.
+    fn tone_through_the_ring(ticks: u32, arrivals: impl Fn(u32) -> u32) -> (Vec<f32>, Vec<usize>) {
+        let ring = SampleRing::new();
+        let (mut at, mut heard, mut waiting) = (0u64, Vec::new(), Vec::new());
+        let mut out = [0.0f32; CHUNK_FRAMES * CHANNELS];
+        for tick in 0..ticks {
+            for _ in 0..arrivals(tick) {
+                let block: Vec<f32> = (0..CHUNK_FRAMES)
+                    .flat_map(|_| {
+                        let t = at as f64 / f64::from(SAMPLE_RATE);
+                        at += 1;
+                        [(t * 440.0 * std::f64::consts::TAU).sin() as f32 * 0.5; CHANNELS]
+                    })
+                    .collect();
+                ring.push(&block);
+            }
+            ring.drain(&mut out, 5_760);
+            heard.extend(out.iter().step_by(CHANNELS));
+            waiting.push(ring.used_samples() / (CHUNK_FRAMES * CHANNELS) * 10);
+        }
+        (heard, waiting)
+    }
+
+    fn loudest_step(sound: &[f32]) -> f32 {
+        sound
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max)
+    }
+
+    /// A hitch used to leave the channel late for the rest of the session.
+    #[test]
+    fn a_pile_up_drains_without_a_click() {
+        // Six blocks arrive at once after half a second, then one per tick as before.
+        let (heard, waiting) = tone_through_the_ring(1_000, |t| if t == 50 { 6 } else { 1 });
+        assert_eq!(waiting[60], 50, "the pile-up");
+        assert_eq!(waiting[999], 10, "only the cushion is left");
+        // A 440 Hz tone at half scale moves 0.029 per sample; a cut would jump up to 1.0.
+        let step = loudest_step(&heard[CHUNK_FRAMES * 60..]);
+        assert!(step < 0.06, "a jump of {step}");
+    }
+
+    /// A device that delivers in lumps keeps the cushion it needs, and is not cut again and again.
+    #[test]
+    fn uneven_delivery_settles_on_a_bigger_cushion() {
+        // Every 2.5 s nothing comes for 30 ms, then it catches up.
+        let (heard, waiting) = tone_through_the_ring(12_000, |t| match t {
+            50 => 6,
+            _ => match t % 250 {
+                100..=102 => 0,
+                103 => 4,
+                _ => 1,
+            },
+        });
+        let gaps = heard[CHUNK_FRAMES * 9_000..]
+            .windows(8)
+            .filter(|w| w.iter().all(|s| *s == 0.0))
+            .count();
+        assert_eq!(gaps, 0, "no holes once it has settled");
+        assert!(waiting[11_999] <= 40, "{} ms", waiting[11_999]);
     }
 
     /// The capture callback's steady state (a 10 ms block in, the mixer draining it) allocates

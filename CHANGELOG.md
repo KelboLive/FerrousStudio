@@ -47,6 +47,9 @@ Newest first. What changed for people using the app. Older entries link to work 
   card was late or the app hitched they could slip a little further. In a test with a busy card, a flash and a beep that
   happened together were 150 to 500 ms apart in the file before, and less than 1 ms now. The sound also ends with the
   picture.
+- **Sound no longer stays late after a hitch.** When the PC was held up for a moment, a microphone or the desktop sound
+  could end up as much as 60 ms behind the picture and stay there until Ferrous Studio was closed. It now catches up by
+  itself within a few seconds, without a click.
 - **Short recordings keep their sound.** One that was stopped in its first five seconds or so could be silent.
 - **A recording starts even when the PC is very busy.** If FFmpeg needed more than 15 seconds to start, the recording was
   given up and restarted over and over.
