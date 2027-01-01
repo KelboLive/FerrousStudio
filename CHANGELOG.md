@@ -9,6 +9,9 @@ Newest first. What changed for people using the app. Older entries link to work 
 
 - **Update now.** When there is a new version, Ferrous Studio can download it, check it, install it and open again. It
   only does that when you click **Update now**, and not while you are live or recording.
+- **Ferrous Studio asks when it is about to record a picture you aren't looking at.** With only the vertical picture on
+  screen and the switch on Landscape, Record and Go Live show both pictures live and ask which one you mean: vertical,
+  landscape or both. A hotkey never asks. It starts, and a note says which picture goes out.
 - **Clock source.** The time, a countdown or a stopwatch, with the same font, color and outline choices as Text.
 - **Recording markers.** Press **Add marker** in Controls while you record, or give **Add Recording Marker** a hotkey.
   When you stop, the times are saved beside the recording in a `.chapters.txt` file, ready for YouTube.

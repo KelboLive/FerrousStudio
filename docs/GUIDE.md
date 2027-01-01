@@ -164,6 +164,8 @@ upright layout with the same sources.
 
 - The switch in the Sources panel chooses which layout you are **editing**.
 - The switch above the preview chooses what you **stream and record**: Landscape, Vertical or Both.
+- If only the vertical picture is on screen and the switch is on Landscape, Record and Go Live show you both pictures and
+  ask which one you mean. Hotkeys start right away.
 - The **Vertical Canvas** panel shows the upright picture beside the normal one.
 - Each preview can be drawn at **Full**, **Half** or **Quarter** detail (**Landscape detail** and
   **Vertical detail** in the preview settings). A lower detail costs less and looks softer; your

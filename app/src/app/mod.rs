@@ -62,6 +62,7 @@ mod wgpu_bridge;
 
 mod audio_devices;
 mod canvas_edit;
+mod canvas_question;
 mod canvas_switch;
 mod edit_history;
 mod eric_shell;
@@ -362,6 +363,10 @@ pub struct FerrousApp {
     palette: crate::palette::Palette,
     /// The pre-flight window: what was about to start, and what was found.
     preflight: Option<(crate::preflight::Kind, Vec<crate::preflight::Check>)>,
+    /// "Which picture do you want to record?", while it is open.
+    canvas_question: Option<canvas_question::CanvasQuestion>,
+    /// Landscape was the answer to it: not asked again in this run.
+    landscape_meant: bool,
     /// Eric's current card; None = hidden.
     eric_advice: Option<Vec<crate::helper::Advice>>,
     /// The card came from "Check my setup": it may stay up during a stream.
@@ -664,6 +669,8 @@ impl FerrousApp {
             replay_follow: Default::default(),
             palette: Default::default(),
             preflight: None,
+            canvas_question: None,
+            landscape_meant: false,
             eric_advice: None,
             eric_on_demand: false,
             eric_gate: false,
@@ -1728,6 +1735,7 @@ impl FerrousApp {
                 } else {
                     self.eric_gate = false;
                     self.eric_advice = None;
+                    self.name_unseen_canvas(crate::preflight::Kind::Stream);
                     self.start_in_background(StartKind::Stream, |c| match c.start_streaming() {
                         Ok(()) => ("Stream starting…".into(), false),
                         Err(e) => (format!("Couldn't start stream: {e}"), true),
@@ -1740,6 +1748,7 @@ impl FerrousApp {
                 } else if self.engine.is_recording() {
                     self.engine.stop_recording();
                 } else {
+                    self.name_unseen_canvas(crate::preflight::Kind::Record);
                     self.start_in_background(StartKind::Record, |c| match c.start_recording() {
                         Ok(p) => (format!("Recording to {}", p.display()), false),
                         Err(e) => (format!("Couldn't start recording: {e}"), true),

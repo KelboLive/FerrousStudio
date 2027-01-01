@@ -4,8 +4,8 @@ Generated from the current tree; one row per source file, with its size and the 
 define it. Use this to find the right file before grepping the whole repository - reading large
 files is the most expensive thing a task can do.
 
-**Total .rs files:** 360
-**Total lines:** 271,595
+**Total .rs files:** 361
+**Total lines:** 272,160
 
 ## app
 
@@ -14,7 +14,7 @@ files is the most expensive thing a task can do.
 | `app\src\docks.rs` | 4762 | preview_menu, view_menu, History, push, last, sparkline, Smooth, get, retain, fmt_bytes, +34 more |
 | `app\src\settings_diff.rs` | 3426 | Section, label, tab_key, Cost, interrupts, detail, FieldValue, Change, Baseline, capture, +27 more |
 | `app\src\mixer.rs` | 3357 | lin_to_db, db_to_lin, gain_to_pos, pos_to_gain, db_to_meter, Strip, step, tick, clipping, needs_frame, +46 more |
-| `app\src\app\mod.rs` | 2985 | FerrousApp, new, poll_hotkeys, start_update_install, shape_layout, perform |
+| `app\src\app\mod.rs` | 2994 | FerrousApp, new, poll_hotkeys, start_update_install, shape_layout, perform |
 | `app\src\app\preview.rs` | 2177 | Drag, Marquee, needs_preview_repaint, layout_for_mode_change, set_canvas_layout, share_window_device, gpu_preview_override, register_window_preview, picture_rect, preview_is_live, +11 more |
 | `app\src\update.rs` | 2144 | Asset, Release, Verification, Outcome, Checker, start, check_now, poll, InstallEvent, start_install |
 | `app\src\app\sources.rs` | 1976 | SourceAction, MenuState, menu_text, menu_danger, transform_menu, source_menu, source_look, sources_dock, make_source, new_source, +6 more |
@@ -29,7 +29,7 @@ files is the most expensive thing a task can do.
 | `app\src\tray.rs` | 1165 | ShellApp, new |
 | `app\src\setup.rs` | 1066 | Platform, Outcome, Setup, Around, new, show |
 | `app\src\theme.rs` | 1007 | Palette, high_contrast, patterns, calm, fade_time, system_calm, sync_access, set, bg, panel, +70 more |
-| `app\src\app\controls.rs` | 998 | StartKind, ReplayFollow, replay_with_stream, start_in_background, is_starting, poll_starts, live_output_running, set_output_mode, has_output_switch, output_switch, +6 more |
+| `app\src\app\controls.rs` | 1002 | StartKind, ReplayFollow, replay_with_stream, start_in_background, is_starting, poll_starts, live_output_running, set_output_mode, has_output_switch, output_switch, +6 more |
 | `app\src\app\canvas_edit.rs` | 939 | CropView, View, screen, readout, guides, ghost, hover_outline, marquee, member_outline, selection, +12 more |
 | `app\src\canvas_drag.rs` | 894 | canvas_threshold, Axis, GuideKind, SnapTarget, new, item_targets, SnapSet, add_item, targets, Guide, +16 more |
 | `app\src\filters_ui.rs` | 879 | editor, audio_filters |
@@ -42,6 +42,7 @@ files is the most expensive thing a task can do.
 | `app\src\app\selection.rs` | 632 | Placed, Target, click_modifiers, around, map_between, locked_deep_in, is_group, selection, is_selected, select_only, +17 more |
 | `app\src\app\mixer_dock.rs` | 620 | mixer_dock |
 | `app\src\app\dock.rs` | 562 | apply_dock_scrub, dock, dock_contents, dock_area, header_bar, DockViewer |
+| `app\src\app\canvas_question.rs` | 551 | CanvasQuestion, Answer, starts_unseen, Picture, View, question_ui, start_needs_answer, ask_canvas, name_unseen_canvas, canvas_question_window |
 | `app\src\presets_ui.rs` | 543 | PresetsUi, quick_row, show |
 | `app\src\add_source.rs` | 541 | Kind, title, look, has_picture, key, of, Existing, Outcome, State, looking_at, +3 more |
 | `app\src\titlebar.rs` | 540 | Button, Zones, Part, part, wanted, buttons, publish, clear, set_zones, pointer, +1 more |
@@ -107,7 +108,7 @@ files is the most expensive thing a task can do.
 | `app\src\icon_table.rs` | 125 | Icon |
 | `app\src\hotkeys.rs` | 122 | parse, Hotkeys, new, sync, poll_with_release, status |
 | `app\src\app\edit_history.rs` | 122 | undo_edit, redo_edit, history_tick |
-| `app\src\app\hooks.rs` | 119 | helpers |
+| `app\src\app\hooks.rs` | 120 | helpers |
 | `app\src\starter_sounds.rs` | 116 | seed_once |
 | `app\src\startup.rs` | 113 | init, enabled, window_shown, app_ready, begin_frame, end_frame |
 | `app\src\starter_stingers.rs` | 112 | StarterStinger, is_playing_from, use_in |

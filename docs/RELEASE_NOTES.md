@@ -6,6 +6,8 @@ Smoother video, a steadier TikTok LIVE chat, and updates you can install from in
 
 - **Update now.** From this version on, Ferrous Studio can download and install the next one for you. Nothing happens
   until you click, and never while you are live or recording.
+- **No more recording the wrong picture.** If only your vertical picture is on screen but the landscape one would go out,
+  Ferrous Studio shows you both and asks.
 - **Clock source:** the time, a countdown or a stopwatch.
 - **Recording markers:** press **Add marker** while you record, and get a list of times ready for YouTube chapters.
 - **Pause, restart and move through** your media sources.

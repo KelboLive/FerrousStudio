@@ -643,6 +643,10 @@ impl FerrousApp {
         }) {
             return; // already on its way
         }
+        if !active && self.start_needs_answer(kind) {
+            self.ask_canvas(kind);
+            return; // the answer comes back here
+        }
         // Eric is the settings-level Go Live gate. Tips are never a reason to stop a start;
         // blockers and warnings are what he is for. "Go live anyway" calls `perform` directly,
         // so the gate cannot re-arm itself.
