@@ -15,6 +15,8 @@ Newest first. What changed for people using the app. Older entries link to work 
   a quarter of an hour, and later messages, gifts and diamonds were lost.
 - **Browser sources no longer get stuck on an old picture after a change.** On a busy PC, a new address, size or CSS could
   leave the old page showing for 30 seconds. The first picture of a page, or the news that it crashed, could also be missed.
+- **A recording that was interrupted in its first seconds is joined too.** Its first piece could have pictures but no sound
+  yet, and then the pieces were left apart.
 - The TikTok LIVE counters fade softly from one number to the next. The digits used to be cut off while they changed.
 
 - **A recovered 9:16 recording is joined reliably.** When a recording was interrupted and recovered, its vertical

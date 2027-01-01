@@ -11,6 +11,10 @@
 //! has no packets, or differs in any of those refuses the whole join and reports which segment and
 //! why. Nothing is dropped silently.
 //!
+//! One thing is let through: a sound track with nothing in it yet. A recording that dies in its first
+//! seconds can have its picture on disk and its sound still in FFmpeg's buffer. The joined file is
+//! silent for that piece, and in step again from the next one.
+//!
 //! The concat list gives every segment its measured duration (the last packet's end on any stream)
 //! instead of letting the demuxer estimate it from the container. A hard-killed Matroska segment has
 //! no cues and often a wrong (or missing) declared duration; without the explicit `duration` the
@@ -35,7 +39,7 @@ sample_rate,channels,channel_layout,bits_per_raw_sample,bits_per_sample";
 #[derive(Debug)]
 pub enum JoinError {
     /// A segment could not be demuxed: not a media file, a header-only file from a hard kill, or no
-    /// packets in one of its streams.
+    /// pictures in it.
     Probe { segment: PathBuf, reason: String },
     /// A segment demuxes but cannot be `-c copy`-joined after the first one.
     Incompatible { segment: PathBuf, reason: String },
@@ -517,6 +521,8 @@ struct SegmentProbe {
     /// Packets of the video stream. A `-c copy` join keeps every one, so their sum is the joined
     /// file's frame total (E12).
     video_packets: u64,
+    /// Sound tracks (by index) that hold nothing yet.
+    silent: Vec<usize>,
 }
 
 fn probe_segment(ffprobe: &Path, segment: &Path) -> Result<SegmentProbe, JoinError> {
@@ -642,6 +648,7 @@ fn probe_segment(ffprobe: &Path, segment: &Path) -> Result<SegmentProbe, JoinErr
             reason: "it has no media packets (a failed start or a header-only file)".into(),
         });
     }
+    let mut silent = Vec::new();
     for line in &streams {
         let kind = field(line, "codec_type").unwrap_or_default();
         if kind != "video" && kind != "audio" {
@@ -649,6 +656,10 @@ fn probe_segment(ffprobe: &Path, segment: &Path) -> Result<SegmentProbe, JoinErr
         }
         let index = field(line, "index").and_then(|i| i.parse::<usize>().ok());
         if index.is_some_and(|i| !seen.contains(&i)) {
+            if kind == "audio" {
+                silent.extend(index);
+                continue;
+            }
             return Err(JoinError::Probe {
                 segment: segment.to_path_buf(),
                 reason: format!(
@@ -669,17 +680,34 @@ fn probe_segment(ffprobe: &Path, segment: &Path) -> Result<SegmentProbe, JoinErr
         video_extradata,
         duration_secs: end,
         video_packets,
+        silent,
     })
 }
 
 /// Why `other` cannot be copied after `first`, or `None` when they match.
 fn mismatch(first: &SegmentProbe, other: &SegmentProbe) -> Option<String> {
-    if first.streams != other.streams {
-        for (a, b) in first.streams.iter().zip(&other.streams) {
-            if a != b {
-                return Some(format!("streams differ: expected `{a}`, found `{b}`"));
-            }
+    for (a, b) in first.streams.iter().zip(&other.streams) {
+        // Without a packet ffprobe may not know the finer points of a sound track.
+        let index = field(a, "index").and_then(|i| i.parse::<usize>().ok());
+        let silent = index.is_some_and(|i| first.silent.contains(&i) || other.silent.contains(&i));
+        let same = if silent {
+            [
+                "index",
+                "codec_type",
+                "codec_name",
+                "sample_rate",
+                "channels",
+            ]
+            .iter()
+            .all(|key| field(a, key) == field(b, key))
+        } else {
+            a == b
+        };
+        if !same {
+            return Some(format!("streams differ: expected `{a}`, found `{b}`"));
         }
+    }
+    if first.streams.len() != other.streams.len() {
         return Some(format!(
             "stream count differs: {} in the first segment, {} here",
             first.streams.len(),
@@ -926,6 +954,58 @@ mod tests {
 
     /// A segment with another codec refuses the join, and the message names that segment. Nothing
     /// is written, so the originals stay the answer.
+    /// A recording that died in its first seconds: its pictures are on disk, its sound was still on
+    /// the way. Seen on CI on 2026-12-31, where it refused the whole join.
+    #[test]
+    fn a_piece_without_sound_yet_is_joined_and_stays_in_step() {
+        if !have_ffmpeg() {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        }
+        let dir = temp_dir("silent");
+        let (whole, base) = (dir.join("whole.mkv"), dir.join("rec.mkv"));
+        let recovered = dir.join("rec (recovered).mkv");
+        segment(&whole, 1.5, "libx264");
+        segment(&recovered, 1.5, "libx264");
+        let drop_sound = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&whole)
+            .args(["-map", "0", "-c", "copy", "-bsf:a", "noise=drop=1"])
+            .arg(&base)
+            .status()
+            .unwrap();
+        assert!(drop_sound.success());
+        let first = probe_segment(Path::new("ffprobe"), &base).expect("a silent piece is fine");
+        assert_eq!(first.silent.len(), 1, "its sound track is there, and empty");
+
+        let joined = join_recording_segments(Path::new("ffmpeg"), &base, &mut |_| {})
+            .expect("the join")
+            .expect("two pieces");
+        assert_eq!(
+            probe_frames(&joined.output),
+            probe_frames(&base) + probe_frames(&recovered),
+            "every picture is kept"
+        );
+        let sound = Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "a", "-show_entries"])
+            .args(["packet=pts_time", "-of", "csv=p=0"])
+            .arg(&joined.output)
+            .output()
+            .unwrap();
+        let sound = String::from_utf8_lossy(&sound.stdout).into_owned();
+        let starts: f64 = sound
+            .lines()
+            .next()
+            .and_then(|l| l.trim_end_matches(',').trim().parse().ok())
+            .expect("the second piece's sound");
+        assert!(
+            (starts - first.duration_secs).abs() < 0.1,
+            "sound starts at {starts}, the second piece at {}",
+            first.duration_secs
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn mismatched_codec_refuses_and_names_the_segment() {
         if !have_ffmpeg() {

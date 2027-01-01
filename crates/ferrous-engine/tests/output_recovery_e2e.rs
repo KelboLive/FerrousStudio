@@ -610,6 +610,20 @@ fn a_record_recovery_restarts_the_vertical_companion_too() {
     let first_vertical_bytes = std::fs::metadata(&first_vertical).unwrap().len();
     assert!(first_vertical_bytes > 0, "the companion wrote nothing");
 
+    // Both files have to hold pictures before one of them is cut off, or there is nothing to join.
+    // A fixed wait was not always enough on a busy machine.
+    for path in [&first, &first_vertical] {
+        wait_for("pictures on disk", || {
+            let out = Command::new("ffprobe")
+                .args(["-v", "error", "-select_streams", "v", "-show_entries"])
+                .args(["packet=size", "-of", "csv=p=0"])
+                .arg(path)
+                .output()
+                .ok()?;
+            (out.stdout.iter().filter(|b| **b == b'\n').count() > 10).then_some(())
+        });
+    }
+
     // The main encoder dies (the muxer's feed is gone: the same shape as a device loss).
     let killed = kill_output(&engine, "Recording encoder");
 

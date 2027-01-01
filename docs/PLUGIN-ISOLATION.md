@@ -163,8 +163,9 @@ segment is joined into `… (joined).mkv` beside them by
   re-encoded; `-map 0` keeps every audio track.
 - **Compatibility.** Every segment is probed with `ffprobe` (streams: codec/profile/level/size/
   pix_fmt/colour/field order/aspect, audio rate/channels/layout, and the video extradata — SPS/PPS).
-  Any difference, an unreadable segment, or a stream with no packets refuses the **whole** join and
-  reports the segment and the first difference. A failed join removes only its partial output; every
+  Any difference, an unreadable segment, or one without pictures refuses the **whole** join and
+  reports the segment and the first difference. A sound track that is still empty is let through (a recording that
+  died in its first seconds): that piece is silent, and the next one is in step. A failed join removes only its partial output; every
   original stays byte-identical and is the answer.
 - **Where.** After `Output::stop()` on the recording finaliser thread, or on a `recording-join`
   helper thread when the engine itself gave up — never the render thread. Events: "Joining N

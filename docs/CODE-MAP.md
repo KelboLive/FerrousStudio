@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 359
-**Total lines:** 270,157
+**Total lines:** 270,251
 
 ## app
 
@@ -265,7 +265,7 @@ files is the most expensive thing a task can do.
 | file | lines | what it holds |
 |---|---:|---|
 | `crates\ferrous-engine\tests\record_e2e.rs` | 1481 | Records a few seconds of a test pattern through the full pipeline and |
-| `crates\ferrous-engine\tests\output_recovery_e2e.rs` | 943 | M3 acceptance: record/replay survive a failure, roll a new segment, never clobber a file, and |
+| `crates\ferrous-engine\tests\output_recovery_e2e.rs` | 957 | M3 acceptance: record/replay survive a failure, roll a new segment, never clobber a file, and |
 | `crates\ferrous-engine\tests\obs_recovery_e2e.rs` | 802 | M1 acceptance (`docs/PLUGIN-ISOLATION.md`): killing the OBS plugin host during stream+record. |
 | `crates\ferrous-engine\tests\device_loss_output_e2e.rs` | 695 | M2 stage 3 acceptance: running outputs survive a GPU device rebuild. |
 | `crates\ferrous-engine\tests\vertical_record_e2e.rs` | 345 | Vertical recording companion (`OutputMode::Both`): landscape mode leaves exactly one output, |
@@ -389,7 +389,7 @@ files is the most expensive thing a task can do.
 | file | lines | what it holds |
 |---|---:|---|
 | `crates\ferrous-output\src\lib.rs` | 5201 | AudioChunk, AudioFeed, new, Target, OutputConfig, tracks, tracks_from_mask, stream_muxer, stream_url, recording_path, +46 more |
-| `crates\ferrous-output\src\join.rs` | 1057 | JoinError, JoinOutcome, vertical_segments, joined_vertical_path, join_vertical_segments, recording_segments, joined_recording_path, join_recording_segments |
+| `crates\ferrous-output\src\join.rs` | 1137 | JoinError, JoinOutcome, vertical_segments, joined_vertical_path, join_vertical_segments, recording_segments, joined_recording_path, join_recording_segments |
 | `crates\ferrous-output\src\stats.rs` | 1022 | FailureClass, as_str, OutputFailure, OutputStats, set_secrets, scrub, bitrate_kbps, muxer_bytes, record_video_pts, record_video_span, +26 more |
 | `crates\ferrous-output\src\es_mux.rs` | 990 | EsKind, from_format, ffmpeg_format, EsMux, new, frame, next |
 | `crates\ferrous-output\src\convert.rs` | 856 | YuvLayout, ffmpeg_pix_fmt, frame_bytes, Converter, new, output_size, input_size, ready_made, output_bytes, convert |
