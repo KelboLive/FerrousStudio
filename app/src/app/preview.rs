@@ -972,8 +972,10 @@ impl FerrousApp {
         // Next to it, trying out what goes out.
         if self.can_rehearse() && room > 520.0 {
             let right = bar.right() - theme::SPACE_M - (bar.width() - room);
+            let wide = room > 900.0;
+            let need = REHEARSE_W + if wide { 84.0 } else { 0.0 };
             let at = Rect::from_min_max(
-                egui::pos2(right - REHEARSE_W, bar.top()),
+                egui::pos2(right - need, bar.top()),
                 egui::pos2(right, bar.bottom()),
             );
             let mut end = ui.new_child(
@@ -983,6 +985,15 @@ impl FerrousApp {
                     .id_salt("rehearse"),
             );
             self.rehearse_button(&mut end, theme::CONTROL_HEIGHT);
+            if wide {
+                end.add_space(theme::SPACE_XS);
+                let words = RichText::new("Not live")
+                    .font(theme::font_display(theme::TYPE_SECONDARY))
+                    .color(theme::muted());
+                let at = end.label(words).rect;
+                let dot = egui::pos2(at.left() - 11.0, at.center().y);
+                end.painter().circle_filled(dot, 4.0, theme::muted());
+            }
             ui.set_max_width((at.left() - ui.min_rect().left() - theme::SPACE_S).max(0.0));
         }
         let vert = self.editing_vertical();
