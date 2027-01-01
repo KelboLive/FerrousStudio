@@ -39,6 +39,9 @@ Newest first. What changed for people using the app. Older entries link to work 
 
 ### Fixed
 
+- **Display, window and game capture no longer skip a picture when two changes come close together.** The second one was
+  thrown away, and if nothing else moved it never showed, so a 30 fps video could stutter for seconds at a time. This went
+  into recordings, streams and Ferrous Link alike. In a test, 50 of 300 video pictures were lost before and none now.
 - **Display, window and game capture no longer stand still after the first moment.** On a screen without HDR, Ferrous
   Studio kept every picture Windows had room for, so on some PCs no new one could arrive and the capture stayed a still
   picture. Switching the source to DXGI worked around it.

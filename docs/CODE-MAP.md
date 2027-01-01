@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 360
-**Total lines:** 271,438
+**Total lines:** 271,595
 
 ## app
 
@@ -158,7 +158,7 @@ files is the most expensive thing a task can do.
 | file | lines | what it holds |
 |---|---:|---|
 | `crates\ferrous-capture\src\browser.rs` | 4146 | find_browser, wait_after, wait, failed, BrowserSource, CaptureSize, set, get, start, start_auto, +1 more |
-| `crates\ferrous-capture\src\wgc.rs` | 3452 | process_name_of, CloseReport, close_report, OpenReport, open_report, WgcSource, monitor, window, GameSource, new, +3 more |
+| `crates\ferrous-capture\src\wgc.rs` | 3608 | process_name_of, CloseReport, close_report, OpenReport, open_report, WgcSource, monitor, window, GameSource, new, +3 more |
 | `crates\ferrous-capture\src\dxgi.rs` | 2135 | PointerUpdate, DxgiDisplaySource, last_pointer, latest_cursor, monitor |
 | `crates\ferrous-capture\src\mfmedia.rs` | 1526 | MfMediaSource, start |
 | `crates\ferrous-capture\src\ffsource.rs` | 1404 | Input, needs_ffmpeg_for_alpha, input_args, parse_output_size, FfmpegSource, start, list_video_devices, list_audio_devices, parse_dshow_devices |
@@ -171,7 +171,7 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-capture\src\hdr.rs` | 674 | hdr_display, hdr_display_for, hdr_white_of, display_targets, Turn, of, size, ToneMapper, new, with_turn, +4 more |
 | `crates\ferrous-capture\src\resolve.rs` | 543 | Pick, DisplayKey, WindowKey, pick_display, pick_window, pick_camera, pick_legacy_index |
 | `crates\ferrous-capture\src\text.rs` | 495 | resolve_font, TextStyleConfig, render_text, TextSource, new, format_clock_duration, format_clock_time, ClockSource |
-| `crates\ferrous-capture\src\gpu_ring.rs` | 449 | HeldError, Rejected, SurfaceHold, new, HeldRing, size, take_high_water, take_dropped, outstanding, publish, +1 more |
+| `crates\ferrous-capture\src\gpu_ring.rs` | 450 | HeldError, Rejected, SurfaceHold, new, HeldRing, size, take_high_water, take_dropped, outstanding, publish, +1 more |
 | `crates\ferrous-capture\src\pool.rs` | 390 | CpuPool, take, track, trim_if_idle, retained_pictures, retained_bytes, mb, ProbeWindow, new, hwnd, +9 more |
 | `crates\ferrous-capture\src\activity.rs` | 332 | SourceActivity, ActivityGate, new, set, matches, video, audio, resume_generation, wait_for_video |
 | `crates\ferrous-capture\src\basic.rs` | 268 | ColorSource, new, ImageSource, open, TestPatternSource, frame_at |

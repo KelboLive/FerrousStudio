@@ -333,6 +333,9 @@ struct Shared {
     /// What the engine needs (AUDIT-CAPTURE finding 5). Hidden: keep the newest held GPU picture
     /// fresh at 0 copies, but skip the CPU readback and the copy fallback.
     activity: Arc<crate::ActivityGate>,
+    /// The newest picture came too soon after the one before and is waiting its turn (see
+    /// [`late_picture_due`]). Whoever samples the source wakes the capture thread for it.
+    late: Arc<AtomicBool>,
     /// Always-on proof of the publish path, used by the hardware test (and cheap enough to read).
     #[cfg(test)]
     counters: Arc<TestCounters>,
@@ -546,6 +549,8 @@ struct HandlerState {
     /// The newest frame of a hidden source whose pictures cost work to publish (HDR, or a read-back
     /// with GPU capture off). The work is done if and when the source is shown again.
     parked: Option<(Direct3D11CaptureFrame, (u32, u32))>,
+    /// The parked frame is not waiting for the source to be shown but for its turn.
+    parked_late: bool,
     /// The texture behind `latest_gpu`, which keeps it alive: a still window sends no new frame to a
     /// CPU consumer that turns up late.
     last: Option<(ID3D11Texture2D, (u32, u32))>,
@@ -584,6 +589,7 @@ impl HandlerState {
         Self {
             hdr_watch,
             parked: None,
+            parked_late: false,
             last: None,
             shared,
             device,
@@ -632,7 +638,20 @@ impl HandlerState {
         if !self.shared.activity.video() {
             return;
         }
-        let result = if let Some((frame, size)) = self.parked.take() {
+        let now = std::time::Instant::now();
+        let waits = self.parked_late
+            && !self
+                .next_frame
+                .is_none_or(|next| late_picture_due(now, next, self.shared.frame_gap));
+        if waits {
+            self.shared.late.store(true, Ordering::Relaxed);
+        } else if self.parked_late {
+            // It takes the slot it waited for, so the schedule stays where it was.
+            self.next_frame = accept_frame(now, self.next_frame, self.shared.frame_gap);
+        }
+        let parked = if waits { None } else { self.parked.take() };
+        let result = if let Some((frame, size)) = parked {
+            self.parked_late = false;
             self.process(frame, size)
         } else if self.shared.cpu_needed() && self.shared.latest.lock().is_none() {
             match self.last.clone() {
@@ -955,7 +974,12 @@ impl HandlerState {
             // A live window resize: the old surfaces are the wrong size. Recreate the pool with the
             // same number of buffers; outstanding held frames stay valid and are released normally.
             let _ = frame.Close();
-            pool.Recreate(d3d, format, POOL_SURFACES as i32, content)?;
+            pool.Recreate(
+                d3d,
+                format,
+                pool_surfaces(self.shared.hdr_white.is_some()),
+                content,
+            )?;
             self.pool_size = (content.Width, content.Height);
             self.held_ring = None;
             self.copy_ring = None;
@@ -985,7 +1009,11 @@ impl HandlerState {
             ) {
                 Some(next) => self.next_frame = Some(next),
                 None => {
-                    let _ = frame.Close();
+                    // Kept, not closed: when nothing moves after it, no other frame brings this
+                    // change (see `late_picture_due`).
+                    self.park(Some((frame, size)));
+                    self.shared.late.store(true, Ordering::Relaxed);
+                    self.parked_late = true;
                     return Ok(());
                 }
             }
@@ -1004,6 +1032,8 @@ impl HandlerState {
 
     /// Replaces the parked frame, giving the old one back to Windows.
     fn park(&mut self, frame: Option<(Direct3D11CaptureFrame, (u32, u32))>) {
+        self.parked_late = false;
+        self.shared.late.store(false, Ordering::Relaxed);
         if let Some((old, _)) = std::mem::replace(&mut self.parked, frame) {
             let _ = old.Close();
         }
@@ -1409,8 +1439,13 @@ fn setup_session(
         // SAFETY: plain thread-local query.
         unsafe { GetCurrentThreadId() }
     };
-    let pool = Direct3D11CaptureFramePool::Create(d3d.get(), format, POOL_SURFACES as i32, size)
-        .map_err(|e| anyhow::anyhow!("frame pool: {e}"))?;
+    let pool = Direct3D11CaptureFramePool::Create(
+        d3d.get(),
+        format,
+        pool_surfaces(shared.hdr_white.is_some()),
+        size,
+    )
+    .map_err(|e| anyhow::anyhow!("frame pool: {e}"))?;
     let session: GraphicsCaptureSession = pool
         .CreateCaptureSession(&item)
         .map_err(|e| anyhow::anyhow!("capture session: {e}"))?;
@@ -1759,7 +1794,53 @@ fn accept_frame(
     Some(next)
 }
 
+/// Whether a picture that came too soon after the one before should be shown now.
+///
+/// Windows sends a frame only when something changed. Two changes close together (a caret blinks, then
+/// a video shows its next picture) make two frames inside one gap, and the second is over the cap. It
+/// used to be thrown away, and if nothing else moved, the video's picture never appeared: the one
+/// before stood for twice as long. Now it waits. While the screen keeps moving, a newer frame takes
+/// its place at the next slot, so it is only used once that frame is clearly not coming: half a gap
+/// after the slot.
+fn late_picture_due(
+    now: std::time::Instant,
+    next: std::time::Instant,
+    gap: std::time::Duration,
+) -> bool {
+    now >= next + gap / 2
+}
+
+/// How many surfaces Windows needs for the capture (see [`POOL_SURFACES`]). On an HDR display no
+/// surface is held for the compositor: one may be parked, one arrives, one is being drawn.
+fn pool_surfaces(hdr: bool) -> i32 {
+    if hdr {
+        3
+    } else {
+        POOL_SURFACES as i32
+    }
+}
+
 impl WgcSource {
+    /// Wakes the capture thread when a picture is waiting its turn (see [`late_picture_due`]).
+    fn nudge(&self) {
+        if !self.shared.late.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(session) = &self.session {
+            self.shared.late.store(false, Ordering::Relaxed);
+            // SAFETY: a plain post to the capture thread's own queue; it fails harmlessly once that
+            // thread has ended.
+            unsafe {
+                let _ = PostThreadMessageW(
+                    session.thread_id,
+                    WM_SHOWN,
+                    WPARAM::default(),
+                    LPARAM::default(),
+                );
+            }
+        }
+    }
+
     /// Starts a raw WGC session: the frame pool holds [`POOL_SURFACES`] surfaces, so the callback can
     /// publish the API surface itself and keep it out of the pool until the consumer is done.
     fn start(
@@ -1791,6 +1872,7 @@ impl WgcSource {
             idle_cpu,
             stats_on: std::env::var("FERROUS_CAPTURE_STATS").is_ok_and(|v| v == "1"),
             activity: Arc::new(crate::ActivityGate::new()),
+            late: Arc::new(AtomicBool::new(false)),
             pool_pictures: Arc::new(AtomicU64::new(0)),
             pool_bytes: Arc::new(AtomicU64::new(0)),
             idle_trims: Arc::new(AtomicU64::new(0)),
@@ -1945,6 +2027,7 @@ impl WgcSource {
 
 impl Source for WgcSource {
     fn latest_frame(&mut self) -> Option<VideoFrame> {
+        self.nudge();
         // Someone wants the picture on the CPU: in GPU mode a consumer the GPU path can't serve, and
         // with GPU capture off the compositor itself. Either way it keeps (or wakes) the CPU copies,
         // and an unpolled window/game source can idle them.
@@ -1956,6 +2039,7 @@ impl Source for WgcSource {
     }
 
     fn latest_gpu_frame(&mut self) -> Option<VideoFrame> {
+        self.nudge();
         if !self.shared.gpu_on() {
             return None;
         }
@@ -1971,6 +2055,7 @@ impl Source for WgcSource {
     }
 
     fn poll(&mut self) {
+        self.nudge();
         // With the GPU path off the compositor is the CPU consumer: an unpolled window or game
         // capture would stop making pictures, and a resting scene would never see the next one.
         if !self.shared.gpu_on() {
@@ -2674,6 +2759,7 @@ mod tests {
             idle_cpu: false,
             stats_on: false,
             activity: Arc::new(crate::ActivityGate::new()),
+            late: Arc::new(AtomicBool::new(false)),
             counters: Arc::default(),
             pool_pictures: Arc::new(AtomicU64::new(0)),
             pool_bytes: Arc::new(AtomicU64::new(0)),
@@ -2881,6 +2967,76 @@ mod tests {
         let next = accept_frame(t0, None, gap).expect("the first frame is taken");
         assert!(accept_frame(t0 + gap / 2, Some(next), gap).is_none());
         assert!(accept_frame(t0 + gap, Some(next), gap).is_some());
+    }
+
+    /// A 30 fps video beside something else that changes just before every other picture of it: every
+    /// picture of the video has to be seen, in the same order, without going over the cap.
+    #[test]
+    fn a_change_right_after_another_still_shows() {
+        let gap = frame_gap(60, 0);
+        let ms = |v: f64| std::time::Duration::from_secs_f64(v / 1000.0);
+        let t0 = std::time::Instant::now();
+        // (when, which picture of the video is on screen from then on)
+        // The first frame starts the schedule; the video runs 10 ms behind it.
+        let mut arrivals = vec![(ms(0.0), 0)];
+        for i in 0..300u32 {
+            let at = 10.0 + f64::from(i) * 1000.0 / 30.0;
+            if i > 0 && i % 2 == 0 {
+                arrivals.push((ms(at - 6.0), i - 1));
+            }
+            arrivals.push((ms(at), i));
+        }
+        let run = |keep_late: bool| {
+            let (mut next, mut late, mut shown) = (None, None, Vec::new());
+            let mut arrivals = arrivals.iter().peekable();
+            // The compositor asks every 60th of a second; the steps in between are for arrivals.
+            for step in 0..10_100u32 {
+                let now = ms(f64::from(step));
+                while let Some((_, picture)) = arrivals.next_if(|(at, _)| *at <= now) {
+                    match accept_frame(t0 + now, next, gap) {
+                        Some(n) => {
+                            next = Some(n);
+                            late = None;
+                            shown.push((now, *picture));
+                        }
+                        None => late = Some(*picture),
+                    }
+                }
+                let asks = step % 50 == 0 || step % 50 == 17 || step % 50 == 34;
+                if let (true, true, Some(picture), Some(n)) = (keep_late, asks, late, next) {
+                    if late_picture_due(t0 + now, n, gap) {
+                        next = accept_frame(t0 + now, next, gap);
+                        late = None;
+                        shown.push((now, picture));
+                    }
+                }
+            }
+            shown
+        };
+        let seen = |shown: &[(std::time::Duration, u32)]| {
+            let mut pictures: Vec<u32> = shown.iter().map(|(_, p)| *p).collect();
+            assert!(pictures.is_sorted(), "never back in time");
+            pictures.dedup();
+            pictures.len()
+        };
+        assert_eq!(seen(&run(false)), 250, "what it used to lose");
+        let shown = run(true);
+        assert_eq!(seen(&shown), 300, "every picture");
+        assert!(shown.len() <= 610, "over the cap: {}", shown.len());
+    }
+
+    /// While the screen keeps moving, a waiting picture never jumps in ahead of the newer one.
+    #[test]
+    fn a_waiting_picture_does_not_disturb_steady_motion() {
+        let gap = frame_gap(60, 0);
+        let t0 = std::time::Instant::now();
+        let next = accept_frame(t0, None, gap).expect("the first frame is taken");
+        assert!(
+            !late_picture_due(next, next, gap),
+            "its slot has only begun"
+        );
+        assert!(!late_picture_due(next + gap / 4, next, gap));
+        assert!(late_picture_due(next + gap / 2, next, gap));
     }
 
     #[test]

@@ -26,7 +26,8 @@ Smoother video, a steadier TikTok LIVE chat, and updates you can install from in
   took a second too long.
 - **Picture and sound line up, from start to end.** On NVIDIA cards they could start slightly apart and slip further when
   the graphics card was busy.
-- **Display, window and game capture no longer freeze** on a still picture, which could happen on screens without HDR.
+- **Display, window and game capture no longer freeze** on a still picture, which could happen on screens without HDR,
+  and no longer skip a picture when two changes come close together.
 - **Short recordings keep their sound.** One stopped in its first five seconds or so could be silent.
 - **Interrupted recordings are joined again reliably,** vertical ones too.
 - **TikTok LIVE chat no longer bounces** when a room is busy, and nothing is missed while the app is minimized.

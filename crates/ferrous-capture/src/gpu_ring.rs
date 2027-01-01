@@ -36,8 +36,9 @@ pub(crate) const MAX_HELD: usize = 3;
 /// How many surfaces a capture API's pool needs. Each lane keeps its last surface until a *newer*
 /// frame replaces it, so with only [`MAX_HELD`] of them every surface ends up in a lane, the API has
 /// nothing left to draw the next frame into, and no frame ever comes to free one: the picture stands
-/// still for good after three frames. One more means there is always somewhere for the next to land.
-pub(crate) const POOL_SURFACES: usize = MAX_HELD + 1;
+/// still for good after three frames. So there is one more for the next to land in, and one for the
+/// picture that may be waiting its turn (see `wgc::late_picture_due`).
+pub(crate) const POOL_SURFACES: usize = MAX_HELD + 2;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -388,8 +389,8 @@ mod tests {
             let mut on_screen = None;
             (0..600)
                 .take_while(|_| {
-                    // The picture on screen is in a lane too, so the lanes are all that is open.
-                    let open = lanes.iter().flatten().count();
+                    // The picture on screen is in a lane too. One more may be waiting its turn.
+                    let open = lanes.iter().flatten().count() + usize::from(surfaces > MAX_HELD);
                     if open >= surfaces {
                         return false;
                     }
