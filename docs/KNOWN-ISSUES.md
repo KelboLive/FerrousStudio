@@ -9,6 +9,10 @@ What doesn't work yet, or hasn't been proven, in Ferrous Studio 1.3. If you hit 
   **Run anyway**. [SECURITY.md](../SECURITY.md) shows how to check that your download is the real one.
 - **Older than Windows 10 version 1903 won't work.** Screen capture needs a Windows feature that arrived with it.
 
+- **Version 1.3.0 and older can't update from inside the app.** They say the update's signature is wrong, because the key
+  for it was replaced in 1.3.1. Download the new version by hand once. 1.3.1 tells you about a new version, but you install
+  it yourself.
+
 ## Not tried yet
 
 Ferrous Studio is developed on Windows 11 with NVIDIA RTX cards. These should work, but nobody has confirmed it:
@@ -19,6 +23,8 @@ Ferrous Studio is developed on Windows 11 with NVIDIA RTX cards. These should wo
   Windows' **Graphics settings**.
 - Recording or streaming in 4K at 60 fps.
 - The virtual camera in other apps.
+- **Update now** on a real release. 1.3.2 is the first version that has it, so the first real update with it is the next one.
+  If it fails, the old version opens again; download the installer and run it over the old version.
 
 If you use one of these, a note on how it went really helps. [HARDWARE.md](HARDWARE.md) has the full list.
 
@@ -35,6 +41,8 @@ If you use one of these, a note on how it went really helps. [HARDWARE.md](HARDW
 | AV1 | Recording in AV1 needs MKV, MP4 or fragmented MP4. Replay clips use HEVC or H.264 instead. |
 | Twitch | Only takes H.264. Ferrous Studio warns you before you go live with something else. |
 | Ferrous Link | Use the same version on both PCs. Without a PIN, anyone on your network can watch. Only **Your whole picture** is encoded straight on an NVIDIA card; a single source or scene goes through FFmpeg. |
+| Ferrous Link and the mouse pointer | On **Lowest delay**, moving the mouse over a still screen sends a whole new picture each time. The receiving PC works harder while you move it: 15 to 20 % of an RTX 2070 SUPER, against 1 to 2 % when nothing moves. |
+| Fast screens | 60 pictures a second only fit evenly into 120, 180, 240, 360 and 480 Hz. At 144 or 165 Hz the steps still differ a little. |
 | Hotkeys | They may not work while Ferrous Studio is hidden in the tray. |
 | Stream Deck and similar | The common requests work: scenes, sources, mute, volume, recording, streaming, replay and Studio Mode. [The full list](REMOTE.md). |
 | TikTok LIVE | Broadcasting needs a Streamlabs account linked to your TikTok and LIVE access. Chat can watch any username. Replies are copied and opened on TikTok; the dock does not send or moderate messages. Pins and question status are local. Earnings are estimates. |

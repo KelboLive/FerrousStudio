@@ -11,13 +11,23 @@ It checks once when the app starts, unless you turn that off in **Settings → G
 1. The app fetches two small files from this repository's releases: `update.json`, which names the newest version, and
    `update.json.sig`, its signature.
 2. It checks the signature against a public key built into the app, before reading anything in the file.
-3. If the version is newer and the manifest carries an installer or portable asset for this build, the toast offers
-   **Update now**: the asset is downloaded to a temporary file, its size and SHA-256 are verified with
-   `ferrous_update_verify_asset_json` (and re-verified immediately before launching), then the installer runs silently
-   or, for a portable copy, a helper swaps the files once the app exits. Any failure deletes the download and reports;
-   nothing is claimed installed until the installer exits successfully. If the manifest has no asset for this build,
-   the toast only offers to open the release page. If anything is wrong, it says so. It never says "up to date" when
-   it couldn't check.
+3. If the version is newer and the file names an installer or portable zip for this build, the message offers
+   **Update now**. Otherwise it only offers to open the release page. If anything is wrong, it says so. It never says "up
+   to date" when it couldn't check.
+4. **Update now** refuses while a stream, a recording or the replay buffer runs, because installing closes the app.
+   Otherwise it downloads the file to a temporary folder and checks its size and SHA-256
+   (`ferrous_update_verify_asset_json`).
+5. It starts a hidden PowerShell helper and closes the app. The helper waits for the app to exit, then:
+   - **installed copy:** checks the SHA-256 again, runs the installer silently (Windows asks for administrator rights), and
+     opens the new version;
+   - **portable copy:** copies the new files over the old ones and opens the new version.
+
+   If that fails, or the user says no to Windows, the old version opens again and the reason is added to `update.log` in
+   the settings folder.
+
+The helper is the only program the app lets outlive it (`spawn_outlives_us` in `app/src/job.rs`); everything else it
+starts is ended with it. The app can't run the installer itself: a plain child process can't be given administrator rights,
+and the installer can't replace a program that is waiting for it.
 
 | Builds | Read from the release tagged |
 |---|---|

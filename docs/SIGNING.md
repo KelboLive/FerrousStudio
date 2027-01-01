@@ -314,9 +314,9 @@ Signing the binaries does **not** make that feed trustworthy:
 signature from the channel, verifies the signature over the **exact bytes** with
 a public key compiled into the shell, and reports. When the manifest carries a
 downloadable asset for this build, the toast's **Update now** button downloads
-it, verifies size and SHA-256 with `ferrous_update_verify_asset_json`, re-verifies
-immediately before launching, and installs silently (installer) or by file swap
-(portable). The feed key is separate from the Authenticode
+it, verifies size and SHA-256 with `ferrous_update_verify_asset_json`, closes the
+app, and a helper re-checks the hash and installs silently (installer) or swaps
+the files (portable). The feed key is separate from the Authenticode
 certificate: `D:\FerrousStudio-Pins\signing\update-ed25519.key`, key id
 `77be37c59bb991db` (rotation key, generated 2026-12-31; the original key
 `364410d52fe9f547` was lost and is kept trusted only so old manifests still

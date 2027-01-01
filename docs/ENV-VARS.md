@@ -52,7 +52,7 @@ a default.
 | `FERROUS_COMPOSE_BASE` | `crates\ferrous-engine\src\lib.rs:7127` |
 | `FERROUS_CONFIG_DIR` | `crates\ferrous-core\src\paths.rs:13`, `crates\ferrous-engine\tests\startup_s6_marks.rs:54` |
 | `FERROUS_DAMAGE_DEBUG` | `crates\ferrous-render\src\gpu.rs:3433` |
-| `FERROUS_DOCK_SCRUB` | `app\src\app\mod.rs:694` |
+| `FERROUS_DOCK_SCRUB` | `app\src\app\mod.rs:698` |
 | `FERROUS_ENCODER_SLOT_SHARED` | `crates\ferrous-render\src\gpu.rs:1161` |
 | `FERROUS_FAKE_BAD_EPOCH` | `crates\ferrous-engine\tests\obs_recovery_e2e.rs:199` |
 | `FERROUS_FAKE_CRASH` | `crates\ferrous-engine\tests\obs_recovery_e2e.rs:176` |
@@ -96,7 +96,7 @@ a default.
 | `FERROUS_NVENC_TUNING` | `crates\ferrous-nvenc\src\lib.rs:621` |
 | `FERROUS_OBS_DIR` | `crates\ferrous-obs\src\lib.rs:61` |
 | `FERROUS_OBS_HOST` | `crates\ferrous-obs\src\lib.rs:41`, `crates\ferrous-obs\tests\host_requests.rs:549` |
-| `FERROUS_PERF_LOG` | `app\src\app\mod.rs:1445`, `crates\ferrous-engine\src\lib.rs:7093`, `crates\ferrous-link\src\receiver.rs:3925`, `crates\ferrous-link\src\sender.rs:2659`, `crates\ferrous-output\src\lib.rs:1375`, `crates\ferrous-sysmon\src\lib.rs:146` |
+| `FERROUS_PERF_LOG` | `app\src\app\mod.rs:1470`, `crates\ferrous-engine\src\lib.rs:7093`, `crates\ferrous-link\src\receiver.rs:3925`, `crates\ferrous-link\src\sender.rs:2659`, `crates\ferrous-output\src\lib.rs:1375`, `crates\ferrous-sysmon\src\lib.rs:146` |
 | `FERROUS_PNG_BENCH_URL` | `crates\ferrous-capture\src\browser.rs:2826` |
 | `FERROUS_PROBE_ROW` | `crates\ferrous-capture\src\mfmedia.rs:1407` |
 | `FERROUS_REBUILD_EXPERIMENT` | `crates\ferrous-render\src\gpu.rs:3107` |

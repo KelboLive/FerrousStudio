@@ -19,6 +19,11 @@ gh attestation verify FerrousStudio-<version>-Setup.exe --repo KelboLive/Ferrous
 The workflow pins Rust, FFmpeg, cargo-deny/nextest and every GitHub Action by commit SHA. FFmpeg's
 exact build and corresponding source are listed in [`docs/FFMPEG_SOURCE.md`](docs/FFMPEG_SOURCE.md).
 
+## Updates inside the app
+
+**Update now** only installs what a signed file names. The app checks the signature against a key built into it, and the
+size and SHA-256 of the download before it installs. [`docs/UPDATE-CHANNEL.md`](docs/UPDATE-CHANNEL.md) has the details.
+
 ## Scope
 
 Ferrous Studio runs with the privileges of the user, captures the screen and microphone, loads

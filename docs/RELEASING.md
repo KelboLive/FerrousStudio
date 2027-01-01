@@ -64,6 +64,9 @@ gh attestation verify FerrousStudio-X.Y.Z-Setup.exe --repo KelboLive/FerrousStud
 Without this step, nobody's app will say there is a new version. It needs the private update key, so only the owner can
 do it: [UPDATE-CHANNEL.md](UPDATE-CHANNEL.md#publishing-a-new-version).
 
+Then open the previous version and choose **Update now**, on an installed and on a portable copy. It should close, install
+and open the new version, with settings and scenes intact. Nothing else tests this from start to finish.
+
 ## 6. winget (optional)
 
 1. Copy `winget/manifests/k/KelboLive/FerrousStudio/<previous>` to `<version>`. Set `MinimumOSVersion` to `10.0.18362.0`

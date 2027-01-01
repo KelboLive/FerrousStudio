@@ -61,6 +61,7 @@ A source is anything in your picture. Press **+** in the Sources panel:
 | **Video Capture Device** | A webcam or capture card |
 | **Application Audio** | The sound of one app |
 | **Image**, **Media**, **Text**, **Color** | Pictures, videos and music, words, a plain background |
+| **Clock** | The time, a countdown or a stopwatch |
 | **Browser** | Alerts, chat and other web pages |
 | **Scene** | One of your scenes inside another |
 | **Ferrous Link** | The picture from another PC |
@@ -69,6 +70,8 @@ A source is anything in your picture. Press **+** in the Sources panel:
 Plugins, and OBS plugins if you have OBS, have groups of their own. **Use one I already have** adds a copy of a source from
 another scene without capturing it twice.
 
+**Media** can be paused, restarted and moved to another moment while it plays: the controls are in its properties.
+
 **Browser pages** share one browser, and a page keeps running while you change its settings. One that crashes is started
 again by itself, less often each time it fails.
 
@@ -76,18 +79,14 @@ A browser source has a **GPU handoff (experimental)** switch: the page renders i
 handed straight from the graphics card instead of copied through memory every frame. It falls back to the normal path
 on its own when the session can't host a webview or the host fails. In the source's properties, you can enable it for all fixed-size browser sources in the collection at once; auto-sized sources are skipped. Undo restores the collection. A settled page, CSS, frame-rate or capture-size edit restarts the GPU host, which reloads the page.
 
-TikTok LIVE chat uses Ferrous Studio's **Animations** switch for chat, join and gift entrances, even when Windows animation effects are off. Message timestamps use 12-hour time.
-Large gifts appear at the top first. Use **Thanked**, **Later** or **Skip** beneath the spotlight. Its receipt enters chat as the celebration leaves. The composer’s gift shortcut selects gift receipts. Press Enter in the draft field to copy the message and open the current room on TikTok. Chat options include the repost reminder. Select the watched username or **Watch another LIVE** in Chat options to switch accounts at any time.
-Large gifts open a Radiant Wings spotlight in tall docks and a horizontal card in shorter docks. The animation follows the configured gift timer and stays still with reduced motion. Viewer and diamond totals stay above the full spotlight. Estimated earnings appear only when enabled. The selected filter has a violet background and questions have a teal tint. Recent room activity appears between the filters and chat when there is room.
-Chat options can show the expanded graph and supporters in place of the compact counters.
-
 **On the preview:** drag to move, drag the corners to resize, and hold **Alt** while dragging an edge to crop. The round
 handle turns it. Sources snap to edges and to each other.
 
 **Right-click a source** for filters, transform, order, locking and more. The buttons under the preview do the most common
 ones.
 
-**Filters** for the picture include chroma key, background removal and color correction. For sound there is noise
+**Filters** for the picture include chroma key, background removal, color correction, sharpen and
+invert. For sound there is noise
 suppression, gate, compressor, limiter and VST3 effects.
 
 **Ctrl+Z** takes back what you did to your scenes, including volumes.
@@ -115,7 +114,7 @@ between **Vertical** and **Horizontal**.
 Choose your microphone and desktop sound in **Settings → Audio**, and which headphones to listen through.
 
 **Is it loud enough?** The top of the mixer says so in words, from too quiet to too loud. Click it for how much to turn
-things up or down. If it says the loudest parts may crackle, turn something down.
+things up or down. It goes by the last 30 seconds of sound, so make a change, give it half a minute, and look again. If it says the loudest parts may crackle, turn something down.
 
 **Tracks.** Every source can go on any of 6 tracks, so your game, voice and music end up separate for editing. Pick the
 tracks to record in **Settings → Recording**.
@@ -136,6 +135,10 @@ microphone while they play.
   about how many GB an hour takes.
 - **Encoder.** One on your graphics card leaves your processor free for the game. The app only offers what passed a test
   on your PC.
+
+**Markers** remember a moment while you record. Press **Add marker** in Controls, or give **Add Recording Marker** a hotkey.
+When you stop, the times are saved beside the recording, in a file that ends in `.chapters.txt`. Paste them into a YouTube
+description to get chapters: YouTube also wants a first line at `00:00:00`, so add that one yourself.
 
 **Replay buffer** keeps the last seconds in memory. Start it in Controls, and when something great happens press
 **Save Replay**. Give it a hotkey in **Settings → Hotkeys**. It can save a vertical clip too.
@@ -176,13 +179,24 @@ You need a Streamlabs account linked to your TikTok, and LIVE access from TikTok
 3. If it says your microphone is muted, press **Unmute**. Then press **Go LIVE on TikTok**. The app opens the room and fills in the key.
 4. **End LIVE** stops the stream and closes the room.
 
-**TikTok LIVE Chat** shows chat, gifts and follows. Enter any username to watch that account. Select the watched username or **Watch another LIVE** in Chat options to switch; recent accounts and **My LIVE** are also available.
+**TikTok LIVE Chat** shows chat, gifts and follows, yours or anyone's:
 
-Scroll up or select message text to pause reading. **Resume live** returns to the latest messages and shows how many arrived while paused. Right-click a message or its sender to copy text or the handle, pin it locally, show that viewer's messages, draft a reply, or manage a question. Answered and dismissed questions leave the Questions tab; **Undo** restores the last change. Pins and question status are local to this chat session.
+- **Watch someone.** Type any username. To switch, select the name at the top, or choose **Watch another LIVE** in Chat
+  options. Recent accounts and **My LIVE** are there too.
+- **Pause to read.** Scroll up or select some text. **Resume live** takes you back and shows how many messages came in.
+- **Right-click** a message or a name to copy it, pin it, see only that viewer's messages, draft a reply or manage a
+  question. Answered and dismissed questions leave the **Questions** tab, and **Undo** brings the last one back. Pins and
+  questions are only on your PC, and only for this chat session.
+- **Big gifts** get a moment at the top. **Thanked** takes the gift off your thank-you list, **Later** moves it behind the
+  next one, and **Skip** ends the moment but keeps it on the list. It lasts seven seconds; choose three to twenty in Chat
+  options. When many gifts arrive at once, each one is shorter.
+- **The box at the bottom is a draft.** Enter copies your message and opens the LIVE on TikTok, where you paste it. The app
+  doesn't send it for you.
+- **Earnings are an estimate** from the dollars per diamond you set, not what TikTok will pay. They only show if you turn
+  them on.
 
-Chat options group appearance, activity, gift celebrations, estimated earnings and repost reminders. Gift spotlights default to seven seconds; choose three to twenty seconds. Busy queues shorten the duration automatically. The card shows its remaining time and queued gifts. **Later** moves the current celebration behind the next one, **Skip** ends the current spotlight while keeping its thank-you entry, and **Thanked** removes it from the thank-you list. The activity strip distinguishes joins in the last minute from gifts in this session.
-
-The composer is a draft: Enter copies it and opens the watched LIVE on TikTok. It does not send directly. Earnings use your configured USD-per-diamond rate and are an estimate, not a confirmed payout.
+Chat options also hold the graph, your top supporters, the repost reminder and how it looks. Movement follows
+**Animations** in Settings. The chat keeps counting while Ferrous Studio is minimized.
 
 ## 10. Two PCs with Ferrous Link
 
@@ -242,7 +256,7 @@ readers get names for the controls. Tab moves between them, and Space or Enter p
 
 ## 13. Fixing problems
 
-The same answers are in the app under **Help → Troubleshooting**.
+Most of these answers are also in the app under **Help → Troubleshooting**.
 
 | Problem | What to try |
 |---|---|
@@ -253,6 +267,7 @@ The same answers are in the app under **Help → Troubleshooting**.
 | "Another app is keeping your speakers to itself" | Close other sound apps, or run `mmsys.cpl`, open the device's **Advanced** page and untick **Allow applications to take exclusive control of this device** |
 | Recordings are huge | Choose **Balanced** or **Small files** under Quality |
 | A recording won't open | Try VLC. Some players don't know every format |
+| An update didn't install | The old version opens again. The reason is in `update.log` (**File → Open config folder**). Download the installer and run it over the old version |
 | The stream key is refused | Copy it again: they are long and easy to cut short. Check that the service is the right one |
 | I can't find a recording | **Recordings folder** in Controls opens it |
 | Something disappeared | **Ctrl+Z**. For a panel, look in the Docks menu, where you can also reset the layout |
@@ -268,5 +283,10 @@ folder unless you choose another.
 
 There is no account and no tracking. [Privacy](../PRIVACY.md) lists everything the app connects to.
 
-To update, run the new installer over the old version, or replace the files of the portable version. Your settings and
-scenes stay. The app can tell you about a new version, but never installs one by itself.
+When there is a new version, the app tells you. Click **Update now** to have it downloaded, checked and installed: Ferrous
+Studio closes, Windows may ask for permission, and it opens again. It never updates without that click, and not while you
+are live or recording. To look for one yourself, choose **Help → Check for updates…**.
+
+You can also run the new installer over the old version, or replace the files of the portable version. Either way your
+settings and scenes stay. **Don't uninstall first:** the uninstaller asks whether to delete your settings, and **Yes**
+removes your scenes too.

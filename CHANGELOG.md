@@ -3,50 +3,54 @@
 Newest first. What changed for people using the app. Older entries link to work logs that are now in
 [`docs/archive`](docs/archive/README.md).
 
-## Unreleased
+## v1.3.2 - 2027-01-01
 
-- **TikTok LIVE chat no longer bounces in a busy room.** Once a chat held 2,000 messages, every new one snapped the whole
-  list up by a row and let it slide back down. New messages also squashed and pushed each other when several came
-  together. Now they arrive at full size, at the same pace, and the list only ever glides up.
+### New
+
+- **Update now.** When there is a new version, Ferrous Studio can download it, check it, install it and open again. It
+  only does that when you click **Update now**, and not while you are live or recording.
+- **Clock source.** The time, a countdown or a stopwatch, with the same font, color and outline choices as Text.
+- **Recording markers.** Press **Add marker** in Controls while you record, or give **Add Recording Marker** a hotkey.
+  When you stop, the times are saved beside the recording in a `.chapters.txt` file, ready for YouTube.
+- **Pause, restart and move through media.** A media source's properties show where it is, with Pause, Restart and a
+  position slider.
+- **Invert and Sharpen** filters.
+- **Bigger TikTok gift moments.** Large gifts unfold glowing wings around the gift. The card shows the time left and how
+  many gifts are waiting. **Later** moves it behind the next one, **Skip** keeps it on your thank-you list, and
+  **Thanked** takes it off.
+- A **Buy me a coffee** link at the bottom of the Help menu.
+
+### Better
+
+- **Smoother motion when capturing a fast display.** On screens above 120 Hz, display, window and game capture took their
+  60 pictures a second at uneven moments, so motion stuttered slightly. On 180, 240, 360 and 480 Hz the steps are now equal,
+  and on 144 and 165 Hz they are closer.
 - **A busy TikTok LIVE chat uses much less of the graphics card.** **Settings → Appearance → Window frame rate** now
   covers everything that moves in the window. Animations used to skip it, and could redraw the whole window more than
-  600 times a second. Floating hearts no longer send new letters to the card on every frame either.
+  600 times a second.
+- **The advice on stream volume follows what you do.** It goes by the last 30 seconds of sound instead of the average
+  since the stream or the app started, which hardly moved after you turned something up. It also no longer asks you to
+  turn up a source whose slider is already at the top.
+- **Cleaner sound** from devices that run at 44.1 kHz. High notes keep their level.
+- **Ferrous Link's Lowest delay uses about a fifth less network** for new links, with a picture quality of 88 instead of
+  92. Links you already made keep theirs. A link's details also show how many pictures were sent and how they were made.
+- The TikTok LIVE counters fade softly from one number to the next. The digits used to be cut off while they changed.
+- Dialogs, buttons and text sizes match across the app.
+
+### Fixed
+
+- **Recordings and streams keep their last moments, and stop about a second sooner.** With NVIDIA encoding, Stop was not
+  noticed while pictures were still coming in. Ferrous Studio gave up waiting after a second, and the newest pictures
+  (about a fifth of a second) never reached the file, so the picture ended before the sound.
+- **A recording that was interrupted is joined again reliably,** including its vertical one, and one that was interrupted
+  in its first seconds.
+- **TikTok LIVE chat no longer bounces in a busy room.** Once a chat held 2,000 messages, every new one snapped the whole
+  list up by a row and let it slide back down. It also stays put while you resize its panel.
 - **TikTok LIVE counts everything while Ferrous Studio is minimized.** A busy room filled the chat's waiting line in about
   a quarter of an hour, and later messages, gifts and diamonds were lost.
 - **Browser sources no longer get stuck on an old picture after a change.** On a busy PC, a new address, size or CSS could
   leave the old page showing for 30 seconds. The first picture of a page, or the news that it crashed, could also be missed.
-- **A recording that was interrupted in its first seconds is joined too.** Its first piece could have pictures but no sound
-  yet, and then the pieces were left apart.
-- **Smoother motion when capturing a fast display.** On screens above 120 Hz, display, window and game capture took their
-  60 pictures a second at uneven moments, so motion stuttered slightly. On 180, 240, 360 and 480 Hz the steps are now equal,
-  and on 144 and 165 Hz they are closer.
-- **Recordings and streams keep their last moments, and stop about a second sooner.** With NVIDIA encoding, Stop was not
-  noticed while pictures were still coming in. Ferrous Studio gave up waiting after a second, and the newest pictures
-  (about a fifth of a second) never reached the file, so the picture ended before the sound.
-- **The advice on stream volume follows what you do.** It goes by the last 30 seconds of sound instead of the average
-  since the stream or the app started, which hardly moved after you turned something up. It also no longer asks you to
-  turn up a source whose slider is already at the top.
-- The TikTok LIVE counters fade softly from one number to the next. The digits used to be cut off while they changed.
-
-- **A recovered 9:16 recording is joined reliably.** When a recording was interrupted and recovered, its vertical
-  companion was joined while its own FFmpeg still had the file open, so the join failed or found nothing, and
-  nothing said so. The join now waits for the companion to close, and says so when there is nothing to join.
-
-- Large TikTok gifts unfold cyan and rose wings around the gift artwork. Short docks keep a horizontal celebration. Reduced motion holds the wings still. Selected filters, questions and live totals have distinct accents.
-
-- Gift celebrations now show remaining time and queued gifts. **Later** rotates a celebration behind the next gift, **Skip** releases its receipt while keeping it available to thank, and **Thanked** removes it from the thank-you list.
-- **Dialogs and controls look more consistent.** Confirm dialogs (resize, go-live, rename, pre-flight, update install) now share one sheet frame and footer style instead of each using default egui chrome; second-line text uses a named 13 pt ramp step instead of scattered literals, and several body buttons use the shared kit buttons.
-- **Ferrous Link's default JPEG quality is now 88 instead of 92.** Measured on loopback at 1080p60, q88 uses 23 % fewer bytes than q92 (228 vs 295 KB per picture) with the same hand-off latency as q85 (17 ms vs 34 ms) while keeping 1.1 dB more picture quality than q85. Existing links keep their saved quality; new links and switching back to JPEG use 88. q92 is still selectable.
-- **Updates install in-app.** When a signed update offers a downloadable asset for this build, the notification now has an **Update now** button that downloads, verifies (size and SHA-256, re-checked before launch) and installs the update right away — installer builds silently, portable builds by swapping files on restart — instead of only opening the release page. Releases with no asset for this build still just open the release page.
-- **The Link detail card shows more of what the sender already tracks.** JPEG Links now show the GPU-YCbCr vs BGRA source split (whether pictures are really taking the zero-copy path), and every Link shows the total pictures sent since start.
-- **Device rate conversion sounds cleaner.** Converting between 44.1 kHz and 48 kHz devices now uses a windowed-sinc resampler instead of linear interpolation: measured flat to within 2 % at 10 kHz (linear interpolation droops about 8 %) and at least 40 dB of aliasing suppression when converting down. The cost is a fixed half-millisecond of lookahead delay.
-- **Canvas corner handles stay reachable when a source hangs off the canvas.** On the vertical canvas (and anywhere a source extends past the picture), the corner grips are now clamped into the pane instead of falling off the visible area, so they can still be grabbed and resized; the drag still follows the pointer exactly.
-- **TikTok LIVE chat no longer jitters while resizing the dock.** Row heights are only re-measured once the dock width has moved well past the last re-measure, instead of on every resize frame, so chat text stays put while dragging.
-- **Two new video filters: Invert and Sharpen.** Invert flips every colour (alpha unchanged). Sharpen is an unsharp mask with an amount slider from 0 to 2 (default 0.5), identity at 0. Both run on the GPU when the compositor is active and on the CPU otherwise, using the same formula.
-- **Recording markers write a chapter file.** While recording, the Controls dock has an **Add marker** button (and a bindable **Add Recording Marker** hotkey). On stop, markers are written beside the recording as `<name>.chapters.txt` in YouTube chapter format (`HH:MM:SS Title`), one line per marker.
-- **New Clock source.** Shows the current local time (24-hour or 12-hour), a countdown from a set length (holds at zero), or a stopwatch counting up, rendered with the same font, colour, outline and alignment controls as Text. The picture only re-renders when the displayed second changes.
-- **A “Buy me a coffee” link in the Help menu.** The bottom of Help now has a quiet entry that opens the developer's Buy Me a Coffee page in the browser.
-- **Media sources can be paused, seeked and restarted.** The Media properties now show the playback position with Pause/Resume and Restart buttons, and a position slider when the file length is known. Works on both the in-process Media Foundation backend and the FFmpeg fallback (which relaunches at the target position).
+- **The corner handles stay within reach** when a source hangs off the canvas.
 
 ## v1.3.1 - 2026-12-31
 

@@ -9,6 +9,8 @@ Everything Ferrous Studio includes, by area. The [user guide](GUIDE.md) explains
 - Sound from one application.
 - Webcams and capture cards.
 - Pictures, colors, media files and web addresses, and text (typed or from a file).
+- A clock, countdown or stopwatch.
+- Pause, restart and seek for media files.
 - Web pages, for alerts and overlays, with transparency.
 - A browser source can capture at the size the canvas shows it, so a small overlay doesn't pay for a
   big page. There is also an experimental GPU handoff that draws the page straight from the graphics
@@ -37,7 +39,7 @@ Everything Ferrous Studio includes, by area. The [user guide](GUIDE.md) explains
 
 ## Filters
 
-- Picture: chroma key, background removal, color correction, scroll and LUT.
+- Picture: chroma key, background removal, color correction, sharpen, invert, scroll and LUT.
 - Sound: noise suppression, gate, compressor, limiter, gain and VST3 effects.
 - Filters from plugins.
 
@@ -46,7 +48,7 @@ Everything Ferrous Studio includes, by area. The [user guide](GUIDE.md) explains
 - Desktop audio, microphone and a channel for each source, on 6 tracks.
 - Vertical or horizontal mixer, with peak hold and clip lights.
 - Headphone monitoring, delay for each source, and a limiter on the whole mix.
-- A stream volume check that says when you are too quiet or too loud.
+- A stream volume check that says when you are too quiet or too loud, going by the last 30 seconds.
 - Soundboard with hotkeys, starter sounds and automatic lowering of other sound.
 - GoXLR and GoXLR Mini channels.
 
@@ -54,6 +56,8 @@ Everything Ferrous Studio includes, by area. The [user guide](GUIDE.md) explains
 
 - MKV, MP4, fragmented MP4, MOV, TS and FLV, with several audio tracks.
 - A recording size of its own.
+- Markers while you record, saved as a list of times for YouTube chapters.
+- A recording that is interrupted goes on in a new file, and the pieces are joined when you stop.
 - Replay buffer.
 - Presets, and a test that compares speed and quality on your PC.
 
@@ -62,7 +66,7 @@ Everything Ferrous Studio includes, by area. The [user guide](GUIDE.md) explains
 - RTMP, RTMPS, SRT and WHIP, with automatic reconnect.
 - Several destinations at once.
 - A check for common problems before you go live, with a button that fixes or shows each one.
-- TikTok LIVE: sign in, start and end the room, and see chat, gifts and follows.
+- TikTok LIVE: sign in, start and end the room, and see chat, gifts and follows. Questions, pins and a gift thank-you list.
 
 ## Encoders
 
@@ -109,6 +113,10 @@ What has and hasn't run on real hardware is in [HARDWARE.md](HARDWARE.md).
 
 - A native plugin format: [PLUGINS.md](PLUGINS.md).
 - OBS plugin sources: [OBS_PLUGIN_BRIDGE.md](OBS_PLUGIN_BRIDGE.md).
+
+## Updates
+
+- Tells you about a new version, and installs it when you click **Update now**. Every download is checked against a signed list first.
 
 ## Files
 

@@ -8,8 +8,9 @@ and the application never uploads your recordings, scenes, settings, microphone 
 This is everything the app connects to:
 
 - **Update check.** When it starts, Ferrous Studio reads two small files from its releases on GitHub to see if there is a
-  newer version. Nothing about you or your PC is sent, but GitHub sees your IP address, as any website does. It never
-  downloads or installs anything. Turn it off in **Settings → General**; **Help → Check for updates…** then only looks
+  newer version. Nothing about you or your PC is sent, but GitHub sees your IP address, as any website does. If you click
+  **Update now**, it downloads the new version from there too. It never downloads or installs anything without that click.
+  Turn it off in **Settings → General**; **Help → Check for updates…** then only looks
   when you ask.
 - **Setup.** If you leave **Check my upload speed** on, it sends random data to `speed.cloudflare.com` for about 8
   seconds. For Twitch it also gets the public server list from `ingest.twitch.tv`, and tries the closest ones in Twitch's
@@ -21,6 +22,7 @@ This is everything the app connects to:
   viewers, and your own profile picture. Your sign-in is kept in Windows Credential
   Manager on your PC.
 - **Web page sources and panels** load the page you add, which sees the same as it would in a browser.
+- **Links you click** in the app, such as release notes or **Buy me a coffee**, open in your browser.
 - **Media sources** open the address you type in.
 - **Ferrous Link** looks for other PCs on your own network, and connects to the one you choose. With a PIN the connection
   is encrypted.

@@ -17,7 +17,7 @@ No account needed. No ads. No tracking.
 
 ## What it does
 
-- **Record and stream.** MKV or MP4 recordings, a replay buffer, and streaming to one or several places at once.
+- **Record and stream.** MKV or MP4 recordings, chapter markers, a replay buffer, and streaming to one or several places at once.
 - **Make vertical video.** A second 9:16 canvas with its own layout for TikTok, Shorts and Reels, next to your normal one.
 - **Run a TikTok LIVE.** Chat, gifts and follows sit in their own panels. Watch any LIVE by username, pause to read, and manage questions and gift thank-yous from the chat dock.
 - **Mix your sound.** Separate levels for each source, 6 tracks, noise removal, VST3 effects and a soundboard.
@@ -34,8 +34,8 @@ No account needed. No ads. No tracking.
 - **Nothing is collected.** No account, no ads, no usage tracking, and crash reports are never sent for you.
 - **Your files are yours.** Recordings, scenes and settings are saved on your PC and never uploaded.
 - **Your camera, mic and screen are only shared when you share them:** by going live, or by sending them to your other PC.
-- **It does go online for a few things.** It asks GitHub whether there is a new version, which you can turn off, and it
-  connects to the services you use, such as Twitch or TikTok.
+- **It does go online for a few things.** It asks GitHub whether there is a new version, which you can turn off, and
+  installs one only when you click **Update now**. It also connects to the services you use, such as Twitch or TikTok.
 
 The [privacy page](PRIVACY.md) lists every connection the app makes, and the code is here for anyone to check.
 
@@ -56,6 +56,9 @@ FFmpeg is included. Rather not install anything? Download the **portable zip**, 
 
 **You need** 64-bit Windows 10 (1903 or newer) or Windows 11, and a graphics card that supports DirectX 12.
 The virtual camera needs Windows 11.
+
+Updating? Click **Update now** when the app offers a new version, or run the new installer over the old one. Your settings
+and scenes stay.
 
 New here? The [user guide](docs/GUIDE.md) starts with your first recording.
 

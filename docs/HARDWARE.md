@@ -12,7 +12,8 @@ passing says nothing about another.
 | NVIDIA encoding, straight from the card | **Tested** | H.264 and HEVC on both PCs. AV1 needs an RTX 40 card or newer |
 | Graphics card use with the preview on | **Tested** | Under 1 % in Task Manager on the RTX 4070 Ti SUPER |
 | Game capture | **Tested** | Call of Duty |
-| Ferrous Link: JPEG, lossless and hardware | **Tested** | Between the two PCs. H.264 at 1440p60 for 45 minutes with a game using the whole card: 58 new pictures a second on average |
+| Smooth capture of a 240 Hz screen at 60 fps | **Tested** | Display capture on the RTX 4070 Ti SUPER: even steps, and 60.0 pictures a second |
+| Ferrous Link: JPEG, lossless and hardware | **Tested** | Between the two PCs. JPEG at 1440p60 with Call of Duty running: over 99 % new pictures for 105 seconds. H.264 at 1440p60 for 45 minutes with a game using the whole card: 58 new pictures a second on average |
 | HDR screen capture | Runs, picture not compared | Used on an HDR screen every day. Bright highlights haven't been measured against OBS |
 | 4K60 recording and streaming, end to end | Untested | No 4K screen to try it on |
 | Drawing with Vulkan | Untested | `WGPU_BACKEND=vulkan cargo run --release -p ferrous` |
@@ -23,6 +24,7 @@ passing says nothing about another.
 | DirectX 12 Video and Vulkan Video encoders | Untested | |
 | Windows 10 (1903 or newer) | Untested | The virtual camera needs Windows 11 |
 | Laptops with two graphics chips | Untested | Which chip is picked, and whether capture uses the same one |
+| **Update now** inside the app | Untested on a real release | Its install scripts are tested with stand-in programs on Windows |
 | Virtual camera in another app | Untested | Windows 11 |
 | OBS plugin sources | Untested on Windows | Tried with the real OBS 30 on Linux |
 | VST3 effects with their own window | Untested | |
@@ -34,7 +36,7 @@ Tried one of these? [Open an issue](https://github.com/KelboLive/FerrousStudio/i
 row, with:
 
 ```
-version:   1.2.0, or the commit
+version:   1.3.2, or the commit
 PC:        processor, graphics card and driver version, Windows version
 tried:     what you clicked or ran
 result:    worked, or what went wrong
