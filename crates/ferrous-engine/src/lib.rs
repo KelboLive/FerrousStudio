@@ -8066,7 +8066,11 @@ fn render_loop(
             preview_pane,
             &output_sizes,
         );
-        if target != compositor.size() {
+        // A running in-process encoder owns pictures of the canvas's size, so the renderer refuses
+        // every other size until it has stopped. Asking anyway logged two lines per frame: briefly
+        // around each start and stop, and for as long as something else wanted the base size.
+        let pinned = compositor.gpu_encoder_count() > 0;
+        if target != compositor.size() && !pinned {
             let first = match pending_compose {
                 Some((size, at)) if size == target => at,
                 _ => {

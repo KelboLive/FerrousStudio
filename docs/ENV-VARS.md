@@ -101,7 +101,7 @@ a default.
 | `FERROUS_PROBE_ROW` | `crates\ferrous-capture\src\mfmedia.rs:1407` |
 | `FERROUS_REBUILD_EXPERIMENT` | `crates\ferrous-render\src\gpu.rs:3107` |
 | `FERROUS_REBUILD_STORM` | `crates\ferrous-engine\examples\device_loss_probe.rs:162`, `crates\ferrous-render\src\health.rs:358` |
-| `FERROUS_REBUILD_TRACE` | `crates\ferrous-engine\examples\device_loss_probe.rs:166`, `crates\ferrous-engine\src\lib.rs:10170` |
+| `FERROUS_REBUILD_TRACE` | `crates\ferrous-engine\examples\device_loss_probe.rs:166`, `crates\ferrous-engine\src\lib.rs:10174` |
 | `FERROUS_REPLAY_RING` | `crates\ferrous-output\tests\replay_save_cost.rs:28` |
 | `FERROUS_REVIEW_MOTION` | `crates\ferrous-tiktok\src\live\panel\review.rs:184` |
 | `FERROUS_SEG_DEBUG` | `crates\ferrous-render\src\gpu\timing.rs:224` |
