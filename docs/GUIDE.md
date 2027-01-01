@@ -157,6 +157,23 @@ your connection can do.
 
 If your internet drops, the stream reconnects by itself. The bar at the bottom shows bitrate and dropped frames.
 
+### Rehearse first
+
+Click **Rehearse** under the picture (or **Tools → Rehearse**). After a short countdown you have 30 seconds to talk, play and
+switch a scene as if you were live. Nobody can see it, and nothing goes online. **Stop and watch** ends it early.
+
+Then it plays back the way viewers would have seen and heard it, made with the settings of your main stream, or of your first
+destination when there is no main one. If the vertical picture is the one you stream, that is the one you rehearse.
+
+- Yellow dots on the line show where something was wrong. Click one to go there.
+- **Fix it for me** turns the game down when it drowns your voice, turns everything up when the stream is quiet, switches a
+  muted microphone on, or brightens a dark webcam. **Before** and **After** let you compare, and **Undo the fixes** puts
+  everything back.
+- **Phone size** shows it as small as on a phone.
+
+You hear it on your monitoring device (**Settings → Audio**). It tests your PC, not your internet connection, and a site may
+compress your picture once more. The test is deleted when you close the window.
+
 ## 8. Vertical video
 
 For TikTok, Shorts and Reels. Turn on the **Vertical canvas** in **Settings → Video**. Every scene then has a second,

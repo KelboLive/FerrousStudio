@@ -4,8 +4,8 @@ Generated from the current tree; one row per source file, with its size and the 
 define it. Use this to find the right file before grepping the whole repository - reading large
 files is the most expensive thing a task can do.
 
-**Total .rs files:** 362
-**Total lines:** 273,648
+**Total .rs files:** 366
+**Total lines:** 276,806
 
 ## app
 
@@ -14,17 +14,18 @@ files is the most expensive thing a task can do.
 | `app\src\docks.rs` | 4763 | preview_menu, view_menu, History, push, last, sparkline, Smooth, get, retain, fmt_bytes, +34 more |
 | `app\src\settings_diff.rs` | 3432 | Section, label, tab_key, Cost, interrupts, detail, FieldValue, Change, Baseline, capture, +28 more |
 | `app\src\mixer.rs` | 3357 | lin_to_db, db_to_lin, gain_to_pos, pos_to_gain, db_to_meter, Strip, step, tick, clipping, needs_frame, +46 more |
-| `app\src\app\mod.rs` | 3082 | FerrousApp, new, poll_hotkeys, start_update_install, shape_layout, perform |
-| `app\src\app\preview.rs` | 2177 | Drag, Marquee, needs_preview_repaint, layout_for_mode_change, set_canvas_layout, share_window_device, gpu_preview_override, register_window_preview, picture_rect, preview_is_live, +11 more |
+| `app\src\app\mod.rs` | 3094 | FerrousApp, new, poll_hotkeys, start_update_install, shape_layout, perform |
+| `app\src\app\preview.rs` | 2235 | Drag, Marquee, needs_preview_repaint, layout_for_mode_change, set_canvas_layout, share_window_device, gpu_preview_override, register_window_preview, picture_rect, preview_is_live, +11 more |
 | `app\src\update.rs` | 2144 | Asset, Release, Verification, Outcome, Checker, start, check_now, poll, InstallEvent, start_install |
 | `app\src\app\sources.rs` | 1976 | SourceAction, MenuState, menu_text, menu_danger, transform_menu, source_menu, source_look, sources_dock, make_source, new_source, +6 more |
 | `app\src\preflight.rs` | 1927 | Kind, Severity, Fix, label, Check, ItemInfo, Inputs, run, per_hour_gb, folder_writable, +29 more |
 | `app\src\helper.rs` | 1917 | Severity, label, color, SettingsTab, key, Fix, hint, is_none, Advice, EngineStatus, +10 more |
 | `app\src\settings_ui\mod.rs` | 1817 | ProbeState, SharedProbe, start_probe, SettingsWindow, SettingsAction, new, open_with, rebase_baseline, open_at, open_at_setting, +2 more |
 | `app\src\canvas_handles.rs` | 1703 | HandleKind, index, fraction, is_corner, is_rotate, HandleMode, HandleHit, edges_collapsed, box_rect, handles_for, +25 more |
+| `app\src\app\rehearse.rs` | 1650 | Rehearsal, Ask, can_rehearse, start_rehearsal, end_rehearsal, rehearse_tick, rehearse_button, rehearse_strip, rehearse_overlay, rehearse_windows |
 | `app\src\layout.rs` | 1557 | Dock, id, title, is_canvas, Preset, is_tall, label, build, Layout, load, +26 more |
 | `app\src\eric.rs` | 1335 | Prefs, from_settings, motion, Mood, tilt, Eyes, Mouth, Light, React, Face, +12 more |
-| `app\src\app\dialogs.rs` | 1311 | report_window, add_source_window, projector_window, resize_confirm_window, source_projector_window, session_prompt_window, obs_wizard_window, import_report_window, mixer_rename_window, stop_question, +6 more |
+| `app\src\app\dialogs.rs` | 1312 | report_window, add_source_window, projector_window, resize_confirm_window, source_projector_window, session_prompt_window, obs_wizard_window, import_report_window, mixer_rename_window, stop_question, +6 more |
 | `app\src\kit.rs` | 1171 | card, heading, one_line, note, trouble, label, pair, field, form_menu, menu_group, +24 more |
 | `app\src\tray.rs` | 1165 | ShellApp, new |
 | `app\src\settings_ui\pages\hotkeys.rs` | 1164 | Slot, Places, hears_keys, process_hotkey_capture, hotkeys_tab, set_keys, CaptureResult, is_modifier_token, normalize_chord, canonical_key, +5 more |
@@ -35,6 +36,7 @@ files is the most expensive thing a task can do.
 | `app\src\canvas_drag.rs` | 894 | canvas_threshold, Axis, GuideKind, SnapTarget, new, item_targets, SnapSet, add_item, targets, Guide, +16 more |
 | `app\src\filters_ui.rs` | 879 | editor, audio_filters |
 | `app\src\docks\view.rs` | 802 | choose_stats, stats_header, stat_cards, OutputRow, outputs, figures, Line, last_minute, Cost, costs, +2 more |
+| `app\src\rehearsal.rs` | 790 | Cam, Notes, Finding, can_fix, Report, examine, brighten, Look, apply, Picture, +4 more |
 | `app\src\settings_ui\capability.rs` | 754 | recommended_value, recommended_diff_rows, recommended_summary, reset_changes, reset_to_recommended, reset_enabled, reset_hover, effective_encoders, worse, canvas_verdicts, +9 more |
 | `app\src\history.rs` | 734 | Faders, History, new, reset, note_faders, faders, undo_label, redo_label, due, observe, +7 more |
 | `app\src\hotkeys.rs` | 723 | parse, Typing, Hotkeys, new, set_typing, sync, poll_with_release, status, start, code_of |
@@ -58,13 +60,13 @@ files is the most expensive thing a task can do.
 | `app\src\app\shell_widgets.rs` | 432 | transition_options, wipe_thumb, open_folder, Lead, secondary_action, secondary_action_with, disclosure_row, mode_switch, fit_rotated, toggle_source_visibility |
 | `app\src\settings_ui\pages\stream.rs` | 430 | output_mode_control, stream_tab, recording_follows, track_pick, show_button |
 | `app\src\app\frame.rs` | 430 | track_window_presents, note_window_present, FramePace, PointerNeed, pointer_need, new, set_max_fps, frame_interval, drag_interval, repaint_floor, +15 more |
-| `app\src\main.rs` | 427 | work_area_points, clamp_size, fit_to_area |
+| `app\src\main.rs` | 428 | work_area_points, clamp_size, fit_to_area |
 | `app\src\settings_ui\pending.rs` | 426 | pending_bar, pending_list_height, pending_rows, pending_sentence, pending_row, value_pill, split_unit, cost_chip |
 | `app\src\app\status.rs` | 425 | status_bar |
 | `app\src\sheet.rs` | 407 | frame, modal, window, title_row, confirm, act, Head, guide, Tile, tile, +4 more |
 | `app\src\app\transitions.rs` | 405 | transitions_dock, scene_transition_window, transition_look |
 | `app\src\app\live_bar.rs` | 402 | sync_title_bar, live_glow, bar_right |
-| `app\src\palette.rs` | 381 | Cmd, Item, new, Palette, toggle, show, score, search |
+| `app\src\palette.rs` | 383 | Cmd, Item, new, Palette, toggle, show, score, search |
 | `app\src\vst3_ui.rs` | 370 | search_paths, start_scan, add_menu, filter_body |
 | `app\src\report.rs` | 368 | State, open, saved_path, set_saved, set_error, ReportAction, report_problem, report_problem_window, bundle_dir, bundle_name, +4 more |
 | `app\src\webdock.rs` | 341 | WebFrame, covered, is_sign_in_popup, open_external, normalize_url, WebDocks, error, reload, sync |
@@ -72,10 +74,10 @@ files is the most expensive thing a task can do.
 | `app\src\quips.rs` | 339 | line |
 | `app\src\gpu_probe.rs` | 337 | UiGpuProbe, new, set_collecting, take_sample, paint |
 | `app\src\settings_ui\pages\video.rs` | 330 | video_tab |
+| `app\src\app\menus.rs` | 328 | top_bar |
 | `app\src\app\source_rows.rs` | 324 | Row, rows, RowDrag, Drop, drop_at, drag_rows |
 | `app\src\settings_ui\widgets.rs` | 323 | rule, footer_text, Btn, button, button_named, button_content_x, button_icon_named, icon_button_at, paint_icon_button, focus_mark |
 | `app\src\settings_ui\encoder.rs` | 322 | preset_after_switch, preset_row_hover, encoder_editor |
-| `app\src\app\menus.rs` | 320 | top_bar |
 | `app\src\app\transform_win.rs` | 317 | edit_transform_window |
 | `app\src\diagnostics.rs` | 313 | Inputs, save |
 | `app\src\tiktok.rs` | 309 | TikTok, saved_enabled, new, enabled, request_start, cancel_start, poll_start, watch_stream, live_since, persist, +4 more |
@@ -87,9 +89,9 @@ files is the most expensive thing a task can do.
 | `app\src\settings_ui\tabs.rs` | 284 | Tab, tab_look, key, from_key, label, look, subtitle, index, tab_name |
 | `app\src\app\multiview.rs` | 280 | sync_multiview, multiview_window |
 | `app\src\crash.rs` | 253 | rotate_log, install_panic_hook, install_native_crash_log |
+| `app\src\app\commands.rs` | 246 | palette_items, run_command |
 | `app\src\settings_ui\pages\link.rs` | 245 | link_tab |
 | `app\src\clipboard_image.rs` | 240 | Image, new, ImageClipboard, paste_image_as_source, clipboard_dir, clipboard_name, clipboard_path, source_name |
-| `app\src\app\commands.rs` | 239 | palette_items, run_command |
 | `app\src\settings_ui\controls.rs` | 237 | segmented_width, segmented |
 | `app\src\settings_ui\rail.rs` | 234 | rail_item, page_header |
 | `app\src\settings_ui\pages\advanced.rs` | 210 | advanced_tab |
@@ -109,7 +111,7 @@ files is the most expensive thing a task can do.
 | `app\src\app\toasts.rs` | 133 | Toast, ToastAction, toast_undo, toast_closed, toast_tall_layout, toast_update, toast_open, toast |
 | `app\src\icon_table.rs` | 125 | Icon |
 | `app\src\app\edit_history.rs` | 122 | undo_edit, redo_edit, history_tick |
-| `app\src\app\hooks.rs` | 120 | helpers |
+| `app\src\app\hooks.rs` | 121 | helpers |
 | `app\src\starter_sounds.rs` | 116 | seed_once |
 | `app\src\startup.rs` | 113 | init, enabled, window_shown, app_ready, begin_frame, end_frame |
 | `app\src\starter_stingers.rs` | 112 | StarterStinger, is_playing_from, use_in |
@@ -125,10 +127,11 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-audio\src\lib.rs` | 5185 | Chunk, AtomicF32, new, get, set, MonitorMode, master_limiter_ceiling, MasterLimiter, gain, reset, +86 more |
+| `crates\ferrous-audio\src\lib.rs` | 5218 | Chunk, AtomicF32, new, get, set, MonitorMode, master_limiter_ceiling, MasterLimiter, gain, reset, +88 more |
 | `crates\ferrous-audio\src\loudness.rs` | 1002 | LoudnessSnapshot, Loudness, slot, LoudnessTap, enabled, set_enabled, feed, report, snapshot, reset, +5 more |
 | `crates\ferrous-audio\src\soundboard.rs` | 717 | SoundboardEngine, start, play, release, stop_all, set_ducking, playing |
 | `crates\ferrous-audio\src\filters.rs` | 448 | FilterChain, config, set, vst3_mut, process |
+| `crates\ferrous-audio\src\rehearse.rs` | 250 | Stems, StemTap, new, begin, add, seconds, peaks, take, mix_down, Playback, +5 more |
 | `crates\ferrous-audio\src\resample.rs` | 211 | SincResampler, new, process |
 | `crates\ferrous-audio\src\device_watch.rs` | 164 | DeviceWatch, start, due, Registration, register |
 | `crates\ferrous-audio\src\goxlr.rs` | 138 | GoxlrChannel, GoxlrDevice, detect, build_channels |
@@ -234,7 +237,7 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-engine\src\lib.rs` | 13633 | SourcePerf, LinkReceiverQuality, LinkReceiverState, LinkQualityError, LinkQualitySource, LinkReceivers, LinkSenderStats, PreviewConfig, SharedPreviewConfig, SharedPreviewSupport, +124 more |
+| `crates\ferrous-engine\src\lib.rs` | 13823 | SourcePerf, LinkReceiverQuality, LinkReceiverState, LinkQualityError, LinkQualitySource, LinkReceivers, LinkSenderStats, PreviewConfig, SharedPreviewConfig, SharedPreviewSupport, +128 more |
 | `crates\ferrous-engine\src\tests\scene.rs` | 2150 | Scene engine tests. |
 | `crates\ferrous-engine\src\tests\output.rs` | 824 | Output engine tests. |
 | `crates\ferrous-engine\src\logging.rs` | 763 | log_dir, log_path, init, scrub |
@@ -245,7 +248,7 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-engine\src\studio.rs` | 529 | forced_available, StudioError, StudioChange, TakePlan, StudioState, program_index, enabled, preview, index_in, enable, +6 more |
 | `crates\ferrous-engine\src\perf.rs` | 437 | PerfLog, new, ui, nv12_consumers, bgra_consumers, scene_links, pipeline, main_canvas, gpu_passes, gpu_segments, +1 more |
 | `crates\ferrous-engine\src\tests\capture.rs` | 417 | Capture engine tests. |
-| `crates\ferrous-engine\src\tests\settings.rs` | 357 | Settings engine tests. |
+| `crates\ferrous-engine\src\tests\settings.rs` | 358 | Settings engine tests. |
 | `crates\ferrous-engine\src\transition.rs` | 154 | duration_frames, progress, kind_name, TransitionStatus |
 | `crates\ferrous-engine\src\tests\misc.rs` | 58 | Misc engine tests. |
 | `crates\ferrous-engine\src\tests\mod.rs` | 18 | Engine tests, grouped by subject. |
@@ -275,6 +278,7 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-engine\tests\handle_cycles.rs` | 234 | handles, threads |
 | `crates\ferrous-engine\tests\shared_preview_lease.rs` | 178 | The shared preview ring's consumer protocol at the [`Engine`] boundary: a shell takes a lease per |
 | `crates\ferrous-engine\tests\obs_plugin_e2e.rs` | 171 | An OBS plugin source through the bridge, on the real libobs (when OBS is |
+| `crates\ferrous-engine\tests\rehearsal_e2e.rs` | 154 | A rehearsal through the real engine and a real FFmpeg: it is made like the stream, it reads the |
 | `crates\ferrous-engine\tests\vcam_windows_e2e.rs` | 122 | The virtual camera's ownership on Windows. |
 | `crates\ferrous-engine\tests\vcam_e2e.rs` | 83 | The virtual camera path end to end, with the file-backed region standing |
 | `crates\ferrous-engine\tests\startup_s6_marks.rs` | 79 | S6 measurement: how much of `Engine::start` is plugin discovery. |

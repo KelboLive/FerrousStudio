@@ -3,6 +3,17 @@
 Newest first. What changed for people using the app. Older entries link to work logs that are now in
 [`docs/archive`](docs/archive/README.md).
 
+## Unreleased
+
+### New
+
+- **Rehearse.** A button under the picture lets you pretend to be live for 30 seconds. Nothing goes online. Then you watch
+  it the way your viewers would have, with your stream's own picture, quality and sound. Eric tells you when the game
+  drowns you out, nobody can hear you, the stream is quiet, the webcam is dark, the picture is black or it stuttered, and
+  jumps to where it happened. What can be fixed is one click, with a Before and After, and can be undone. **Phone size**
+  shows whether people on a phone can still read it. It works for landscape and vertical. It tests your PC, not your
+  internet.
+
 ## v1.3.2 - 2027-01-01
 
 ### New

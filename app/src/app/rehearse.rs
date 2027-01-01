@@ -360,6 +360,11 @@ impl Review {
                 self.playback.set_playing(true);
             }
         }
+        if self.wanted && self.reel.as_ref().is_none_or(Reel::ended) {
+            // Nothing to show from here: let it be heard rather than wait for ever.
+            self.wanted = false;
+            self.playback.set_playing(true);
+        }
         if let (None, Some(p)) = (&self.texture, &self.shown) {
             let (w, h) = self.size;
             let mut rgba = p.rgba.clone();

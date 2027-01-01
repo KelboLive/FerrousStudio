@@ -271,7 +271,7 @@ fn watch(pictures: &[Vec<u8>], cams: &[(f32, Option<Cam>)]) -> Vec<(Finding, Opt
     let black = pictures
         .iter()
         .filter(|p| {
-            let sum: f32 = p.chunks_exact(4).map(luma).sum();
+            let sum: f32 = p.as_chunks::<4>().0.iter().map(|px| luma(px)).sum();
             sum / ((LOOK_W * LOOK_H) as f32) < 0.01
         })
         .count();
@@ -380,8 +380,10 @@ pub fn examine(ffmpeg_path: &Path, path: &Path, notes: Notes) -> Result<Report, 
         &["-an", "-vf", &scale, "-f", "rawvideo", "-pix_fmt", "rgba"],
     )?;
     let pictures: Vec<Vec<u8>> = raw
-        .chunks_exact(LOOK_W * LOOK_H * 4)
-        .map(<[u8]>::to_vec)
+        .as_chunks::<{ LOOK_W * LOOK_H * 4 }>()
+        .0
+        .iter()
+        .map(|p| p.to_vec())
         .collect();
     if pictures.is_empty() {
         return Err("The test has no picture in it.".into());
