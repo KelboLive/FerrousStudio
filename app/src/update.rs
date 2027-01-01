@@ -722,7 +722,7 @@ pub enum InstallEvent {
         total: u64,
         phase: &'static str,
     },
-    /// Finished: `Ok` carries a plain-language summary; `Err` is why nothing was installed.
+    /// Finished: `Ok` means a helper installs it as soon as this process exits; `Err` is why not.
     Done(Result<String, String>),
 }
 
@@ -797,7 +797,7 @@ fn install(
     );
     verify_asset(&file, asset)?;
     match asset.kind.as_str() {
-        "installer" => install_installer(&file, asset, tx),
+        "installer" => install_installer(folder, &file, asset, tx),
         "portable" => install_portable(&file, asset, tx),
         other => Err(format!(
             "the signed manifest's asset kind \"{other}\" is not installer or portable, so it was not installed"
@@ -908,9 +908,8 @@ fn verify_asset(file: &Path, asset: &Asset) -> Result<(), String> {
     Ok(())
 }
 
-/// Inno Setup switches for a silent install: no prompts, no restart, and close running copies
-/// first so the files can be overwritten. The `[Run]` launch entry is `skipifsilent`, so the
-/// caller relaunches the new exe itself.
+/// Inno Setup switches for a silent install: no prompts, no restart, and close whatever else still
+/// uses the files. The `[Run]` launch entry is `skipifsilent`, so the helper opens the new version.
 const INSTALLER_SILENT_ARGS: [&str; 4] = [
     "/VERYSILENT",
     "/SUPPRESSMSGBOXES",
@@ -918,7 +917,11 @@ const INSTALLER_SILENT_ARGS: [&str; 4] = [
     "/CLOSEAPPLICATIONS",
 ];
 
+/// Hands the verified installer to a helper that waits for this process to exit. The installer
+/// needs administrator rights, which a plain child process cannot be given ("requires elevation"),
+/// and it cannot replace a program that is running and waiting for it.
 fn install_installer(
+    folder: TempDir,
     file: &Path,
     asset: &Asset,
     tx: &std::sync::mpsc::Sender<InstallEvent>,
@@ -928,48 +931,70 @@ fn install_installer(
         InstallEvent::Progress {
             downloaded: asset.size,
             total: asset.size,
-            phase: "Installing",
+            phase: "Getting ready to install",
         },
     );
-    // Re-verify immediately before launching: the file sat on disk between the two checks.
     verify_asset(file, asset)?;
-    let status = std::process::Command::new(file)
-        .args(INSTALLER_SILENT_ARGS)
-        .status()
-        .map_err(|e| format!("could not start the installer: {e}"))?;
-    if !status.success() {
-        return Err(format!(
-            "the installer exited with {status}; the old version is still in place"
-        ));
-    }
-    // The [Run] launch entry is skipifsilent, so relaunch ourselves. The installer overwrote
-    // this copy in place when installed; a fresh install lands in Program Files.
-    let exe = installed_exe_path().unwrap_or_else(|| std::env::current_exe().unwrap_or_default());
-    if !exe.as_os_str().is_empty() {
-        let _ = std::process::Command::new(&exe).spawn();
-    }
-    Ok(format!(
-        "Ferrous Studio {} installed. Restarting.",
-        asset_version(asset)
-    ))
+    let current = std::env::current_exe()
+        .map_err(|e| format!("could not find this copy of Ferrous Studio: {e}"))?;
+    let script = installer_script(&InstallerScript {
+        pid: std::process::id(),
+        setup: file,
+        sha256: &asset.sha256,
+        folder: &folder.0,
+        installed: &installed_exe_path(&current),
+        current: &current,
+        log: &helper_log(),
+    });
+    start_helper(&script)?;
+    // The helper removes the folder once the installer is done with it.
+    folder.keep();
+    Ok(ready_message(asset))
 }
 
-/// The exe the installer just wrote: this copy's own path when installed, else the default
-/// `Program Files\Ferrous Studio` location, if it now exists.
-fn installed_exe_path() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(own) = own_exe_if_installed(&exe) {
-            return Some(own);
-        }
+fn ready_message(asset: &Asset) -> String {
+    format!(
+        "Ferrous Studio {} is ready to install.",
+        asset_version(asset)
+    )
+}
+
+/// Where a helper writes why an update did not go through: by then there is no window to say it in.
+fn helper_log() -> PathBuf {
+    ferrous_core::paths::config_dir().join("update.log")
+}
+
+/// Runs `script` in a PowerShell that outlives this process, with no console window.
+fn start_helper(script: &str) -> Result<(), String> {
+    let mut command = std::process::Command::new("powershell");
+    command
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
+        // Not this copy's own folder, which the update replaces.
+        .current_dir(std::env::temp_dir());
+    crate::job::spawn_outlives_us(&mut command)
+        .map(|_| ())
+        .map_err(|e| format!("could not start the update helper: {e}"))
+}
+
+/// The exe the installer will have written: this copy's own path when it was installed, else the
+/// default `Program Files\Ferrous Studio` location, which may not exist yet.
+fn installed_exe_path(current: &Path) -> PathBuf {
+    if let Some(own) = own_exe_if_installed(current) {
+        return own;
     }
-    for var in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
-        if let Ok(root) = std::env::var(var) {
-            if let Some(candidate) = program_files_exe(Path::new(&root)) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    let root = std::env::var_os("ProgramW6432")
+        .or_else(|| std::env::var_os("ProgramFiles"))
+        .map_or_else(|| PathBuf::from(r"C:\Program Files"), PathBuf::from);
+    root.join("Ferrous Studio").join("Ferrous Studio.exe")
 }
 
 /// `exe` itself, when it sits beside Inno's `unins000.exe` (an installed copy).
@@ -977,12 +1002,6 @@ fn own_exe_if_installed(exe: &Path) -> Option<PathBuf> {
     exe.parent()
         .is_some_and(|dir| dir.join("unins000.exe").is_file())
         .then(|| exe.to_path_buf())
-}
-
-/// `<root>\Ferrous Studio\Ferrous Studio.exe`, when it exists under a `Program Files` root.
-fn program_files_exe(root: &Path) -> Option<PathBuf> {
-    let candidate = root.join("Ferrous Studio").join("Ferrous Studio.exe");
-    candidate.is_file().then_some(candidate)
 }
 
 fn asset_version(asset: &Asset) -> String {
@@ -1020,21 +1039,9 @@ fn install_portable(
     let pid = std::process::id();
     // The running exe cannot be overwritten, so a detached helper waits for this process to
     // exit, swaps the files, relaunches, and removes the staging folder.
-    let script = portable_swap_script(pid, &staging, &dest, &exe);
-    std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            &script,
-        ])
-        .spawn()
-        .map_err(|e| format!("could not start the portable update helper: {e}"))?;
-    Ok("Ferrous Studio updated. Restarting.".to_string())
+    let script = portable_swap_script(pid, &staging, &dest, &exe, &helper_log());
+    start_helper(&script)?;
+    Ok(ready_message(asset))
 }
 
 fn unique_temp_dir(prefix: &str) -> std::io::Result<PathBuf> {
@@ -1083,19 +1090,80 @@ fn extract_portable(zip_path: &Path, staging: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// PowerShell that waits for `pid` to exit, copies `staging` over `dest`, relaunches `exe`,
-/// and removes the staging folder. Paths are single-quoted with embedded quotes doubled.
-fn portable_swap_script(pid: u32, staging: &Path, dest: &Path, exe: &Path) -> String {
-    let quote = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "''"));
+/// A path as a PowerShell string: single-quoted, with embedded quotes doubled.
+fn ps_quote(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "''"))
+}
+
+/// The start of both helpers: stop at the first error, and wait for `pid` to exit.
+fn ps_wait(pid: u32) -> String {
     format!(
-        "while (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 200 }}; \
-         Copy-Item -Path {staging}\\* -Destination {dest} -Recurse -Force; \
+        "$ErrorActionPreference = 'Stop'; \
+         while (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 200 }}; "
+    )
+}
+
+/// The `catch` of both helpers: say why in `log`, and go on to open the old version again.
+fn ps_log_failure(log: &Path) -> String {
+    format!(
+        "catch {{ Add-Content -LiteralPath {} -Value \
+         ((Get-Date -Format s) + ' The update did not install: ' + $_) -ErrorAction SilentlyContinue }}; ",
+        ps_quote(log)
+    )
+}
+
+/// PowerShell that waits for `pid` to exit, copies what is in `staging` over `dest`, opens `exe`,
+/// and removes the staging folder. A child (FFmpeg, a browser) may hold a file for a moment longer
+/// than the app, so the copy is tried for a few seconds.
+fn portable_swap_script(pid: u32, staging: &Path, dest: &Path, exe: &Path, log: &Path) -> String {
+    format!(
+        "{wait}\
+         try {{ for ($n = 1; ; $n++) {{ \
+         try {{ Get-ChildItem -LiteralPath {staging} -Force | Copy-Item -Destination {dest} -Recurse -Force; break }} \
+         catch {{ if ($n -ge 20) {{ throw }}; Start-Sleep -Milliseconds 500 }} }} }} \
+         {log}\
          Start-Process -FilePath {exe}; \
-         Remove-Item -Path {staging} -Recurse -Force -ErrorAction SilentlyContinue",
-        pid = pid,
-        staging = quote(staging),
-        dest = quote(dest),
-        exe = quote(exe),
+         Remove-Item -LiteralPath {staging} -Recurse -Force -ErrorAction SilentlyContinue",
+        wait = ps_wait(pid),
+        log = ps_log_failure(log),
+        staging = ps_quote(staging),
+        dest = ps_quote(dest),
+        exe = ps_quote(exe),
+    )
+}
+
+struct InstallerScript<'a> {
+    pid: u32,
+    setup: &'a Path,
+    sha256: &'a str,
+    folder: &'a Path,
+    installed: &'a Path,
+    current: &'a Path,
+    log: &'a Path,
+}
+
+/// PowerShell that waits for `pid` to exit, checks the installer's hash once more, runs it, opens
+/// the installed version (or this copy again when nothing was installed), and removes the download.
+/// `Start-Process` goes through the Windows shell, which is what asks for administrator rights.
+fn installer_script(s: &InstallerScript) -> String {
+    let args = INSTALLER_SILENT_ARGS.map(|a| format!("'{a}'")).join(",");
+    format!(
+        "{wait}\
+         try {{ if ((Get-FileHash -LiteralPath {setup} -Algorithm SHA256).Hash -ne '{sha256}') \
+         {{ throw 'the download changed after it was checked' }}; \
+         $p = Start-Process -FilePath {setup} -ArgumentList {args} -Wait -PassThru; \
+         if ($p.ExitCode -ne 0) {{ throw ('the installer ended with code ' + $p.ExitCode) }} }} \
+         {log}\
+         if (Test-Path -LiteralPath {installed}) {{ Start-Process -FilePath {installed} }} \
+         else {{ Start-Process -FilePath {current} }}; \
+         Remove-Item -LiteralPath {folder} -Recurse -Force -ErrorAction SilentlyContinue",
+        wait = ps_wait(s.pid),
+        log = ps_log_failure(s.log),
+        setup = ps_quote(s.setup),
+        sha256 = s.sha256,
+        installed = ps_quote(s.installed),
+        current = ps_quote(s.current),
+        folder = ps_quote(s.folder),
     )
 }
 
@@ -1118,6 +1186,11 @@ impl TempDir {
         ));
         std::fs::create_dir(&path)?;
         Ok(TempDir(path))
+    }
+
+    /// Leaves the folder for somebody else to remove.
+    fn keep(self) {
+        std::mem::forget(self);
     }
 }
 
@@ -1840,40 +1913,160 @@ mod tests {
     }
 
     #[test]
-    fn own_exe_and_program_files_exe_require_the_file_to_exist() {
+    fn an_installed_copy_is_opened_again_from_its_own_folder() {
         let dir = unique_temp_dir("ferrous-update-test").expect("temp dir");
         let exe = dir.join("Ferrous Studio.exe");
         assert_eq!(own_exe_if_installed(&exe), None);
+        assert!(installed_exe_path(&exe).ends_with("Ferrous Studio/Ferrous Studio.exe"));
         std::fs::write(dir.join("unins000.exe"), b"").expect("uninstaller marker");
-        assert_eq!(own_exe_if_installed(&exe), Some(exe.clone()));
-        assert_eq!(program_files_exe(&dir), None);
-        let pf = dir.join("Ferrous Studio");
-        std::fs::create_dir_all(&pf).expect("program files folder");
-        std::fs::write(pf.join("Ferrous Studio.exe"), b"").expect("program files exe");
-        assert_eq!(
-            program_files_exe(&dir),
-            Some(dir.join("Ferrous Studio").join("Ferrous Studio.exe"))
-        );
+        assert_eq!(installed_exe_path(&exe), exe);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Runs a helper script the way the app does, to its end. `false` where there is no PowerShell
+    /// (Linux without `pwsh`); Windows always has one.
+    fn run_helper(script: &str) -> bool {
+        let shell = if cfg!(windows) { "powershell" } else { "pwsh" };
+        let out = std::process::Command::new(shell)
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .output();
+        match out {
+            Ok(out) => {
+                println!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                true
+            }
+            Err(_) if !cfg!(windows) => false,
+            Err(e) => panic!("PowerShell did not start: {e}"),
+        }
+    }
+
+    /// A small program that writes its arguments to `marker` and ends with `code`.
+    fn program(path: &Path, marker: &Path, code: i32) {
+        let text = if cfg!(windows) {
+            format!(
+                "@echo off\r\necho ran %*> \"{}\"\r\nexit /b {code}\r\n",
+                marker.display()
+            )
+        } else {
+            format!(
+                "#!/bin/sh\necho \"ran $@\" > \"{}\"\nexit {code}\n",
+                marker.display()
+            )
+        };
+        std::fs::write(path, text).expect("program");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        }
+    }
+
+    /// The last step starts the program without waiting for it, so its marker may take a moment.
+    fn appears(path: &Path) -> bool {
+        (0..100).any(|_| {
+            let there = std::fs::metadata(path).is_ok_and(|m| m.len() > 0);
+            if !there {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            there
+        })
+    }
+
+    const PROGRAM: &str = if cfg!(windows) { "app.cmd" } else { "app" };
+    /// No process has this id, so the helpers do not wait.
+    const NOBODY: u32 = i32::MAX as u32;
+
+    /// The real script in a real PowerShell: the copy used to fail on every path, and the old
+    /// version came back as if nothing had happened.
+    #[test]
+    fn the_portable_helper_replaces_the_files_and_opens_the_new_version() {
+        let dir = unique_temp_dir("ferrous-update-o'test").expect("temp dir");
+        let (staging, dest) = (dir.join("new files"), dir.join("Ferrous Studio"));
+        let (marker, log) = (dir.join("opened.txt"), dir.join("update.log"));
+        std::fs::create_dir_all(staging.join("assets")).expect("staging");
+        std::fs::create_dir_all(dest.join("assets")).expect("dest");
+        std::fs::write(dest.join(PROGRAM), b"old").expect("old program");
+        std::fs::write(dest.join("assets/font"), b"old").expect("old asset");
+        std::fs::write(dest.join("mine.txt"), b"mine").expect("the user's file");
+        program(&staging.join(PROGRAM), &marker, 0);
+        std::fs::write(staging.join("assets/font"), b"new").expect("new asset");
+
+        let script = portable_swap_script(NOBODY, &staging, &dest, &dest.join(PROGRAM), &log);
+        if run_helper(&script) {
+            assert!(!log.exists(), "{:?}", std::fs::read_to_string(&log));
+            assert_eq!(std::fs::read(dest.join("assets/font")).unwrap(), b"new");
+            assert_eq!(std::fs::read(dest.join("mine.txt")).unwrap(), b"mine");
+            assert!(appears(&marker), "the new version was opened");
+            assert!(!staging.exists(), "the staging folder is removed");
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn portable_swap_script_waits_copies_relaunches_and_cleans_up() {
+    fn the_installer_helper_installs_silently_and_opens_the_new_version() {
+        let dir = unique_temp_dir("ferrous-update-test").expect("temp dir");
+        let run = |case: &str, sha: Option<&str>, code: i32| {
+            let at = dir.join(case);
+            let folder = at.join("down load");
+            std::fs::create_dir_all(&folder).expect("folder");
+            let setup = folder.join(if cfg!(windows) { "setup.cmd" } else { "setup" });
+            let (installed, opened) = (at.join("installed.txt"), at.join("opened.txt"));
+            let (app, log) = (at.join(PROGRAM), at.join("update.log"));
+            program(&setup, &installed, code);
+            program(&app, &opened, 0);
+            use sha2::Digest as _;
+            let hash: String = sha2::Sha256::digest(std::fs::read(&setup).unwrap())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let script = installer_script(&InstallerScript {
+                pid: NOBODY,
+                setup: &setup,
+                sha256: sha.unwrap_or(&hash),
+                folder: &folder,
+                installed: &at.join("not there"),
+                current: &app,
+                log: &log,
+            });
+            run_helper(&script).then(|| {
+                assert!(appears(&opened), "{case}: a version is opened either way");
+                assert!(!folder.exists(), "{case}: the download is removed");
+                (
+                    std::fs::read_to_string(&installed).unwrap_or_default(),
+                    std::fs::read_to_string(&log).unwrap_or_default(),
+                )
+            })
+        };
+        if let Some((ran, log)) = run("good", None, 0) {
+            for arg in INSTALLER_SILENT_ARGS {
+                assert!(ran.contains(arg), "{ran}");
+            }
+            assert_eq!(log, "");
+            let (ran, log) = run("refused", None, 5).unwrap();
+            assert!(!ran.is_empty() && log.contains("code 5"), "{log}");
+            let (ran, log) = run("changed", Some(&"0".repeat(64)), 0).unwrap();
+            assert!(ran.is_empty(), "a changed download never runs: {ran}");
+            assert!(log.contains("changed after it was checked"), "{log}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_helpers_wait_for_this_process_and_quote_paths() {
         let script = portable_swap_script(
             4242,
-            Path::new(r"C:\Users\O'Brien\AppData\Local\Temp\staging"),
+            Path::new(r"C:\Users\O'Brien\staging"),
             Path::new(r"C:\Games\Ferrous Studio"),
             Path::new(r"C:\Games\Ferrous Studio\Ferrous Studio.exe"),
+            Path::new(r"C:\update.log"),
         );
-        // The process wait comes first, then the copy, the relaunch, and cleanup.
         let wait = script.find("Get-Process -Id 4242").expect("wait for pid");
-        let copy = script.find("Copy-Item").expect("copy step");
-        let launch = script.find("Start-Process").expect("relaunch step");
-        let cleanup = script.find("Remove-Item").expect("cleanup step");
-        assert!(wait < copy && copy < launch && launch < cleanup);
-        assert!(script.contains(r"'C:\Users\O''Brien\AppData\Local\Temp\staging'\*"));
-        assert!(script.contains(r"-Destination 'C:\Games\Ferrous Studio' -Recurse -Force"));
-        assert!(script.contains(r"-FilePath 'C:\Games\Ferrous Studio\Ferrous Studio.exe'"));
+        assert!(wait < script.find("Copy-Item").expect("copy step"));
+        assert!(script.contains(r"'C:\Users\O''Brien\staging'"));
     }
 
     fn write_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {

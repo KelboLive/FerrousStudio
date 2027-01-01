@@ -898,7 +898,10 @@ impl ShellApp {
     /// The close button: hide when the setting is on and the icon exists, otherwise let eframe close.
     /// Runs in `logic`, whose `CancelClose` eframe checks in the same pass (visible or hidden).
     fn handle_close(&mut self, ctx: &egui::Context) {
-        if self.quitting || !ctx.input(|i| i.viewport().close_requested()) {
+        if self.quitting
+            || self.inner.closing_for_update
+            || !ctx.input(|i| i.viewport().close_requested())
+        {
             return;
         }
         let armed = self.close_to_tray && self.tray.is_some();

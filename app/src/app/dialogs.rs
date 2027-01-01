@@ -1121,7 +1121,7 @@ impl FerrousApp {
             420.0,
             false,
             |ui| {
-                ui.label(format!("Installing Ferrous Studio {version}…"));
+                ui.label(format!("Getting Ferrous Studio {version}…"));
                 ui.label(
                     RichText::new(format!(
                         "{phase} — {} of {} MB",
@@ -1137,7 +1137,7 @@ impl FerrousApp {
                         .show_percentage(),
                 );
                 ui.label(
-                    RichText::new("The app restarts when the install finishes.")
+                    RichText::new("Ferrous Studio then closes, installs it and opens again. Windows may ask for permission.")
                         .small()
                         .color(theme::muted()),
                 );

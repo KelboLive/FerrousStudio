@@ -194,6 +194,9 @@ pub struct FerrousApp {
     update_check: crate::update::Checker,
     /// An in-app install in progress: the worker's events plus the last progress shown.
     update_install: Option<UpdateInstall>,
+    /// A helper waits for this process to exit, to install an update: closing must not hide to the
+    /// tray instead.
+    pub(crate) closing_for_update: bool,
     drag: Option<Drag>,
     /// The transient placement `sync_drag_override` last published: (vertical, item). Kept so the
     /// end of a gesture can take exactly that entry away again; the engine also expires it.
@@ -586,6 +589,7 @@ impl FerrousApp {
             toasts: Vec::new(),
             update_check: Default::default(),
             update_install: None,
+            closing_for_update: false,
             drag: None,
             drag_override: None,
             multi: Vec::new(),
@@ -949,6 +953,15 @@ impl FerrousApp {
         if self.update_install.is_some() {
             return;
         }
+        // Installing closes the app.
+        if self.update_would_interrupt() {
+            self.toast(
+                "Finish your stream or recording first. Then choose Help → Check for updates to install the new version."
+                    .to_string(),
+                true,
+            );
+            return;
+        }
         let version = release.version.clone();
         let rx = crate::update::start_install(release, ctx.clone());
         self.update_install = Some(UpdateInstall {
@@ -960,8 +973,14 @@ impl FerrousApp {
         });
     }
 
-    /// Drains install progress once per frame. A successful install relaunches the app, so the
-    /// window closes once the worker reports done; a failure is a toast and the old version stays.
+    /// Whether closing now would cut off a stream, a recording or the replay buffer.
+    fn update_would_interrupt(&self) -> bool {
+        self.live_output_running() || self.engine.is_replay_active()
+    }
+
+    /// Drains install progress once per frame. Once the worker reports done, a helper is waiting for
+    /// this process to exit: it installs the update and opens the app again. A failure is a toast
+    /// and the old version stays.
     fn poll_update_install(&mut self, ctx: &egui::Context) {
         let Some(install) = self.update_install.as_mut() else {
             return;
@@ -990,11 +1009,17 @@ impl FerrousApp {
             match outcome {
                 Ok(message) => {
                     log::info!("update install: {message}");
-                    self.toast(message, false);
-                    // The installer (or portable helper) has already launched the new copy;
-                    // closing this one lets the helper finish the swap.
-                    let _ = version;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    // Close for real, also when the close button only hides to the tray.
+                    self.closing_for_update = true;
+                    if self.update_would_interrupt() {
+                        // A hotkey started something while it downloaded.
+                        self.toast(
+                            format!("{message} It installs when you close Ferrous Studio."),
+                            false,
+                        );
+                    } else {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
                 }
                 Err(reason) => {
                     log::warn!("update install failed: {reason}");
