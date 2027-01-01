@@ -25,6 +25,9 @@ const CYCLES: usize = 50;
 /// the slope honest again; the allowance below only absorbs counting noise.
 const ALLOWED_HANDLES_PER_CYCLE: f64 = 0.1;
 
+/// Threads the count may differ by, for noise: a pool that grew once is not a slope.
+const ALLOWED_THREADS: u32 = 2;
+
 #[cfg(windows)]
 mod sys {
     #[repr(C)]
@@ -93,8 +96,9 @@ mod sys {
     pub fn handles() -> u32 {
         0
     }
+    /// The process's threads on Linux; 0 where there is no `/proc`.
     pub fn threads() -> u32 {
-        0
+        std::fs::read_dir("/proc/self/task").map_or(0, |tasks| tasks.count() as u32)
     }
 }
 
@@ -172,6 +176,18 @@ fn wait_handles_stable(started: Instant) {
     }
 }
 
+/// Waits until the cycles' short-lived threads have ended: each start and each `source-stop` runs on
+/// a thread of its own, and on a runner that other tests keep busy they are still queued when the
+/// last cycle returns (18 were left after half a second on 2026-12-31, with no handle leaked).
+/// Bounded: threads that really leaked never end, so they are still there for the assertion.
+fn wait_threads_back(expected: u32) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    std::thread::sleep(Duration::from_millis(500));
+    while sys::threads() > expected && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
 #[test]
 fn fifty_source_add_remove_cycles_have_a_zero_handle_and_thread_slope() {
     let started = Instant::now();
@@ -190,8 +206,7 @@ fn fifty_source_add_remove_cycles_have_a_zero_handle_and_thread_slope() {
         cycle(&engine);
     }
     let elapsed = started.elapsed();
-    // The retire helper runs off the render loop; give it a moment before the final count.
-    std::thread::sleep(Duration::from_millis(500));
+    wait_threads_back(threads_before + ALLOWED_THREADS);
     let handles_after = sys::handles();
     let threads_after = sys::threads();
     let dh = handles_after as i64 - handles_before as i64;
@@ -212,7 +227,7 @@ fn fifty_source_add_remove_cycles_have_a_zero_handle_and_thread_slope() {
         dh as f64 / CYCLES as f64
     );
     assert!(
-        dt <= 2,
+        dt <= i64::from(ALLOWED_THREADS),
         "threads grew by {dt} over {CYCLES} source cycles ({:.3}/cycle)",
         dt as f64 / CYCLES as f64
     );

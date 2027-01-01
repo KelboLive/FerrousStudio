@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 359
-**Total lines:** 270,340
+**Total lines:** 270,355
 
 ## app
 
@@ -270,7 +270,7 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-engine\tests\device_loss_output_e2e.rs` | 695 | M2 stage 3 acceptance: running outputs survive a GPU device rebuild. |
 | `crates\ferrous-engine\tests\vertical_record_e2e.rs` | 345 | Vertical recording companion (`OutputMode::Both`): landscape mode leaves exactly one output, |
 | `crates\ferrous-engine\tests\startup_s6.rs` | 241 | S6 (docs/archive/STARTUP-UI-BUDGET.md): plugin discovery is off the launch path. |
-| `crates\ferrous-engine\tests\handle_cycles.rs` | 219 | handles, threads |
+| `crates\ferrous-engine\tests\handle_cycles.rs` | 234 | handles, threads |
 | `crates\ferrous-engine\tests\shared_preview_lease.rs` | 178 | The shared preview ring's consumer protocol at the [`Engine`] boundary: a shell takes a lease per |
 | `crates\ferrous-engine\tests\obs_plugin_e2e.rs` | 171 | An OBS plugin source through the bridge, on the real libobs (when OBS is |
 | `crates\ferrous-engine\tests\vcam_windows_e2e.rs` | 122 | The virtual camera's ownership on Windows. |
