@@ -1269,9 +1269,9 @@ pub struct LinkGpuState {
 
 /// Completion of an asynchronous stop.
 ///
-/// A stop closes a file/connection on a helper thread (FFmpeg gets 15 s to flush before it is
+/// A stop closes a file/connection on a helper thread (FFmpeg gets up to 60 s to flush before it is
 /// killed; even a wedged muxer detaches its writer threads after two more seconds, so the whole
-/// stop is bounded by [`STOP_BOUND`]). The engine hands the caller one message: `Ok` once the file
+/// stop is bounded; see [`STOP_BOUND`] for everything but a recording). The engine hands the caller one message: `Ok` once the file
 /// or connection is finalised, `Err` with the reason when finalising failed. Dropping the receiver
 /// never cancels the stop; it only makes the result unobserved. The final byte count, terminal
 /// status and A/V drift travel in [`OutputStatus::last_stop`] (an [`OutputStatus`] snapshot taken
@@ -4821,7 +4821,7 @@ impl Control {
 
     /// Stops recording and returns its completion.
     ///
-    /// The file is finalised on a helper thread (FFmpeg gets 15 s to flush); the receiver carries
+    /// The file is finalised on a helper thread (FFmpeg gets up to 60 s to flush); the receiver carries
     /// `Ok` once the file is closed and the size on disk is final, or the finalise error. Never
     /// blocks the caller. If the recording was interrupted, the recovered segments are then joined
     /// into `… (joined).mkv` on the same helper thread; progress and the result are events, and a
@@ -5553,8 +5553,9 @@ impl Control {
 
 /// How long a quit waits for **all** outputs to finalise, in total.
 ///
-/// One output's stop already has [`ferrous_output::STOP_BOUND`] (17 s in a release build: a 15 s
-/// FFmpeg finalise grace plus a 2 s writer-join grace). Quitting used to pay that per output,
+/// One output's stop has [`ferrous_output::STOP_BOUND`] (17 s in a release build: a 15 s
+/// FFmpeg finalise grace plus a 2 s writer-join grace); a recording may take longer in the background,
+/// but not here, where the user is waiting for the app to close. Quitting used to pay that per output,
 /// serially — a stream, a recording, the vertical companion and two replay rings could take ~85 s —
 /// and the vertical companion was never stopped explicitly at all (it was finalised later, during
 /// `Shared`'s drop, with no bound). Now every output finalises on its own thread and the quit waits
@@ -12650,7 +12651,7 @@ fn apply_joined_totals(
 /// but joining copies the companion's segments, and FFmpeg cannot concatenate a file the companion's
 /// own FFmpeg still has open: the join read a half-written Matroska file and failed, or found
 /// nothing to join and said nothing at all. Both are silent, so the wait happens here, after the
-/// stop has been reported. `stop_report` is bounded (the flush wait and FFmpeg's 15 s), so this is
+/// stop has been reported. `stop_report` is bounded (the flush wait and FFmpeg's grace), so this is
 /// too. A panicked finalise is not worth failing the join for: its own thread reported it.
 fn await_vertical_finalise(handle: Option<thread::JoinHandle<()>>) {
     if let Some(handle) = handle {
@@ -12857,7 +12858,7 @@ fn supervise(shared: &Arc<Shared>, audio: &Arc<AudioEngine>) {
     }
     let mut starts: Vec<Restart> = Vec::new();
     // Failed outputs are stopped off the render thread: dropping one waits for its FFmpeg
-    // process/threads (up to the 15 s stop grace), which would freeze every output and the UI.
+    // process/threads (up to the stop grace), which would freeze every output and the UI.
     let mut retired: Vec<Retired> = Vec::new();
     let now = Instant::now();
     {

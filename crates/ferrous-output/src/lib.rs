@@ -796,6 +796,15 @@ const STOP_GRACE: Duration = Duration::from_secs(15);
 #[cfg(test)]
 const STOP_GRACE: Duration = Duration::from_millis(1500);
 
+/// [`STOP_GRACE`] for a recording. Nobody waits for it: it is finished in the background, and FFmpeg
+/// is still at work on what the user wants to keep. A PC that stands still for a while (seen: 20 s, a
+/// build server with every core taken) must not cost the last moments of the file. Closing the app
+/// does not wait this long; it has a bound of its own ([`STOP_BOUND`]).
+#[cfg(not(test))]
+const FILE_STOP_GRACE: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const FILE_STOP_GRACE: Duration = Duration::from_secs(4);
+
 /// FFmpeg's own socket I/O timeout for a live target: how long a blocked network read/write may
 /// take before FFmpeg fails it (`-rw_timeout`, microseconds). On this build it is an AVIO option
 /// that applies to the output protocol too — verified against the bundled FFmpeg with a local TCP
@@ -818,12 +827,13 @@ const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(3);
 const STREAM_STOP_GRACE: Duration = Duration::from_secs(4);
 
 /// The stop grace for a target. A live stream has no trailer to finalise, so it is bounded by its
-/// socket timeout; a file/replay keeps [`STOP_GRACE`] **unchanged** — E7 must not alter a local
-/// recording's stop bound or its finalise time.
+/// socket timeout. A recording gets [`FILE_STOP_GRACE`]; a replay ring is thrown away and keeps
+/// [`STOP_GRACE`].
 fn stop_grace_for(target: &Target) -> Duration {
     match target {
         Target::Stream { .. } => STREAM_STOP_GRACE,
-        Target::File { .. } | Target::Replay { .. } => STOP_GRACE,
+        Target::File { .. } => FILE_STOP_GRACE,
+        Target::Replay { .. } => STOP_GRACE,
     }
 }
 
@@ -846,7 +856,8 @@ pub const STALL_BOUND: Duration = Duration::from_secs(5);
 /// How often the stall watchdog looks at the writer's progress.
 const STALL_POLL: Duration = Duration::from_millis(250);
 
-/// The worst case a stop can take: FFmpeg's flush grace plus the thread join grace. A caller that
+/// The worst case a stop can take: FFmpeg's flush grace plus the thread join grace. Only a recording
+/// stopped in the background may take longer ([`FILE_STOP_GRACE`]). A caller that
 /// needs a hard deadline (a UI progress dialog, an ABI worker) may block slightly longer for the
 /// final `wait`, but not by a meaningful amount.
 #[cfg(not(test))]
@@ -1275,9 +1286,14 @@ impl Output {
             anyhow::bail!("the start was cancelled");
         }
         let mut ports = Vec::new();
-        for _ in 0..audio.len() {
-            let l = TcpListener::bind("127.0.0.1:0")?;
-            ports.push(l.local_addr()?.port());
+        {
+            // All held until the last one is chosen, so no two tracks get the same.
+            let mut held = Vec::new();
+            for _ in 0..audio.len() {
+                let l = TcpListener::bind("127.0.0.1:0")?;
+                ports.push(l.local_addr()?.port());
+                held.push(l);
+            }
         }
         use_cached_input_queue_option(&cfg.ffmpeg);
         if cancelled(cancel) {
@@ -1666,7 +1682,7 @@ impl Output {
     }
 
     /// Stops gracefully: closes both inputs so FFmpeg flushes and finalises,
-    /// then waits up to 15 s before killing it. The `anyhow` result is the same
+    /// then waits for it as long as [`stop_grace_for`] says before killing it. The `anyhow` result is the same
     /// shape it has always had; [`stop_report`](Self::stop_report) carries the
     /// final byte count and terminal status.
     ///
@@ -1697,7 +1713,7 @@ impl Output {
         let threads = self.threads.lock().take().unwrap_or_default();
         let stop_started = Instant::now();
         // A live stream has no trailer to finalise, so it gets the socket bound; a file/replay keeps
-        // the 15 s finalise grace unchanged (E7 requirement: a local file target is not affected).
+        // a finalise grace (see `stop_grace_for`).
         let grace = stop_grace_for(&self.target);
         let deadline = stop_started + grace;
         let hard_deadline = deadline + STOP_JOIN_GRACE;
@@ -4902,7 +4918,7 @@ mod tests {
     }
 
     /// Stop is bounded even when the muxer never exits on its own: FFmpeg is killed after
-    /// `STOP_GRACE`, and the writer threads are detached after `STOP_JOIN_GRACE`. The fake muxer
+    /// `FILE_STOP_GRACE`, and the writer threads are detached after `STOP_JOIN_GRACE`. The fake muxer
     /// ignores stdin and spins in one process, so the pipe write really is stuck.
     #[test]
     fn stop_is_bounded_when_the_muxer_never_exits() {
@@ -4946,8 +4962,8 @@ mod tests {
         let report = out.stop_report();
         let took = started.elapsed();
         assert!(
-            took <= STOP_BOUND + Duration::from_secs(1),
-            "stop took {took:?}, bound {STOP_BOUND:?}"
+            took <= FILE_STOP_GRACE + STOP_JOIN_GRACE + Duration::from_secs(1),
+            "stop took {took:?}, bound {FILE_STOP_GRACE:?}"
         );
         assert_eq!(report.status, StopStatus::StoppedWithError, "{report:?}");
         assert!(
@@ -4959,6 +4975,35 @@ mod tests {
             "{:?}",
             report.error
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FFmpeg that is only slow to finish (the PC stands still) is waited for, not killed.
+    #[test]
+    fn a_recording_that_finishes_late_is_not_killed() {
+        let dir = test_dir("stop-late");
+        #[cfg(windows)]
+        let fake = fake_muxer(
+            &dir,
+            "@echo off\r\necho %* | findstr /c:nullsrc >nul\r\nif not errorlevel 1 exit /b 0\r\nping -n 4 127.0.0.1 >nul\r\nexit /b 0\r\n",
+        );
+        #[cfg(unix)]
+        let fake = fake_muxer(
+            &dir,
+            "case \"$*\" in *nullsrc*) exit 0;; esac\nexec sleep 3\n",
+        );
+        let mut c = small_config(dir.join("late.mkv"));
+        c.ffmpeg = fake;
+        let Ok(out) = Output::start(c, vec![]) else {
+            eprintln!("skipping: cannot spawn the fake muxer");
+            return;
+        };
+        let started = Instant::now();
+        let report = out.stop_report();
+        let took = started.elapsed();
+        assert!(took > STOP_GRACE, "it was waited for: {took:?}");
+        let error = report.error.unwrap_or_default();
+        assert!(!error.contains("killed"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5404,15 +5449,15 @@ mod tests {
         assert!(!killed.contains("network I/O ended it"), "{killed}");
     }
 
-    /// E7 requirement: a local file target is unchanged — no socket timeout in its arguments, the
-    /// same finalise grace, and a real recording still finalises with its bytes and a clean stop.
+    /// E7 requirement: a local file target has no socket timeout in its arguments, a longer
+    /// finalise grace than a stream, and a real recording still finalises with its bytes and a clean stop.
     #[test]
     fn a_file_target_keeps_its_grace_and_never_gets_a_socket_timeout() {
         let file = small_config("unused.mkv".into());
         let args = build_args(&file, &[5000]).join(" ");
         assert!(!args.contains("-rw_timeout"), "{args}");
         assert!(!args.contains("-timeout"), "{args}");
-        assert_eq!(stop_grace_for(&file.target), STOP_GRACE);
+        assert_eq!(stop_grace_for(&file.target), FILE_STOP_GRACE);
         assert_eq!(
             stop_grace_for(&Target::Replay {
                 dir: "ring".into(),

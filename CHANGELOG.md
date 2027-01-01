@@ -69,6 +69,8 @@ Newest first. What changed for people using the app. Older entries link to work 
 - **Short recordings keep their sound.** One that was stopped in its first five seconds or so could be silent.
 - **A recording starts even when the PC is very busy.** If FFmpeg needed more than 15 seconds to start, the recording was
   given up and restarted over and over.
+- **A recording is finished even when the PC is very busy.** FFmpeg had 15 seconds to write the last of it after Stop and was
+  then ended, which cost the last moments of the file. It now has a minute, in the background.
 - **A recording that was interrupted is joined again reliably,** including its vertical one, and one that was interrupted
   in its first seconds.
 - **TikTok LIVE chat no longer bounces in a busy room.** Once a chat held 2,000 messages, every new one snapped the whole
