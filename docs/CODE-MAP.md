@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 360
-**Total lines:** 271,178
+**Total lines:** 271,199
 
 ## app
 
@@ -268,7 +268,7 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-engine\tests\output_recovery_e2e.rs` | 957 | M3 acceptance: record/replay survive a failure, roll a new segment, never clobber a file, and |
 | `crates\ferrous-engine\tests\obs_recovery_e2e.rs` | 802 | M1 acceptance (`docs/PLUGIN-ISOLATION.md`): killing the OBS plugin host during stream+record. |
 | `crates\ferrous-engine\tests\device_loss_output_e2e.rs` | 695 | M2 stage 3 acceptance: running outputs survive a GPU device rebuild. |
-| `crates\ferrous-engine\tests\vertical_record_e2e.rs` | 345 | Vertical recording companion (`OutputMode::Both`): landscape mode leaves exactly one output, |
+| `crates\ferrous-engine\tests\vertical_record_e2e.rs` | 361 | Vertical recording companion (`OutputMode::Both`): landscape mode leaves exactly one output, |
 | `crates\ferrous-engine\tests\startup_s6.rs` | 241 | S6 (docs/archive/STARTUP-UI-BUDGET.md): plugin discovery is off the launch path. |
 | `crates\ferrous-engine\tests\handle_cycles.rs` | 234 | handles, threads |
 | `crates\ferrous-engine\tests\shared_preview_lease.rs` | 178 | The shared preview ring's consumer protocol at the [`Engine`] boundary: a shell takes a lease per |
@@ -389,7 +389,7 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-output\src\lib.rs` | 5424 | AudioChunk, AudioFeed, new, Target, OutputConfig, tracks, tracks_from_mask, stream_muxer, stream_url, recording_path, +47 more |
+| `crates\ferrous-output\src\lib.rs` | 5429 | AudioChunk, AudioFeed, new, Target, OutputConfig, tracks, tracks_from_mask, stream_muxer, stream_url, recording_path, +47 more |
 | `crates\ferrous-output\src\join.rs` | 1137 | JoinError, JoinOutcome, vertical_segments, joined_vertical_path, join_vertical_segments, recording_segments, joined_recording_path, join_recording_segments |
 | `crates\ferrous-output\src\stats.rs` | 1030 | FailureClass, as_str, OutputFailure, OutputStats, set_secrets, scrub, bitrate_kbps, muxer_bytes, record_video_pts, record_video_span, +26 more |
 | `crates\ferrous-output\src\es_mux.rs` | 990 | EsKind, from_format, ffmpeg_format, EsMux, new, frame, next |

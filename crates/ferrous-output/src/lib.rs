@@ -2059,6 +2059,9 @@ fn spawn_audio_writer(
                 }
             };
             let deadline = Instant::now() + Duration::from_secs(15);
+            // A swamped PC can take longer than that just to start FFmpeg. Giving up on one that is
+            // still running ended the recording, and so did every restart after it.
+            let slow_deadline = Instant::now() + Duration::from_secs(60);
             // FFmpeg opens this input only after it has read the start of the video, which can take
             // seconds. Keep the audio from that wait (instead of letting the mixer drop it) so the
             // sound starts with the first picture rather than seconds ahead of it.
@@ -2085,14 +2088,16 @@ fn spawn_audio_writer(
             };
             let mut sock = loop {
                 let stopping = listen(&mut early, &mut sound_at);
+                let alive = || child.lock().try_wait().is_ok_and(|status| status.is_none());
                 let retry = if stopping {
                     // Stop came before FFmpeg opened this input, which takes it up to five seconds
                     // of video: a short recording. Its sound is all in `early`, so keep trying
                     // while FFmpeg runs. The end of the video makes it open this input at once, and
                     // the stop ends a stuck one.
-                    child.lock().try_wait().is_ok_and(|status| status.is_none())
+                    alive()
                 } else {
-                    Instant::now() < deadline
+                    let now = Instant::now();
+                    now < deadline || (now < slow_deadline && alive())
                 };
                 // A bounded connect: a port in a transitional state (after a resume, or a
                 // listener that has just gone) can otherwise block inside the OS for many

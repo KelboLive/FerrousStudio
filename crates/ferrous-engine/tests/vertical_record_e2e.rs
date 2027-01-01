@@ -82,8 +82,12 @@ fn scenes() -> SceneCollection {
     scenes
 }
 
-fn wait_for<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(30);
+fn wait_for<T>(what: &str, f: impl FnMut() -> Option<T>) -> T {
+    wait_up_to(Duration::from_secs(30), what, f)
+}
+
+fn wait_up_to<T>(bound: Duration, what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + bound;
     loop {
         if let Some(v) = f() {
             return v;
@@ -91,6 +95,29 @@ fn wait_for<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Records for `time`, counted from when FFmpeg has taken its first picture. A swamped runner can
+/// need longer to start it than a stop waits for it (15 s), and the recording is then lost before
+/// it began.
+fn record_for(engine: &Engine, time: Duration) {
+    // It is started twice: once to ask what it can do, then to record.
+    let bound = Duration::from_secs(90);
+    wait_up_to(bound, "FFmpeg to take the first picture", || {
+        (engine.status().recording.frames_written > 0).then_some(())
+    });
+    std::thread::sleep(time);
+}
+
+/// Waits for the recording to be saved, and fails at once with the reason when it is not.
+fn wait_saved(engine: &Engine) {
+    wait_for("the recording to be saved", || {
+        engine.drain_events().into_iter().find_map(|e| match e {
+            EngineEvent::Info(m) if m.contains("Recording saved") => Some(()),
+            EngineEvent::Error(e) => panic!("the recording was not saved: {e}"),
+            _ => None,
+        })
+    });
 }
 
 /// Terminates an output's FFmpeg process the way an encoder crash would (see
@@ -154,19 +181,13 @@ fn vertical_too_off_leaves_exactly_one_file() {
     wait_for("the first frame", || engine.preview());
 
     let main = engine.start_recording().expect("start recording");
-    std::thread::sleep(Duration::from_millis(1500));
+    record_for(&engine, Duration::from_millis(1500));
     assert!(
         !engine.status().recording_vertical.active,
         "the vertical companion must not start when vertical_too is off"
     );
     engine.stop_recording();
-    let saved = wait_for("the recording to be saved", || {
-        engine
-            .drain_events()
-            .into_iter()
-            .find(|e| matches!(e, EngineEvent::Info(m) if m.contains("Recording saved")))
-    });
-    let _ = saved;
+    wait_saved(&engine);
 
     assert!(main.exists(), "the main file must exist");
     let vertical = ferrous_output::vertical_recording_path(&main);
@@ -205,7 +226,7 @@ fn vertical_too_on_produces_both_files() {
         ferrous_output::vertical_recording_path(&main),
         "the documented -vertical naming convention"
     );
-    std::thread::sleep(Duration::from_millis(2500));
+    record_for(&engine, Duration::from_millis(2500));
     engine.stop_recording();
 
     let mut events = Vec::new();
@@ -252,7 +273,7 @@ fn vertical_mode_writes_one_vertical_file_and_no_companion() {
     wait_for("the first frame", || engine.preview());
 
     let main = engine.start_recording().expect("start recording");
-    std::thread::sleep(Duration::from_millis(1500));
+    record_for(&engine, Duration::from_millis(1500));
     assert!(
         !engine.status().recording_vertical.active,
         "Vertical mode has no companion: the primary is the vertical file"
@@ -262,12 +283,7 @@ fn vertical_mode_writes_one_vertical_file_and_no_companion() {
         Some(main.as_path())
     );
     engine.stop_recording();
-    let _ = wait_for("the recording to be saved", || {
-        engine
-            .drain_events()
-            .into_iter()
-            .find(|e| matches!(e, EngineEvent::Info(m) if m.contains("Recording saved")))
-    });
+    wait_saved(&engine);
 
     assert!(main.exists(), "the one file must exist");
     assert!(
@@ -328,7 +344,7 @@ fn vertical_failure_does_not_stop_the_main_recording() {
     );
 
     // The main file keeps recording for a bit longer and stops cleanly.
-    std::thread::sleep(Duration::from_millis(1500));
+    record_for(&engine, Duration::from_millis(1500));
     assert!(
         engine.status().recording.active,
         "still recording after the vertical failure"

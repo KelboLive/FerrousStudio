@@ -48,6 +48,8 @@ Newest first. What changed for people using the app. Older entries link to work 
   happened together were 150 to 500 ms apart in the file before, and less than 1 ms now. The sound also ends with the
   picture.
 - **Short recordings keep their sound.** One that was stopped in its first five seconds or so could be silent.
+- **A recording starts even when the PC is very busy.** If FFmpeg needed more than 15 seconds to start, the recording was
+  given up and restarted over and over.
 - **A recording that was interrupted is joined again reliably,** including its vertical one, and one that was interrupted
   in its first seconds.
 - **TikTok LIVE chat no longer bounces in a busy room.** Once a chat held 2,000 messages, every new one snapped the whole
