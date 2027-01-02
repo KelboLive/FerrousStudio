@@ -102,6 +102,16 @@ impl StemTap {
     }
 }
 
+/// How loud 48 kHz interleaved stereo is, in LUFS with the pauses left out: the same measure as the
+/// stream volume in the mixer. `None` for silence.
+pub fn loudness(sound: &[f32]) -> Option<f32> {
+    let mut meter = ferrous_loudness_ffi::Analyzer::new(SAMPLE_RATE, CHANNELS as u32).ok()?;
+    for part in sound.chunks(CHUNK_FRAMES * CHANNELS) {
+        meter.push(part).ok()?;
+    }
+    meter.integrated().0.map(|lufs| lufs as f32)
+}
+
 /// Both parts as one, the rest at `rest_gain` and then both at `gain`, through the limiter the stream goes through.
 pub fn mix_down(stems: &Stems, rest_gain: f32, gain: f32) -> Vec<f32> {
     let mut out: Vec<f32> = stems

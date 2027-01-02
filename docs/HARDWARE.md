@@ -29,7 +29,8 @@ passing says nothing about another.
 | **Update now** inside the app | Untested on a real release | Its install scripts are tested with stand-in programs on Windows |
 | Virtual camera in another app | Untested | Windows 11 |
 | Hotkeys and push to talk in a game | Untested | The 1.3.2 version, which leaves the keys to the game too |
-| Rehearse with a real microphone and webcam | Untested | Tested with made-up sound and pictures |
+| Rehearse with a real microphone, vertical | **Tested** | One run on the RTX 4070 Ti SUPER PC: 30 seconds, nothing missed, and the voice was clear when played back |
+| Rehearse with a real webcam | Untested | Tested with made-up pictures |
 | OBS plugin sources | Untested on Windows | Tried with the real OBS 30 on Linux |
 | VST3 effects with their own window | Untested | |
 | Screens with different scaling | Untested | |

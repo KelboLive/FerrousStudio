@@ -143,13 +143,20 @@ fn card_of(finding: &Finding, at: Option<f32>, fixed: bool) -> Card {
         ),
         (Finding::Quiet { .. }, true) if finding.can_fix() => (
             "Turned up",
-            "About as loud as other streams now.".into(),
+            if finding.still_short() < 4.0 {
+                "About as loud as other streams now.".into()
+            } else {
+                "Better, but still quieter than other streams. Turn up the microphone or the game itself too."
+                    .into()
+            },
             None,
         ),
-        (Finding::Quiet { .. }, _) => (
-            "Your stream is quiet",
+        (Finding::Quiet { short, .. }, _) => (
+            "Quieter than other streams",
             if finding.can_fix() {
-                "People would have to turn it up.".into()
+                // 10 dB more sounds about twice as loud.
+                let times = if *short < 14.0 { "twice" } else { "three times" };
+                format!("It can be heard, but others are about {times} as loud. People would have to turn you up.")
             } else {
                 "The faders are all the way up. Turn up the microphone or the game itself.".into()
             },
@@ -1225,7 +1232,7 @@ impl FerrousApp {
                         undo.extend(self.turn(id, to).map(|v| Undo::Volume(id.clone(), v)));
                     }
                 }
-                Finding::Quiet { gain } => {
+                Finding::Quiet { gain, .. } => {
                     for c in self.engine.mixer().channels() {
                         let to = c.volume() * gain;
                         let was = self.turn(&c.id, to);
@@ -1596,7 +1603,13 @@ mod tests {
         for size in [Vec2::new(1200.0, 680.0), Vec2::new(860.0, 480.0)] {
             let found = vec![
                 (drowned(), Some(9.0)),
-                (Finding::Quiet { gain: 1.5 }, None),
+                (
+                    Finding::Quiet {
+                        gain: 1.5,
+                        short: 9.0,
+                    },
+                    None,
+                ),
                 (dark(), Some(21.0)),
                 (Finding::Stutter { missed: 90 }, Some(3.0)),
             ];

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
 
-use ferrous_audio::rehearse::{mix_down, Stems};
+use ferrous_audio::rehearse::{loudness, mix_down, Stems};
 use ferrous_core::filters::VideoFilter;
 
 /// How long a rehearsal lasts.
@@ -21,7 +21,7 @@ pub const LENGTH: f32 = 30.0;
 /// The voice should stand this far above everything else, and is called drowned below the second.
 const CLEAR_DB: f32 = 10.0;
 const DROWNED_DB: f32 = 5.0;
-/// A stream quieter than this (LUFS, about) makes people reach for their volume; raised to the second.
+/// A stream quieter than this (LUFS) makes people reach for their volume; raised to the second.
 const QUIET_LUFS: f32 = -26.0;
 const GOOD_LUFS: f32 = -17.0;
 /// More missed pictures than this can be seen.
@@ -67,9 +67,10 @@ pub enum Finding {
     Silent {
         muted: bool,
     },
-    /// All of it is quiet; every fader goes up by `gain`, when it can.
+    /// All of it is quiet, by `short` dB; every fader goes up by `gain`, when it can.
     Quiet {
         gain: f32,
+        short: f32,
     },
     /// The webcam is dark; `gamma` lifts it.
     Dark {
@@ -84,12 +85,20 @@ pub enum Finding {
 }
 
 impl Finding {
+    /// How far below other streams the sound still is once the faders are up, in dB.
+    pub fn still_short(&self) -> f32 {
+        match self {
+            Self::Quiet { gain, short } => short - 20.0 * gain.max(0.001).log10(),
+            _ => 0.0,
+        }
+    }
+
     /// Whether one click puts it right.
     pub fn can_fix(&self) -> bool {
         match self {
             Self::Drowned { .. } | Self::Dark { .. } => true,
             Self::Silent { muted } => *muted,
-            Self::Quiet { gain } => *gain > 1.1,
+            Self::Quiet { gain, .. } => *gain > 1.1,
             Self::Black | Self::Stutter { .. } => false,
         }
     }
@@ -154,7 +163,7 @@ struct Heard {
     spoke: bool,
     /// How far the voice stood above the rest while there was both, and where it was worst.
     above: Option<(f32, f32)>,
-    /// About its LUFS, where there is sound.
+    /// Its LUFS, where there is sound.
     loud: Option<f32>,
 }
 
@@ -184,19 +193,7 @@ fn listen(stems: &Stems) -> Heard {
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|worst| (middle[middle.len() / 2], worst.1));
     }
-    let all: Vec<f32> = powers(&mix_down(stems, 1.0, 1.0))
-        .into_iter()
-        .filter(|p| db(*p) > -60.0)
-        .collect();
-    let loud = (all.len() >= 10).then(|| {
-        let mean = all.iter().sum::<f32>() / all.len() as f32;
-        let gated: Vec<f32> = all
-            .iter()
-            .copied()
-            .filter(|p| db(*p) > db(mean) - 10.0)
-            .collect();
-        db(gated.iter().sum::<f32>() / gated.len().max(1) as f32)
-    });
+    let loud = loudness(&mix_down(stems, 1.0, 1.0));
     Heard { spoke, above, loud }
 }
 
@@ -411,8 +408,9 @@ pub fn examine(ffmpeg_path: &Path, path: &Path, notes: Notes) -> Result<Report, 
         ));
     }
     if let Some(loud) = heard.loud.filter(|l| *l < QUIET_LUFS) {
-        gain = gain_of(GOOD_LUFS - loud).clamp(1.0, notes.headroom.max(1.0));
-        findings.push((Finding::Quiet { gain }, None));
+        let short = GOOD_LUFS - loud;
+        gain = gain_of(short).clamp(1.0, notes.headroom.max(1.0));
+        findings.push((Finding::Quiet { gain, short }, None));
     }
     let seen = watch(&pictures, &notes.cams);
     let mut look = Look::default();
@@ -645,6 +643,14 @@ mod tests {
         assert!(!listen(&Stems::default()).spoke);
         assert!(listen(&stems(0.02, 0.005)).loud.unwrap() < QUIET_LUFS);
         assert!(listen(&stems(0.3, 0.05)).loud.unwrap() > QUIET_LUFS);
+    }
+
+    /// The faders may end before the sound is loud enough, and then it must not be called so.
+    #[test]
+    fn a_fix_knows_how_far_it_got() {
+        let quiet = |gain, short| Finding::Quiet { gain, short };
+        assert!(quiet(gain_of(9.0), 9.0).still_short().abs() < 0.01);
+        assert!((quiet(2.0, 16.0).still_short() - 9.98).abs() < 0.01);
     }
 
     #[test]

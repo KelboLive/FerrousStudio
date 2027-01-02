@@ -23,8 +23,7 @@ Ferrous Studio is developed on Windows 11 with NVIDIA RTX cards. These should wo
 - Recording or streaming in 4K at 60 fps.
 - The virtual camera in other apps.
 - The new hotkeys in a real game. They are built to work in a game and while Ferrous Studio is hidden in the tray.
-- **Rehearse** with a real microphone and webcam. What counts as too quiet or too dark is an estimate, so Eric may speak up
-  too early or too late.
+- **Rehearse** with a real webcam. What counts as too dark is an estimate, so Eric may speak up too early or too late.
 - Hours of streaming over Ferrous Link with the newest timing fixes. They were checked with recordings of about two minutes.
 - **Update now** on a real release. 1.3.2 is the first version that has it, so the first real update with it is the next one.
   If it fails, the old version opens again; download the installer and run it over the old version.

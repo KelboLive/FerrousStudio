@@ -171,7 +171,9 @@ destination when there is no main one. If the vertical picture is the one you st
   everything back.
 - **Phone size** shows it as small as on a phone.
 
-Eric goes by estimates of what is too quiet or too dark, so trust your own eyes and ears over his.
+**"Quieter than other streams"** doesn't mean nobody hears you. It sounds fine in your own headphones because you set their
+volume, but a viewer who comes from another stream has to turn you up. What counts as a dark webcam is an estimate, so trust
+your own eyes over Eric's there.
 
 You hear it on your monitoring device (**Settings → Audio**). It tests your PC, not your internet connection, and a site may
 compress your picture once more. The test is deleted when you close the window.

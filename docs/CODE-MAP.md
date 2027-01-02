@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 367
-**Total lines:** 277,208
+**Total lines:** 277,237
 
 ## app
 
@@ -22,7 +22,7 @@ files is the most expensive thing a task can do.
 | `app\src\helper.rs` | 1917 | Severity, label, color, SettingsTab, key, Fix, hint, is_none, Advice, EngineStatus, +10 more |
 | `app\src\settings_ui\mod.rs` | 1817 | ProbeState, SharedProbe, start_probe, SettingsWindow, SettingsAction, new, open_with, rebase_baseline, open_at, open_at_setting, +2 more |
 | `app\src\canvas_handles.rs` | 1703 | HandleKind, index, fraction, is_corner, is_rotate, HandleMode, HandleHit, edges_collapsed, box_rect, handles_for, +25 more |
-| `app\src\app\rehearse.rs` | 1650 | Rehearsal, Ask, can_rehearse, start_rehearsal, end_rehearsal, rehearse_tick, rehearse_button, rehearse_strip, rehearse_overlay, rehearse_windows |
+| `app\src\app\rehearse.rs` | 1663 | Rehearsal, Ask, can_rehearse, start_rehearsal, end_rehearsal, rehearse_tick, rehearse_button, rehearse_strip, rehearse_overlay, rehearse_windows |
 | `app\src\layout.rs` | 1557 | Dock, id, title, is_canvas, Preset, is_tall, label, build, Layout, load, +26 more |
 | `app\src\eric.rs` | 1335 | Prefs, from_settings, motion, Mood, tilt, Eyes, Mouth, Light, React, Face, +12 more |
 | `app\src\app\dialogs.rs` | 1312 | report_window, add_source_window, projector_window, resize_confirm_window, source_projector_window, session_prompt_window, obs_wizard_window, import_report_window, mixer_rename_window, stop_question, +6 more |
@@ -36,7 +36,7 @@ files is the most expensive thing a task can do.
 | `app\src\canvas_drag.rs` | 894 | canvas_threshold, Axis, GuideKind, SnapTarget, new, item_targets, SnapSet, add_item, targets, Guide, +16 more |
 | `app\src\filters_ui.rs` | 879 | editor, audio_filters |
 | `app\src\docks\view.rs` | 802 | choose_stats, stats_header, stat_cards, OutputRow, outputs, figures, Line, last_minute, Cost, costs, +2 more |
-| `app\src\rehearsal.rs` | 790 | Cam, Notes, Finding, can_fix, Report, examine, brighten, Look, apply, Picture, +4 more |
+| `app\src\rehearsal.rs` | 796 | Cam, Notes, Finding, still_short, can_fix, Report, examine, brighten, Look, apply, +5 more |
 | `app\src\settings_ui\capability.rs` | 754 | recommended_value, recommended_diff_rows, recommended_summary, reset_changes, reset_to_recommended, reset_enabled, reset_hover, effective_encoders, worse, canvas_verdicts, +9 more |
 | `app\src\history.rs` | 734 | Faders, History, new, reset, note_faders, faders, undo_label, redo_label, due, observe, +7 more |
 | `app\src\hotkeys.rs` | 723 | parse, Typing, Hotkeys, new, set_typing, sync, poll_with_release, status, start, code_of |
@@ -131,7 +131,7 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-audio\src\loudness.rs` | 1002 | LoudnessSnapshot, Loudness, slot, LoudnessTap, enabled, set_enabled, feed, report, snapshot, reset, +5 more |
 | `crates\ferrous-audio\src\soundboard.rs` | 717 | SoundboardEngine, start, play, release, stop_all, set_ducking, playing |
 | `crates\ferrous-audio\src\filters.rs` | 448 | FilterChain, config, set, vst3_mut, process |
-| `crates\ferrous-audio\src\rehearse.rs` | 250 | Stems, StemTap, new, begin, add, seconds, peaks, take, mix_down, Playback, +5 more |
+| `crates\ferrous-audio\src\rehearse.rs` | 260 | Stems, StemTap, new, begin, add, seconds, peaks, take, loudness, mix_down, +6 more |
 | `crates\ferrous-audio\src\resample.rs` | 211 | SincResampler, new, process |
 | `crates\ferrous-audio\src\device_watch.rs` | 164 | DeviceWatch, start, due, Registration, register |
 | `crates\ferrous-audio\src\goxlr.rs` | 138 | GoxlrChannel, GoxlrDevice, detect, build_channels |
