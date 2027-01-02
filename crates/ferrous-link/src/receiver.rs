@@ -959,7 +959,8 @@ pub fn stats_for(target: &str) -> Option<Arc<ReceiverStats>> {
 
 /// Decoded frames waiting for their moment, as OBS's async sources (which
 /// obs-teleport feeds) do it. Each frame has a due time on a local clock;
-/// every render tick shows the newest frame that is due. Network and decode
+/// every render tick shows the newest frame that is due, give or take the one that only just became
+/// due (see [`Timeline::pictures_due`]). Network and decode
 /// jitter is absorbed by a small delay, so frames come out at the sender's
 /// even cadence instead of in bursts.
 pub(crate) struct Timeline {
@@ -985,6 +986,11 @@ pub(crate) struct Timeline {
     /// timeline holds pins one of those textures, so the cap is further limited to leave the decoder a
     /// slot to publish into. `None` for a session that cannot keep pictures on the GPU.
     ring_slots: Option<usize>,
+    /// A picture that became due together with the one before it waits its turn until then (see
+    /// [`Timeline::pictures_due`]).
+    held_until_us: u64,
+    /// The first poll of this tick.
+    tick_us: u64,
     /// When the cap was last re-derived, so the p95 window is sampled once a second, not per frame.
     last_adapt: Instant,
 }
@@ -1240,6 +1246,8 @@ impl Timeline {
             last_take_us: None,
             cap: TIMELINE_CEILING,
             ring_slots: None,
+            held_until_us: 0,
+            tick_us: 0,
             last_adapt: Instant::now(),
         }
     }
@@ -1437,13 +1445,51 @@ impl Timeline {
         self.queue.clear();
         self.current = None;
         self.handed_seq = None;
+        self.held_until_us = 0;
         // Ends the session for any decoder that still holds a `PlayOut` (see the field comment).
         self.session = self.session.wrapping_add(1);
         self.publish_retained();
     }
 
     fn take_due(&mut self, nv12_only: bool) -> Option<VideoFrame> {
-        let now = self.now_us();
+        self.take_at(self.now_us(), nv12_only)
+    }
+
+    /// How many waiting pictures the poll at `now` moves past; the last of them is shown.
+    ///
+    /// Not simply every picture that is due. Two PCs never run at exactly the same rate, so their
+    /// ticks drift past each other, and while they are level the smallest unevenness puts two
+    /// pictures into one poll and none into the next: one was thrown away, the other stayed up
+    /// twice, several times a second for as long as it took the clocks to part. So a picture that
+    /// became due only just now, together with the one before it, waits for the next poll. Once it
+    /// would have waited more than half a frame the clocks are clear of each other, and the newest is
+    /// shown as before: the rate that is too much is dropped one picture at a time, and nothing is
+    /// ever later than that half frame.
+    fn pictures_due(&mut self, now: u64) -> usize {
+        let due = self
+            .queue
+            .iter()
+            .take_while(|(due, ..)| *due <= now)
+            .count();
+        let period = self.stats.as_ref().map_or(16_667, |s| s.frame_period_us());
+        // Both canvases ask in the same tick and must see the same picture: one that becomes due
+        // between the two would be gone when the first asks again.
+        if self.tick_us > 0 && now.saturating_sub(self.tick_us) < period / 8 {
+            return 0;
+        }
+        self.tick_us = now;
+        if now < self.held_until_us {
+            return due.saturating_sub(1);
+        }
+        let half = period / 2;
+        if due < 2 || now - self.queue[due - 1].0 >= half {
+            return due;
+        }
+        self.held_until_us = now + half;
+        due - 1
+    }
+
+    fn take_at(&mut self, now: u64, nv12_only: bool) -> Option<VideoFrame> {
         // A poll arriving after the idle window is a resume: the retained picture is shown now, so
         // its old due time must not be counted as hand-off age (it would report the whole idle gap
         // as latency and trip the soak's max hand-off gate).
@@ -1452,8 +1498,10 @@ impl Timeline {
         // the ring and the decoders running (see `trim_idle`).
         self.last_take_us = Some(now);
         let mut fresh = 0u32;
-        while self.queue.front().is_some_and(|(due, _, _)| *due <= now) {
-            let (_, frame, stamp) = self.queue.pop_front().expect("front exists");
+        for _ in 0..self.pictures_due(now) {
+            let Some((_, frame, stamp)) = self.queue.pop_front() else {
+                break;
+            };
             if let Some(f) = frame {
                 if fresh > 0 {
                     // A newer picture is also due in this tick; this one is never handed out.
@@ -5584,6 +5632,72 @@ mod receive_timing_tests {
     use super::*;
     use crate::timing::FrameStamp;
 
+    /// Two PCs, each with its own 60 a second and the small unevenness every clock has, for ten
+    /// minutes. `drift` is how much faster the sender runs, in millionths. Returns how many pictures
+    /// were never shown, and the longest run of polls one picture stayed up.
+    fn two_clocks(drift: f64, jitter_us: f64) -> (u64, u32) {
+        const PERIOD: f64 = 1_000_000.0 / 60.0;
+        let mut seed = 7u64;
+        let mut wobble = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            ((seed >> 33) as f64 / (1u64 << 31) as f64 - 0.5) * 2.0 * jitter_us
+        };
+        let mut timeline = Timeline::new();
+        let stamp = FrameStamp::default();
+        let (mut sent, mut lost, mut stays, mut longest) = (0u64, 0u64, 0u32, 0u32);
+        let mut last: Option<u64> = None;
+        for tick in 60..36_000u64 {
+            let now = (tick as f64 * PERIOD + wobble()).max(0.0);
+            loop {
+                let due = 1_000_000.0 + sent as f64 * PERIOD * (1.0 - drift / 1e6) + wobble();
+                if due > now + 2.0 * PERIOD {
+                    break;
+                }
+                timeline.push(due as u64, Some(frame()), stamp);
+                sent += 1;
+            }
+            // The landscape and the vertical canvas both ask, one right after the other.
+            let first = timeline.take_at(now as u64, false).is_some();
+            let seen = timeline.current.as_ref().map(|(_, s)| s.seq);
+            timeline.take_at(now as u64 + 900, false);
+            assert_eq!(
+                seen,
+                timeline.current.as_ref().map(|(_, s)| s.seq),
+                "one tick, one picture"
+            );
+            if !first {
+                continue;
+            }
+            match (last, seen) {
+                (Some(a), Some(b)) if a == b => stays += 1,
+                (Some(a), Some(b)) => {
+                    lost += b - a - 1;
+                    stays = 1;
+                }
+                _ => stays = 1,
+            }
+            longest = longest.max(stays);
+            last = seen;
+        }
+        (lost, longest)
+    }
+
+    /// Seen on two PCs on 2027-01-01: every half minute or so, five seconds in which every second or
+    /// third picture never appeared. The two clocks drift past each other, and while they are level
+    /// two pictures are due in one tick and none in the next.
+    #[test]
+    fn clocks_that_drift_past_each_other_lose_almost_nothing() {
+        for drift in [-80.0, -20.0, 0.0, 20.0, 80.0] {
+            let (lost, longest) = two_clocks(drift, 1_500.0);
+            // What the clocks differ by is the least that can be lost: a picture too many is a
+            // picture too many.
+            let least = (drift.max(0.0) / 1e6 * 36_000.0).ceil() as u64;
+            println!("drift {drift}: lost {lost}, held {longest}, least {least}");
+            assert!(lost <= least + 1, "drift {drift}: lost {lost}");
+            assert!(longest <= 2, "drift {drift}: held {longest} ticks");
+        }
+    }
+
     fn frame() -> VideoFrame {
         VideoFrame::new(2, 2, vec![17u8; 2 * 2 * 4])
     }
@@ -5717,7 +5831,9 @@ mod receive_timing_tests {
             "a duplicate is not a second displayed picture"
         );
 
-        // A new picture has a new serial: the counter stops moving.
+        // A new picture has a new serial: the counter stops moving. Within a tick it would have to
+        // wait (see `pictures_due`).
+        std::thread::sleep(Duration::from_millis(3));
         timeline.push(0, Some(frame()), stamp);
         assert!(timeline.take_due(false).is_some());
         assert_eq!(stats.stale_frame_polls.load(Ordering::Relaxed), 1);
@@ -5936,7 +6052,8 @@ mod receive_timing_tests {
         // from the start and would cap the ring at one picture (C5).
         assert!(timeline.take_due(false).is_none());
         let base = timeline.now_us();
-        std::thread::sleep(Duration::from_millis(2));
+        // Longer than the half frame a picture may be kept waiting.
+        std::thread::sleep(Duration::from_millis(10));
         // Three pictures are due in one tick: the consumer only ever gets the newest.
         for i in 0..3u64 {
             timeline.push(

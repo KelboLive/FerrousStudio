@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 366
-**Total lines:** 276,806
+**Total lines:** 276,923
 
 ## app
 
@@ -288,7 +288,7 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-link\src\receiver.rs` | 7532 | AudioSink, LinkSession, ReceiverStats, set_timing_enabled, timing_enabled, quality_snapshot, reset_quality, begin_quality, session_state, is_live, +62 more |
+| `crates\ferrous-link\src\receiver.rs` | 7649 | AudioSink, LinkSession, ReceiverStats, set_timing_enabled, timing_enabled, quality_snapshot, reset_quality, begin_quality, session_state, is_live, +62 more |
 | `crates\ferrous-link\src\sender.rs` | 4279 | SenderConfig, ApplyField, ApplyReport, needs_rebuild, is_noop, summary, log, diff_config, adaptive_quality_floor, SocketSample, +32 more |
 | `crates\ferrous-link\src\codec.rs` | 1524 | header, frame_bytes, nv12_bytes, parse_header, scale, JpegEncoder, new, with_chroma, scratch_bytes, fresh_scratch, +14 more |
 | `crates\ferrous-link\src\mfdec.rs` | 1225 | MfDecoder, Published, new |

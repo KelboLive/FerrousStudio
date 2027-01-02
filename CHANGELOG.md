@@ -60,6 +60,10 @@ Newest first. What changed for people using the app. Older entries link to work 
 
 ### Fixed
 
+- **Ferrous Link shows every picture.** Two PCs never run at exactly the same speed. Each time their clocks drifted past
+  each other, the receiving PC skipped every second or third picture for about five seconds: a stutter that came and went.
+  Now each picture gets its turn. In a ten-minute test of two such PCs, between 880 and 8,799 of 36,000 pictures were
+  lost before, and at most 3 now. A picture may wait up to half a frame (8 ms at 60 fps) longer for it.
 - **Display, window and game capture no longer skip a picture when two changes come close together.** The second one was
   thrown away, and if nothing else moved it never showed, so a 30 fps video could stutter for seconds at a time. This went
   into recordings, streams and Ferrous Link alike. In a test, 50 of 300 video pictures were lost before and none now.
