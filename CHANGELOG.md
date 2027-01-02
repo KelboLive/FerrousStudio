@@ -63,12 +63,13 @@ Newest first. What changed for people using the app. Older entries link to work 
   lost before, and at most 3 now. A picture may wait up to half a frame (8 ms at 60 fps) longer for it.
 - **Ferrous Link shows the same picture on both canvases.** The landscape and the vertical picture each asked for the
   newest one, a moment apart, so the vertical one could miss a picture the landscape one had already moved past. A
-  recording lost 15 in two minutes. In a test at most 2 are lost now. A Link that shows a still picture also lets the app
+  recording lost 15 in two minutes. One like it now lost 1. A Link that shows a still picture also lets the app
   rest.
 - **Display, window and game capture no longer skip a picture when two changes come close together.** The second one was
   thrown away or came too late, so a 30 fps video could stutter for seconds at a time whenever something else on the
   screen moved as well, even Ferrous Studio's own window. This went into recordings, streams and Ferrous Link alike. In a
-  test with ten such changes a second, 66 to 121 of 1,800 video pictures were lost before and at most 2 now.
+  test with ten such changes a second, 66 to 121 of 1,800 video pictures were lost before and at most 2 now. A real
+  recording from a 240 Hz screen went from 51 lost in 75 seconds to none in over two minutes.
 - **Adding a DXGI display capture no longer shows an error for a second.** The small preview in the source picker had not
   let go of the screen yet.
 - **Display, window and game capture no longer stand still after the first moment.** On a screen without HDR, Ferrous

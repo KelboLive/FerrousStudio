@@ -228,7 +228,7 @@ nominal 0.691 (see "Filters, as formulas"); at 44.1 kHz the same arithmetic give
 `-23 + 0.7005 - 0.691 = -22.9905` and at 96 kHz `-23 + 0.6804 - 0.691 = -23.0106`, which are the
 measured values. The coefficients themselves match the published 48 kHz table to 1e-9.
 
-## Qt / engine recipe
+## How to feed it
 
 The engine mixer produces interleaved stereo `f32` at 48 kHz in **10 ms chunks (480 frames)**; that is
 the natural push size.
@@ -237,9 +237,8 @@ the natural push size.
 2. **Feed it from one place.** The mixer's `subscribe_track` feed (or the master bus) calls
    `ferrous_loudness_push` per chunk, on the audio-adjacent thread; the call takes a mutex, is
    allocation-free after warm-up, and costs a few microseconds per chunk.
-3. **The meter-consumer rule still applies.** Level taps in the engine are destructive reads, so the
-   Qt shell reads meters from **one** consumer, once per UI timer tick, through the single snapshot
-   (`ferrous_audio_snapshot`). Do the same here: one component owns the analyzer handle and calls
+3. **The meter-consumer rule still applies.** Level taps in the engine are destructive reads, so meters
+   have **one** consumer. Do the same here: one component owns the analyzer handle and calls
    `finish_json` **once per UI tick** (for example 10 to 20 Hz) and fans the parsed values out to the
    widgets. Widgets do not call into the library.
 4. `finish_json` is a non-destructive snapshot, so a UI tick never disturbs the measurement.
@@ -272,6 +271,5 @@ from a Developer Command Prompt (MSVC equivalent).
 
 ## Packaging note
 
-The crate builds `ferrous_loudness_ffi.dll` (cdylib), a static library and an rlib. To ship it, the
-Qt packaging script needs `-p ferrous-loudness-ffi` in its cargo build line and the DLL copied and
-asserted next to the others, as for the other FFI DLLs. This change does not touch `tools/`.
+The crate builds `ferrous_loudness_ffi.dll` (cdylib), a static library and an rlib. The
+app links it as a normal Rust crate through `ferrous-audio`, so no DLL is shipped.

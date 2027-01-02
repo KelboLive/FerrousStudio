@@ -15,7 +15,7 @@ for the binary it is installed with.
 
 The tag holds the complete source for this build: the Rust workspace and `Cargo.lock`, the egui shell
 (`app/`), the installer scripts (`installer/`, `tools/`), the vendored MIT/Apache crates **with their
-patches** (`vendor/egui/` and `vendor/egui-winit/`, each with `FERROUS-PATCH.md`) and the test VST3
+patches** (`vendor/egui/`, `vendor/egui-winit/` and `vendor/egui-wgpu/`, each with `FERROUS-PATCH.md`) and the test VST3
 plugin (`plugins/vst3-test-gain/`). The third-party licence texts that ship beside the binaries are in
 `licenses/` in the same tag.
 
@@ -55,7 +55,7 @@ Use the exact tag from the release page, never a branch name.
 ## For the release owner
 
 - Update `<tag>` (and the version if the tag scheme changes) when this file is copied into a release
-  payload. The committed copy names the first beta's tag; a later build must not ship it unchanged.
+  payload. 
 - Keep the issue tracker monitored: it is the contact channel for the written offer.
 - The corresponding source must be published **before or with** the binaries (see
-  `docs/RELEASE-MECHANICS.md` §3.4).
+  `docs/RELEASING.md`).

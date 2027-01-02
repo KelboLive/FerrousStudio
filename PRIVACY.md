@@ -32,6 +32,8 @@ OBS plugins you use follow their own rules.
 
 ## Files on your PC
 
+**Rehearse** makes a short test video on your PC and deletes it when you close its window. It is never sent anywhere.
+
 Settings, scenes, logs and crash reports live in `%APPDATA%\Ferrous Studio`; recordings go to the
 folder you choose. Logs and crash reports are never uploaded automatically. When you report a
 problem, attach them only if you are comfortable sharing the paths and device names they contain.

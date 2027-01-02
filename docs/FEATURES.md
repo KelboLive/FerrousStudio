@@ -12,9 +12,8 @@ Everything Ferrous Studio includes, by area. The [user guide](GUIDE.md) explains
 - A clock, countdown or stopwatch.
 - Pause, restart and seek for media files.
 - Web pages, for alerts and overlays, with transparency.
-- A browser source can capture at the size the canvas shows it, so a small overlay doesn't pay for a
-  big page. There is also an experimental GPU handoff that draws the page straight from the graphics
-  card, like OBS.
+- A browser source can capture at the size the canvas shows it, so a small overlay doesn't cost as much as a big page.
+  An experimental switch draws the page straight from the graphics card, as OBS does.
 - Ferrous Link from another PC.
 - Clones of a live source, with their own crop and filters and no second capture.
 - Plugin sources, including OBS plugin sources that run on your installed OBS.
@@ -65,6 +64,9 @@ Everything Ferrous Studio includes, by area. The [user guide](GUIDE.md) explains
 
 - RTMP, RTMPS, SRT and WHIP, with automatic reconnect.
 - Several destinations at once.
+- Rehearse: 30 seconds as if you were live, played back the way viewers would get it. It finds a voice the game drowns
+  out, a quiet stream, a muted microphone, a dark webcam, a black picture and stutter, and fixes what it can. Nothing goes
+  online.
 - A check for common problems before you go live, with a button that fixes or shows each one.
 - TikTok LIVE: sign in, start and end the room, and see chat, gifts and follows. Questions, pins and a gift thank-you list.
 
@@ -89,7 +91,6 @@ What has and hasn't run on real hardware is in [HARDWARE.md](HARDWARE.md).
 
 - Hotkeys for every scene, source, channel and sound, with push to talk. They work in a game, and the game gets the keys
   too.
-- Recording markers that become YouTube chapters.
 - The obs-websocket 5 protocol, for Stream Deck, Touch Portal, Streamer.bot and TikFinity: [what works](REMOTE.md).
 - Virtual camera (Windows 11).
 - Search for any command, scene, source or setting with Ctrl+K.

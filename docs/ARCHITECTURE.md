@@ -82,8 +82,8 @@ folder and opens it.
 
 ## Finding your way in the code
 
-Three files are very large: `ferrous-render/src/gpu.rs` (~8,500 lines), `ferrous-engine/src/lib.rs` (~13,000 lines), and
-`app/src/docks.rs` (~4,700 lines). Search them instead of reading them from the top.
+These files are very large: `ferrous-render/src/gpu.rs` (~8,500 lines), `ferrous-engine/src/lib.rs` (~13,800 lines), and
+`app/src/docks.rs` (~4,800 lines). `ferrous-link/src/receiver.rs` (~7,800 lines) is another. Search them instead of reading them from the top.
 
 ### The window (`app/src`)
 
@@ -99,6 +99,8 @@ Three files are very large: `ferrous-render/src/gpu.rs` (~8,500 lines), `ferrous
 | `layout.rs`, `app/dock.rs`, `docks.rs`, `docks/view.rs` | Panel layouts, then the Stats and Performance Monitor panels |
 | `settings_ui/` | The Settings window, one file for each page in `pages/` |
 | `kit.rs`, `sheet.rs`, `theme.rs`, `icons.rs`, `fonts.rs` | The shared look: controls, dialogs, colors, icons |
+| `app/rehearse.rs`, `rehearsal.rs` | Rehearse: its window, then what it finds in the recording and how it fixes it |
+| `app/markers.rs` | The Markers panel |
 | `helper.rs`, `preflight.rs`, `eric.rs`, `quips.rs` | Eric and the check before you go live |
 | `history.rs`, `app/edit_history.rs` | Undo and redo |
 | `palette.rs`, `app/commands.rs` | The Ctrl+K search and what it can do |
@@ -117,6 +119,8 @@ Three files are very large: `ferrous-render/src/gpu.rs` (~8,500 lines), `ferrous
 | `ferrous-nvenc/src/fabric.rs`, `share.rs`, `encoder.rs` | Color conversion, sharing one encoder, the encoder itself |
 | `ferrous-nvenc/src/settle.rs` | Makes Task Manager report the graphics card's real load |
 | `ferrous-output/src/lib.rs`, `lifecycle.rs`, `recovery.rs` | FFmpeg outputs, how they start and stop, restarting after a failure |
+| `ferrous-link/src/sender.rs`, `receiver.rs` | Ferrous Link: sending; receiving, and choosing when each picture is shown |
+| `ferrous-audio/src/rehearse.rs` | Keeps each channel's sound of a rehearsal apart, and mixes it again after a fix |
 | `ferrous-core/src/settings.rs`, `scene.rs`, `library.rs` | Settings, scenes, profiles and scene collections |
 
 ## Threads
@@ -141,7 +145,9 @@ Rules that keep this reliable:
 1. Pictures move between threads as read-only shared data, or as a shared texture with a fence that says when it is ready.
 2. Only the `render` thread uses the compositor.
 3. Queues have a limit. When something falls behind, it drops old work and says so.
-4. A source or output that fails becomes a message in the app. It doesn't take the engine down.
+4. Every canvas drawn in one frame gets the same picture of a source. `begin_frame` tells the source that a frame starts, and
+   only that moves it on to its next picture.
+5. A source or output that fails becomes a message in the app. It doesn't take the engine down.
 
 ## Adding something
 

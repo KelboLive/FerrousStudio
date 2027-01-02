@@ -56,7 +56,8 @@ pwsh -File tools/gpu-probe.ps1 -Launch
 
 These symbols are checked by `tools/check-doc-claims.ps1` because older notes were wrong about them: outputs end through
 `StopOutcome` / `StopReport` (with `bytes_written`) in `ferrous-output`, and the vertical canvas is only drawn when
-`vertical_demanded` says so. Sources report an unchanged picture through `frame_serial`.
+`vertical_demanded` says so. Sources report an unchanged picture through `frame_serial`, which has to change when the picture
+to *show* does, not when one arrives. `begin_frame` is called once per frame, before either canvas asks.
 
 ## Gotchas
 
@@ -69,6 +70,11 @@ These symbols are checked by `tools/check-doc-claims.ps1` because older notes we
   before opening.
 - Every capture path copies each picture into its own ring once, on the GPU. DXGI pictures are never
   held: a held one can stop the desktop's duplication for good.
+- Windows sends a captured frame only when something changed, and two changes can come within one frame slot. `accept_frame`
+  in `wgc.rs` lets a picture use a slot that stayed empty, and a timer shows one that has to wait. Never just drop it: if
+  nothing else moves, it never comes again.
+- Timing bugs here come in bursts of a few seconds, when two clocks line up. To judge one, record a 30 fps video with a
+  moving marker for two minutes and count the pictures. A short look proves nothing.
 - Browser sources share **one** browser and never two. Each source's page is closed on every way out,
   pages nobody owns are closed, and on Windows the browser runs in a job with a process and memory
   limit, started suspended so nothing escapes it. After a change there run

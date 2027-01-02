@@ -19,8 +19,7 @@ machine, and because a single hung test otherwise kills the run without naming t
 900. The summary lands in `<OutDir>\summary.csv` (default `%TEMP%\ferrous-workspace-sweep`).
 
 Last full sweep (2026-12-04, HEAD `1daf3a8`): **1,471 passed, 0 failed, 28 ignored, 20.0 min**
-across 49 packages. The four slow ones are the e2e suites: `ferrous-engine` 189 s,
-`ferrous` 179 s, `ferrous-ffi` 169 s, `ferrous-capture` 81 s.
+across 49 packages. On GitHub, 2027-01-01 (`ffca189`): all 2,014 that ran passed, 63 skipped.
 
 ## Safety and isolation
 

@@ -5,6 +5,9 @@ this document.** It supersedes [`archive/SPLIT-PLAN-RENDER-TIMING.md`](archive/S
 which was never executed (see §1). Two surgical extractions, each pure code motion, each gated on the
 crate's tests. The full split of either monolith stays gated on evidence (§7).
 
+**Status 2027-01-01: both extractions and moving the tests out are done.** What is left is large, not urgent: `gpu.rs`
+~8,500 lines, engine `lib.rs` ~13,800, `receiver.rs` ~7,800. The rest of this page is the record.
+
 **2026-12-29 update:** the owner approved **tests-out first, then reassess** (§9). A fresh
 re-measurement corrects the test inventory — §7's "~3,200 tail tests" missed the large `mod tests`,
 and `gpu.rs` is in fact ~49% tests. `receiver.rs` is folded in as the third debt.

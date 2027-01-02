@@ -1,6 +1,7 @@
 # GPU budget: keeping the graphics card light, judged by real cost
 
-**Status:** binding constraint on the rebuild.
+**Status:** binding for every change. §1, §3 and §4 are the rules. §2 and §5 to §7 are the record behind them. The Qt window
+they mention was removed on 2026-12-09, so its rows describe code that is gone.
 **Written:** 2026-12-03. **Revised:** 2026-12-28 (owner): real GPU cost, not a ban on moving work
 from the CPU.
 

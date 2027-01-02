@@ -54,9 +54,7 @@ across the chosen places. Apply writes the stream and recording settings, sets `
 and saves the profile; Skip marks it done too. TikTok as the only place makes the main stream vertical
 (a 1080x1920 canvas); the other places become extra destinations.
 
-The earlier three-step sheet (detected hardware + "Do you have an NVIDIA GPU?", quality offers,
-summary) was built in `app/src/onboarding.rs` and removed in `0bcaf93`; the benchmark-driven setup
-above is the first run today. Its gating (`Settings::wants_onboarding`, `ui.onboarding_done`) remains
+An earlier three-step sheet was removed in `0bcaf93`; the setup above is the first run today. The old sheet's gating (`Settings::wants_onboarding`, `ui.onboarding_done`) remains
 in `ferrous-core`, unused.
 
 ## 2. Every field: serde default, `impl Default`, correct path
@@ -172,6 +170,9 @@ shell's default arrangement.
 | `vertical_preview_detail`, `preview_detail` | 0 | 0 | 0 = as sharp as the dock shows it; the cheaper modes are opt-in. |
 | `max_fps` | 60 | 60 | The window's redraw ceiling matches the canvas rate; the preview's own cap is 30. |
 | `simple_mode` | `true` | `true` | A new user starts with scenes, sources, preview, mixer and the big buttons. |
+| `one_bar` | `true` | `true` | The app's own top bar. The Windows title bar is one switch away. |
+| `confirm_stop` | `true` | `true` | Ask before a running stream is stopped: a stray click must not end it. |
+| `tall_layout` | `null` | `null` | `null` = not asked yet. The stacked layout is offered once, on a monitor that is taller than wide. |
 | `layout` / `advanced_layout` | `null` | `null` | The default arrangement, not a saved tree. |
 | `docks` / `saved_layouts` | empty | empty | Nothing hidden or rearranged yet. |
 | `theme` / `animations` / `ui_scale` | graphite / true / 1.0 | same | The shipped look: Ferrous, short fades on, 100 % scale. `glass` and `motion` are no longer used. |
@@ -180,7 +181,7 @@ shell's default arrangement.
 | `perf_current_scene_only` | `false` | `false` | Show every source's cost until asked to filter. |
 | `setup_done` / `tour_done` / `onboarding_done` | `false` | `false` | First-run markers: the benchmark setup and the tour have not been done. `onboarding_done` is vestigial — the sheet it gated was removed in `0bcaf93`; only the unused `Settings::wants_onboarding` reads it. |
 | `preflight` | `true` | `true` | Check for the common mistakes when going live. |
-| `check_updates` | `true` | `true` | One GitHub check at startup; notify-only. |
+| `check_updates` | `true` | `true` | One GitHub check at startup. It only tells; installing takes a click on **Update now**. |
 | `eric_animated` / `eric_quips` | `true` / `true` | same | The helper is animated and speaks unless turned off (`docs/archive/APP-ERIC.md`). |
 | `eric_dismissed` | `false` | `false` | His tips are visible. |
 | `layout_rev` | 0 | 0 | The **layout** migrator's counter (`app/src/layout.rs`), not a new-user value: the shell bumps it as it migrates the arrangement. |
@@ -240,8 +241,6 @@ pub fn Engine::hardware_facts(&self) -> HardwareFacts
   `"CPU"`), which the engine already publishes in `EngineStatus::renderer`. Vendor is classified from
   that name (`NVIDIA`/`AMD`/`Intel`/`Microsoft`/other) because the renderer exposes the name and
   backend, not wgpu's vendor id.
-* No FFI: the Qt shell's bridge that carried these facts (`ferrous_engine_hardware_json` →
-  `ferrous.hardware/1`) was removed with the shell (`baabbad`); the app reads them in-process.
 
 ## 4. Tying it together
 

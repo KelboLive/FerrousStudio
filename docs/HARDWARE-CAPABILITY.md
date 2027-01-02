@@ -137,11 +137,11 @@ a 4090 is a small annoyance, an `Ok` on a machine that drops frames is a broken 
 
 ## 5. Where the verdict is used
 
-* **Presets** (`app/src/presets.rs:59`): the 1440p60 preset's warning is the model's verdict for the
+* **Presets** (`app/src/presets.rs`): the 1440p60 preset's warning is the model's verdict for the
   encoder the profile would actually stream with (`ferrous_core::capability::encoder_capability`), not a
   hand-written `starts_with("lib")` check; the two probe cases (no hardware encoder passed, probe still
   running) keep their own sentences.
-* **Settings → Video** (`app/src/settings_ui/pages/video.rs:146` → `settings_ui/capability.rs`): the
+* **Settings → Video** (`app/src/settings_ui/pages/video.rs` → `settings_ui/capability.rs`): the
   canvas/output capability warning is shown for the draft, using the full `HardwareFacts::capability`
   verdict, and links to this page (`CAPABILITY_DOC_URL`). A non-`Ok` verdict shows the model's reason.
 

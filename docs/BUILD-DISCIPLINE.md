@@ -24,8 +24,8 @@ edit with a release build spends almost all of its time linking.
    the expensive pattern - batch it.
 4. **Do not touch `ferrous-core` casually.** It is a dependency of everything; one field there
    rebuilds the world. Land settings changes in one pass.
-5. **Look in `docs/ARCHITECTURE.md` before grepping.** `ferrous-render/src/gpu.rs` (~8,200 lines) and
-   `ferrous-engine/src/lib.rs` (~12,800 lines) are the two monoliths; reading them from the top is the most
+5. **Look in `docs/ARCHITECTURE.md` before grepping.** `ferrous-render/src/gpu.rs` (~8,500 lines) and
+   `ferrous-engine/src/lib.rs` (~13,800 lines) are the two monoliths; reading them from the top is the most
    expensive thing a task can do. `docs/CODE-MAP.md` lists their public items.
 6. **One app instance, one GPU.** Probes, screenshots and benches serialise. Take the lock, do the
    work, release it - do not run two lanes' captures at once and then wonder why the numbers moved.
@@ -63,7 +63,7 @@ local fat-LTO build.
 It is **no longer wired into the committed `.cargo/config.toml`**. That config is read by every
 machine that checks the repo out, including the CI runner and a fresh clone, and cargo refuses to
 build with a wrapper that is not installed: "could not execute process `sccache ...` (never
-executed) ... program not found". That is what made the first Windows build on `ui/modern-shell`
+executed) ... program not found". That is what made the first Windows build of this branch
 fail on 2026-12-09, at the `cargo build` step, before any of our code compiled.
 
 Enable it per machine, never in the repo:

@@ -1,6 +1,7 @@
 # Plugin isolation and device-loss recovery (B10)
 
-Status: design, 2026-12-03. First milestone is M1 (crash recovery, no GPU work).
+**Status: M1 to M3 are built; M4 is not.** The plan below is from 2026-12-03 and kept as it was written. The Qt window and
+`ferrous-ffi` it mentions were removed on 2026-12-09.
 Read with `BEYOND-OBS.md` B10 and `PIPELINE-REBUILD-BRIEF.md` §7.
 
 > **Status (2026-12-09): M1–M3 landed; M4 is the only milestone still design-only.** M1's backoff
@@ -68,8 +69,7 @@ start stream+record on a scene with one OBS plugin source, then from a second te
 and both outputs' frame counters to keep climbing (`ffprobe -count_frames` on the recording shows no
 gap). Repeat within 30 s to see 1/2/4/8 s; a crash after a healthy minute starts at 0.5 s again.
 
-Open follow-ups: `ferrous-ffi` needs `ferrous_source_retry(id)` for the UI's Retry button (the
-engine has `Engine::retry_source`); `Reply::Created.source_id` is 0 for hosts built before this
+Open follow-up: `Reply::Created.source_id` is 0 for hosts built before this
 change, so the epoch is only checked against hosts that echo it.
 
 ### M2 — device-loss detection and rebuild

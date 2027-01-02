@@ -75,9 +75,10 @@ another scene without capturing it twice.
 **Browser pages** share one browser, and a page keeps running while you change its settings. One that crashes is started
 again by itself, less often each time it fails.
 
-A browser source has a **GPU handoff (experimental)** switch: the page renders inside Ferrous Studio and the picture is
-handed straight from the graphics card instead of copied through memory every frame. It falls back to the normal path
-on its own when the session can't host a webview or the host fails. In the source's properties, you can enable it for all fixed-size browser sources in the collection at once; auto-sized sources are skipped. Undo restores the collection. A settled page, CSS, frame-rate or capture-size edit restarts the GPU host, which reloads the page.
+**GPU handoff (experimental)**, in a browser source's properties, hands the page straight to the graphics card, which takes
+work off your processor. If it can't run, the source goes back to the normal way by itself. You can turn it on for every
+browser source in the collection at once, except those that match their size to the canvas, and **Ctrl+Z** takes that back.
+With it on, changing the page, its CSS, frame rate or size reloads the page.
 
 **On the preview:** drag to move, drag the corners to resize, and hold **Alt** while dragging an edge to crop. The round
 handle turns it. Sources snap to edges and to each other.
@@ -85,9 +86,8 @@ handle turns it. Sources snap to edges and to each other.
 **Right-click a source** for filters, transform, order, locking and more. The buttons under the preview do the most common
 ones.
 
-**Filters** for the picture include chroma key, background removal, color correction, sharpen and
-invert. For sound there is noise
-suppression, gate, compressor, limiter and VST3 effects.
+**Filters** for the picture include chroma key, background removal, color correction, sharpen and invert. For sound there
+is noise suppression, gate, compressor, limiter and VST3 effects.
 
 **Ctrl+Z** takes back what you did to your scenes, including volumes.
 
@@ -170,6 +170,8 @@ destination when there is no main one. If the vertical picture is the one you st
   muted microphone on, or brightens a dark webcam. **Before** and **After** let you compare, and **Undo the fixes** puts
   everything back.
 - **Phone size** shows it as small as on a phone.
+
+Eric goes by estimates of what is too quiet or too dark, so trust your own eyes and ears over his.
 
 You hear it on your monitoring device (**Settings → Audio**). It tests your PC, not your internet connection, and a site may
 compress your picture once more. The test is deleted when you close the window.
@@ -281,6 +283,7 @@ Most of these answers are also in the app under **Help → Troubleshooting**.
 
 | Problem | What to try |
 |---|---|
+| The picture stands still | Update to 1.3.2 or newer. If it still happens, add **Display Capture (DXGI)** (under **Show more**) instead |
 | The picture is black | For a game, use Game Capture and pick the game while it runs. If that doesn't work, use Display Capture. On a laptop with two graphics chips, set Ferrous Studio to the same chip as the game in Windows' Graphics settings |
 | Nobody hears me, or there's no game sound | Look at the mixer. A crossed-out speaker is muted. If the bar doesn't move, choose the right device in Settings → Audio |
 | It stutters or drops frames | Choose **Lighter** under Quality, or 30 fps in Settings → Video. Use an encoder on your graphics card. On a Ryzen X3D, leave **Keep off your gaming cores** on **While gaming** |

@@ -495,7 +495,7 @@ above; `-Update` preserves it.
   driver. A baseline without that row cannot catch it; record it on the machine that will gate.
 - **Encoder internals.** Sessions, submits and slot copies are counts. They say nothing about
   bitrate, B-frames, encoder queue depth or per-frame encode milliseconds.
-- **The Qt shell, DWM, CEF/browser or OBS plugin.** Those have their own composition and GPU
+- **The app window, DWM, CEF/browser or OBS plugin.** Those have their own composition and GPU
   cost; the engine bench does not include them.
 - **Latency and queues.** `render_bench` gives frame work and pacing, not p50/p95 engine latency,
   encoder queue depth or capture-to-display latency.
@@ -522,4 +522,4 @@ above; `-Update` preserves it.
 All six rows are measured in the committed baseline. Together they guard compose passes, copies,
 readbacks, work time, B4 prefix hits, B3 damage tiles, filter passes and encoder fabric. They are
 still not a complete pipeline-coverage test: NV12 ingest, per-engine GPU utilisation, blit
-milliseconds, encoder internals, the Qt shell and latency remain outside the bench.
+milliseconds, encoder internals, the app window and latency remain outside the bench.

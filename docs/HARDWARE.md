@@ -12,8 +12,10 @@ passing says nothing about another.
 | NVIDIA encoding, straight from the card | **Tested** | H.264 and HEVC on both PCs. AV1 needs an RTX 40 card or newer |
 | Graphics card use with the preview on | **Tested** | Under 1 % in Task Manager on the RTX 4070 Ti SUPER |
 | Game capture | **Tested** | Call of Duty |
-| Smooth capture of a 240 Hz screen at 60 fps | **Tested** | Display capture on the RTX 4070 Ti SUPER: even steps, and 60.0 pictures a second |
+| Smooth capture of a 240 Hz screen at 60 fps | **Tested** | On the RTX 4070 Ti SUPER, a 30 fps video recorded for over two minutes: Display Capture showed every one of its 3,500 pictures, and so did Display Capture (DXGI) in a separate run |
 | Ferrous Link: JPEG, lossless and hardware | **Tested** | Between the two PCs. JPEG at 1440p60 with Call of Duty running: over 99 % new pictures for 105 seconds. H.264 at 1440p60 for 45 minutes with a game using the whole card: 58 new pictures a second on average |
+| Ferrous Link into a vertical recording | **Tested** | JPEG at 1440p60, two minutes of a 30 fps video: 1 of 3,490 pictures missing. The sound was 10 to 50 ms behind the picture, and up to 80 ms for a few seconds |
+| Display Capture on the RTX 2070 SUPER PC | **Tested** | Its picture used to stand still; fixed in 1.3.2 |
 | HDR screen capture | Runs, picture not compared | Used on an HDR screen every day. Bright highlights haven't been measured against OBS |
 | 4K60 recording and streaming, end to end | Untested | No 4K screen to try it on |
 | Drawing with Vulkan | Untested | `WGPU_BACKEND=vulkan cargo run --release -p ferrous` |
@@ -26,6 +28,8 @@ passing says nothing about another.
 | Laptops with two graphics chips | Untested | Which chip is picked, and whether capture uses the same one |
 | **Update now** inside the app | Untested on a real release | Its install scripts are tested with stand-in programs on Windows |
 | Virtual camera in another app | Untested | Windows 11 |
+| Hotkeys and push to talk in a game | Untested | The 1.3.2 version, which leaves the keys to the game too |
+| Rehearse with a real microphone and webcam | Untested | Tested with made-up sound and pictures |
 | OBS plugin sources | Untested on Windows | Tried with the real OBS 30 on Linux |
 | VST3 effects with their own window | Untested | |
 | Screens with different scaling | Untested | |

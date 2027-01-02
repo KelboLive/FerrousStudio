@@ -1,18 +1,18 @@
 # Device ownership and device-loss recovery (M2)
 
-Status: **design note; stage 1 is on branch `m2/stage1` (see §9), the rest is proposal.** Facts marked *(verified)*
-were read from the tree at `b7b2f13`; everything under "Design" is a proposal for the stages in
-"Stages and acceptance".
+**Status: built, and in every release since 1.2.** This page is the design and the record of building it, kept as it was
+written. It describes the app before the change, and the Qt window, `ferrous-ffi` and `ui-qt` it mentions were removed on
+2026-12-09. For how it works today, read the code named here:
 
-> **Status (2026-12-09): stages 1–4 landed.** The rebuild path is in the engine —
-> `publish_device_loss` (`crates/ferrous-engine/src/lib.rs:9611`), `rebuild_compositors` (`:9723`)
-> and the `EngineStatus` fields `gpu_recovering`/`gpu_resets` (`:1191`/`:1193`) — with the
+> The rebuild path is in the engine —
+> `publish_device_loss` and `rebuild_compositors` in `crates/ferrous-engine/src/lib.rs`,
+> and the `EngineStatus` fields `gpu_recovering`/`gpu_resets` — with the
 > zero-copy/output-survival test `crates/ferrous-engine/tests/device_loss_output_e2e.rs`. Stage 5
 > (the Qt banner) went with the shell, and §9's follow-ups (`GetDeviceRemovedReason`, NVENC error
 > classification) are still open — no symbol for them in the tree. §9–§12 below are the branch
 > records for those stages, kept as written.
 
-## 1. What the tree does today *(verified)*
+## 1. What the tree did when this was written *(verified at `b7b2f13`)*
 
 1. **`WINDOW_DEVICE` is egui-only.** `ferrous_render::share_window_device` has exactly one caller,
    `app/src/app/mod.rs::share_window_device`, which lends eframe's wgpu device (adapter, device, queue)

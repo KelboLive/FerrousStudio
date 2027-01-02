@@ -44,7 +44,7 @@ the last one started. Animations ask for the next frame at once and rely on pres
 display; where it did not, the window drew 500 to 670 times a second. Input still draws at once.
 
 The change is marked with a `Ferrous patch` comment. Re-vendoring a newer egui means re-applying
-that edit and re-checking the pointer-cost measurement in `docs/RUN-HANDOFF.md`.
+that edit and re-checking the pointer-cost measurement in `docs/archive/RUN-HANDOFF.md`.
 
 ## Licence
 

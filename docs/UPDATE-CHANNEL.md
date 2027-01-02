@@ -1,7 +1,7 @@
 # The update check
 
-Ferrous Studio can tell you about a new version and, when the signed manifest names a downloadable asset for this
-build, download and install it in-app. The code is in `app/src/update.rs`.
+Ferrous Studio can tell you about a new version. When the signed file names a download for your kind of copy, it can also
+download and install it after you click **Update now**. 1.3.2 is the first version that can install. The code is in `app/src/update.rs`.
 
 It checks once when the app starts, unless you turn that off in **Settings → General**, and whenever you choose
 **Help → Check for updates…**.

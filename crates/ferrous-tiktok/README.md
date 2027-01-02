@@ -18,7 +18,7 @@ ferrous-tiktok = { path = "../ferrous-tiktok", features = ["egui", "keyring-stor
 The headless service (`TikTokService`, `ServiceEvent`, `Command`) is available with **no features at
 all**. `--no-default-features --features live` builds the whole service + room feed without egui.
 
-## Headless service (the Qt bridge API)
+## Headless service (without a window)
 
 `TikTokService` is the UI-agnostic state machine: sign-in, room title/category, go/end live, category
 search, errors, and (with `live`) the room feed and counters. It has no egui types and no UI-thread
@@ -36,7 +36,7 @@ let service = TikTokService::new_with_notify(
     store,
     DockSettings::default(),
     DockConfig::default(),
-    Arc::new(move || wake_qt_gui()), // optional; called after events are queued
+    Arc::new(move || wake_window()), // optional; called after events are queued
 );
 
 // Commands are non-blocking except Shutdown.

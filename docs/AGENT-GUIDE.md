@@ -18,15 +18,11 @@ This guide helps AI agents (Claude, local LLMs, Codex) work effectively with the
 
 **Always start with `docs/CODE-MAP.md`** - it's an auto-generated index of all .rs files in the codebase (the header states the current count; regenerate with `python tools/generate-code-map.py`).
 
-```markdown
-## How to use CODE-MAP.md
-
-1. Open `docs/CODE-MAP.md`
-2. Search for the crate or module you need
-3. Find the file that matches your task
-4. Read the file's module-level doc (`//!`) to understand its purpose
-5. Only then read the implementation code
-```
+1. Open `docs/CODE-MAP.md`.
+2. Search for the crate or module you need.
+3. Find the file that matches your task.
+4. Read the file's module-level doc (`//!`) to understand its purpose.
+5. Only then read the implementation code.
 
 Reading the map first avoids scanning multiple files and grepping the whole tree.
 
@@ -53,9 +49,7 @@ The doc comment tells you the file's purpose without reading the implementation.
 Every public item (`pub fn`, `struct`, `enum`, `trait`, `type`, `const`, `static`) in `app/src` and
 every crate carries a `///` doc, except the auto-generated `crates/ferrous-nvenc/src/sys.rs`
 (bindgen from FFmpeg's nv-codec-headers), which cannot be hand-documented. A doc comment tells you
-what an item does without reading the body. The 2026-12-31 sweep that made this true used a
-local `undoc.py` scanner (matches `pub fn|struct|enum|trait|type|const|static`, skips `#[...]`
-attributes, flags items whose preceding line is not `///`); expect 0 undocumented per crate.
+what an item does without reading the body.
 
 ## Understanding the Architecture
 
@@ -73,13 +67,14 @@ Sizes are total `src/` lines, measured from the tree:
 
 | Crate | Purpose | Size (src lines) |
 |-------|---------|------|
-| `ferrous-core` | Settings, scene, frame types | ~11.5k |
-| `ferrous-render` | GPU/CPU compositing | ~30.7k |
-| `ferrous-engine` | Engine orchestration | ~21.5k |
-| `ferrous-capture` | Screen/window capture | ~21.4k |
-| `ferrous-output` | Recording/streaming | ~10.3k |
-| `ferrous-audio` | Audio mixing/capture | ~7.6k |
-| `app` | egui window | ~67.5k |
+| `ferrous-core` | Settings, scene, frame types | ~11.7k |
+| `ferrous-render` | GPU/CPU compositing | ~30.8k |
+| `ferrous-engine` | Engine orchestration | ~22.1k |
+| `ferrous-capture` | Screen/window capture | ~22.5k |
+| `ferrous-output` | Recording/streaming | ~10.8k |
+| `ferrous-audio` | Audio mixing/capture | ~8.1k |
+| `ferrous-link` | Ferrous Link | ~19.0k |
+| `app` | egui window | ~72.5k |
 
 Sizes are `src/` lines measured from the tree; `docs/CODE-MAP.md` has the per-file counts.
 
@@ -89,7 +84,7 @@ For how the crates fit together and the data flow from capture to output, read `
 
 ### Naming Conventions
 
-- **Functions:** snake_case, descriptive verbs (`start_recording`, `compose_scene`). There is no
+- **Functions:** snake_case, descriptive verbs (`start_recording`, `compose_vertical`). There is no
   enforced `get_`/`set_`/`is_` prefix scheme; names follow the domain.
 - **Types:** PascalCase nouns (`Engine`, `Compositor`, `SceneCollection`)
 - **Modules:** lowercase with underscores, single responsibility
@@ -263,7 +258,10 @@ Start at the first file; only widen the search if it does not explain the sympto
 | Preview lags, wrong frame, render pacing | `crates/ferrous-engine/src/lib.rs` (`render_loop`) | `crates/ferrous-render/src/gpu.rs` |
 | Picture filter looks wrong | `crates/ferrous-render/src/filters.rs` | `crates/ferrous-render/src/gpufx.rs` (GPU mirror) |
 | Link drops, bad picture on the other PC | `crates/ferrous-link/src/sender.rs` | `crates/ferrous-link/src/receiver.rs` |
-| Capture freezes / black screen | `crates/ferrous-capture/src/dxgi.rs` | `crates/ferrous-capture/src/wgc.rs` |
+| Link stutters, pictures missing | `crates/ferrous-link/src/receiver.rs` (`Timeline`, `Pacer`) | `begin_frame` in `crates/ferrous-engine/src/lib.rs` |
+| Capture freezes / black screen | `crates/ferrous-capture/src/wgc.rs` | `crates/ferrous-capture/src/dxgi.rs` (only for the DXGI source) |
+| Capture stutters, pictures missing | `crates/ferrous-capture/src/wgc.rs` (`accept_frame`) | `crates/ferrous-capture/src/wait_timer.rs` |
+| Rehearse says something wrong | `app/src/rehearsal.rs` (`examine`) | `app/src/app/rehearse.rs` |
 | Encoder stalls, GPU overload | `crates/ferrous-nvenc/src/encoder.rs` | `crates/ferrous-nvenc/src/fabric.rs` |
 | Recording/streaming fails or restarts | `crates/ferrous-output/src/lib.rs` | `crates/ferrous-output/src/recovery.rs` |
 | Audio crackle, wrong level | `crates/ferrous-audio/src/lib.rs` | `app/src/mixer.rs` |

@@ -30,6 +30,10 @@ The automatic checks have no graphics card, microphone or camera. Use the newest
 - [ ] Record a game for an hour with the preview on. Picture and sound still match at the end, and nothing was dropped.
 - [ ] Stream to a real service for ten minutes.
 - [ ] Save a replay clip, and record the vertical canvas.
+- [ ] Record a 30 fps video with a moving marker for two minutes: with Display Capture, and over Ferrous Link on the second
+      PC. No picture is missing, and the sound stays with the picture.
+- [ ] Use push to talk and a scene hotkey in a game.
+- [ ] Run **Rehearse** with your own microphone and webcam.
 - [ ] Drag, snap, maximize and resize the window, on every screen you have.
 - [ ] Unplug and reconnect the microphone.
 - [ ] Look through the log in `%APPDATA%\Ferrous Studio` for errors.
@@ -41,6 +45,9 @@ The automatic checks have no graphics card, microphone or camera. Use the newest
 git commit -am "release: vX.Y.Z"
 python tools/release.py tag X.Y.Z --push
 ```
+
+No command line at hand? On GitHub, open **Releases**, then **Draft a new release**, and create the tag `vX.Y.Z` there on
+`main`. The release is visible at once, but has no files until the build is done, about half an hour later.
 
 The tag starts the build. When every check has passed, the release appears with three files:
 
