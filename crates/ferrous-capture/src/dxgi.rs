@@ -48,7 +48,7 @@ use anyhow::{anyhow, Context as _};
 use ferrous_core::VideoFrame;
 use parking_lot::Mutex;
 use windows::core::Interface;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE};
+use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
@@ -73,16 +73,13 @@ use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
     EXECUTION_STATE,
 };
-use windows::Win32::System::Threading::{
-    CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject,
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
-};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
 use crate::cursor::{CursorOverlay, CursorSource};
 use crate::gpu_ring::Ring;
 use crate::hdr::{ToneMapper, Turn};
 use crate::pool::{mb, CpuPool};
+use crate::wait_timer::WaitTimer;
 
 /// The acquisition rate. 60 is the capture standard; a higher canvas keeps 60 unique desktop images
 /// per second and repeats them, which is what a 60 fps stream needs.
@@ -462,51 +459,6 @@ impl Drop for TimerResolution {
     fn drop(&mut self) {
         // SAFETY: balances the call above.
         unsafe { timeEndPeriod(1) };
-    }
-}
-
-struct WaitTimer {
-    handle: HANDLE,
-}
-
-impl WaitTimer {
-    fn new() -> Option<Self> {
-        // SAFETY: anonymous, process-local timer; closed in `Drop`.
-        let handle = unsafe {
-            CreateWaitableTimerExW(
-                None,
-                windows::core::PCWSTR::null(),
-                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                TIMER_ALL_ACCESS.0,
-            )
-        }
-        .ok()?;
-        Some(Self { handle })
-    }
-
-    fn wait_until(&self, deadline: Instant) {
-        let now = Instant::now();
-        let Some(remaining) = deadline.checked_duration_since(now) else {
-            return;
-        };
-        let due = -((remaining.as_nanos() / 100).max(1) as i64);
-        // SAFETY: the timer handle is valid for the guard's lifetime; no completion routine is used.
-        let set = unsafe { SetWaitableTimer(self.handle, &due, 0, None, None, false) };
-        if set.is_ok() {
-            // SAFETY: same valid handle; the timer signals at the due time.
-            unsafe { WaitForSingleObject(self.handle, u32::MAX) };
-        } else {
-            std::thread::sleep(remaining);
-        }
-    }
-}
-
-impl Drop for WaitTimer {
-    fn drop(&mut self) {
-        // SAFETY: the handle was created above and is closed only here.
-        unsafe {
-            let _ = CloseHandle(self.handle);
-        }
     }
 }
 
@@ -1048,6 +1000,17 @@ fn record_publish(stats: &mut Stats) {
     stats.last_publish = Some(at);
 }
 
+/// How long a new capture waits for an older one of the same display to let go.
+const OPEN_PATIENCE: Duration = Duration::from_millis(1_500);
+
+/// Whether opening failed because this program still duplicates the display (`DuplicateOutput`
+/// documents `E_INVALIDARG` for it).
+fn already_duplicated(e: &anyhow::Error) -> bool {
+    e.chain()
+        .filter_map(|cause| cause.downcast_ref::<windows::core::Error>())
+        .any(|cause| cause.code() == windows::Win32::Foundation::E_INVALIDARG)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run(
     monitor_index: usize,
@@ -1064,7 +1027,22 @@ fn run(
     let wait_timer = WaitTimer::new();
     let interval = acquire_interval(canvas_fps, max_fps);
 
-    let mut session = match Session::open(monitor_index, display_id.as_ref()) {
+    // DXGI allows one duplication of a display per program. The preview in the source picker may still
+    // be closing its own when the source it added opens: that is over in a moment, not an error.
+    let give_up = Instant::now() + OPEN_PATIENCE;
+    let opened = loop {
+        match Session::open(monitor_index, display_id.as_ref()) {
+            Err(e)
+                if already_duplicated(&e)
+                    && Instant::now() < give_up
+                    && !stop.load(Ordering::Relaxed) =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            opened => break opened,
+        }
+    };
+    let mut session = match opened {
         Ok(s) => s,
         Err(e) => {
             let _ = start.send(Err(format!("{e:#}")));
@@ -1492,6 +1470,18 @@ impl Drop for DxgiDisplaySource {
 mod tests {
     use super::*;
     use crate::Source as _;
+
+    #[test]
+    fn a_display_this_program_still_captures_is_told_from_other_errors() {
+        use windows::core::Error;
+        let failed =
+            |code| anyhow::Error::from(Error::from_hresult(code)).context("DuplicateOutput");
+        assert!(already_duplicated(&failed(
+            windows::Win32::Foundation::E_INVALIDARG
+        )));
+        assert!(!already_duplicated(&failed(DXGI_ERROR_UNSUPPORTED)));
+        assert!(!already_duplicated(&anyhow!("no DXGI output")));
+    }
 
     #[test]
     fn acquisition_is_paced_but_never_above_60_hz() {

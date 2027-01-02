@@ -25,6 +25,8 @@ mod screen;
 pub mod stuck;
 pub mod text;
 #[cfg(windows)]
+mod wait_timer;
+#[cfg(windows)]
 pub mod webview_host;
 #[cfg(windows)]
 mod wgc;

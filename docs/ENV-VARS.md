@@ -47,8 +47,8 @@ a default.
 | `FERROUS_BROWSER_LOSSLESS` | `crates\ferrous-capture\src\browser.rs:1813` |
 | `FERROUS_BROWSER_PNG` | `crates\ferrous-capture\src\browser.rs:1812` |
 | `FERROUS_BROWSER_WEBP` | `crates\ferrous-capture\src\browser.rs:1811` |
-| `FERROUS_CAPTURE_SDR` | `crates\ferrous-capture\src\wgc.rs:1856` |
-| `FERROUS_CAPTURE_STATS` | `crates\ferrous-capture\src\browser.rs:1839`, `crates\ferrous-capture\src\dxgi.rs:1381`, `crates\ferrous-capture\src\mfmedia.rs:271`, `crates\ferrous-capture\src\webview_host.rs:523`, `crates\ferrous-capture\src\wgc.rs:1873` |
+| `FERROUS_CAPTURE_SDR` | `crates\ferrous-capture\src\wgc.rs:1855` |
+| `FERROUS_CAPTURE_STATS` | `crates\ferrous-capture\src\browser.rs:1839`, `crates\ferrous-capture\src\dxgi.rs:1359`, `crates\ferrous-capture\src\mfmedia.rs:271`, `crates\ferrous-capture\src\webview_host.rs:523`, `crates\ferrous-capture\src\wgc.rs:1872` |
 | `FERROUS_COMPOSE_BASE` | `crates\ferrous-engine\src\lib.rs:7374` |
 | `FERROUS_CONFIG_DIR` | `crates\ferrous-core\src\paths.rs:13`, `crates\ferrous-engine\tests\startup_s6_marks.rs:54` |
 | `FERROUS_DAMAGE_DEBUG` | `crates\ferrous-render\src\gpu.rs:3433` |
@@ -60,8 +60,8 @@ a default.
 | `FERROUS_FAKE_OBS_HOST` | `crates\ferrous-engine\tests\obs_recovery_e2e.rs:63` |
 | `FERROUS_FAKE_SPAWN_LOG` | `crates\ferrous-engine\tests\obs_recovery_e2e.rs:134` |
 | `FERROUS_FFMPEG` | `crates\ferrous-encode\src\probe.rs:563` |
-| `FERROUS_FFMPEG_CAMERA` | `crates\ferrous-capture\src\lib.rs:451` |
-| `FERROUS_FFMPEG_MEDIA` | `crates\ferrous-capture\src\lib.rs:383` |
+| `FERROUS_FFMPEG_CAMERA` | `crates\ferrous-capture\src\lib.rs:453` |
+| `FERROUS_FFMPEG_MEDIA` | `crates\ferrous-capture\src\lib.rs:385` |
 | `FERROUS_FORCE_DEVICE_LOSS` | `crates\ferrous-engine\examples\device_loss_probe.rs:147`, `crates\ferrous-render\src\health.rs:172` |
 | `FERROUS_FORCE_GPU` | `crates\ferrous-engine\tests\record_e2e.rs:1046`, `crates\ferrous-render\src\lib.rs:558` |
 | `FERROUS_FULL_VOLUME` | `crates\ferrous-output\tests\full_volume.rs:39` |

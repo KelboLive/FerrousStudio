@@ -20,7 +20,7 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::System::DispatcherQueueController;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WAIT_FAILED, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, DEVMODEW, ENUM_CURRENT_SETTINGS,
@@ -28,7 +28,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThreadId, GetProcessHandleCount,
+    GetCurrentProcess, GetCurrentThreadId, GetProcessHandleCount, INFINITE,
 };
 use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DispatcherQueueOptions, RoInitialize, RoUninitialize,
@@ -36,8 +36,9 @@ use windows::Win32::System::WinRT::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetClassNameW, GetMessageW, IsIconic, IsWindow, KillTimer, PeekMessageW,
-    PostThreadMessageW, SetTimer, TranslateMessage, MSG, PM_NOREMOVE, PM_REMOVE, WM_QUIT, WM_TIMER,
+    DispatchMessageW, GetClassNameW, IsIconic, IsWindow, KillTimer, MsgWaitForMultipleObjectsEx,
+    PeekMessageW, PostThreadMessageW, SetTimer, TranslateMessage, MSG, MWMO_INPUTAVAILABLE,
+    PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, WM_QUIT, WM_TIMER,
 };
 use windows_capture::graphics_capture_api::GraphicsCaptureApi;
 use windows_capture::monitor::Monitor;
@@ -47,6 +48,7 @@ use windows_capture::window::Window;
 use crate::gpu_ring::{HeldError, HeldRing, Ring, SurfaceHold, POOL_SURFACES};
 use crate::pool::{mb, CpuPool};
 use crate::resolve::{pick_window, Pick, WindowKey};
+use crate::wait_timer::WaitTimer;
 use crate::{MonitorInfo, Source, WindowInfo};
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
@@ -333,9 +335,10 @@ struct Shared {
     /// What the engine needs (AUDIT-CAPTURE finding 5). Hidden: keep the newest held GPU picture
     /// fresh at 0 copies, but skip the CPU readback and the copy fallback.
     activity: Arc<crate::ActivityGate>,
-    /// The newest picture came too soon after the one before and is waiting its turn (see
-    /// [`late_picture_due`]). Whoever samples the source wakes the capture thread for it.
-    late: Arc<AtomicBool>,
+    /// Runs out when a picture that came too soon after the one before gets its turn (see
+    /// [`HandlerState::wait_its_turn`]); the capture thread waits on it. `None` only if Windows has no
+    /// such timer.
+    turn: Option<Arc<WaitTimer>>,
     /// Always-on proof of the publish path, used by the hardware test (and cheap enough to read).
     #[cfg(test)]
     counters: Arc<TestCounters>,
@@ -639,15 +642,16 @@ impl HandlerState {
             return;
         }
         let now = std::time::Instant::now();
-        let waits = self.parked_late
-            && !self
-                .next_frame
-                .is_none_or(|next| late_picture_due(now, next, self.shared.frame_gap));
-        if waits {
-            self.shared.late.store(true, Ordering::Relaxed);
-        } else if self.parked_late {
+        let mut waits = false;
+        if self.parked_late {
             // It takes the slot it waited for, so the schedule stays where it was.
-            self.next_frame = accept_frame(now, self.next_frame, self.shared.frame_gap);
+            match accept_frame(now, self.next_frame, self.shared.frame_gap) {
+                Some(next) => self.next_frame = Some(next),
+                None => {
+                    waits = true;
+                    self.wait_its_turn();
+                }
+            }
         }
         let parked = if waits { None } else { self.parked.take() };
         let result = if let Some((frame, size)) = parked {
@@ -664,6 +668,20 @@ impl HandlerState {
         if let Err(e) = result {
             log::warn!("capture: {e:#}");
             self.shared.alive.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Wakes the capture thread when the parked picture may be shown.
+    ///
+    /// Windows sends a frame only when something changed. Two changes close together (a clock ticks,
+    /// then a video shows its next picture) make two frames inside one gap, and the second is over the
+    /// cap. Thrown away, the video's picture would never appear if nothing else moved. So it waits for
+    /// its slot, and no longer: a 30 fps video changes again 33 ms later, and a picture that is still
+    /// waiting then is replaced and never seen. A newer frame takes its place at the slot if there is
+    /// one by then.
+    fn wait_its_turn(&self) {
+        if let (Some(turn), Some(next)) = (&self.shared.turn, self.next_frame) {
+            turn.arm(next);
         }
     }
 
@@ -1010,10 +1028,10 @@ impl HandlerState {
                 Some(next) => self.next_frame = Some(next),
                 None => {
                     // Kept, not closed: when nothing moves after it, no other frame brings this
-                    // change (see `late_picture_due`).
+                    // change.
                     self.park(Some((frame, size)));
-                    self.shared.late.store(true, Ordering::Relaxed);
                     self.parked_late = true;
+                    self.wait_its_turn();
                     return Ok(());
                 }
             }
@@ -1033,7 +1051,6 @@ impl HandlerState {
     /// Replaces the parked frame, giving the old one back to Windows.
     fn park(&mut self, frame: Option<(Direct3D11CaptureFrame, (u32, u32))>) {
         self.parked_late = false;
-        self.shared.late.store(false, Ordering::Relaxed);
         if let Some((old, _)) = std::mem::replace(&mut self.parked, frame) {
             let _ = old.Close();
         }
@@ -1629,29 +1646,49 @@ fn capture_thread(
     // half of the idle edge; the frame callback covers the producing case.
     // SAFETY: a thread timer with no window proc; the id is killed below and the thread owns it.
     let timer = unsafe { SetTimer(None, 0, IDLE_TICK_MS, None) };
-    loop {
-        // SAFETY: standard Win32 message pump for the dispatcher queue this thread owns.
-        let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
-        if result.0 <= 0 {
+    let turn = shared.turn.clone();
+    let handles = turn.as_ref().map(|turn| [turn.handle()]);
+    'pump: loop {
+        // Sleeps until a message comes or a waiting picture's turn does.
+        // SAFETY: the handle (if any) lives as long as `turn`, which outlives the loop.
+        let woke = unsafe {
+            MsgWaitForMultipleObjectsEx(
+                handles.as_ref().map(|handles| &handles[..]),
+                INFINITE,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            )
+        };
+        if woke == WAIT_FAILED {
+            log::warn!("capture: {}", windows::core::Error::from_thread());
             break;
         }
-        // SAFETY: the message was filled by GetMessageW.
-        unsafe {
-            let _ = TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-        if message.message == WM_TIMER && message.wParam.0 == timer {
-            // Best effort: never block the message loop on a frame the callback is already
-            // processing (it runs the same check first thing, so a skipped tick costs nothing).
-            if let Some(mut state) = session.handler.try_lock() {
-                state.tick();
-            }
-        }
-        if message.message == WM_SHOWN {
+        if handles.is_some() && woke == WAIT_OBJECT_0 {
             session.handler.lock().catch_up();
         }
-        if stop.load(Ordering::Relaxed) {
-            break;
+        // SAFETY: standard Win32 message pump for the dispatcher queue this thread owns.
+        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if message.message == WM_QUIT {
+                break 'pump;
+            }
+            // SAFETY: the message was filled by PeekMessageW.
+            unsafe {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            if message.message == WM_TIMER && message.wParam.0 == timer {
+                // Best effort: never block the message loop on a frame the callback is already
+                // processing (it runs the same check first thing, so a skipped tick costs nothing).
+                if let Some(mut state) = session.handler.try_lock() {
+                    state.tick();
+                }
+            }
+            if message.message == WM_SHOWN {
+                session.handler.lock().catch_up();
+            }
+            if stop.load(Ordering::Relaxed) {
+                break 'pump;
+            }
         }
     }
     if timer != 0 {
@@ -1768,6 +1805,10 @@ const SCHEDULE_SLACK: std::time::Duration = std::time::Duration::from_millis(1);
 /// every 2nd (45 fps). Keeping a fixed schedule, advanced by the gap rather than by the accepted
 /// frame's time, absorbs that: the 60 slots still fall in every second, whichever frames they land
 /// on, and the dropped frames never pay for tone-mapping or a copy.
+///
+/// A slot nothing came for can be used by the next frame but one. A 30 fps video leaves every second
+/// slot empty, so a picture of it that comes right after some other change on the screen is shown at
+/// once, and only a screen that changes faster than the cap has to wait or drop.
 fn accept_frame(
     now: std::time::Instant,
     next: Option<std::time::Instant>,
@@ -1776,38 +1817,16 @@ fn accept_frame(
     if gap.is_zero() {
         return Some(now); // uncapped
     }
-    let Some(mut next) = next else {
+    let Some(next) = next else {
         return Some(now + gap);
     };
     if now + SCHEDULE_SLACK < next {
         return None;
     }
-    // A frame more than a gap late means the capture stalled (a minimized window): re-base instead
-    // of accepting a burst of catch-up frames. Otherwise skip only the slots that have passed.
-    if now.saturating_duration_since(next) > gap {
-        return Some(now + gap);
-    }
-    next += gap;
-    while next <= now {
-        next += gap;
-    }
-    Some(next)
-}
-
-/// Whether a picture that came too soon after the one before should be shown now.
-///
-/// Windows sends a frame only when something changed. Two changes close together (a caret blinks, then
-/// a video shows its next picture) make two frames inside one gap, and the second is over the cap. It
-/// used to be thrown away, and if nothing else moved, the video's picture never appeared: the one
-/// before stood for twice as long. Now it waits. While the screen keeps moving, a newer frame takes
-/// its place at the next slot, so it is only used once that frame is clearly not coming: half a gap
-/// after the slot.
-fn late_picture_due(
-    now: std::time::Instant,
-    next: std::time::Instant,
-    gap: std::time::Duration,
-) -> bool {
-    now >= next + gap / 2
+    // Never further behind than one gap: a capture that stalled (a minimized window) gets one picture
+    // extra when it comes back, not a burst of them.
+    let oldest = now.checked_sub(gap).unwrap_or(now);
+    Some(next.max(oldest) + gap)
 }
 
 /// How many surfaces Windows needs for the capture (see [`POOL_SURFACES`]). On an HDR display no
@@ -1821,26 +1840,6 @@ fn pool_surfaces(hdr: bool) -> i32 {
 }
 
 impl WgcSource {
-    /// Wakes the capture thread when a picture is waiting its turn (see [`late_picture_due`]).
-    fn nudge(&self) {
-        if !self.shared.late.load(Ordering::Relaxed) {
-            return;
-        }
-        if let Some(session) = &self.session {
-            self.shared.late.store(false, Ordering::Relaxed);
-            // SAFETY: a plain post to the capture thread's own queue; it fails harmlessly once that
-            // thread has ended.
-            unsafe {
-                let _ = PostThreadMessageW(
-                    session.thread_id,
-                    WM_SHOWN,
-                    WPARAM::default(),
-                    LPARAM::default(),
-                );
-            }
-        }
-    }
-
     /// Starts a raw WGC session: the frame pool holds [`POOL_SURFACES`] surfaces, so the callback can
     /// publish the API surface itself and keep it out of the pool until the consumer is done.
     fn start(
@@ -1872,7 +1871,7 @@ impl WgcSource {
             idle_cpu,
             stats_on: std::env::var("FERROUS_CAPTURE_STATS").is_ok_and(|v| v == "1"),
             activity: Arc::new(crate::ActivityGate::new()),
-            late: Arc::new(AtomicBool::new(false)),
+            turn: WaitTimer::new().map(Arc::new),
             pool_pictures: Arc::new(AtomicU64::new(0)),
             pool_bytes: Arc::new(AtomicU64::new(0)),
             idle_trims: Arc::new(AtomicU64::new(0)),
@@ -2027,7 +2026,6 @@ impl WgcSource {
 
 impl Source for WgcSource {
     fn latest_frame(&mut self) -> Option<VideoFrame> {
-        self.nudge();
         // Someone wants the picture on the CPU: in GPU mode a consumer the GPU path can't serve, and
         // with GPU capture off the compositor itself. Either way it keeps (or wakes) the CPU copies,
         // and an unpolled window/game source can idle them.
@@ -2039,7 +2037,6 @@ impl Source for WgcSource {
     }
 
     fn latest_gpu_frame(&mut self) -> Option<VideoFrame> {
-        self.nudge();
         if !self.shared.gpu_on() {
             return None;
         }
@@ -2055,7 +2052,6 @@ impl Source for WgcSource {
     }
 
     fn poll(&mut self) {
-        self.nudge();
         // With the GPU path off the compositor is the CPU consumer: an unpolled window or game
         // capture would stop making pictures, and a resting scene would never see the next one.
         if !self.shared.gpu_on() {
@@ -2759,7 +2755,7 @@ mod tests {
             idle_cpu: false,
             stats_on: false,
             activity: Arc::new(crate::ActivityGate::new()),
-            late: Arc::new(AtomicBool::new(false)),
+            turn: None,
             counters: Arc::default(),
             pool_pictures: Arc::new(AtomicU64::new(0)),
             pool_bytes: Arc::new(AtomicU64::new(0)),
@@ -2969,74 +2965,81 @@ mod tests {
         assert!(accept_frame(t0 + gap, Some(next), gap).is_some());
     }
 
-    /// A 30 fps video beside something else that changes just before every other picture of it: every
-    /// picture of the video has to be seen, in the same order, without going over the cap.
-    #[test]
-    fn a_change_right_after_another_still_shows() {
+    /// How many pictures of a 30 fps video the compositor never sees in a minute, and how many the
+    /// capture made, while something else on the same 240 Hz display changes about ten times a second
+    /// (this app's own window does).
+    fn video_beside_another_change(tick_phase_us: u64) -> (usize, usize) {
+        const TICK: f64 = 1_000_000.0 / 60.0;
         let gap = frame_gap(60, 0);
-        let ms = |v: f64| std::time::Duration::from_secs_f64(v / 1000.0);
         let t0 = std::time::Instant::now();
-        // (when, which picture of the video is on screen from then on)
-        // The first frame starts the schedule; the video runs 10 ms behind it.
-        let mut arrivals = vec![(ms(0.0), 0)];
-        for i in 0..300u32 {
-            let at = 10.0 + f64::from(i) * 1000.0 / 30.0;
-            if i > 0 && i % 2 == 0 {
-                arrivals.push((ms(at - 6.0), i - 1));
-            }
-            arrivals.push((ms(at), i));
+        let at = |us: u64| t0 + std::time::Duration::from_micros(us);
+        let refresh =
+            |us: f64| ((us / (1_000_000.0 / 240.0)).ceil() * (1_000_000.0 / 240.0)) as u64;
+        // (when, which picture of the video is on screen from then on), two refreshes apart at least.
+        let mut wobble = 7u64;
+        let mut changes: Vec<(u64, u32)> = Vec::new();
+        for i in 0..1_800u32 {
+            wobble = wobble
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let late = (wobble >> 52) as f64; // 0..4.1 ms, as a browser is
+            changes.push((refresh(10_000.0 + f64::from(i) * 33_336.0 + late), i + 1));
         }
-        let run = |keep_late: bool| {
-            let (mut next, mut late, mut shown) = (None, None, Vec::new());
-            let mut arrivals = arrivals.iter().peekable();
-            // The compositor asks every 60th of a second; the steps in between are for arrivals.
-            for step in 0..10_100u32 {
-                let now = ms(f64::from(step));
-                while let Some((_, picture)) = arrivals.next_if(|(at, _)| *at <= now) {
-                    match accept_frame(t0 + now, next, gap) {
-                        Some(n) => {
-                            next = Some(n);
-                            late = None;
-                            shown.push((now, *picture));
-                        }
-                        None => late = Some(*picture),
-                    }
+        changes.extend((0..590u32).map(|i| (refresh(3_000.0 + f64::from(i) * 101_300.0), 0)));
+        changes.sort_unstable();
+        let mut arrivals: Vec<(u64, u32)> = Vec::new();
+        let mut video = 0;
+        for (when, picture) in changes {
+            video = video.max(picture);
+            match arrivals.last_mut() {
+                Some(last) if when < last.0 + 8_300 => {
+                    let when = last.0 + 8_333;
+                    arrivals.push((when, video));
                 }
-                let asks = step % 50 == 0 || step % 50 == 17 || step % 50 == 34;
-                if let (true, true, Some(picture), Some(n)) = (keep_late, asks, late, next) {
-                    if late_picture_due(t0 + now, n, gap) {
-                        next = accept_frame(t0 + now, next, gap);
-                        late = None;
-                        shown.push((now, picture));
+                _ => arrivals.push((when, video)),
+            }
+        }
+        let (mut next, mut waiting, mut shown, mut made) = (None, None, 0u32, 0usize);
+        let mut seen = std::collections::BTreeSet::new();
+        let mut arrivals = arrivals.into_iter().peekable();
+        let mut ticks = 0u32;
+        for us in (0..60_000_000u64).step_by(100) {
+            while let Some((_, picture)) = arrivals.next_if(|(when, _)| *when <= us) {
+                match accept_frame(at(us), next, gap) {
+                    Some(n) => {
+                        (next, waiting, shown) = (Some(n), None, picture);
+                        made += 1;
                     }
+                    None => waiting = Some(picture),
                 }
             }
-            shown
-        };
-        let seen = |shown: &[(std::time::Duration, u32)]| {
-            let mut pictures: Vec<u32> = shown.iter().map(|(_, p)| *p).collect();
-            assert!(pictures.is_sorted(), "never back in time");
-            pictures.dedup();
-            pictures.len()
-        };
-        assert_eq!(seen(&run(false)), 250, "what it used to lose");
-        let shown = run(true);
-        assert_eq!(seen(&shown), 300, "every picture");
-        assert!(shown.len() <= 610, "over the cap: {}", shown.len());
+            if us >= tick_phase_us + (f64::from(ticks) * TICK) as u64 {
+                ticks += 1;
+                seen.insert(shown);
+            }
+            // The capture thread's timer: a picture that waits is shown when its slot begins.
+            if let (Some(picture), Some(slot)) = (waiting, next) {
+                if at(us) >= slot {
+                    next = accept_frame(at(us), next, gap);
+                    (waiting, shown) = (None, picture);
+                    made += 1;
+                }
+            }
+        }
+        seen.remove(&0);
+        (1_800 - seen.len(), made)
     }
 
-    /// While the screen keeps moving, a waiting picture never jumps in ahead of the newer one.
+    /// A picture that comes right after another change is shown before the video's next one can replace
+    /// it. Seen as 51 lost pictures in a 75 s recording. Waiting for half a gap after the next slot, as
+    /// it used to, lost 66 to 121 of 1800 here.
     #[test]
-    fn a_waiting_picture_does_not_disturb_steady_motion() {
-        let gap = frame_gap(60, 0);
-        let t0 = std::time::Instant::now();
-        let next = accept_frame(t0, None, gap).expect("the first frame is taken");
-        assert!(
-            !late_picture_due(next, next, gap),
-            "its slot has only begun"
-        );
-        assert!(!late_picture_due(next + gap / 4, next, gap));
-        assert!(late_picture_due(next + gap / 2, next, gap));
+    fn a_change_right_after_another_still_shows() {
+        for phase in 0..8u64 {
+            let (lost, made) = video_beside_another_change(phase * 2_083);
+            assert!(lost <= 2, "{lost} of 1800 never seen");
+            assert!(made <= 3_600, "over the cap: {made}");
+        }
     }
 
     #[test]
@@ -3044,12 +3047,18 @@ mod tests {
         let gap = frame_gap(60, 0);
         let t0 = std::time::Instant::now();
         let next = accept_frame(t0, None, gap).expect("the first frame is taken");
-        // The window was minimized for ten seconds: the first frame back is taken and the schedule
-        // starts over from it (no burst of catch-up frames).
+        // The window was minimized for ten seconds: the frame back is taken, one more may follow it,
+        // and then the cap holds again (no burst of catch-up frames).
         let resumed = t0 + std::time::Duration::from_secs(10);
-        let next = accept_frame(resumed, Some(next), gap).expect("the frame back is taken");
-        assert!(next > resumed);
-        assert!(next - resumed <= gap);
+        let mut next = Some(next);
+        let taken = (0..10u32)
+            .filter(|i| {
+                let slot = accept_frame(resumed + gap / 20 * *i, next, gap);
+                next = slot.or(next);
+                slot.is_some()
+            })
+            .count();
+        assert_eq!(taken, 2);
     }
 
     #[test]

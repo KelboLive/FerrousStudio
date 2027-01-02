@@ -65,8 +65,11 @@ Newest first. What changed for people using the app. Older entries link to work 
   Now each picture gets its turn. In a ten-minute test of two such PCs, between 880 and 8,799 of 36,000 pictures were
   lost before, and at most 3 now. A picture may wait up to half a frame (8 ms at 60 fps) longer for it.
 - **Display, window and game capture no longer skip a picture when two changes come close together.** The second one was
-  thrown away, and if nothing else moved it never showed, so a 30 fps video could stutter for seconds at a time. This went
-  into recordings, streams and Ferrous Link alike. In a test, 50 of 300 video pictures were lost before and none now.
+  thrown away or came too late, so a 30 fps video could stutter for seconds at a time whenever something else on the
+  screen moved as well, even Ferrous Studio's own window. This went into recordings, streams and Ferrous Link alike. In a
+  test with ten such changes a second, 66 to 121 of 1,800 video pictures were lost before and at most 2 now.
+- **Adding a DXGI display capture no longer shows an error for a second.** The small preview in the source picker had not
+  let go of the screen yet.
 - **Display, window and game capture no longer stand still after the first moment.** On a screen without HDR, Ferrous
   Studio kept every picture Windows had room for, so on some PCs no new one could arrive and the capture stayed a still
   picture. Switching the source to DXGI worked around it.

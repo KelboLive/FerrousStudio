@@ -4,8 +4,8 @@ Generated from the current tree; one row per source file, with its size and the 
 define it. Use this to find the right file before grepping the whole repository - reading large
 files is the most expensive thing a task can do.
 
-**Total .rs files:** 366
-**Total lines:** 276,923
+**Total .rs files:** 367
+**Total lines:** 277,016
 
 ## app
 
@@ -163,14 +163,14 @@ files is the most expensive thing a task can do.
 | file | lines | what it holds |
 |---|---:|---|
 | `crates\ferrous-capture\src\browser.rs` | 4146 | find_browser, wait_after, wait, failed, BrowserSource, CaptureSize, set, get, start, start_auto, +1 more |
-| `crates\ferrous-capture\src\wgc.rs` | 3608 | process_name_of, CloseReport, close_report, OpenReport, open_report, WgcSource, monitor, window, GameSource, new, +3 more |
-| `crates\ferrous-capture\src\dxgi.rs` | 2135 | PointerUpdate, DxgiDisplaySource, last_pointer, latest_cursor, monitor |
+| `crates\ferrous-capture\src\wgc.rs` | 3617 | process_name_of, CloseReport, close_report, OpenReport, open_report, WgcSource, monitor, window, GameSource, new, +3 more |
+| `crates\ferrous-capture\src\dxgi.rs` | 2125 | PointerUpdate, DxgiDisplaySource, last_pointer, latest_cursor, monitor |
 | `crates\ferrous-capture\src\mfmedia.rs` | 1526 | MfMediaSource, start |
 | `crates\ferrous-capture\src\ffsource.rs` | 1404 | Input, needs_ffmpeg_for_alpha, input_args, parse_output_size, FfmpegSource, start, list_video_devices, list_audio_devices, parse_dshow_devices |
 | `crates\ferrous-capture\src\mfcam.rs` | 1294 | MfCamSource, start, MfSession, list_cameras, friendly_name_of_path, FramePacer, new, reset, due |
 | `crates\ferrous-capture\src\cursor.rs` | 1122 | CursorImage, CursorOverlay, CursorSource, new, poll |
 | `crates\ferrous-capture\src\obs.rs` | 985 | ObsPluginSource, start, host |
-| `crates\ferrous-capture\src\lib.rs` | 931 | LinkSource, quality, reset_quality, PluginSource, AudioSink, SourceNotice, NoticeSink, SourceContext, set_gpu_capture, gpu_capture, +21 more |
+| `crates\ferrous-capture\src\lib.rs` | 933 | LinkSource, quality, reset_quality, PluginSource, AudioSink, SourceNotice, NoticeSink, SourceContext, set_gpu_capture, gpu_capture, +21 more |
 | `crates\ferrous-capture\src\gpu_convert.rs` | 772 | GpuPublish, sdr_709_ok, Held, HeldQueue, len, reap, push, GpuOut, new, publish, +8 more |
 | `crates\ferrous-capture\src\webview_host.rs` | 684 | WebViewHost, start, latest_gpu_frame, frame_serial, is_alive |
 | `crates\ferrous-capture\src\hdr.rs` | 674 | hdr_display, hdr_display_for, hdr_white_of, display_targets, Turn, of, size, ToneMapper, new, with_turn, +4 more |
@@ -183,6 +183,7 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-capture\src\stuck.rs` | 267 | reap_or_keep, reap_stuck_captures, stuck_captures, stuck_capture_threads |
 | `crates\ferrous-capture\src\appaudio.rs` | 249 | AppAudioSource, start, start_pid |
 | `crates\ferrous-capture\src\screen.rs` | 92 | monitor_for |
+| `crates\ferrous-capture\src\wait_timer.rs` | 92 | WaitTimer, new, handle, arm, wait_until |
 
 ### ferrous-capture/examples
 
