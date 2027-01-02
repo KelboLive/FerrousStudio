@@ -1,9 +1,11 @@
 # Ferrous Studio 1.3.2
 
-Smoother video, a steadier TikTok LIVE chat, and updates you can install from inside the app.
+Practice a stream before you go live, smoother video, and updates you can install from inside the app.
 
 ## New
 
+- **Rehearse.** Pretend to be live for 30 seconds, then watch it the way your viewers would. Nothing goes online. Eric
+  points out what is wrong, like a game that drowns out your voice or a dark webcam, and fixes what he can in one click.
 - **Update now.** From this version on, Ferrous Studio can download and install the next one for you. Nothing happens
   until you click, and never while you are live or recording.
 - **No more recording the wrong picture.** If only your vertical picture is on screen but the landscape one would go out,

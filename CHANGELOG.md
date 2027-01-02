@@ -3,7 +3,7 @@
 Newest first. What changed for people using the app. Older entries link to work logs that are now in
 [`docs/archive`](docs/archive/README.md).
 
-## Unreleased
+## v1.3.2 - 2027-01-01
 
 ### New
 
@@ -13,11 +13,6 @@ Newest first. What changed for people using the app. Older entries link to work 
   jumps to where it happened. What can be fixed is one click, with a Before and After, and can be undone. **Phone size**
   shows whether people on a phone can still read it. It works for landscape and vertical. It tests your PC, not your
   internet.
-
-## v1.3.2 - 2027-01-01
-
-### New
-
 - **Update now.** When there is a new version, Ferrous Studio can download it, check it, install it and open again. It
   only does that when you click **Update now**, and not while you are live or recording.
 - **Ferrous Studio asks when it is about to record a picture you aren't looking at.** With only the vertical picture on
