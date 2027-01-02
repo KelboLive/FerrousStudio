@@ -7752,6 +7752,14 @@ fn render_loop(
         // Composes that are not a canvas the user is dragging on (a Link Scene target, a multiview
         // thumbnail, a source projector) see no override: a UI gesture must not leak into them.
         let no_overrides = ferrous_render::TransformOverrides::new();
+        // Both canvases, and everything else drawn in this frame, get the same picture of a source.
+        for source in cache
+            .values_mut()
+            .filter(|c| c.activity.video)
+            .filter_map(|c| c.source.as_mut())
+        {
+            source.begin_frame();
+        }
         // Diff sources against the scenes only when they changed, plus a
         // periodic pass to restart dead sources and retry failed ones.
         let collection_changed = !last_synced

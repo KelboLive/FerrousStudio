@@ -56,6 +56,8 @@ Newest first. What changed for people using the app. Older entries link to work 
 - **Ferrous Link's Lowest delay uses about a fifth less network** for new links, with a picture quality of 88 instead of
   92. Links you already made keep theirs. A link's details also show how many pictures were sent and how they were made.
 - The TikTok LIVE counters fade softly from one number to the next. The digits used to be cut off while they changed.
+- The line after a recording no longer shows a "drift" number. It mentions picture and sound only when they end a tenth of
+  a second or more apart.
 - Dialogs, buttons and text sizes match across the app.
 
 ### Fixed
@@ -64,6 +66,10 @@ Newest first. What changed for people using the app. Older entries link to work 
   each other, the receiving PC skipped every second or third picture for about five seconds: a stutter that came and went.
   Now each picture gets its turn. In a ten-minute test of two such PCs, between 880 and 8,799 of 36,000 pictures were
   lost before, and at most 3 now. A picture may wait up to half a frame (8 ms at 60 fps) longer for it.
+- **Ferrous Link shows the same picture on both canvases.** The landscape and the vertical picture each asked for the
+  newest one, a moment apart, so the vertical one could miss a picture the landscape one had already moved past. A
+  recording lost 15 in two minutes. In a test at most 2 are lost now. A Link that shows a still picture also lets the app
+  rest.
 - **Display, window and game capture no longer skip a picture when two changes come close together.** The second one was
   thrown away or came too late, so a 30 fps video could stutter for seconds at a time whenever something else on the
   screen moved as well, even Ferrous Studio's own window. This went into recordings, streams and Ferrous Link alike. In a

@@ -59,16 +59,26 @@ fn stop_summary(what: &str, r: &ferrous_engine::StopReport) -> (String, bool, St
             )
         }
         StopOutcome::Stopped => {
-            let drift = match r.drift_ms {
-                Some(ms) => format!("drift {ms:+.1} ms"),
-                // A video-only output has no audio timeline, so its drift would be made up.
-                None => "no audio, no drift".to_string(),
+            // Less than this nobody sees or hears. The exact number is in the tip.
+            let note = match r.drift_ms {
+                Some(ms) if ms.abs() >= 100.0 => {
+                    format!(" · picture and sound {:.1} s apart", ms.abs() / 1000.0)
+                }
+                Some(_) => String::new(),
+                None => " · no sound".to_string(),
             };
+            let drift = r
+                .drift_ms
+                .map(|ms| {
+                    let first = if ms < 0.0 { "behind" } else { "ahead of" };
+                    format!(" The picture ended {:.1} ms {first} the sound.", ms.abs())
+                })
+                .unwrap_or_default();
             (
-                format!("{what} stopped · {} · {drift}", fmt_bytes(r.bytes_written)),
+                format!("{what} stopped · {}{note}", fmt_bytes(r.bytes_written)),
                 false,
                 format!(
-                    "Final size {}. {} frames written in {}. Positive drift means the picture ran ahead of the sound.",
+                    "Final size {}. {} frames written in {}.{drift}",
                     fmt_bytes(r.bytes_written),
                     r.frames_written,
                     fmt_duration(r.elapsed)
@@ -849,12 +859,20 @@ mod tests {
     }
 
     #[test]
-    fn a_clean_stop_says_size_and_drift() {
+    fn a_clean_stop_says_size_and_drift_only_when_it_matters() {
         let (text, is_error, tip) = stop_summary(
             "recording",
             &report(StopStatus::Stopped, 13_000_000, Some(0.2), None),
         );
-        assert_eq!(text, "recording stopped · 12.4 MB · drift +0.2 ms");
+        assert_eq!(text, "recording stopped · 12.4 MB");
+        let (far, ..) = stop_summary(
+            "recording",
+            &report(StopStatus::Stopped, 13_000_000, Some(-240.0), None),
+        );
+        assert_eq!(
+            far,
+            "recording stopped · 12.4 MB · picture and sound 0.2 s apart"
+        );
         assert!(
             !text.contains("gap"),
             "a clean stop must not mention gaps: {text}"
@@ -924,7 +942,7 @@ mod tests {
             "recording",
             &report(StopStatus::Stopped, 1_048_576, None, None),
         );
-        assert!(text.contains("no audio, no drift"), "{text}");
+        assert!(text.ends_with("no sound"), "{text}");
     }
 
     #[test]

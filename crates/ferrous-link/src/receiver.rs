@@ -991,6 +991,11 @@ pub(crate) struct Timeline {
     held_until_us: u64,
     /// The first poll of this tick.
     tick_us: u64,
+    /// When the consumer last said that a new frame of its own begins ([`Timeline::next_turn`]).
+    /// While it does, asking for the picture never moves on to the next one.
+    turn_us: Option<u64>,
+    /// How many times the picture to show has changed (see [`Timeline::turns`]).
+    turns: u64,
     /// When the cap was last re-derived, so the p95 window is sampled once a second, not per frame.
     last_adapt: Instant,
 }
@@ -1079,6 +1084,9 @@ fn gpu_ring_depth() -> Option<usize> {
 /// point the ring is trimmed to one picture and the receive path skips the decode entirely (C5):
 /// an un-drawn 1080p Link source used to hold ~265 MB and decode 60 pictures a second for nobody.
 const IDLE_AFTER_US: u64 = 1_000_000;
+
+/// A consumer that has not called [`LinkReceiver::next_turn`] for this long is one that only asks.
+const TURN_GONE_US: u64 = 250_000;
 
 /// How often a resumed lossless link re-asks for a keyframe while the chain is down. One request is
 /// a 5-byte record; asking per picture would be noise on a link that already carries 60 records/s.
@@ -1248,6 +1256,8 @@ impl Timeline {
             ring_slots: None,
             held_until_us: 0,
             tick_us: 0,
+            turn_us: None,
+            turns: 0,
             last_adapt: Instant::now(),
         }
     }
@@ -1385,6 +1395,7 @@ impl Timeline {
                 }
             }
             self.current = Some(newest);
+            self.turns += 1;
         }
         self.publish_retained();
         true
@@ -1421,6 +1432,7 @@ impl Timeline {
             }
         }
         if let Some((frame, stamp)) = fallback {
+            self.turns += 1;
             // The picture showing is replaced by the newest of the overflow. If the consumer never
             // took it, it is a lost picture - the same rule `trim_idle` applies - so the clamp's cost
             // (§14.20) is counted rather than disappearing.
@@ -1443,7 +1455,9 @@ impl Timeline {
     /// stale picture while the UI reports the old quality as healthy.
     pub(crate) fn clear(&mut self) {
         self.queue.clear();
-        self.current = None;
+        if self.current.take().is_some() {
+            self.turns += 1;
+        }
         self.handed_seq = None;
         self.held_until_us = 0;
         // Ends the session for any decoder that still holds a `PlayOut` (see the field comment).
@@ -1489,14 +1503,30 @@ impl Timeline {
         due - 1
     }
 
-    fn take_at(&mut self, now: u64, nv12_only: bool) -> Option<VideoFrame> {
-        // A poll arriving after the idle window is a resume: the retained picture is shown now, so
-        // its old due time must not be counted as hand-off age (it would report the whole idle gap
-        // as latency and trip the soak's max hand-off gate).
-        let resumed = self.idle(now);
-        // The consumer is drawing this source (even when it gets nothing yet): this is what keeps
-        // the ring and the decoders running (see `trim_idle`).
-        self.last_take_us = Some(now);
+    /// Moves on to the picture whose time has come, for a consumer that draws more than once per
+    /// frame. The landscape and the vertical canvas each ask for the picture, some milliseconds apart.
+    /// If asking moved on, a picture that became due in between was seen by one canvas only, and the
+    /// other skipped it: 15 of 3,960 in a vertical recording on 2027-01-01, in bursts.
+    pub(crate) fn next_turn(&mut self, now: u64) {
+        self.turn_us = Some(now);
+        self.move_on(now);
+        self.publish_retained();
+    }
+
+    /// Changes exactly when the picture to show does. Not when one arrives: that one waits for its
+    /// time, which may come on a tick where nothing arrives.
+    pub(crate) fn turns(&self) -> u64 {
+        self.turns
+    }
+
+    /// The consumer shows this source and only does not draw because nothing changed.
+    pub(crate) fn watched(&mut self, now: u64) {
+        if !self.idle(now) {
+            self.last_take_us = Some(now);
+        }
+    }
+
+    fn move_on(&mut self, now: u64) {
         let mut fresh = 0u32;
         for _ in 0..self.pictures_due(now) {
             let Some((_, frame, stamp)) = self.queue.pop_front() else {
@@ -1512,6 +1542,25 @@ impl Timeline {
                 self.current = Some((f, stamp));
                 fresh += 1;
             }
+        }
+        if fresh > 0 {
+            self.turns += 1;
+        }
+    }
+
+    fn take_at(&mut self, now: u64, nv12_only: bool) -> Option<VideoFrame> {
+        // A poll arriving after the idle window is a resume: the retained picture is shown now, so
+        // its old due time must not be counted as hand-off age (it would report the whole idle gap
+        // as latency and trip the soak's max hand-off gate).
+        let resumed = self.idle(now);
+        // The consumer is drawing this source (even when it gets nothing yet): this is what keeps
+        // the ring and the decoders running (see `trim_idle`).
+        self.last_take_us = Some(now);
+        let has_turns = self
+            .turn_us
+            .is_some_and(|turn| now.saturating_sub(turn) < TURN_GONE_US);
+        if !has_turns {
+            self.move_on(now);
         }
         // The gauge is refreshed before the hand-off: the queue just shrank, `current` may have
         // changed, and no borrow of `current` is live yet here.
@@ -2040,6 +2089,27 @@ impl LinkReceiver {
     /// Whether JPEG pictures are decoded to NV12 planes (see [`LinkReceiver::set_nv12_decode`]).
     pub fn nv12_decode(&self) -> bool {
         self.nv12_decode.load(Ordering::Relaxed)
+    }
+
+    /// A frame of the consumer begins: the picture to show in it is settled, however often and by
+    /// however many canvases it is then asked for. Without this call every ask may move on.
+    pub fn next_turn(&self) {
+        let mut timeline = self.timeline.lock();
+        let now = timeline.now_us();
+        timeline.next_turn(now);
+    }
+
+    /// A count that changes exactly when the picture to show does.
+    pub fn turns(&self) -> u64 {
+        self.timeline.lock().turns()
+    }
+
+    /// The picture is on screen and is not asked for only because it has not changed. Keeps the
+    /// decoder going, as asking does.
+    pub fn watched(&self) {
+        let mut timeline = self.timeline.lock();
+        let now = timeline.now_us();
+        timeline.watched(now);
     }
 
     /// The frame to show now (called once per render tick), always with BGRA pixels: a picture that
@@ -5696,6 +5766,93 @@ mod receive_timing_tests {
             assert!(lost <= least + 1, "drift {drift}: lost {lost}");
             assert!(longest <= 2, "drift {drift}: held {longest} ticks");
         }
+    }
+
+    /// The pictures a canvas that asks second, `gap_us` after the other one, never sees in two minutes
+    /// of a 30 fps video whose pictures come in pairs, as they do when the sender's own frames fall
+    /// between them: two new ones, then two messages that nothing changed.
+    fn second_canvas(gap_us: u64, turns: bool) -> usize {
+        const PERIOD: f64 = 1_000_000.0 / 60.0;
+        let mut seed = 11u64;
+        let mut wobble = |by: f64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            ((seed >> 33) as f64 / (1u64 << 31) as f64 - 0.5) * 2.0 * by
+        };
+        let mut timeline = Timeline::new();
+        let stamp = FrameStamp::default();
+        let (mut sent, mut pictures) = (0u64, Vec::new());
+        let mut seen = std::collections::BTreeSet::new();
+        for tick in 60..7_200u64 {
+            let now = tick as f64 * PERIOD + wobble(600.0);
+            loop {
+                let due = 1_000_000.0 + sent as f64 * PERIOD * (1.0 - 150.0 / 1e6) + wobble(600.0);
+                if due > now + 2.0 * PERIOD {
+                    break;
+                }
+                let new = sent % 4 < 2;
+                if new {
+                    pictures.push(sent);
+                }
+                timeline.push(due as u64, new.then(frame), stamp);
+                sent += 1;
+            }
+            if turns {
+                let before = (
+                    timeline.turns(),
+                    timeline.current.as_ref().map(|(_, s)| s.seq),
+                );
+                timeline.next_turn(now as u64);
+                let after = (
+                    timeline.turns(),
+                    timeline.current.as_ref().map(|(_, s)| s.seq),
+                );
+                assert_eq!(
+                    before.0 != after.0,
+                    before.1 != after.1,
+                    "turns tell of a change"
+                );
+            }
+            timeline.take_at(now as u64 + 50, false);
+            let first = timeline.current.as_ref().map(|(_, s)| s.seq);
+            timeline.take_at((now + gap_us as f64 + wobble(500.0)) as u64, false);
+            let second = timeline.current.as_ref().map(|(_, s)| s.seq);
+            if turns {
+                assert_eq!(first, second, "one frame, one picture");
+            }
+            seen.extend(second);
+        }
+        let last = seen.iter().next_back().copied().unwrap_or(0);
+        pictures
+            .iter()
+            .filter(|p| **p < last && !seen.contains(*p))
+            .count()
+    }
+
+    /// Seen on 2027-01-01: a vertical recording of a Link lost 15 pictures in two minutes while the
+    /// landscape canvas was drawn before it in every frame.
+    #[test]
+    fn two_canvases_that_ask_apart_both_see_every_picture() {
+        for gap in [500, 1_500, 2_500, 4_000, 6_000, 12_000] {
+            let (before, now) = (second_canvas(gap, false), second_canvas(gap, true));
+            println!("{gap} us apart: {before} lost by asking, {now} with turns");
+            assert!(now <= 2, "{gap} us apart: {now} lost");
+        }
+        assert!(second_canvas(2_500, false) >= 5, "what it used to lose");
+    }
+
+    /// A still scene is not drawn, so nobody asks; the picture on screen must not put the Link to sleep.
+    #[test]
+    fn a_picture_that_is_only_watched_keeps_the_link_awake() {
+        let mut timeline = Timeline::new();
+        timeline.push(0, Some(frame()), FrameStamp::default());
+        assert!(timeline.take_at(1_000, false).is_some());
+        for s in 1..10u64 {
+            timeline.watched(s * 900_000);
+            assert!(!timeline.idle(s * 900_000 + 16_000));
+        }
+        // Nobody watched for a while: that is hidden, and only showing it again wakes it.
+        timeline.watched(20_000_000);
+        assert!(timeline.idle(20_000_000));
     }
 
     fn frame() -> VideoFrame {

@@ -34,7 +34,6 @@ mod wgc;
 pub use wgc::{close_report, open_report, CloseReport, OpenReport};
 
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use ferrous_core::{DisplayId, SourceConfig, VideoFrame, WindowId};
@@ -83,11 +82,18 @@ impl Source for LinkSource {
         self.0.latest_nv12_frame()
     }
 
-    /// The receiver's decoded-picture count. It advances only when the Link actually decoded a new
-    /// picture, so an unchanged/stalled Link lets the scene static-skip; C5's idle gate stops
-    /// decoding entirely when nobody polls. Duplicates are not counted by the receiver.
+    fn begin_frame(&mut self) {
+        self.0.next_turn();
+    }
+
+    fn poll(&mut self) {
+        self.0.watched();
+    }
+
+    /// Changes when the picture to show does, which is some milliseconds after it arrived. An unchanged
+    /// or stalled Link lets the scene rest.
     fn frame_serial(&self) -> Option<u64> {
-        Some(self.0.stats.frames.load(Ordering::Relaxed))
+        Some(self.0.turns())
     }
 
     /// Lets the engine publish this receiver's stats so the shell can read the quality window while
@@ -187,6 +193,9 @@ pub trait Source: Send {
     fn frame_serial(&self) -> Option<u64> {
         None
     }
+    /// A frame begins. Called once per frame for a source on screen, before anything asks for its
+    /// picture: every canvas drawn in this frame then gets the same one.
+    fn begin_frame(&mut self) {}
     /// The engine is showing this source and only holds back because its picture has not changed.
     ///
     /// Called instead of [`Source::latest_frame`] on the frames a still scene skips. A source that

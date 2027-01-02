@@ -5,7 +5,7 @@ define it. Use this to find the right file before grepping the whole repository 
 files is the most expensive thing a task can do.
 
 **Total .rs files:** 367
-**Total lines:** 277,016
+**Total lines:** 277,208
 
 ## app
 
@@ -30,8 +30,8 @@ files is the most expensive thing a task can do.
 | `app\src\tray.rs` | 1165 | ShellApp, new |
 | `app\src\settings_ui\pages\hotkeys.rs` | 1164 | Slot, Places, hears_keys, process_hotkey_capture, hotkeys_tab, set_keys, CaptureResult, is_modifier_token, normalize_chord, canonical_key, +5 more |
 | `app\src\setup.rs` | 1066 | Platform, Outcome, Setup, Around, new, show |
+| `app\src\app\controls.rs` | 1021 | StartKind, ReplayFollow, replay_with_stream, start_in_background, is_starting, poll_starts, live_output_running, set_output_mode, has_output_switch, output_switch, +6 more |
 | `app\src\theme.rs` | 1007 | Palette, high_contrast, patterns, calm, fade_time, system_calm, sync_access, set, bg, panel, +70 more |
-| `app\src\app\controls.rs` | 1003 | StartKind, ReplayFollow, replay_with_stream, start_in_background, is_starting, poll_starts, live_output_running, set_output_mode, has_output_switch, output_switch, +6 more |
 | `app\src\app\canvas_edit.rs` | 939 | CropView, View, screen, readout, guides, ghost, hover_outline, marquee, member_outline, selection, +12 more |
 | `app\src\canvas_drag.rs` | 894 | canvas_threshold, Axis, GuideKind, SnapTarget, new, item_targets, SnapSet, add_item, targets, Guide, +16 more |
 | `app\src\filters_ui.rs` | 879 | editor, audio_filters |
@@ -170,7 +170,7 @@ files is the most expensive thing a task can do.
 | `crates\ferrous-capture\src\mfcam.rs` | 1294 | MfCamSource, start, MfSession, list_cameras, friendly_name_of_path, FramePacer, new, reset, due |
 | `crates\ferrous-capture\src\cursor.rs` | 1122 | CursorImage, CursorOverlay, CursorSource, new, poll |
 | `crates\ferrous-capture\src\obs.rs` | 985 | ObsPluginSource, start, host |
-| `crates\ferrous-capture\src\lib.rs` | 933 | LinkSource, quality, reset_quality, PluginSource, AudioSink, SourceNotice, NoticeSink, SourceContext, set_gpu_capture, gpu_capture, +21 more |
+| `crates\ferrous-capture\src\lib.rs` | 942 | LinkSource, quality, reset_quality, PluginSource, AudioSink, SourceNotice, NoticeSink, SourceContext, set_gpu_capture, gpu_capture, +21 more |
 | `crates\ferrous-capture\src\gpu_convert.rs` | 772 | GpuPublish, sdr_709_ok, Held, HeldQueue, len, reap, push, GpuOut, new, publish, +8 more |
 | `crates\ferrous-capture\src\webview_host.rs` | 684 | WebViewHost, start, latest_gpu_frame, frame_serial, is_alive |
 | `crates\ferrous-capture\src\hdr.rs` | 674 | hdr_display, hdr_display_for, hdr_white_of, display_targets, Turn, of, size, ToneMapper, new, with_turn, +4 more |
@@ -238,7 +238,7 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-engine\src\lib.rs` | 13823 | SourcePerf, LinkReceiverQuality, LinkReceiverState, LinkQualityError, LinkQualitySource, LinkReceivers, LinkSenderStats, PreviewConfig, SharedPreviewConfig, SharedPreviewSupport, +128 more |
+| `crates\ferrous-engine\src\lib.rs` | 13831 | SourcePerf, LinkReceiverQuality, LinkReceiverState, LinkQualityError, LinkQualitySource, LinkReceivers, LinkSenderStats, PreviewConfig, SharedPreviewConfig, SharedPreviewSupport, +128 more |
 | `crates\ferrous-engine\src\tests\scene.rs` | 2150 | Scene engine tests. |
 | `crates\ferrous-engine\src\tests\output.rs` | 824 | Output engine tests. |
 | `crates\ferrous-engine\src\logging.rs` | 763 | log_dir, log_path, init, scrub |
@@ -289,7 +289,7 @@ files is the most expensive thing a task can do.
 
 | file | lines | what it holds |
 |---|---:|---|
-| `crates\ferrous-link\src\receiver.rs` | 7649 | AudioSink, LinkSession, ReceiverStats, set_timing_enabled, timing_enabled, quality_snapshot, reset_quality, begin_quality, session_state, is_live, +62 more |
+| `crates\ferrous-link\src\receiver.rs` | 7806 | AudioSink, LinkSession, ReceiverStats, set_timing_enabled, timing_enabled, quality_snapshot, reset_quality, begin_quality, session_state, is_live, +65 more |
 | `crates\ferrous-link\src\sender.rs` | 4279 | SenderConfig, ApplyField, ApplyReport, needs_rebuild, is_noop, summary, log, diff_config, adaptive_quality_floor, SocketSample, +32 more |
 | `crates\ferrous-link\src\codec.rs` | 1524 | header, frame_bytes, nv12_bytes, parse_header, scale, JpegEncoder, new, with_chroma, scratch_bytes, fresh_scratch, +14 more |
 | `crates\ferrous-link\src\mfdec.rs` | 1225 | MfDecoder, Published, new |
